@@ -8,6 +8,7 @@ use c.conv *;
 use c.abi *;
 use c.ast *;
 use c.const as kconst;
+use c.x80 *;
 use stogir_c.backend as be;
 
 // CIR Types (from coil-stogir-declarative/cir/cir.ops)
@@ -72,6 +73,7 @@ const OP_ATOMIC_STORE: i64 = 90;
 const OP_FENCE: i64 = 91;
 const OP_STACKSAVE: i64 = 96;
 const OP_STACKRESTORE: i64 = 97;
+const OP_X87: i64 = 98;
 const OP_MEMCPYV: i64 = 92;
 const OP_MEMMOVEV: i64 = 93;
 const OP_MEMSETV: i64 = 94;
@@ -99,6 +101,8 @@ const F_UNE: i64 = 6;
 // Arg flags
 const AF_SRET: i64 = 0x100;
 const AF_VARIADIC: i64 = 0x200;
+// On the stack at a multiple of 16: an argument whose type is aligned to 16.
+const AF_ALIGN16: i64 = 0x10000000;
 
 // Asm sections
 const SEC_CONST: i64 = 1;
@@ -129,6 +133,14 @@ record Lowerer {
   local_is_wide: List[bool], // true if non-addr-taken narrow int local stored as 8-byte extended slot
   sret_val: i64,             // hidden sret pointer if ret is AbiIndirect, else -1
   va_area_val: i64,          // pointer to unnamed variadic args if variadic, else -1
+  // SysV AMD64 variadic callee (§3.5.7): the register save area (the six
+  // integer argument registers, then the eight vector ones, 16 bytes each), the
+  // first argument on the stack past the named ones, and how many of each kind
+  // of register the named parameters took. -1 when not variadic.
+  va_save_val: i64,
+  va_overflow_val: i64,
+  va_gp_used: i64,
+  va_fp_used: i64,
   break_stack: List[i64],
   cont_stack: List[i64],
   // Variable length array scopes: the slot holding the stack as it was on
@@ -355,6 +367,10 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, obj_path: Text) -> bool {
     local_is_wide: List[bool](),
     sret_val: -1,
     va_area_val: -1,
+    va_save_val: -1,
+    va_overflow_val: -1,
+    va_gp_used: 0,
+    va_fp_used: 0,
     break_stack: List[i64](),
     cont_stack: List[i64](),
     vla_saves: List[i64](),
@@ -424,6 +440,12 @@ fn write_le_bytes(buf: List[i64], off: i64, value: i64, nbytes: i64) {
   }
 }
 
+// An x87 long double as memory holds it: the significand, then sign and exponent.
+fn write_x87_bytes(buf: List[i64], off: i64, x: X80) {
+  write_le_bytes(buf, off, x.mant, 8);
+  write_le_bytes(buf, off + 8, x80_sign_exp(x), 2);
+}
+
 fn read_le_bytes(buf: List[i64], off: i64, nbytes: i64) -> i64 {
   var v = 0;
   for b in 0..nbytes {
@@ -464,6 +486,8 @@ fn emit_anon_global(lo: Lowerer, ty: CType, sz0: i64, items: List[InitItem]) -> 
         be::sym_intern(lo.u, cv.sym, -1)
       };
       relocs.push(PendingReloc { off: it.offset, sym: target_sym, addend: cv.addend });
+    } else if is_x87_ty(lo.env, it.ty) {
+      write_x87_bytes(buf, it.offset, kconst::cv_to_x80(cv, expr_ty(it.expr)));
     } else if is_floating(it.ty) {
       let fv = if cv.is_float { cv.fv } else { cv.iv as f64 };
       if esz == 4 { write_le_bytes(buf, it.offset, be::f32_bits_of(fv), 4); }
@@ -637,6 +661,8 @@ fn emit_global(lo: Lowerer, g: GlobalVar) {
         be::sym_intern(lo.u, cv.sym, -1)
       };
       relocs.push(PendingReloc { off: it.offset, sym: target_sym, addend: cv.addend });
+    } else if is_x87_ty(lo.env, it.ty) {
+      write_x87_bytes(buf, it.offset, kconst::cv_to_x80(cv, expr_ty(it.expr)));
     } else if is_floating(it.ty) {
       let fv = if cv.is_float { cv.fv } else { cv.iv as f64 };
       if esz == 4 {
@@ -792,6 +818,10 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
   lo.local_is_wide = List[bool]();
   lo.sret_val = -1;
   lo.va_area_val = -1;
+  lo.va_save_val = -1;
+  lo.va_overflow_val = -1;
+  lo.va_gp_used = 0;
+  lo.va_fp_used = 0;
   lo.break_stack = List[i64]();
   lo.cont_stack = List[i64]();
   lo.vla_saves = List[i64]();
@@ -889,14 +919,22 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
         store_partial_word(u, slot, 0, v, sz);
       }
       AbiPair(sz) => {
-        let v0 = be::arg(u, T_I64, false, 1 << 16);
-        let v1 = be::arg(u, T_I64, false, 0);
-        be::store_mem(u, slot, v0, 0, 8, false);
-        store_partial_word(u, slot, 8, v1, sz - 8);
+        if type_align(lo.env, pv.ty) == 16 {
+          // AAPCS64 (C.8, C.12): one aligned to 16 starts at an even register,
+          // or a multiple of 16 on the stack, as a 128-bit integer does.
+          let v = be::arg(u, T_I128, false, 0);
+          be::store_mem(u, slot, v, 0, 16, false);
+        } else {
+          let v0 = be::arg(u, T_I64, false, 1 << 16);
+          let v1 = be::arg(u, T_I64, false, 0);
+          be::store_mem(u, slot, v0, 0, 8, false);
+          store_partial_word(u, slot, 8, v1, sz - 8);
+        }
       }
       AbiEightbytes(lo_c, hi_c, sz) => {
         let t0 = if lo_c == 2 { T_F64 } else { T_I64 };
-        let fl0 = if hi_c != 0 { 1 << 16 } else { 0 };
+        let fl0 = (if hi_c != 0 { 1 << 16 } else { 0 })
+                  | (if type_align(lo.env, pv.ty) == 16 { AF_ALIGN16 } else { 0 });
         let v0 = be::arg(u, t0, false, fl0);
         if sz >= 8 {
           be::store_mem(u, slot, v0, 0, 8, false);
@@ -924,6 +962,10 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
           }
         }
       }
+      AbiX87 => {
+        let ptr_v = be::arg(u, T_I64, false, be::arg_flags_byval(16, 16));
+        be::op2(u, OP_MEMCPY, T_VOID, slot, ptr_v, 16, 0);
+      }
       AbiIndirect(sz, al) => {
         if lo.env.is_x64 {
           let ptr_v = be::arg(u, T_I64, false, be::arg_flags_byval(sz, al));
@@ -940,6 +982,9 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
   // 4. Variadic callee anchor: trailing AF_VARIADIC | byval(8,8) arg yields address of first unnamed stack arg!
   if f.is_variadic and not lo.env.is_x64 {
     lo.va_area_val = be::arg(u, T_I64, false, AF_VARIADIC | be::arg_flags_byval(8, 8));
+  }
+  if f.is_variadic and lo.env.is_x64 {
+    x64_va_prologue(lo, f, ret_cls);
   }
 
   // 4b. Associative recursive tail-call accumulation loop header
@@ -997,6 +1042,7 @@ fn emit_default_ret(lo: Lowerer) {
   let u = lo.u;
   match abi_class(lo.env, lo.cur_fn.ret_ty) {
     AbiVoid | AbiIndirect(_, _) => be::ret0(u)
+    AbiX87 => x87_return(lo, x87_const(lo, x80_zero(false)))
     AbiFloat(4) => be::ret1(u, be::f32const(u, 0.0))
     AbiFloat(_) => be::ret1(u, be::f64const(u, 0.0))
     AbiWide => be::ret1(u, be::i128const(u, 0, 0))
@@ -1040,6 +1086,7 @@ fn emit_return_val(lo: Lowerer, e: Expr) {
       be::op2(u, OP_MEMCPY, T_VOID, lo.sret_val, src, sz, 0);
       be::ret0(u);
     }
+    AbiX87 => x87_return(lo, lower_lval_or_temp(lo, e))
     AbiHfa(cnt, eb) => {
       let src = lower_lval_or_temp(lo, e);
       let cty = if eb == 4 { T_F32 } else { T_F64 };
@@ -1107,6 +1154,7 @@ fn to_bool_cond(lo: Lowerer, e: Expr) -> i64 {
   let u = lo.u;
   let ty = decay(expr_ty(e));
   let v = lower_expr(lo, e);
+  if is_x87_ty(lo.env, ty) { return x87_truth(lo, v); }
   match unqual(ty) {
     TyFloat => be::op2(u, OP_FCMP, T_I64, v, be::f32const(u, 0.0), F_UNE, 0)
     TyDouble | TyLDouble => be::op2(u, OP_FCMP, T_I64, v, be::f64const(u, 0.0), F_UNE, 0)
@@ -1256,7 +1304,7 @@ fn safe_for_inc_vid(lo: Lowerer, cond: Option[Expr], step: Option[Expr], body: S
 
 fn is_pure_unroll_expr(e: Expr) -> bool {
   match e {
-    EInt(_, _, _) | EFloat(_, _, _) | EStr(_, _, _, _) | EVar(_, _, _, _, _, _, _) | EZero(_, _) => true
+    EInt(_, _, _) | EFloat(_, _, _, _) | EStr(_, _, _, _) | EVar(_, _, _, _, _, _, _) | EZero(_, _) => true
     EUnary(_, x, _, _) | ECast(x, _, _) | EAddr(x, _, _) | EDeref(x, _, _) | EIncDec(x, _, _, _, _) => is_pure_unroll_expr(x)
     EBin(_, l, r, _, _) | EAssign(l, r, _, _) | ECompoundAssign(_, l, r, _, _, _) | EComma(l, r, _, _) => is_pure_unroll_expr(l) and is_pure_unroll_expr(r)
     ECond(c, y, n, _, _) => is_pure_unroll_expr(c) and is_pure_unroll_expr(y) and is_pure_unroll_expr(n)
@@ -1847,6 +1895,7 @@ fn emit_init_into(lo: Lowerer, slot: i64, ty: CType, items: List[InitItem]) {
 fn load_scalar(lo: Lowerer, addr: i64, ty: CType) -> i64 {
   let u = lo.u;
   let vol = is_volatile_ty(ty);
+  if is_x87_ty(lo.env, ty) { return x87_load(lo, addr, vol); }
   let ut = unqual(ty);
   match ut {
     TyFloat => be::load_mem(u, T_F32, addr, 0, 4, false, vol)
@@ -1863,6 +1912,7 @@ fn load_scalar(lo: Lowerer, addr: i64, ty: CType) -> i64 {
 fn store_scalar(lo: Lowerer, addr: i64, ty: CType, value: i64) -> i64 {
   let u = lo.u;
   let vol = is_volatile_ty(ty);
+  if is_x87_ty(lo.env, ty) { x87_store(lo, addr, value, vol); return value; }
   let ut = unqual(ty);
   match ut {
     TyBool => {
@@ -2001,6 +2051,9 @@ fn lower_lval_or_temp(lo: Lowerer, e: Expr) -> i64 {
     _ => {
       let ty = expr_ty(e);
       let v = lower_expr(lo, e);
+      // A record's value (va_arg's, say) and a long double's are already the
+      // address of memory holding them.
+      if is_record_ty(ty) or is_x87_ty(lo.env, ty) { return v; }
       let sz = type_size(lo.env, ty);
       let tmp = be::alloca(u, if sz < 8 { 8 } else { sz }, 8);
       store_scalar(lo, tmp, ty, v);
@@ -2022,13 +2075,17 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
         _ => be::iconst(u, v)
       }
     }
-    EFloat(v, ty, _) => {
+    EFloat(v, text, ty, _) => {
+      if is_x87_ty(lo.env, ty) {
+        return x87_const(lo, if text != "" { x80_from_text(text) } else { x80_from_f64(v) });
+      }
       match unqual(ty) {
         TyFloat => be::f32const(u, v)
         _ => be::f64const(u, v)
       }
     }
     EZero(ty, _) => {
+      if is_x87_ty(lo.env, ty) { return x87_const(lo, x80_zero(false)); }
       match unqual(ty) {
         TyFloat => be::f32const(u, 0.0)
         TyDouble | TyLDouble => be::f64const(u, 0.0)
@@ -2094,6 +2151,10 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
         return be::op2(u, OP_ICMP, T_I64, c, be::iconst(u, 0), P_EQ, 0);
       }
       let v = lower_expr(lo, x);
+      if is_x87_ty(lo.env, ty) {
+        if op == UN_NEG { return x87_unary(lo, X87_NEG, v); }
+        return v;
+      }
       if is_floating(ty) {
         let cty = cir_ty_of(ty);
         if op == UN_NEG { return be::op1(u, OP_FNEG, cty, v, 0, 0); }
@@ -2182,7 +2243,9 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
         EMember(_, _, _, true, bo, bw, mty, _) => load_bitfield(lo, addr, mty, bo, bw)
         _ => load_scalar(lo, addr, expr_ty(x))
       };
-      let new_v = if is_floating(ty) {
+      let new_v = if is_x87_ty(lo.env, ty) {
+        x87_binary(lo, if is_inc { X87_ADD } else { X87_SUB }, old_v, x87_const(lo, x80_from_i64(1, false)))
+      } else if is_floating(ty) {
         let cty = cir_ty_of(ty);
         let one = if cty == T_F32 { be::f32const(u, 1.0) } else { be::f64const(u, 1.0) };
         be::op2(u, if is_inc { OP_FADD } else { OP_FSUB }, cty, old_v, one, 0, 0)
@@ -2220,7 +2283,8 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
       if is_record_ty(ty) {
         return lower_lval_or_temp(lo, e);
       }
-      let cty = cir_ty_of(ty);
+      // A long double is the address of its value.
+      let cty = if is_x87_ty(lo.env, ty) { T_I64 } else { cir_ty_of(ty) };
       let res_v = be::new_var(u, cty);
       be::condbr(u, c, b_y, b_n);
       be::set_block(u, b_y);
@@ -2237,6 +2301,16 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
     ECall(_, _, ty, _) => {
       if is_record_ty(ty) { lower_call_record(lo, e) } else { lower_call_scalar(lo, e) }
     }
+    EVaStart(ap, _, _, _) if lo.env.is_x64 => {
+      // The va_list is an array of one __va_list_tag: its value is the tag's address.
+      let tag = lower_expr(lo, ap);
+      if lo.va_save_val < 0 { internal_error("va_start outside a variadic function"); }
+      be::store_mem(u, tag, be::iconst(u, lo.va_gp_used * 8), 0, 4, false);
+      be::store_mem(u, tag, be::iconst(u, 48 + lo.va_fp_used * 16), 4, 4, false);
+      be::store_mem(u, tag, lo.va_overflow_val, 8, 8, false);
+      be::store_mem(u, tag, lo.va_save_val, 16, 8, false);
+      be::iconst(u, 0)
+    }
     EVaStart(ap, _, _, _) => {
       let ap_addr = lower_lval_addr(lo, ap);
       if lo.va_area_val >= 0 {
@@ -2246,26 +2320,37 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
     }
     EVaEnd(_, _, _) => be::iconst(u, 0)
     EVaCopy(dst, src, _, _) => {
+      if lo.env.is_x64 {
+        be::op2(u, OP_MEMCPY, T_VOID, lower_expr(lo, dst), lower_expr(lo, src), 24, 0);
+        return be::iconst(u, 0);
+      }
       let d_addr = lower_lval_addr(lo, dst);
       let s_addr = lower_lval_addr(lo, src);
-      let sz = if lo.env.is_x64 { 24 } else { 8 };
-      be::op2(u, OP_MEMCPY, T_VOID, d_addr, s_addr, sz, 0);
+      be::op2(u, OP_MEMCPY, T_VOID, d_addr, s_addr, 8, 0);
       be::iconst(u, 0)
     }
+    EVaArg(ap, arg_ty, _, _) if lo.env.is_x64 => x64_va_arg(lo, ap, arg_ty)
     EVaArg(ap, arg_ty, _, _) => {
-      // Apple AArch64: va_list is char* advancing by max(8, align_to(size, 8))
+      // Apple AArch64: va_list is a char * into the stack, where every variadic
+      // argument is, in eightbytes; one aligned to 16 starts at a multiple of 16,
+      // and a record of more than 16 bytes is the address of a copy.
       let ap_addr = lower_lval_addr(lo, ap);
-      let cur_p = be::load_mem(u, T_I64, ap_addr, 0, 8, false, false);
+      let raw_p = be::load_mem(u, T_I64, ap_addr, 0, 8, false, false);
       let sz = type_size(lo.env, arg_ty);
-      let step = if sz <= 8 { 8 } else { ((sz + 7) / 8) * 8 };
-      let nxt_p = be::addi(u, cur_p, step);
-      be::store_mem(u, ap_addr, nxt_p, 0, 8, false);
+      let al = type_align(lo.env, arg_ty);
+      let cur_p = if al > 8 {
+        be::op2(u, OP_AND, T_I64, be::addi(u, raw_p, 15), be::iconst(u, -16), 0, 0)
+      } else { raw_p };
+      let indirect = match abi_class(lo.env, arg_ty) { AbiIndirect(_, _) => true, _ => false };
+      let step = if indirect or sz <= 8 { 8 } else { ((sz + 7) / 8) * 8 };
+      be::store_mem(u, ap_addr, be::addi(u, cur_p, step), 0, 8, false);
+      let src = if indirect { be::load_mem(u, T_I64, cur_p, 0, 8, false, false) } else { cur_p };
       if is_record_ty(arg_ty) {
-        let tmp = be::alloca(u, sz, type_align(lo.env, arg_ty));
-        be::op2(u, OP_MEMCPY, T_VOID, tmp, cur_p, sz, 0);
+        let tmp = be::alloca(u, if sz < 1 { 1 } else { sz }, al);
+        be::op2(u, OP_MEMCPY, T_VOID, tmp, src, sz, 0);
         tmp
       } else {
-        load_scalar(lo, cur_p, arg_ty)
+        load_scalar(lo, src, arg_ty)
       }
     }
     EAtomic(op, args, elem_ty, _, _) => lower_atomic(lo, op, args, elem_ty)
@@ -2286,6 +2371,7 @@ fn cast_val(lo: Lowerer, v: i64, from_raw: CType, to_raw: CType) -> i64 {
   let from = unqual(from_raw);
   let to = unqual(to_raw);
   if is_void_ty(to) { return v; }
+  if is_x87_ty(lo.env, from) or is_x87_ty(lo.env, to) { return x87_cast(lo, v, from, to); }
   // Bool conversion (C11 §6.3.1.2: 0 -> 0, nonzero -> 1)
   match to {
     TyBool => {
@@ -2306,6 +2392,21 @@ fn cast_val(lo: Lowerer, v: i64, from_raw: CType, to_raw: CType) -> i64 {
     if fc == T_F32 and tc == T_F64 { return be::op1(u, OP_FPEXT, T_F64, v, 0, 0); }
     if fc == T_F64 and tc == T_F32 { return be::op1(u, OP_FPTRUNC, T_F32, v, 0, 0); }
     return v;
+  }
+  // 128-bit integers and float or double: by the runtime's routines, as GCC
+  // and Clang convert them (libgcc, compiler-rt).
+  let wide_from = match from { TyI128 | TyU128 => true, _ => false };
+  let wide_to = match to { TyI128 | TyU128 => true, _ => false };
+  if ff and wide_to {
+    let suffix = match from { TyFloat => "sfti", _ => "dfti" };
+    let name = if is_unsigned_int(to) { "__fixuns{suffix}" } else { "__fix{suffix}" };
+    return be::call(u, be::sym_intern(u, name, -1), -1, [v], [0], [T_I128], false);
+  }
+  if wide_from and tf {
+    let tc = cir_ty_of(to);
+    let suffix = if tc == T_F32 { "sf" } else { "df" };
+    let name = if is_unsigned_int(from) { "__floatunti{suffix}" } else { "__floatti{suffix}" };
+    return be::call(u, be::sym_intern(u, name, -1), -1, [v], [0], [tc], false);
   }
   if ff and not tf {
     let bits = if type_size(lo.env, to) <= 4 { 32 } else { 64 };
@@ -2351,6 +2452,332 @@ fn cast_val(lo: Lowerer, v: i64, from_raw: CType, to_raw: CType) -> i64 {
     return v;
   }
   extend_int_val(u, v, to)
+}
+
+// ============================================================================
+// Variadic functions on x86-64 (SysV AMD64 §3.5.7)
+// ============================================================================
+
+// The integer and vector registers a parameter of class `cls` takes; a
+// parameter that needs more than are left goes on the stack whole (§3.2.3).
+fn x64_regs_of(cls: AbiClass) -> List[i64] {
+  match cls {
+    AbiInt(_, _) => [1, 0]
+    AbiFloat(_) => [0, 1]
+    AbiWide => [2, 0]
+    AbiEightbytes(lo_c, hi_c, _) => {
+      let gi = (if lo_c != 2 { 1 } else { 0 }) + (if hi_c == 1 { 1 } else { 0 });
+      let fi = (if lo_c == 2 { 1 } else { 0 }) + (if hi_c == 2 { 1 } else { 0 });
+      [gi, fi]
+    }
+    // In memory: a byval copy on the stack.
+    AbiIndirect(_, _) | AbiX87 => [0, 0]
+    AbiVoid | AbiPair(_) => {
+      internal_error("x86-64 parameter of a class only AArch64 or a void return has");
+      [0, 0]
+    }
+  }
+}
+
+// The registers no named parameter took are saved where va_arg reads them;
+// a parameter past the named ones, passed on the stack, marks the first
+// argument there.
+fn x64_va_prologue(lo: Lowerer, f: FuncDef, ret_cls: AbiClass) {
+  let u = lo.u;
+  var gp = match ret_cls { AbiIndirect(_, _) => 1, _ => 0 };
+  var fp = 0;
+  for pv in f.params {
+    let need = x64_regs_of(abi_class(lo.env, pv.ty));
+    if gp + need[0] <= 6 and fp + need[1] <= 8 {
+      gp += need[0];
+      fp += need[1];
+    }
+  }
+  let save = be::alloca(u, 176, 16);
+  for k in gp..6 {
+    be::store_mem(u, save, be::arg(u, T_I64, false, 0), k * 8, 8, false);
+  }
+  for k in fp..8 {
+    be::store_mem(u, save, be::arg(u, T_F64, false, 0), 48 + k * 16, 8, false);
+  }
+  lo.va_overflow_val = be::arg(u, T_I64, false, be::arg_flags_byval(8, 8));
+  lo.va_save_val = save;
+  lo.va_gp_used = gp;
+  lo.va_fp_used = fp;
+}
+
+// va_arg(ap, ty): from the register save area while the registers its class
+// takes remain, else from the stack (§3.5.7, the algorithm of Figure 3.34).
+fn x64_va_arg(lo: Lowerer, ap: Expr, ty: CType) -> i64 {
+  let u = lo.u;
+  let tag = lower_expr(lo, ap);
+  let cls = abi_class(lo.env, ty);
+  let need = x64_regs_of(cls);
+  let sz = type_size(lo.env, ty);
+  let al = type_align(lo.env, ty);
+  let at = be::new_var(u, T_I64);
+  let b_mem = be::new_block(u);
+  let b_end = be::new_block(u);
+  if need[0] + need[1] > 0 {
+    let b_reg = be::new_block(u);
+    let gp = be::load_mem(u, T_I64, tag, 0, 4, false, false);
+    let fp = be::load_mem(u, T_I64, tag, 4, 4, false, false);
+    let gp_ok = be::op2(u, OP_ICMP, T_I64, gp, be::iconst(u, 48 - 8 * need[0]), P_ULE, 0);
+    let fp_ok = be::op2(u, OP_ICMP, T_I64, fp, be::iconst(u, 176 - 16 * need[1]), P_ULE, 0);
+    be::condbr(u, be::op2(u, OP_AND, T_I64, gp_ok, fp_ok, 0, 0), b_reg, b_mem);
+    be::set_block(u, b_reg);
+    let save = be::load_mem(u, T_I64, tag, 16, 8, false, false);
+    let gp_at = be::op2(u, OP_ADD, T_I64, save, gp, 0, 0);
+    let fp_at = be::op2(u, OP_ADD, T_I64, save, fp, 0, 0);
+    let from = match cls {
+      AbiInt(_, _) | AbiWide => gp_at
+      AbiFloat(_) => fp_at
+      AbiEightbytes(lo_c, hi_c, _) => {
+        // Each eightbyte from the area of its class, gathered.
+        let gather = be::alloca(u, 16, 16);
+        let first = if lo_c == 2 { fp_at } else { gp_at };
+        be::store_mem(u, gather, be::load_mem(u, T_I64, first, 0, 8, false, false), 0, 8, false);
+        if hi_c != 0 {
+          let second = if hi_c == 2 {
+            if lo_c == 2 { be::addi(u, fp_at, 16) } else { fp_at }
+          } else {
+            if lo_c != 2 { be::addi(u, gp_at, 8) } else { gp_at }
+          };
+          be::store_mem(u, gather, be::load_mem(u, T_I64, second, 0, 8, false, false), 8, 8, false);
+        }
+        gather
+      }
+      _ => { internal_error("va_arg: a class passed in registers without a rule"); 0 }
+    };
+    if need[0] > 0 { be::store_mem(u, tag, be::op2(u, OP_ADD, T_I64, gp, be::iconst(u, 8 * need[0]), 0, 0), 0, 4, false); }
+    if need[1] > 0 { be::store_mem(u, tag, be::op2(u, OP_ADD, T_I64, fp, be::iconst(u, 16 * need[1]), 0, 0), 4, 4, false); }
+    be::def_var(u, at, from);
+    be::br(u, b_end);
+  } else {
+    be::br(u, b_mem);
+  }
+  // On the stack: at the next eightbyte, or 16 bytes for what is aligned to
+  // more than 8; the area then moves past it, a whole number of eightbytes.
+  be::set_block(u, b_mem);
+  let over = be::load_mem(u, T_I64, tag, 8, 8, false, false);
+  let place = if al > 8 {
+    be::op2(u, OP_AND, T_I64, be::addi(u, over, 15), be::iconst(u, -16), 0, 0)
+  } else { over };
+  be::store_mem(u, tag, be::addi(u, place, ((sz + 7) / 8) * 8), 8, 8, false);
+  be::def_var(u, at, place);
+  be::br(u, b_end);
+  be::set_block(u, b_end);
+  let addr = be::use_var(u, at);
+  if is_record_ty(ty) {
+    let copy = be::alloca(u, if sz < 1 { 1 } else { sz }, al);
+    be::op2(u, OP_MEMCPY, T_VOID, copy, addr, sz, 0);
+    return copy;
+  }
+  load_scalar(lo, addr, ty)
+}
+
+// ============================================================================
+// long double on x86-64: the x87's 80-bit format (SysV AMD64 §3.1.2)
+// ============================================================================
+// Such a value is the address of 16 bytes holding it that nothing writes again:
+// a constant's in read-only data, any other's in a frame slot of its own. Each
+// operation is one X87 op of the backend's, memory to memory, so no value stays
+// on the x87 stack between operations.
+
+const X87_ADD: i64 = 0;
+const X87_SUB: i64 = 1;
+const X87_MUL: i64 = 2;
+const X87_DIV: i64 = 3;
+const X87_NEG: i64 = 4;
+const X87_FROM_F32: i64 = 5;
+const X87_FROM_F64: i64 = 6;
+const X87_FROM_I64: i64 = 7;
+const X87_TO_F32: i64 = 8;
+const X87_TO_F64: i64 = 9;
+const X87_TO_I64: i64 = 10;
+const X87_CMP: i64 = 11;
+const X87_RET_LOAD: i64 = 12;
+const X87_CALL_STORE: i64 = 13;
+const X87_SQRT: i64 = 14;
+const X87_ABS: i64 = 15;
+
+fn x87_temp(lo: Lowerer) -> i64 { be::alloca(lo.u, 16, 16) }
+
+fn x87_op(lo: Lowerer, what: i64, dst: i64, a: i64, b: i64) {
+  be::op3(lo.u, OP_X87, T_VOID, dst, a, b, what, 0);
+}
+
+fn x87_unary(lo: Lowerer, what: i64, a: i64) -> i64 {
+  let d = x87_temp(lo);
+  x87_op(lo, what, d, a, a);
+  d
+}
+
+fn x87_binary(lo: Lowerer, what: i64, a: i64, b: i64) -> i64 {
+  let d = x87_temp(lo);
+  x87_op(lo, what, d, a, b);
+  d
+}
+
+fn x87_arith(op: i64) -> i64 {
+  if op == BIN_ADD { return X87_ADD; }
+  if op == BIN_SUB { return X87_SUB; }
+  if op == BIN_MUL { return X87_MUL; }
+  if op == BIN_DIV { return X87_DIV; }
+  internal_error("operator {op} applied to long double");
+  0
+}
+
+fn x87_const(lo: Lowerer, x: X80) -> i64 {
+  let bytes = List[i64]();
+  for _ in 0..16 { bytes.push(0); }
+  write_x87_bytes(bytes, 0, x);
+  be::sym_addr(lo.u, intern_bytes_const(lo, bytes, 16), 0)
+}
+
+// A long double object's 10 bytes, read into a value of their own.
+fn x87_load(lo: Lowerer, addr: i64, vol: bool) -> i64 {
+  let u = lo.u;
+  let d = x87_temp(lo);
+  be::store_mem(u, d, be::load_mem(u, T_I64, addr, 0, 8, false, vol), 0, 8, false);
+  be::store_mem(u, d, be::load_mem(u, T_I64, addr, 8, 2, false, vol), 8, 2, false);
+  d
+}
+
+fn x87_store(lo: Lowerer, addr: i64, v: i64, vol: bool) {
+  let u = lo.u;
+  be::store_mem(u, addr, be::load_mem(u, T_I64, v, 0, 8, false, false), 0, 8, vol);
+  be::store_mem(u, addr, be::load_mem(u, T_I64, v, 8, 2, false, false), 8, 2, vol);
+}
+
+// a op b for a comparison operator, from the x87 status word: of its condition
+// bits none is set when a > b, C0 (0x100) when a < b, C3 (0x4000) when they are
+// equal, and C0, C2 and C3 (0x4500) when unordered.
+fn x87_compare(lo: Lowerer, op: i64, a: i64, b: i64) -> i64 {
+  let u = lo.u;
+  let sw = be::alloca(u, 8, 8);
+  x87_op(lo, X87_CMP, sw, a, b);
+  let bits = be::op2(u, OP_AND, T_I64, be::load_mem(u, T_I64, sw, 0, 2, false, false), be::iconst(u, 0x4500), 0, 0);
+  if op == BIN_NE { return be::op2(u, OP_ICMP, T_I64, bits, be::iconst(u, 0x4000), P_NE, 0); }
+  let eq = be::op2(u, OP_ICMP, T_I64, bits, be::iconst(u, 0x4000), P_EQ, 0);
+  if op == BIN_EQ { return eq; }
+  let lt = be::op2(u, OP_ICMP, T_I64, bits, be::iconst(u, 0x100), P_EQ, 0);
+  let gt = be::op2(u, OP_ICMP, T_I64, bits, be::iconst(u, 0), P_EQ, 0);
+  if op == BIN_LT { return lt; }
+  if op == BIN_GT { return gt; }
+  if op == BIN_LE { return be::op2(u, OP_OR, T_I64, lt, eq, 0, 0); }
+  if op == BIN_GE { return be::op2(u, OP_OR, T_I64, gt, eq, 0, 0); }
+  internal_error("comparison {op} on long double");
+  0
+}
+
+// §6.3.1.2: nonzero (a NaN too) is true.
+fn x87_truth(lo: Lowerer, v: i64) -> i64 {
+  x87_compare(lo, BIN_NE, v, x87_const(lo, x80_zero(false)))
+}
+
+// The function's result in st(0) (§3.2.3), loaded last before it returns.
+fn x87_return(lo: Lowerer, v: i64) {
+  x87_op(lo, X87_RET_LOAD, v, v, v);
+  be::ret0(lo.u);
+}
+
+// The result a call just left in st(0), taken off the x87 stack.
+fn x87_call_result(lo: Lowerer) -> i64 {
+  let d = x87_temp(lo);
+  x87_op(lo, X87_CALL_STORE, d, d, d);
+  d
+}
+
+fn x87_from_i64(lo: Lowerer, v: i64) -> i64 {
+  let w = be::alloca(lo.u, 8, 8);
+  be::store_mem(lo.u, w, v, 0, 8, false);
+  x87_unary(lo, X87_FROM_I64, w)
+}
+
+// Toward zero (§6.3.1.4).
+fn x87_to_i64(lo: Lowerer, v: i64) -> i64 {
+  let w = be::alloca(lo.u, 8, 8);
+  let control = be::alloca(lo.u, 8, 8);
+  x87_op(lo, X87_TO_I64, w, v, control);
+  be::load_mem(lo.u, T_I64, w, 0, 8, false, false)
+}
+
+// Every 64-bit integer is a long double exactly: one read as signed is 2^64
+// short when its top bit is set, and adding 2^64 back is exact too.
+fn x87_from_u64(lo: Lowerer, v: i64) -> i64 {
+  let u = lo.u;
+  let signed = x87_from_i64(lo, v);
+  let top = be::op2(u, OP_ICMP, T_I64, v, be::iconst(u, 0), P_SLT, 0);
+  let back = x87_temp(lo);
+  be::store_mem(u, back, be::op3(u, OP_SELECT, T_I64, top, be::iconst(u, be::bit_shl(1, 63)), be::iconst(u, 0), 0, 0), 0, 8, false);
+  be::store_mem(u, back, be::op3(u, OP_SELECT, T_I64, top, be::iconst(u, X80_BIAS + 64), be::iconst(u, 0), 0, 0), 8, 2, false);
+  x87_binary(lo, X87_ADD, signed, back)
+}
+
+// From 2^63 up the signed conversion cannot hold the value: take 2^63 off
+// first (exactly) and put the top bit back.
+fn x87_to_u64(lo: Lowerer, v: i64) -> i64 {
+  let u = lo.u;
+  let two63 = x87_const(lo, x80_from_i64(be::bit_shl(1, 63), true));
+  let big = x87_compare(lo, BIN_GE, v, two63);
+  let off = be::op3(u, OP_SELECT, T_I64, big, two63, x87_const(lo, x80_zero(false)), 0, 0);
+  let low = x87_to_i64(lo, x87_binary(lo, X87_SUB, v, off));
+  let top = be::op3(u, OP_SELECT, T_I64, big, be::iconst(u, be::bit_shl(1, 63)), be::iconst(u, 0), 0, 0);
+  be::op2(u, OP_XOR, T_I64, low, top, 0, 0)
+}
+
+fn x87_from_float(lo: Lowerer, v: i64, is_float: bool) -> i64 {
+  let w = be::alloca(lo.u, 8, 8);
+  be::store_mem(lo.u, w, v, 0, if is_float { 4 } else { 8 }, false);
+  x87_unary(lo, if is_float { X87_FROM_F32 } else { X87_FROM_F64 }, w)
+}
+
+fn x87_to_float(lo: Lowerer, v: i64, is_float: bool) -> i64 {
+  let w = be::alloca(lo.u, 8, 8);
+  x87_op(lo, if is_float { X87_TO_F32 } else { X87_TO_F64 }, w, v, v);
+  if is_float { be::load_mem(lo.u, T_F32, w, 0, 4, false, false) }
+  else { be::load_mem(lo.u, T_F64, w, 0, 8, false, false) }
+}
+
+// To and from 128-bit integers: libgcc's conversions, as GCC calls them.
+fn x87_from_i128(lo: Lowerer, v: i64, is_unsigned: bool) -> i64 {
+  let sym = be::sym_intern(lo.u, if is_unsigned { "__floatuntixf" } else { "__floattixf" }, -1);
+  be::call(lo.u, sym, -1, [v], [0], List[i64](), false);
+  x87_call_result(lo)
+}
+
+fn x87_to_i128(lo: Lowerer, v: i64, is_unsigned: bool) -> i64 {
+  let sym = be::sym_intern(lo.u, if is_unsigned { "__fixunsxfti" } else { "__fixxfti" }, -1);
+  be::call(lo.u, sym, -1, [v], [be::arg_flags_byval(16, 16)], [T_I128], false)
+}
+
+// Conversions with long double on either side (§6.3.1.4, §6.3.1.5).
+fn x87_cast(lo: Lowerer, v: i64, from: CType, to: CType) -> i64 {
+  let fx = is_x87_ty(lo.env, from);
+  let tx = is_x87_ty(lo.env, to);
+  if fx and tx { return v; }
+  if fx {
+    match unqual(to) {
+      TyBool => return x87_truth(lo, v)
+      TyFloat => return x87_to_float(lo, v, true)
+      TyDouble => return x87_to_float(lo, v, false)
+      TyI128 => return x87_to_i128(lo, v, false)
+      TyU128 => return x87_to_i128(lo, v, true)
+      _ => {}
+    }
+    if is_unsigned_int(to) and type_size(lo.env, to) == 8 { return x87_to_u64(lo, v); }
+    return extend_int_val(lo.u, x87_to_i64(lo, v), to);
+  }
+  match unqual(from) {
+    TyFloat => return x87_from_float(lo, v, true)
+    TyDouble => return x87_from_float(lo, v, false)
+    TyI128 => return x87_from_i128(lo, v, false)
+    TyU128 => return x87_from_i128(lo, v, true)
+    _ => {}
+  }
+  if is_unsigned_int(from) and type_size(lo.env, from) == 8 { return x87_from_u64(lo, v); }
+  x87_from_i64(lo, v)
 }
 
 fn unwrap_trivial_cast(e: Expr) -> Expr {
@@ -2530,6 +2957,7 @@ fn lower_bin(lo: Lowerer, op: i64, lhs: Expr, rhs: Expr, ty: CType) -> i64 {
 
   // Comparisons
   if op >= BIN_EQ and op <= BIN_GE {
+    if is_x87_ty(lo.env, lt) { return x87_compare(lo, op, lv, rv); }
     if is_floating(lt) {
       let fpred = match op {
         6 => F_OEQ
@@ -2558,6 +2986,7 @@ fn lower_bin(lo: Lowerer, op: i64, lhs: Expr, rhs: Expr, ty: CType) -> i64 {
 
 fn apply_bin_val(lo: Lowerer, op: i64, lv: i64, rv: i64, ty: CType) -> i64 {
   let u = lo.u;
+  if is_x87_ty(lo.env, ty) { return x87_binary(lo, x87_arith(op), lv, rv); }
   if is_floating(ty) {
     let cty = cir_ty_of(ty);
     let fop = match op {
@@ -2664,14 +3093,21 @@ fn lower_call_common(lo: Lowerer, callee_e: Expr, args_e: List[Expr], ret_ty: CT
       }
       AbiPair(sz) => {
         let src = lower_lval_or_temp(lo, ae);
-        c_args.push(be::load_mem(u, T_I64, src, 0, 8, false, false));
-        c_flags.push((1 << 16) | var_bit);
-        c_args.push(load_partial_word(u, src, 8, sz - 8));
-        c_flags.push(var_bit);
+        if type_align(lo.env, aty) == 16 {
+          // As a 128-bit integer: an even register pair, or 16-aligned on the stack.
+          c_args.push(be::load_mem(u, T_I128, src, 0, 16, false, false));
+          c_flags.push(var_bit);
+        } else {
+          c_args.push(be::load_mem(u, T_I64, src, 0, 8, false, false));
+          c_flags.push((1 << 16) | var_bit);
+          c_args.push(load_partial_word(u, src, 8, sz - 8));
+          c_flags.push(var_bit);
+        }
       }
       AbiEightbytes(lo_c, hi_c, sz) => {
         let src = lower_lval_or_temp(lo, ae);
-        let fl0 = (if hi_c != 0 { 1 << 16 } else { 0 }) | var_bit;
+        let fl0 = (if hi_c != 0 { 1 << 16 } else { 0 }) | var_bit
+                  | (if type_align(lo.env, aty) == 16 { AF_ALIGN16 } else { 0 });
         if lo_c == 2 {
           let tmp = be::alloca(u, 8, 8);
           be::op1(u, OP_MEMZERO, T_VOID, tmp, 8, 0);
@@ -2694,6 +3130,18 @@ fn lower_call_common(lo: Lowerer, callee_e: Expr, args_e: List[Expr], ret_ty: CT
           c_flags.push(var_bit);
         }
       }
+      AbiX87 => {
+        // In memory (§3.2.3): a long double's value is already in memory that
+        // nothing writes again; a record holding one is copied, as AbiIndirect.
+        let src = lower_lval_or_temp(lo, ae);
+        let mem = if is_x87_ty(lo.env, aty) { src } else {
+          let copy = be::alloca(u, 16, 16);
+          be::op2(u, OP_MEMCPY, T_VOID, copy, src, 16, 0);
+          copy
+        };
+        c_args.push(mem);
+        c_flags.push(be::arg_flags_byval(16, 16) | var_bit);
+      }
       AbiIndirect(sz, al) => {
         let src = lower_lval_or_temp(lo, ae);
         let copy = be::alloca(u, sz, al);
@@ -2709,8 +3157,9 @@ fn lower_call_common(lo: Lowerer, callee_e: Expr, args_e: List[Expr], ret_ty: CT
   }
 
   let rtypes = List[i64]();
-  match abi_class(lo.env, ret_ty) {
-    AbiVoid | AbiIndirect(_, _) => {}
+  let rcls = abi_class(lo.env, ret_ty);
+  match rcls {
+    AbiVoid | AbiIndirect(_, _) | AbiX87 => {}
     AbiInt(_, _) | AbiWord(_) => { rtypes.push(T_I64); }
     AbiFloat(4) => { rtypes.push(T_F32); }
     AbiFloat(_) => { rtypes.push(T_F64); }
@@ -2726,7 +3175,13 @@ fn lower_call_common(lo: Lowerer, callee_e: Expr, args_e: List[Expr], ret_ty: CT
     }
   }
 
-  be::call(u, direct_sym, callee_val, c_args, c_flags, rtypes, false)
+  let cv = be::call(u, direct_sym, callee_val, c_args, c_flags, rtypes, false);
+  match rcls {
+    // The result is on the x87 stack, which the next call must find empty:
+    // take it off at once, used or not.
+    AbiX87 => x87_call_result(lo)
+    _ => cv
+  }
 }
 
 fn stmt_cost(s: Stmt) -> i64 {
@@ -2848,11 +3303,13 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType) -
   lower_stmt(lo, f.body);
   if not be::terminated?(u) {
     if ret_slot != -1 {
-      let z = match unqual(f.ret_ty) {
-        TyFloat => be::f32const(u, 0.0)
-        TyDouble | TyLDouble => be::f64const(u, 0.0)
-        TyI128 | TyU128 => be::i128const(u, 0, 0)
-        _ => be::iconst(u, 0)
+      let z = if is_x87_ty(lo.env, f.ret_ty) { x87_const(lo, x80_zero(false)) } else {
+        match unqual(f.ret_ty) {
+          TyFloat => be::f32const(u, 0.0)
+          TyDouble | TyLDouble => be::f64const(u, 0.0)
+          TyI128 | TyU128 => be::i128const(u, 0, 0)
+          _ => be::iconst(u, 0)
+        }
       };
       store_scalar(lo, ret_slot, f.ret_ty, z);
     }
@@ -2932,6 +3389,11 @@ fn lower_call_record(lo: Lowerer, e: Expr) -> i64 {
           lower_call_common(lo, callee, args, ret_ty, slot);
           slot
         }
+        AbiX87 => {
+          let r = lower_call_common(lo, callee, args, ret_ty, -1);
+          be::op2(u, OP_MEMCPY, T_VOID, slot, r, 16, 0);
+          slot
+        }
         AbiHfa(cnt, eb) => {
           let cv = lower_call_common(lo, callee, args, ret_ty, -1);
           for i in 0..cnt {
@@ -2987,6 +3449,9 @@ fn lower_atomic(lo: Lowerer, op: i64, args: List[Expr], elem_ty: CType) -> i64 {
   if op == AT_FENCE {
     be::op0(u, OP_FENCE, T_VOID, 0, 0);
     return be::iconst(u, 0);
+  }
+  if is_x87_ty(lo.env, elem_ty) {
+    internal_error("atomic operations on long double are not supported");
   }
   let sz = type_size(lo.env, elem_ty);
   if op == AT_LOAD {
@@ -3093,6 +3558,10 @@ fn lower_builtin(lo: Lowerer, op: i64, args: List[Expr], ty: CType) -> i64 {
   let a = lower_expr(lo, args[0]);
   let aty = expr_ty(args[0]);
   let w = type_size(lo.env, aty) * 8;
+  if is_x87_ty(lo.env, ty) {
+    if op == BI_FABS { return x87_unary(lo, X87_ABS, a); }
+    if op == BI_SQRT { return x87_unary(lo, X87_SQRT, a); }
+  }
   match op {
     1 => be::op1(u, OP_CLZ, T_I64, a, w, 0)
     2 => be::op1(u, OP_CTZ, T_I64, a, w, 0)
@@ -3100,6 +3569,6 @@ fn lower_builtin(lo: Lowerer, op: i64, args: List[Expr], ty: CType) -> i64 {
     4 => extend_int_val(u, be::op1(u, OP_BSWAP, T_I64, a, w, 0), ty)
     11 => be::op1(u, OP_FABS, cir_ty_of(ty), a, 0, 0)
     12 => be::op1(u, OP_FSQRT, cir_ty_of(ty), a, 0, 0)
-    _ => be::iconst(u, 0)
+    _ => { internal_error("builtin {op} reached lowering without a rule"); 0 }
   }
 }

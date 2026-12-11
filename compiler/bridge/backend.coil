@@ -234,6 +234,10 @@
 (defn f32-bits-of [(v f64)] (-> i64)
   (cast i64 (f32-bits-u32 v)))
 
+(defn f64-from-bits [(b i64)] (-> f64)
+  (let [(mut x) b]
+    (load (primitive/cast (ptr f64) (mut x)))))
+
 (defn sym-addr [(h i64) (sym i64) (addend i64)] (-> i64)
   (cast i64 (cir/sym! (.func (get-unit h)) (cast u32 sym) addend)))
 

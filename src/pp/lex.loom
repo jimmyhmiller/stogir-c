@@ -38,6 +38,9 @@ record IntLit {
 
 record FloatLit {
   value: f64,
+  // The digits and exponent as written, without the suffix: a long double's
+  // value is more than a double holds.
+  text: Text,
   is_float: bool,
   is_ldouble: bool,
 }
@@ -498,7 +501,7 @@ fn decode_float(s: Text) -> FloatLit {
     else if last == 'l' or last == 'L' { is_ld = true; end -= 1; }
   }
   let clean = loom::slice_text(s, 0, end);
-  FloatLit { value: be::parse_f64(clean), is_float: is_f, is_ldouble: is_ld }
+  FloatLit { value: be::parse_f64(clean), text: clean, is_float: is_f, is_ldouble: is_ld }
 }
 
 record EscResult {

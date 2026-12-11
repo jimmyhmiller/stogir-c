@@ -1,6 +1,13 @@
 #ifndef _STOGIR_LIMITS_H
 #define _STOGIR_LIMITS_H
 
+/* glibc's <limits.h> does #include_next <limits.h> to reach the compiler's
+   own unless _GCC_LIMITS_H_ (what GCC's defines) is: this header is that one,
+   and there is none after the system's. */
+#if defined __GNUC__ && !defined _GCC_LIMITS_H_
+#define _GCC_LIMITS_H_
+#endif
+
 #if __has_include_next(<limits.h>)
 #include_next <limits.h>
 #endif

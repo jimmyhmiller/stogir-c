@@ -79,7 +79,9 @@ record InitItem {
 
 data Expr {
   EInt(value: i64, ty: CType, line: i64),
-  EFloat(value: f64, ty: CType, line: i64),
+  // `text`: the constant as written, without its suffix, for a long double
+  // (whose value a double cannot hold); empty for one the compiler makes.
+  EFloat(value: f64, text: Text, ty: CType, line: i64),
   EStr(bytes: List[i64], elem_size: i64, ty: CType, line: i64),
   EVar(name: Text, var_id: i64, is_global: bool, is_func: bool, is_tls: bool, ty: CType, line: i64),
   EUnary(op: i64, x: Expr, ty: CType, line: i64),
@@ -193,7 +195,7 @@ record TransUnit {
 fn expr_ty(e: Expr) -> CType {
   match e {
     EInt(_, t, _) => t
-    EFloat(_, t, _) => t
+    EFloat(_, _, t, _) => t
     EStr(_, _, t, _) => t
     EVar(_, _, _, _, _, t, _) => t
     EUnary(_, _, t, _) => t
@@ -224,7 +226,7 @@ fn expr_ty(e: Expr) -> CType {
 fn expr_line(e: Expr) -> i64 {
   match e {
     EInt(_, _, l) => l
-    EFloat(_, _, l) => l
+    EFloat(_, _, _, l) => l
     EStr(_, _, _, l) => l
     EVar(_, _, _, _, _, _, l) => l
     EUnary(_, _, _, l) => l

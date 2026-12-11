@@ -1,0 +1,504 @@
+// x87 Extended Precision in Software (long double on x86-64; C11 §6.4.4.2, §6.6,
+// §6.3.1.4-5, §F.2 note on extended formats)
+//
+// A long double constant has to be known to the last of its 64 significand bits,
+// both to write it into the program and to fold the constant expressions C
+// requires (static initializers, integer constant expressions with casts).
+// Every value here is computed exactly as a ratio of big naturals and rounded
+// once, to nearest with ties to even, as the x87 rounds by default:
+//   - decimal and hexadecimal floating constants
+//   - +, -, *, / and comparisons, with the IEEE rules for zeros, infinities, NaNs
+//   - conversions to and from double, float and 64-bit integers
+//
+// The format: a sign, a 15-bit exponent biased by 16383 (32767 for infinities
+// and NaNs, 0 for subnormals and zero) and a 64-bit significand whose top bit
+// is the explicit integer bit.
+
+use stogir_c.backend as be;
+
+record X80 {
+  neg: bool,
+  exp: i64,
+  mant: i64,
+}
+
+const X80_BIAS: i64 = 16383;
+const X80_TOP_EXP: i64 = 32767;
+// The least exponent of a normal value, and the significand's width.
+const X80_EMIN: i64 = -16382;
+const X80_BITS: i64 = 64;
+
+fn x80_zero(neg: bool) -> X80 { X80 { neg: neg, exp: 0, mant: 0 } }
+fn x80_inf(neg: bool) -> X80 { X80 { neg: neg, exp: X80_TOP_EXP, mant: be::bit_shl(1, 63) } }
+// The quiet NaN with nothing in its payload, as GCC folds 0.0L / 0.0L.
+fn x80_nan() -> X80 { X80 { neg: false, exp: X80_TOP_EXP, mant: be::bit_shl(3, 62) } }
+
+fn x80_is_nan(x: X80) -> bool { x.exp == X80_TOP_EXP and be::bit_shl(x.mant, 1) != 0 }
+fn x80_is_inf(x: X80) -> bool { x.exp == X80_TOP_EXP and be::bit_shl(x.mant, 1) == 0 }
+fn x80_is_zero(x: X80) -> bool { x.exp == 0 and x.mant == 0 }
+fn x80_neg(x: X80) -> X80 { X80 { neg: not x.neg, exp: x.exp, mant: x.mant } }
+
+// The 16 bits above the significand in memory: the sign and the exponent.
+fn x80_sign_exp(x: X80) -> i64 { if x.neg { 32768 | x.exp } else { x.exp } }
+
+// ============================================================================
+// Big naturals: little-endian 16-bit limbs, with no zero limb on top (zero is
+// the empty list). Every operation makes a new list.
+// ============================================================================
+
+fn big_trim(a: List[i64]) -> List[i64] {
+  while len(a) > 0 and a[len(a) - 1] == 0 { a.pop(); }
+  a
+}
+
+fn big_zeros(n: i64) -> List[i64] {
+  let r = List[i64]();
+  for _ in 0..n { r.push(0); }
+  r
+}
+
+// The 64 bits of v, read as unsigned.
+fn big_from_u64(v: i64) -> List[i64] {
+  let r = List[i64]();
+  var x = v;
+  for _ in 0..4 {
+    r.push(x & 65535);
+    x = be::bit_shr(x, 16);
+  }
+  big_trim(r)
+}
+
+// The low 64 bits, as raw bits.
+fn big_low_u64(a: List[i64]) -> i64 {
+  var r = 0;
+  var i = if len(a) < 4 { len(a) } else { 4 };
+  while i > 0 {
+    i -= 1;
+    r = be::bit_shl(r, 16) | a[i];
+  }
+  r
+}
+
+fn big_bitlen(a: List[i64]) -> i64 {
+  if len(a) == 0 { return 0; }
+  var top = a[len(a) - 1];
+  var b = 0;
+  while top > 0 { b += 1; top = top >> 1; }
+  (len(a) - 1) * 16 + b
+}
+
+fn big_shl(a: List[i64], n: i64) -> List[i64] {
+  if len(a) == 0 { return List[i64](); }
+  let r = big_zeros(n / 16);
+  let bits = n % 16;
+  var carry = 0;
+  for x in a {
+    let v = (x << bits) | carry;
+    r.push(v & 65535);
+    carry = v >> 16;
+  }
+  r.push(carry);
+  big_trim(r)
+}
+
+fn big_shr(a: List[i64], n: i64) -> List[i64] {
+  let r = List[i64]();
+  let skip = n / 16;
+  let bits = n % 16;
+  var i = skip;
+  while i < len(a) {
+    let above = if i + 1 < len(a) { a[i + 1] } else { 0 };
+    r.push(((a[i] >> bits) | (above << (16 - bits))) & 65535);
+    i += 1;
+  }
+  big_trim(r)
+}
+
+fn big_bit(a: List[i64], i: i64) -> bool {
+  if i < 0 { return false; }
+  let limb = i / 16;
+  if limb >= len(a) { return false; }
+  ((a[limb] >> (i % 16)) & 1) == 1
+}
+
+// Whether any of the bits below bit n is set.
+fn big_low_nonzero(a: List[i64], n: i64) -> bool {
+  if n <= 0 { return false; }
+  let whole = n / 16;
+  var i = 0;
+  while i < whole and i < len(a) {
+    if a[i] != 0 { return true; }
+    i += 1;
+  }
+  let part = n % 16;
+  if part > 0 and whole < len(a) {
+    return (a[whole] & ((1 << part) - 1)) != 0;
+  }
+  false
+}
+
+fn big_cmp(a: List[i64], b: List[i64]) -> i64 {
+  if len(a) != len(b) { return if len(a) < len(b) { -1 } else { 1 }; }
+  var i = len(a);
+  while i > 0 {
+    i -= 1;
+    if a[i] != b[i] { return if a[i] < b[i] { -1 } else { 1 }; }
+  }
+  0
+}
+
+fn big_add(a: List[i64], b: List[i64]) -> List[i64] {
+  let r = List[i64]();
+  let n = if len(a) > len(b) { len(a) } else { len(b) };
+  var carry = 0;
+  for i in 0..n {
+    let v = (if i < len(a) { a[i] } else { 0 }) + (if i < len(b) { b[i] } else { 0 }) + carry;
+    r.push(v & 65535);
+    carry = v >> 16;
+  }
+  r.push(carry);
+  big_trim(r)
+}
+
+// a - b, for a >= b.
+fn big_sub(a: List[i64], b: List[i64]) -> List[i64] {
+  let r = List[i64]();
+  var borrow = 0;
+  for i in 0..len(a) {
+    var v = a[i] - (if i < len(b) { b[i] } else { 0 }) - borrow;
+    if v < 0 { v += 65536; borrow = 1; } else { borrow = 0; }
+    r.push(v);
+  }
+  big_trim(r)
+}
+
+fn big_mul(a: List[i64], b: List[i64]) -> List[i64] {
+  if len(a) == 0 or len(b) == 0 { return List[i64](); }
+  let r = big_zeros(len(a) + len(b));
+  for i in 0..len(a) {
+    var carry = 0;
+    for j in 0..len(b) {
+      let t = r[i + j] + a[i] * b[j] + carry;
+      r[i + j] = t & 65535;
+      carry = t >> 16;
+    }
+    r[i + len(b)] = carry;
+  }
+  big_trim(r)
+}
+
+// a * m + c, for m and c below 2^30.
+fn big_mul_add_small(a: List[i64], m: i64, c: i64) -> List[i64] {
+  let r = List[i64]();
+  var carry = c;
+  for x in a {
+    let t = x * m + carry;
+    r.push(t & 65535);
+    carry = t >> 16;
+  }
+  while carry > 0 {
+    r.push(carry & 65535);
+    carry = carry >> 16;
+  }
+  big_trim(r)
+}
+
+fn big_pow10(n: i64) -> List[i64] {
+  var r = big_from_u64(1);
+  var k = n;
+  while k >= 4 { r = big_mul_add_small(r, 10000, 0); k -= 4; }
+  while k > 0 { r = big_mul_add_small(r, 10, 0); k -= 1; }
+  r
+}
+
+record BigQuot {
+  q: List[i64],
+  rem_nonzero: bool,
+}
+
+// The quotient of n by d, d not zero, and whether anything was left over.
+fn big_divmod(n: List[i64], d: List[i64]) -> BigQuot {
+  if big_cmp(n, d) < 0 { return BigQuot { q: List[i64](), rem_nonzero: len(n) > 0 }; }
+  let shift = big_bitlen(n) - big_bitlen(d);
+  let q = big_zeros(shift / 16 + 1);
+  var r = n;
+  var t = big_shl(d, shift);
+  var i = shift;
+  while i >= 0 {
+    if big_cmp(r, t) >= 0 {
+      r = big_sub(r, t);
+      q[i / 16] = q[i / 16] | (1 << (i % 16));
+    }
+    t = big_shr(t, 1);
+    i -= 1;
+  }
+  BigQuot { q: big_trim(q), rem_nonzero: len(r) > 0 }
+}
+
+// ============================================================================
+// Rounding: num / den * 2^e2 to p significant bits, to nearest with ties to
+// even, with emin the least exponent of a normal value (below it the bits run
+// out as subnormals do). The result is m * 2^qe; m is empty for zero.
+// ============================================================================
+
+record Rounded {
+  m: List[i64],
+  qe: i64,
+}
+
+fn round_ratio(num: List[i64], den: List[i64], e2: i64, p: i64, emin: i64) -> Rounded {
+  if len(num) == 0 { return Rounded { m: List[i64](), qe: 0 }; }
+  // num / den lies in [2^(l-1), 2^(l+1)): scaled by 2^s, its whole part q has
+  // p + 1 or p + 2 bits, enough for the significand and the rounding bit.
+  let l = big_bitlen(num) - big_bitlen(den);
+  let s = p + 1 - l;
+  let qr = if s >= 0 { big_divmod(big_shl(num, s), den) } else { big_divmod(num, big_shl(den, 0 - s)) };
+  let q = qr.q;
+  let qb = big_bitlen(q);
+  // The value is in [2^top, 2^(top+1)); its last kept bit is worth 2^qe.
+  let top = qb - 1 + e2 - s;
+  let qe = (if top > emin { top } else { emin }) - (p - 1);
+  let drop = qe - (e2 - s);
+  // Less than half the least subnormal: zero.
+  if drop > qb { return Rounded { m: List[i64](), qe: qe }; }
+  var m = big_shr(q, drop);
+  let half = big_bit(q, drop - 1);
+  let sticky = qr.rem_nonzero or big_low_nonzero(q, drop - 1);
+  if half and (sticky or big_bit(m, 0)) { m = big_mul_add_small(m, 1, 1); }
+  if big_bitlen(m) > p { return Rounded { m: big_shr(m, 1), qe: qe + 1 }; }
+  Rounded { m: m, qe: qe }
+}
+
+fn x80_from_ratio(neg: bool, num: List[i64], den: List[i64], e2: i64) -> X80 {
+  let r = round_ratio(num, den, e2, X80_BITS, X80_EMIN);
+  if len(r.m) == 0 { return x80_zero(neg); }
+  if big_bitlen(r.m) == X80_BITS {
+    let biased = r.qe + (X80_BITS - 1) + X80_BIAS;
+    if biased >= X80_TOP_EXP { return x80_inf(neg); }
+    return X80 { neg: neg, exp: biased, mant: big_low_u64(r.m) };
+  }
+  X80 { neg: neg, exp: 0, mant: big_low_u64(r.m) }
+}
+
+// num / den * 2^e2 rounded to a binary format of p bits, least normal exponent
+// emin and greatest exponent emax (float or double), as the bits of the double
+// with that value: every float is a double.
+fn double_bits_from_ratio(neg: bool, num: List[i64], den: List[i64], e2: i64, p: i64, emin: i64, emax: i64) -> i64 {
+  let sign = if neg { be::bit_shl(1, 63) } else { 0 };
+  let r = round_ratio(num, den, e2, p, emin);
+  if len(r.m) == 0 { return sign; }
+  let mb = big_bitlen(r.m);
+  let e = mb - 1 + r.qe;
+  if e > emax { return sign | be::bit_shl(2047, 52); }
+  if e < -1022 {
+    // A double subnormal (p is 53 and emin -1022 here): m * 2^-1074.
+    return sign | big_low_u64(r.m);
+  }
+  let frac = big_low_u64(big_shl(r.m, 53 - mb)) & (be::bit_shl(1, 52) - 1);
+  sign | be::bit_shl(e + 1023, 52) | frac
+}
+
+// ============================================================================
+// Conversions
+// ============================================================================
+
+record Parts {
+  m: List[i64],
+  e: i64,
+}
+
+// A finite value as m * 2^e.
+fn x80_parts(x: X80) -> Parts {
+  let e = (if x.exp == 0 { 1 } else { x.exp }) - X80_BIAS - (X80_BITS - 1);
+  Parts { m: big_from_u64(x.mant), e: e }
+}
+
+fn x80_from_i64(v: i64, is_unsigned: bool) -> X80 {
+  if is_unsigned or v >= 0 { return x80_from_ratio(false, big_from_u64(v), big_from_u64(1), 0); }
+  // The magnitude of the most negative value, 2^63, is its own bits unsigned.
+  let mag = if v == be::bit_shl(1, 63) { v } else { 0 - v };
+  x80_from_ratio(true, big_from_u64(mag), big_from_u64(1), 0)
+}
+
+// Toward zero, as the 64 bits of the integer (C11 §6.3.1.4); a value that no
+// 64-bit integer holds gives what the x87 does, the integer indefinite 2^63.
+fn x80_to_i64(x: X80) -> i64 {
+  if x.exp == X80_TOP_EXP { return be::bit_shl(1, 63); }
+  let p = x80_parts(x);
+  if p.e >= 0 {
+    if big_bitlen(p.m) + p.e > 64 { return be::bit_shl(1, 63); }
+    let mag = big_low_u64(big_shl(p.m, p.e));
+    return if x.neg { 0 - mag } else { mag };
+  }
+  let mag = big_low_u64(big_shr(p.m, 0 - p.e));
+  if x.neg { 0 - mag } else { mag }
+}
+
+fn x80_from_double_bits(b: i64) -> X80 {
+  let neg = b < 0;
+  let biased = be::bit_shr(b, 52) & 2047;
+  let frac = b & (be::bit_shl(1, 52) - 1);
+  if biased == 2047 {
+    if frac == 0 { return x80_inf(neg); }
+    return X80 { neg: neg, exp: X80_TOP_EXP, mant: be::bit_shl(3, 62) | be::bit_shl(frac, 11) };
+  }
+  if biased == 0 and frac == 0 { return x80_zero(neg); }
+  let m = if biased == 0 { frac } else { frac | be::bit_shl(1, 52) };
+  let e = (if biased == 0 { 1 } else { biased }) - 1023 - 52;
+  x80_from_ratio(neg, big_from_u64(m), big_from_u64(1), e)
+}
+
+fn x80_from_f64(v: f64) -> X80 { x80_from_double_bits(be::f64_bits(v)) }
+
+// Rounded to a double (to a float when as_float), as that double's value.
+fn x80_to_f64(x: X80, as_float: bool) -> f64 {
+  let sign = if x.neg { be::bit_shl(1, 63) } else { 0 };
+  if x80_is_nan(x) { return be::f64_from_bits(sign | be::bit_shl(4095, 51)); }
+  if x80_is_inf(x) { return be::f64_from_bits(sign | be::bit_shl(2047, 52)); }
+  if x80_is_zero(x) { return be::f64_from_bits(sign); }
+  let p = x80_parts(x);
+  let one = big_from_u64(1);
+  let bits = if as_float { double_bits_from_ratio(x.neg, p.m, one, p.e, 24, -126, 127) }
+             else { double_bits_from_ratio(x.neg, p.m, one, p.e, 53, -1022, 1023) };
+  be::f64_from_bits(bits)
+}
+
+fn digit_of(c: u8) -> i64 {
+  if c >= '0' and c <= '9' { return (c as i64) - 48; }
+  if c >= 'a' and c <= 'f' { return (c as i64) - 87; }
+  if c >= 'A' and c <= 'F' { return (c as i64) - 55; }
+  -1
+}
+
+// A floating constant's digits and exponent, without its suffix.
+fn x80_from_text(s: Text) -> X80 {
+  let n = len(s);
+  let hex = n >= 2 and s[0] == '0' and (s[1] == 'x' or s[1] == 'X');
+  let base = if hex { 16 } else { 10 };
+  var i = if hex { 2 } else { 0 };
+  var digits = List[i64]();
+  // Digits after the point, and significant digits (from the first nonzero).
+  var after = 0;
+  var significant = 0;
+  var seen_dot = false;
+  while i < n {
+    let c = s[i];
+    let d = digit_of(c);
+    if c == '.' {
+      seen_dot = true;
+    } else if d >= 0 and d < base {
+      digits = big_mul_add_small(digits, base, d);
+      if seen_dot { after += 1; }
+      if len(digits) > 0 { significant += 1; }
+    } else {
+      break;
+    }
+    i += 1;
+  }
+  var exp = 0;
+  if i < n and (s[i] == 'e' or s[i] == 'E' or s[i] == 'p' or s[i] == 'P') {
+    i += 1;
+    var eneg = false;
+    if i < n and (s[i] == '+' or s[i] == '-') { eneg = s[i] == '-'; i += 1; }
+    while i < n and s[i] >= '0' and s[i] <= '9' {
+      // Past a million the value is already infinite or zero.
+      if exp < 1000000 { exp = exp * 10 + ((s[i] as i64) - 48); }
+      i += 1;
+    }
+    if eneg { exp = 0 - exp; }
+  }
+  if len(digits) == 0 { return x80_zero(false); }
+  let one = big_from_u64(1);
+  if hex {
+    return x80_from_ratio(false, digits, one, exp - 4 * after);
+  }
+  let dexp = exp - after;
+  // 10^4933 is past the greatest value, 10^-4952 below half the least.
+  if dexp + significant > 4934 { return x80_inf(false); }
+  if dexp + significant < -4952 { return x80_zero(false); }
+  if dexp >= 0 { return x80_from_ratio(false, big_mul(digits, big_pow10(dexp)), one, 0); }
+  x80_from_ratio(false, digits, big_pow10(0 - dexp), 0)
+}
+
+// ============================================================================
+// Arithmetic (IEEE 754 with the x87's default rounding)
+// ============================================================================
+
+fn x80_add(a: X80, b: X80) -> X80 {
+  if x80_is_nan(a) { return a; }
+  if x80_is_nan(b) { return b; }
+  if x80_is_inf(a) {
+    if x80_is_inf(b) and a.neg != b.neg { return x80_nan(); }
+    return a;
+  }
+  if x80_is_inf(b) { return b; }
+  if x80_is_zero(a) and x80_is_zero(b) { return x80_zero(a.neg and b.neg); }
+  let pa = x80_parts(a);
+  let pb = x80_parts(b);
+  let e = if pa.e < pb.e { pa.e } else { pb.e };
+  let ma = big_shl(pa.m, pa.e - e);
+  let mb = big_shl(pb.m, pb.e - e);
+  let one = big_from_u64(1);
+  if a.neg == b.neg { return x80_from_ratio(a.neg, big_add(ma, mb), one, e); }
+  let c = big_cmp(ma, mb);
+  // An exact zero difference is +0 when rounding to nearest.
+  if c == 0 { return x80_zero(false); }
+  if c > 0 { return x80_from_ratio(a.neg, big_sub(ma, mb), one, e); }
+  x80_from_ratio(b.neg, big_sub(mb, ma), one, e)
+}
+
+fn x80_sub(a: X80, b: X80) -> X80 { x80_add(a, x80_neg(b)) }
+
+fn x80_mul(a: X80, b: X80) -> X80 {
+  if x80_is_nan(a) { return a; }
+  if x80_is_nan(b) { return b; }
+  let neg = a.neg != b.neg;
+  if x80_is_inf(a) or x80_is_inf(b) {
+    if x80_is_zero(a) or x80_is_zero(b) { return x80_nan(); }
+    return x80_inf(neg);
+  }
+  if x80_is_zero(a) or x80_is_zero(b) { return x80_zero(neg); }
+  let pa = x80_parts(a);
+  let pb = x80_parts(b);
+  x80_from_ratio(neg, big_mul(pa.m, pb.m), big_from_u64(1), pa.e + pb.e)
+}
+
+fn x80_div(a: X80, b: X80) -> X80 {
+  if x80_is_nan(a) { return a; }
+  if x80_is_nan(b) { return b; }
+  let neg = a.neg != b.neg;
+  if x80_is_inf(a) {
+    if x80_is_inf(b) { return x80_nan(); }
+    return x80_inf(neg);
+  }
+  if x80_is_inf(b) { return x80_zero(neg); }
+  if x80_is_zero(b) {
+    if x80_is_zero(a) { return x80_nan(); }
+    return x80_inf(neg);
+  }
+  if x80_is_zero(a) { return x80_zero(neg); }
+  let pa = x80_parts(a);
+  let pb = x80_parts(b);
+  x80_from_ratio(neg, pa.m, pb.m, pa.e - pb.e)
+}
+
+// -1, 0 or 1 as a is less than, equal to or greater than b; 2 unordered.
+fn x80_cmp(a: X80, b: X80) -> i64 {
+  if x80_is_nan(a) or x80_is_nan(b) { return 2; }
+  let sa = if x80_is_zero(a) { 0 } else if a.neg { -1 } else { 1 };
+  let sb = if x80_is_zero(b) { 0 } else if b.neg { -1 } else { 1 };
+  if sa != sb { return if sa < sb { -1 } else { 1 }; }
+  if sa == 0 { return 0; }
+  let ia = x80_is_inf(a);
+  let ib = x80_is_inf(b);
+  var mag = 0;
+  if ia or ib {
+    mag = if ia and ib { 0 } else if ia { 1 } else { -1 };
+  } else {
+    let pa = x80_parts(a);
+    let pb = x80_parts(b);
+    let e = if pa.e < pb.e { pa.e } else { pb.e };
+    mag = big_cmp(big_shl(pa.m, pa.e - e), big_shl(pb.m, pb.e - e));
+  }
+  if sa > 0 { mag } else { 0 - mag }
+}

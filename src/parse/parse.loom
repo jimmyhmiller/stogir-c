@@ -164,7 +164,22 @@ fn new_parser(toks: List[Token], is_x64: bool, char_signed: bool) -> Parser {
     cur_addr_label_toks: Map[Text, Token](),
   };
   // Predefine __builtin_va_list and common Darwin/GCC builtin typedefs
-  p.scopes[0].syms.put("__builtin_va_list", SymTypedef(TyVaList));
+  if p.env.is_x64 {
+    // SysV AMD64 §3.5.7: va_list is an array of one __va_list_tag, so that it
+    // is passed as the tag's address and a va_list parameter is a pointer.
+    let tag = new_tag(p.env, "__va_list_tag", false, false);
+    let td = p.env.tags[tag];
+    td.fields.push(FieldInfo { name: "gp_offset", ty: TyUInt, offset: 0, is_bitfield: false, bit_offset: 0, bit_width: 0 });
+    td.fields.push(FieldInfo { name: "fp_offset", ty: TyUInt, offset: 4, is_bitfield: false, bit_offset: 0, bit_width: 0 });
+    td.fields.push(FieldInfo { name: "overflow_arg_area", ty: TyPtr(TyVoid), offset: 8, is_bitfield: false, bit_offset: 0, bit_width: 0 });
+    td.fields.push(FieldInfo { name: "reg_save_area", ty: TyPtr(TyVoid), offset: 16, is_bitfield: false, bit_offset: 0, bit_width: 0 });
+    td.size = 24;
+    td.align = 8;
+    td.is_complete = true;
+    p.scopes[0].syms.put("__builtin_va_list", SymTypedef(TyArray(TyStruct(tag), 1, true, false, -1)));
+  } else {
+    p.scopes[0].syms.put("__builtin_va_list", SymTypedef(TyVaList));
+  }
   p.scopes[0].syms.put("__int128_t", SymTypedef(TyI128));
   p.scopes[0].syms.put("__uint128_t", SymTypedef(TyU128));
   p
@@ -1528,6 +1543,29 @@ fn is_null_ptr_const(env: TypeEnv, e: Expr) -> bool {
   }
 }
 
+// §6.7.9p4: what initializes an object of static or thread storage duration is
+// a constant expression, or a compound literal (one at file scope has static
+// storage itself, §6.5.2.5p5) whose own initializers are.
+fn static_init_ok(env: TypeEnv, e: Expr) -> bool {
+  match e {
+    ECompoundLit(items, _, _, _) | EAddr(ECompoundLit(items, _, _, _), _, _)
+    | ECast(ECompoundLit(items, _, _, _), _, _) => {
+      for it in items { if not static_init_ok(env, it.expr) { return false; } }
+      true
+    }
+    _ => kconst::eval_const(env, e).ok
+  }
+}
+
+fn check_static_init(p: Parser, t: Token, name: Text, items: List[InitItem]) {
+  for it in items {
+    if not static_init_ok(p.env, it.expr) {
+      p_err(p, t, "initializer element of '{name}' is not a compile-time constant");
+      return;
+    }
+  }
+}
+
 fn is_va_list_ty(t: CType) -> bool {
   match unqual(t) {
     TyVaList => true
@@ -2134,7 +2172,7 @@ fn parse_primary_expr(p: Parser) -> Expr {
       if is_float_lit(t.text) {
         let fl = decode_float(t.text);
         let ty = if fl.is_float { TyFloat } else if fl.is_ldouble { TyLDouble } else { TyDouble };
-        return EFloat(fl.value, ty, t.line);
+        return EFloat(fl.value, fl.text, ty, t.line);
       } else {
         let il = decode_int(t.text);
         return EInt(il.value, int_lit_type(il), t.line);
@@ -2461,17 +2499,19 @@ fn try_parse_builtin(p: Parser) -> Option[Expr] {
     return Some(EBuiltin(BI_TRAP, List[Expr](), TyVoid, ln));
   }
   if w == "__builtin_inf" or w == "__builtin_huge_val" or w == "__builtin_infl" or w == "__builtin_huge_vall" {
+    let is_l = w == "__builtin_infl" or w == "__builtin_huge_vall";
     adv(p); expect(p, "("); expect(p, ")");
-    return Some(EFloat(1.0 / 0.0, TyDouble, ln));
+    return Some(EFloat(1.0 / 0.0, "", if is_l { TyLDouble } else { TyDouble }, ln));
   }
   if w == "__builtin_inff" or w == "__builtin_huge_valf" {
     adv(p); expect(p, "("); expect(p, ")");
-    return Some(EFloat(1.0 / 0.0, TyFloat, ln));
+    return Some(EFloat(1.0 / 0.0, "", TyFloat, ln));
   }
   if w == "__builtin_nan" or w == "__builtin_nanf" or w == "__builtin_nanl" {
     let is_f = w == "__builtin_nanf";
+    let is_l = w == "__builtin_nanl";
     adv(p); expect(p, "("); parse_assign_expr(p); expect(p, ")");
-    return Some(EFloat(0.0 / 0.0, if is_f { TyFloat } else { TyDouble }, ln));
+    return Some(EFloat(0.0 / 0.0, "", if is_f { TyFloat } else if is_l { TyLDouble } else { TyDouble }, ln));
   }
   if w == "__builtin_clz" or w == "__builtin_clzl" or w == "__builtin_clzll"
      or w == "__builtin_ctz" or w == "__builtin_ctzl" or w == "__builtin_ctzll"
@@ -2494,7 +2534,8 @@ fn try_parse_builtin(p: Parser) -> Option[Expr] {
     let arg_ty = if w == "__builtin_clz" or w == "__builtin_ctz" or w == "__builtin_popcount" or w == "__builtin_bswap32" { TyUInt }
                  else if w == "__builtin_bswap16" { TyUShort }
                  else if w == "__builtin_fabsf" or w == "__builtin_sqrtf" { TyFloat }
-                 else if w == "__builtin_fabs" or w == "__builtin_fabsl" or w == "__builtin_sqrt" or w == "__builtin_sqrtl" { TyDouble }
+                 else if w == "__builtin_fabsl" or w == "__builtin_sqrtl" { TyLDouble }
+                 else if w == "__builtin_fabs" or w == "__builtin_sqrt" { TyDouble }
                  else { TyULong };
     let ret_ty = if bi_op == BI_ALLOCA { TyPtr(TyVoid) }
                  else if bi_op == BI_BSWAP or bi_op == BI_FABS or bi_op == BI_SQRT { arg_ty }
@@ -2862,6 +2903,7 @@ fn parse_local_decl(p: Parser, out: List[Stmt]) {
         vty = pi.inferred_ty;
         items = pi.items;
         has_init = true;
+        check_static_init(p, dt, dr.name, items);
       }
       check_complete_object(p, dt, dr.name, vty);
       cur_scope(p).syms.put(dr.name, SymVar(-1, sym_nm, true, false, ds.is_thread_local, vty));
@@ -3396,6 +3438,7 @@ fn parse_external_decl(p: Parser) {
         vty = pi.inferred_ty;
         items = pi.items;
         has_init = true;
+        check_static_init(p, dt, dr.name, items);
       }
       if dr.name != "" {
         if has_init {

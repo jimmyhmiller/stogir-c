@@ -135,6 +135,15 @@ fn add_quals(t: CType, c: bool, v: bool, r: bool, a: bool) -> CType {
   }
 }
 
+// A long double in the x87's 80-bit format: x86-64's (on AArch64 macOS it is double).
+fn is_x87_ty(env: TypeEnv, t: CType) -> bool {
+  if not env.is_x64 { return false; }
+  match unqual(t) {
+    TyLDouble => true
+    _ => false
+  }
+}
+
 fn is_record_ty(t: CType) -> bool {
   match unqual(t) {
     TyStruct(_) | TyUnion(_) => true
@@ -189,7 +198,9 @@ fn type_size(env: TypeEnv, t: CType) -> i64 {
     TyLong | TyULong | TyLLong | TyULLong => 8
     TyI128 | TyU128 => 16
     TyFloat => 4
-    TyDouble | TyLDouble => 8
+    TyDouble => 8
+    // x86-64: the x87's 80 bits, padded to 16 (SysV AMD64 §3.1.2); AArch64 macOS: double.
+    TyLDouble => if env.is_x64 { 16 } else { 8 }
     TyPtr(_) => 8
     TyFunc(_, _, _, _) => 1
     TyArray(elem, count, has_len, _, _) => if has_len { type_size(env, elem) * count } else { 0 }
@@ -208,7 +219,8 @@ fn type_align(env: TypeEnv, t: CType) -> i64 {
     TyLong | TyULong | TyLLong | TyULLong => 8
     TyI128 | TyU128 => 16
     TyFloat => 4
-    TyDouble | TyLDouble => 8
+    TyDouble => 8
+    TyLDouble => if env.is_x64 { 16 } else { 8 }
     TyPtr(_) => 8
     TyFunc(_, _, _, _) => 1
     TyArray(elem, _, _, _, _) => type_align(env, elem)

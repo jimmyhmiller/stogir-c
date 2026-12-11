@@ -2,7 +2,8 @@
 //   - Apple AAPCS64 (arm64-apple-darwin): HFA (1-4 float/double), 1-8B Word,
 //     9-16B Pair, >16B Indirect (x8 sret / copy), i128 Wide, variadic stack.
 //   - System V AMD64 (x86_64-unknown-linux-gnu): eightbyte INTEGER/SSE merging
-//     for <=16B aggregates, >16B Memory (byval / hidden rdi sret), i128 Wide.
+//     for <=16B aggregates, >16B Memory (byval / hidden rdi sret), i128 Wide,
+//     long double X87 (in memory as an argument, in st(0) as a result).
 
 use c.types *;
 use c.conv *;
@@ -17,6 +18,9 @@ data AbiClass {
   AbiPair(bytes: i64),
   AbiEightbytes(lo: i64, hi: i64, size: i64),
   AbiIndirect(size: i64, align: i64),
+  // SysV AMD64 X87 and X87UP: a long double, or a record of nothing else
+  // (§3.2.3): passed in memory as AbiIndirect(16, 16) is, returned in st(0).
+  AbiX87,
 }
 
 // Check if a record is a Homogeneous Floating-point Aggregate (AAPCS64 §4.3.5.1)
@@ -52,13 +56,15 @@ relation hfa_leaf_count(env: TypeEnv, t: CType) -> i64 otherwise 0 {
                 mx = max hfa_leaf_count(env, f.ty) for f in d.fields;
 }
 
-// Classify one 8-byte slice [lo, hi) of type t at base offset `base` (0=NO_CLASS, 1=INTEGER, 2=SSE)
+// Classify one 8-byte slice [lo, hi) of type t at base offset `base` (0=NO_CLASS,
+// 1=INTEGER, 2=SSE, 3=X87 or X87UP, 4=MEMORY). A long double is 16-aligned, so
+// in a record of 16 bytes or less it fills both slices: X87 then X87UP.
 relation sysv_slice(env: TypeEnv, t: CType, base: i64, lo: i64, hi: i64) -> i64 otherwise 0 {
   yield 0 when base >= hi;
   yield 0 when base + type_size(env, t) <= lo;
   yield 2 when TyFloat = unqual(t);
   yield 2 when TyDouble = unqual(t);
-  yield 2 when TyLDouble = unqual(t);
+  yield 3 when TyLDouble = unqual(t);
   yield 1 when is_integer(t);
   yield 1 when TyPtr(_) = unqual(t);
   yield sysv_array_slice(env, elem, type_size(env, elem), cnt, base, lo, hi)
@@ -69,15 +75,23 @@ relation sysv_slice(env: TypeEnv, t: CType, base: i64, lo: i64, hi: i64) -> i64 
     when TyUnion(id) = unqual(t);
 }
 
+// The classes of what shares a slice merge (§3.2.3): MEMORY over all, then
+// INTEGER, then MEMORY again where X87 meets SSE, then SSE, then X87.
 relation sysv_array_slice(env: TypeEnv, elem: CType, esz: i64, cnt: i64, base: i64, lo: i64, hi: i64) -> i64 otherwise 0 {
+  yield 4 when i in 0..cnt, sysv_slice(env, elem, base + i * esz, lo, hi) == 4;
   yield 1 when i in 0..cnt, sysv_slice(env, elem, base + i * esz, lo, hi) == 1;
   yield 2 when i in 0..cnt, sysv_slice(env, elem, base + i * esz, lo, hi) == 2;
+  yield 3 when i in 0..cnt, sysv_slice(env, elem, base + i * esz, lo, hi) == 3;
 }
 
 relation sysv_record_slice(env: TypeEnv, fields: List[FieldInfo], base: i64, lo: i64, hi: i64) -> i64 otherwise 0 {
+  yield 4 when f in fields, not f.is_bitfield, sysv_slice(env, f.ty, base + f.offset, lo, hi) == 4;
   yield 1 when f in fields, f.is_bitfield, base + f.offset < hi, base + f.offset + type_size(env, f.ty) > lo;
   yield 1 when f in fields, not f.is_bitfield, sysv_slice(env, f.ty, base + f.offset, lo, hi) == 1;
+  yield 4 when f in fields, not f.is_bitfield, sysv_slice(env, f.ty, base + f.offset, lo, hi) == 3,
+               g in fields, not g.is_bitfield, sysv_slice(env, g.ty, base + g.offset, lo, hi) == 2;
   yield 2 when f in fields, not f.is_bitfield, sysv_slice(env, f.ty, base + f.offset, lo, hi) == 2;
+  yield 3 when f in fields, not f.is_bitfield, sysv_slice(env, f.ty, base + f.offset, lo, hi) == 3;
 }
 
 // Top-level AArch64 (Apple AAPCS64) classification
@@ -108,12 +122,19 @@ relation x64_abi_class(env: TypeEnv, t: CType) -> AbiClass otherwise AbiIndirect
   yield AbiWide when TyU128 = unqual(t);
   yield AbiFloat(4) when TyFloat = unqual(t);
   yield AbiFloat(8) when TyDouble = unqual(t);
-  yield AbiFloat(8) when TyLDouble = unqual(t);
+  yield AbiX87 when TyLDouble = unqual(t);
   yield AbiInt(8, false) when TyPtr(_) = unqual(t);
   yield AbiInt(8, false) when TyVaList = unqual(t);
   yield AbiInt(type_size(env, t), not is_unsigned_int(t)) when is_integer(t);
   yield AbiVoid when is_record_ty(t), type_size(env, t) == 0;
   yield AbiIndirect(sz, type_align(env, t)) when is_record_ty(t), sz = type_size(env, t), sz > 16;
+  // A slice of class MEMORY, or X87 and X87UP but not as one long double: memory.
+  yield AbiIndirect(sz, type_align(env, t))
+    when is_record_ty(t), sz = type_size(env, t),
+         lo = sysv_slice(env, t, 0, 0, 8), hi = sysv_slice(env, t, 0, 8, 16),
+         lo == 4 or hi == 4 or (lo == 3 and hi != 3) or (hi == 3 and lo != 3);
+  yield AbiX87
+    when is_record_ty(t), sysv_slice(env, t, 0, 0, 8) == 3, sysv_slice(env, t, 0, 8, 16) == 3;
   yield AbiEightbytes(if lo == 0 { 1 } else { lo }, 0, sz)
     when is_record_ty(t), sz = type_size(env, t), sz <= 8,
          lo = sysv_slice(env, t, 0, 0, 8);
