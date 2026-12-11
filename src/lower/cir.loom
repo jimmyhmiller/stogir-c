@@ -1,0 +1,2960 @@
+// Declarative Lowering from Typed C11/C17 AST + ABI Classification -> CIR + native.asm
+//
+// Targets both AArch64 macOS (Apple AAPCS64, Mach-O) and x86-64 Linux (SysV AMD64, ELF)
+// at optimization levels -O0, -O1, -O2, and -O3 via `coil-stogir-declarative`.
+
+use c.types *;
+use c.conv *;
+use c.abi *;
+use c.ast *;
+use c.const as kconst;
+use stogir_c.backend as be;
+
+// CIR Types (from coil-stogir-declarative/cir/cir.ops)
+const T_VOID: i64 = 0;
+const T_I64: i64 = 1;
+const T_I128: i64 = 2;
+const T_F32: i64 = 3;
+const T_F64: i64 = 4;
+
+// CIR Opcodes
+const OP_ADD: i64 = 10;
+const OP_SUB: i64 = 11;
+const OP_MUL: i64 = 12;
+const OP_AND: i64 = 13;
+const OP_OR: i64 = 14;
+const OP_XOR: i64 = 15;
+const OP_SHL: i64 = 16;
+const OP_LSHR: i64 = 17;
+const OP_ASHR: i64 = 18;
+const OP_SDIV: i64 = 19;
+const OP_UDIV: i64 = 20;
+const OP_SREM: i64 = 21;
+const OP_UREM: i64 = 22;
+const OP_ROTL: i64 = 23;
+const OP_ROTR: i64 = 24;
+const OP_NEG: i64 = 25;
+const OP_NOT: i64 = 26;
+const OP_SEXT: i64 = 29;
+const OP_ZEXT: i64 = 30;
+const OP_CLZ: i64 = 34;
+const OP_CTZ: i64 = 35;
+const OP_POPCNT: i64 = 36;
+const OP_BSWAP: i64 = 37;
+const OP_ICMP: i64 = 38;
+const OP_SELECT: i64 = 39;
+const OP_ADDO: i64 = 40;
+const OP_SUBO: i64 = 41;
+const OP_MULO: i64 = 42;
+
+const OP_FADD: i64 = 50;
+const OP_FSUB: i64 = 51;
+const OP_FMUL: i64 = 52;
+const OP_FDIV: i64 = 53;
+const OP_FNEG: i64 = 54;
+const OP_FABS: i64 = 55;
+const OP_FSQRT: i64 = 56;
+const OP_FCMP: i64 = 63;
+const OP_FPEXT: i64 = 64;
+const OP_FPTRUNC: i64 = 65;
+const OP_SITOFP: i64 = 66;
+const OP_UITOFP: i64 = 67;
+const OP_FPTOSI: i64 = 68;
+const OP_FPTOUI: i64 = 69;
+const OP_BITCAST: i64 = 70;
+
+const OP_MEMCPY: i64 = 84;
+const OP_MEMZERO: i64 = 85;
+const OP_ATOMIC_RMW: i64 = 87;
+const OP_CMPXCHG: i64 = 88;
+const OP_ATOMIC_LOAD: i64 = 89;
+const OP_ATOMIC_STORE: i64 = 90;
+const OP_FENCE: i64 = 91;
+const OP_MEMCPYV: i64 = 92;
+const OP_MEMMOVEV: i64 = 93;
+const OP_MEMSETV: i64 = 94;
+
+// Predicates
+const P_EQ: i64 = 0;
+const P_NE: i64 = 1;
+const P_SLT: i64 = 2;
+const P_SLE: i64 = 3;
+const P_SGT: i64 = 4;
+const P_SGE: i64 = 5;
+const P_ULT: i64 = 6;
+const P_ULE: i64 = 7;
+const P_UGT: i64 = 8;
+const P_UGE: i64 = 9;
+
+const F_OEQ: i64 = 0;
+const F_ONE: i64 = 1;
+const F_OLT: i64 = 2;
+const F_OLE: i64 = 3;
+const F_OGT: i64 = 4;
+const F_OGE: i64 = 5;
+const F_UNE: i64 = 6;
+
+// Arg flags
+const AF_SRET: i64 = 0x100;
+const AF_VARIADIC: i64 = 0x200;
+
+// Asm sections
+const SEC_CONST: i64 = 1;
+const SEC_CSTRING: i64 = 2;
+const SEC_DATA: i64 = 3;
+const SEC_DATA_CONST: i64 = 4;
+const SEC_BSS: i64 = 5;
+
+record PendingReloc {
+  off: i64,
+  sym: i64,
+  addend: i64,
+}
+
+record Lowerer {
+  u: i64,
+  env: TypeEnv,
+  tu: TransUnit,
+  opt: i64,
+  fn_defs: Map[Text, FuncDef],
+  fn_calls: Map[Text, i64],
+  str_counter: i64,
+  tls_helper_sym: i64,
+  // Per-function state
+  cur_fn: FuncDef,
+  local_slots: List[i64],    // CIR alloca value for each local var
+  local_is_vla: List[bool],  // true if slot holds a pointer to dyn_alloca buffer
+  local_is_wide: List[bool], // true if non-addr-taken narrow int local stored as 8-byte extended slot
+  sret_val: i64,             // hidden sret pointer if ret is AbiIndirect, else -1
+  va_area_val: i64,          // pointer to unnamed variadic args if variadic, else -1
+  break_stack: List[i64],
+  cont_stack: List[i64],
+  label_blocks: Map[Text, i64],
+  case_blocks: Map[i64, i64],
+  // Inlining state
+  inline_stack: List[Text],
+  in_inline: bool,
+  inline_ret_slot: i64,
+  inline_ret_blk: i64,
+  // Associative recursive tail-call accumulation state
+  tail_acc_op: i64,
+  tail_acc_slot: i64,
+  tail_top_blk: i64,
+}
+
+fn cir_ty_of(t: CType) -> i64 {
+  match unqual(t) {
+    TyVoid => T_VOID
+    TyFloat => T_F32
+    TyDouble | TyLDouble => T_F64
+    TyI128 | TyU128 => T_I128
+    _ => T_I64
+  }
+}
+
+fn count_calls_expr(e: Expr, counts: Map[Text, i64]) {
+  match e {
+    ECall(callee, args, _, _) => {
+      match callee {
+        EVar(name, _, true, true, false, _, _) => {
+          let cur = match counts.find(name) { Some(n) => n, None => 0 };
+          counts.put(name, cur + 1);
+        }
+        _ => count_calls_expr(callee, counts)
+      }
+      for a in args { count_calls_expr(a, counts); }
+    }
+    EUnary(_, x, _, _) | ECast(x, _, _) | EAddr(x, _, _) | EDeref(x, _, _) | EIncDec(x, _, _, _, _) => count_calls_expr(x, counts)
+    EBin(_, l, r, _, _) | EAssign(l, r, _, _) | ECompoundAssign(_, l, r, _, _, _) | EComma(l, r, _, _) => {
+      count_calls_expr(l, counts); count_calls_expr(r, counts);
+    }
+    ECond(c, y, n, _, _) => { count_calls_expr(c, counts); count_calls_expr(y, counts); count_calls_expr(n, counts); }
+    EMember(b, _, _, _, _, _, _, _) => count_calls_expr(b, counts)
+    ECompoundLit(its, _, _, _) => { for it in its { count_calls_expr(it.expr, counts); } }
+    EStmtExpr(ss, res, _, _) => {
+      for s in ss { count_calls_stmt(s, counts); }
+      if let Some(re) = res { count_calls_expr(re, counts); }
+    }
+    EAtomic(_, args, _, _, _) | EBuiltin(_, args, _, _) => { for a in args { count_calls_expr(a, counts); } }
+    _ => {}
+  }
+}
+
+fn count_calls_stmt(s: Stmt, counts: Map[Text, i64]) {
+  match s {
+    SBlock(ss, _) => { for x in ss { count_calls_stmt(x, counts); } }
+    SExpr(e, _) | SGotoExpr(e, _) => count_calls_expr(e, counts)
+    SIf(c, y, n, _) => {
+      count_calls_expr(c, counts);
+      count_calls_stmt(y, counts);
+      if let Some(ns) = n { count_calls_stmt(ns, counts); }
+    }
+    SWhile(c, b, _) | SDoWhile(b, c, _) => { count_calls_expr(c, counts); count_calls_stmt(b, counts); }
+    SFor(init, cond, step, b, _) => {
+      if let Some(si) = init { count_calls_stmt(si, counts); }
+      if let Some(sc) = cond { count_calls_expr(sc, counts); }
+      if let Some(ss) = step { count_calls_expr(ss, counts); }
+      count_calls_stmt(b, counts);
+    }
+    SSwitch(e, b, _, _, _, _) => { count_calls_expr(e, counts); count_calls_stmt(b, counts); }
+    SCase(_, b, _) | SDefault(_, b, _) | SLabel(_, b, _) => count_calls_stmt(b, counts)
+    SReturn(opt_e, _) => { if let Some(e) = opt_e { count_calls_expr(e, counts); } }
+    SLocalInit(_, _, items, _, vla_e, _) => {
+      for it in items { count_calls_expr(it.expr, counts); }
+      if let Some(ve) = vla_e { count_calls_expr(ve, counts); }
+    }
+    _ => {}
+  }
+}
+
+fn mark_fn_refs_expr(e: Expr, fn_defs: Map[Text, FuncDef], live: Map[Text, bool], work: List[Text]) {
+  match e {
+    EVar(name, _, is_g, is_f, _, _, _) => {
+      if (is_g or is_f) and not live.has?(name) and fn_defs.has?(name) {
+        live.put(name, true);
+        work.push(name);
+      }
+    }
+    EUnary(_, x, _, _) | ECast(x, _, _) | EAddr(x, _, _) | EDeref(x, _, _)
+    | EIncDec(x, _, _, _, _) | EMember(x, _, _, _, _, _, _, _)
+    | EVaStart(x, _, _, _) | EVaEnd(x, _, _) | EVaArg(x, _, _, _) => {
+      mark_fn_refs_expr(x, fn_defs, live, work);
+    }
+    EBin(_, l, r, _, _) | EAssign(l, r, _, _) | ECompoundAssign(_, l, r, _, _, _)
+    | EComma(l, r, _, _) | EVaCopy(l, r, _, _) => {
+      mark_fn_refs_expr(l, fn_defs, live, work);
+      mark_fn_refs_expr(r, fn_defs, live, work);
+    }
+    ECond(c, y, n, _, _) => {
+      mark_fn_refs_expr(c, fn_defs, live, work);
+      mark_fn_refs_expr(y, fn_defs, live, work);
+      mark_fn_refs_expr(n, fn_defs, live, work);
+    }
+    ECall(callee, args, _, _) => {
+      mark_fn_refs_expr(callee, fn_defs, live, work);
+      for a in args { mark_fn_refs_expr(a, fn_defs, live, work); }
+    }
+    ECompoundLit(items, _, _, _) => {
+      for it in items { mark_fn_refs_expr(it.expr, fn_defs, live, work); }
+    }
+    EStmtExpr(stmts, res, _, _) => {
+      for s in stmts { mark_fn_refs_stmt(s, fn_defs, live, work); }
+      if let Some(re) = res { mark_fn_refs_expr(re, fn_defs, live, work); }
+    }
+    EAtomic(_, args, _, _, _) | EBuiltin(_, args, _, _) => {
+      for a in args { mark_fn_refs_expr(a, fn_defs, live, work); }
+    }
+    _ => {}
+  }
+}
+
+fn mark_fn_refs_stmt(s: Stmt, fn_defs: Map[Text, FuncDef], live: Map[Text, bool], work: List[Text]) {
+  match s {
+    SBlock(stmts, _) => { for st in stmts { mark_fn_refs_stmt(st, fn_defs, live, work); } }
+    SExpr(e, _) | SGotoExpr(e, _) => mark_fn_refs_expr(e, fn_defs, live, work)
+    SIf(c, y, n, _) => {
+      mark_fn_refs_expr(c, fn_defs, live, work);
+      mark_fn_refs_stmt(y, fn_defs, live, work);
+      if let Some(ns) = n { mark_fn_refs_stmt(ns, fn_defs, live, work); }
+    }
+    SWhile(c, b, _) | SDoWhile(b, c, _) => {
+      mark_fn_refs_expr(c, fn_defs, live, work);
+      mark_fn_refs_stmt(b, fn_defs, live, work);
+    }
+    SFor(init, cond, step, b, _) => {
+      if let Some(is) = init { mark_fn_refs_stmt(is, fn_defs, live, work); }
+      if let Some(ce) = cond { mark_fn_refs_expr(ce, fn_defs, live, work); }
+      if let Some(se) = step { mark_fn_refs_expr(se, fn_defs, live, work); }
+      mark_fn_refs_stmt(b, fn_defs, live, work);
+    }
+    SSwitch(e, b, _, _, _, _) => {
+      mark_fn_refs_expr(e, fn_defs, live, work);
+      mark_fn_refs_stmt(b, fn_defs, live, work);
+    }
+    SCase(_, b, _) | SDefault(_, b, _) | SLabel(_, b, _) => {
+      mark_fn_refs_stmt(b, fn_defs, live, work);
+    }
+    SReturn(opt_e, _) => {
+      if let Some(e) = opt_e { mark_fn_refs_expr(e, fn_defs, live, work); }
+    }
+    SLocalInit(_, _, items, _, vla, _) => {
+      for it in items { mark_fn_refs_expr(it.expr, fn_defs, live, work); }
+      if let Some(ve) = vla { mark_fn_refs_expr(ve, fn_defs, live, work); }
+    }
+    _ => {}
+  }
+}
+
+fn lower_unit(tu: TransUnit, x64: bool, opt: i64, obj_path: Text) -> bool {
+  let u = be::unit_new(x64, opt);
+  let fn_defs = Map[Text, FuncDef]();
+  let fn_calls = Map[Text, i64]();
+  for f in tu.funcs {
+    if f.has_body {
+      fn_defs.put(f.name, f);
+    }
+  }
+
+  // Compute live defined functions so unused header `static inline` functions are not compiled.
+  let live_fns = Map[Text, bool]();
+  let work = List[Text]();
+  for f in tu.funcs {
+    if f.has_body and not f.is_static {
+      if not live_fns.has?(f.name) {
+        live_fns.put(f.name, true);
+        work.push(f.name);
+      }
+    }
+  }
+  for g in tu.globals {
+    if g.is_extern and not g.has_init { continue; }
+    for it in g.items { mark_fn_refs_expr(it.expr, fn_defs, live_fns, work); }
+  }
+  var wi = 0;
+  while wi < len(work) {
+    let nm = work[wi];
+    wi += 1;
+    if let Some(f) = fn_defs.find(nm) {
+      mark_fn_refs_stmt(f.body, fn_defs, live_fns, work);
+    }
+  }
+  if opt >= 2 {
+    for f in tu.funcs {
+      if f.has_body and live_fns.has?(f.name) {
+        count_calls_stmt(f.body, fn_calls);
+      }
+    }
+  }
+
+  let lo = Lowerer {
+    u: u,
+    env: tu.env,
+    tu: tu,
+    opt: opt,
+    fn_defs: fn_defs,
+    fn_calls: fn_calls,
+    str_counter: 0,
+    tls_helper_sym: -1,
+    cur_fn: FuncDef {
+      name: "", ty: TyVoid, ret_ty: TyVoid,
+      params: List[LocalVar](), locals: List[LocalVar](),
+      is_static: false, is_inline: false, is_gnu_inline: false, has_ext_decl: false, is_variadic: false,
+      has_body: false, returns_twice: false, addr_labels: List[LabelIdEntry](), body: SEmpty(0),
+    },
+    local_slots: List[i64](),
+    local_is_vla: List[bool](),
+    local_is_wide: List[bool](),
+    sret_val: -1,
+    va_area_val: -1,
+    break_stack: List[i64](),
+    cont_stack: List[i64](),
+    label_blocks: Map[Text, i64](),
+    case_blocks: Map[i64, i64](),
+    inline_stack: List[Text](),
+    in_inline: false,
+    inline_ret_slot: -1,
+    inline_ret_blk: -1,
+    tail_acc_op: 0,
+    tail_acc_slot: -1,
+    tail_top_blk: -1,
+  };
+
+  // Pre-intern only defined globals and live defined functions (externs intern lazily on actual use)
+  for g in tu.globals {
+    if g.is_extern and not g.has_init { continue; }
+    let bind = if g.is_static { 0 } else { 1 };
+    be::sym_intern(u, g.sym_name, bind);
+  }
+  for f in tu.funcs {
+    if f.has_body and live_fns.has?(f.name) {
+      let bind = if f.is_static { 0 } else { 1 };
+      be::sym_intern(u, f.name, bind);
+    }
+  }
+
+  // Emit global variables (data / const / bss)
+  for g in tu.globals {
+    if g.is_extern and not g.has_init { continue; }
+    emit_global(lo, g);
+  }
+
+  // Compile only live defined functions
+  for f in tu.funcs {
+    if f.has_body and live_fns.has?(f.name) {
+      compile_func(lo, f);
+    }
+  }
+
+  // Emit per-TU static TLS lookup helper if any _Thread_local variable was accessed
+  if lo.tls_helper_sym != -1 {
+    emit_tls_helper(lo);
+  }
+
+  let ok = be::emit_object(u, obj_path);
+  be::unit_free(u);
+  ok
+}
+
+fn intern_bytes_const(lo: Lowerer, bytes: List[i64], align: i64) -> i64 {
+  let id = lo.str_counter;
+  lo.str_counter += 1;
+  let sym = be::sym_fresh_local(lo.u, "L.str.{id}");
+  be::define_data(lo.u, sym, SEC_CONST, bytes, align);
+  sym
+}
+
+fn write_le_bytes(buf: List[i64], off: i64, value: i64, nbytes: i64) {
+  for b in 0..nbytes {
+    if off + b >= 0 and off + b < len(buf) {
+      buf[off + b] = be::bit_shr(value, b * 8) & 255;
+    }
+  }
+}
+
+fn read_le_bytes(buf: List[i64], off: i64, nbytes: i64) -> i64 {
+  var v = 0;
+  for b in 0..nbytes {
+    if off + b >= 0 and off + b < len(buf) {
+      v = v | be::bit_shl(buf[off + b] & 255, b * 8);
+    }
+  }
+  v
+}
+
+fn emit_anon_global(lo: Lowerer, ty: CType, sz0: i64, items: List[InitItem]) -> i64 {
+  let id = lo.str_counter;
+  lo.str_counter += 1;
+  let sym = be::sym_fresh_local(lo.u, "L.cl.{id}");
+  var sz = if sz0 < 1 { 1 } else { sz0 };
+  for it in items {
+    let end_off = it.offset + type_size(lo.env, it.ty);
+    if end_off > sz { sz = end_off; }
+  }
+  let al = type_align(lo.env, ty);
+  let buf = List[i64]();
+  for _ in 0..sz { buf.push(0); }
+  let relocs = List[PendingReloc]();
+  for it in items {
+    let cv = kconst::eval_const(lo.env, it.expr);
+    if not cv.ok { continue; }
+    let esz = type_size(lo.env, it.ty);
+    if it.is_bitfield {
+      let cur = read_le_bytes(buf, it.offset, esz);
+      let mask = if it.bit_width >= 64 { -1 } else { be::bit_shl(1, it.bit_width) - 1 };
+      let cleared = cur & be::bit_not(be::bit_shl(mask, it.bit_offset));
+      let updated = cleared | be::bit_shl(cv.iv & mask, it.bit_offset);
+      write_le_bytes(buf, it.offset, updated, esz);
+    } else if cv.is_addr {
+      let target_sym = if cv.is_str {
+        intern_bytes_const(lo, cv.str_bytes, cv.str_elem_size)
+      } else {
+        be::sym_intern(lo.u, cv.sym, -1)
+      };
+      relocs.push(PendingReloc { off: it.offset, sym: target_sym, addend: cv.addend });
+    } else if is_floating(it.ty) {
+      let fv = if cv.is_float { cv.fv } else { cv.iv as f64 };
+      if esz == 4 { write_le_bytes(buf, it.offset, be::f32_bits_of(fv), 4); }
+      else { write_le_bytes(buf, it.offset, be::f64_bits(fv), 8); }
+    } else {
+      let iv = if cv.is_float { cv.fv as i64 } else { cv.iv };
+      write_le_bytes(buf, it.offset, iv, esz);
+    }
+  }
+  let base_off = be::define_data(lo.u, sym, SEC_DATA, buf, if al < 1 { 1 } else { al });
+  for r in relocs { be::add_data_reloc(lo.u, SEC_DATA, base_off + r.off, r.sym, r.addend); }
+  sym
+}
+
+fn emit_tls_helper(lo: Lowerer) {
+  let u = lo.u;
+  let fsym = lo.tls_helper_sym;
+  be::func_begin(u, "__stogir_tls_get");
+
+  let b_entry = be::new_block(u);
+  let b_init = be::new_block(u);
+  let b_create = be::new_block(u);
+  let b_spin = be::new_block(u);
+  let b_ready = be::new_block(u);
+  let b_alloc = be::new_block(u);
+  let b_copy = be::new_block(u);
+  let b_set = be::new_block(u);
+  let b_ret = be::new_block(u);
+
+  be::set_block(u, b_entry);
+  let desc_slot = be::alloca(u, 8, 8);
+  let res_slot = be::alloca(u, 8, 8);
+  let desc_arg = be::arg(u, T_I64, false, 0);
+  be::store_mem(u, desc_slot, desc_arg, 0, 8, false);
+  let st0 = be::op1(u, OP_ATOMIC_LOAD, T_I64, desc_arg, 0, 8);
+  let is_ready = be::op2(u, OP_ICMP, T_I64, st0, be::iconst(u, 2), P_EQ, 0);
+  be::condbr(u, is_ready, b_ready, b_init);
+
+  be::set_block(u, b_init);
+  let d1 = be::load_mem(u, T_I64, desc_slot, 0, 8, false, false);
+  let old = be::op3(u, OP_CMPXCHG, T_I64, d1, be::iconst(u, 0), be::iconst(u, 1), 0, 8);
+  let won = be::op2(u, OP_ICMP, T_I64, old, be::iconst(u, 0), P_EQ, 0);
+  be::condbr(u, won, b_create, b_spin);
+
+  be::set_block(u, b_create);
+  let d2 = be::load_mem(u, T_I64, desc_slot, 0, 8, false, false);
+  let key_addr = be::addi(u, d2, 8);
+  let free_fn = be::sym_addr(u, be::sym_intern(u, "free", -1), 0);
+  let pkc_sym = be::sym_intern(u, "pthread_key_create", -1);
+  be::call(u, pkc_sym, -1, [key_addr, free_fn], [0, 0], [T_I64], false);
+  be::op2(u, OP_ATOMIC_STORE, T_VOID, d2, be::iconst(u, 2), 0, 8);
+  be::br(u, b_ready);
+
+  be::set_block(u, b_spin);
+  let d3 = be::load_mem(u, T_I64, desc_slot, 0, 8, false, false);
+  let st3 = be::op1(u, OP_ATOMIC_LOAD, T_I64, d3, 0, 8);
+  let ok3 = be::op2(u, OP_ICMP, T_I64, st3, be::iconst(u, 2), P_EQ, 0);
+  be::condbr(u, ok3, b_ready, b_spin);
+
+  be::set_block(u, b_ready);
+  let d4 = be::load_mem(u, T_I64, desc_slot, 0, 8, false, false);
+  let key4 = be::load_mem(u, T_I64, d4, 8, 8, false, false);
+  let pgs_sym = be::sym_intern(u, "pthread_getspecific", -1);
+  let p0 = be::call(u, pgs_sym, -1, [key4], [0], [T_I64], false);
+  be::store_mem(u, res_slot, p0, 0, 8, false);
+  let is_null = be::op2(u, OP_ICMP, T_I64, p0, be::iconst(u, 0), P_EQ, 0);
+  be::condbr(u, is_null, b_alloc, b_ret);
+
+  be::set_block(u, b_alloc);
+  let d5 = be::load_mem(u, T_I64, desc_slot, 0, 8, false, false);
+  let sz5 = be::load_mem(u, T_I64, d5, 24, 8, false, false);
+  let calloc_sym = be::sym_intern(u, "calloc", -1);
+  let p1 = be::call(u, calloc_sym, -1, [be::iconst(u, 1), sz5], [0, 0], [T_I64], false);
+  be::store_mem(u, res_slot, p1, 0, 8, false);
+  let init5 = be::load_mem(u, T_I64, d5, 16, 8, false, false);
+  let has_init = be::op2(u, OP_ICMP, T_I64, init5, be::iconst(u, 0), P_NE, 0);
+  be::condbr(u, has_init, b_copy, b_set);
+
+  be::set_block(u, b_copy);
+  let d6 = be::load_mem(u, T_I64, desc_slot, 0, 8, false, false);
+  let p6 = be::load_mem(u, T_I64, res_slot, 0, 8, false, false);
+  let init6 = be::load_mem(u, T_I64, d6, 16, 8, false, false);
+  let sz6 = be::load_mem(u, T_I64, d6, 24, 8, false, false);
+  let memcpy_sym = be::sym_intern(u, "memcpy", -1);
+  be::call(u, memcpy_sym, -1, [p6, init6, sz6], [0, 0, 0], [T_I64], false);
+  be::br(u, b_set);
+
+  be::set_block(u, b_set);
+  let d7 = be::load_mem(u, T_I64, desc_slot, 0, 8, false, false);
+  let key7 = be::load_mem(u, T_I64, d7, 8, 8, false, false);
+  let p7 = be::load_mem(u, T_I64, res_slot, 0, 8, false, false);
+  let pss_sym = be::sym_intern(u, "pthread_setspecific", -1);
+  be::call(u, pss_sym, -1, [key7, p7], [0, 0], [T_I64], false);
+  be::br(u, b_ret);
+
+  be::set_block(u, b_ret);
+  let res = be::load_mem(u, T_I64, res_slot, 0, 8, false, false);
+  be::ret1(u, res);
+
+  be::func_compile(u, fsym);
+}
+
+fn emit_global(lo: Lowerer, g: GlobalVar) {
+  let bind = if g.is_static { 0 } else { 1 };
+  let sym = be::sym_intern(lo.u, g.sym_name, bind);
+  let sz0 = type_size(lo.env, g.ty);
+  var sz = if sz0 < 1 { 1 } else { sz0 };
+  for it in g.items {
+    let end_off = it.offset + type_size(lo.env, it.ty);
+    if end_off > sz { sz = end_off; }
+  }
+  let al = if g.align < 1 { 1 } else { g.align };
+
+  if g.is_tls {
+    var init_sym = -1;
+    if g.has_init and len(g.items) > 0 {
+      init_sym = emit_anon_global(lo, g.ty, sz, g.items);
+    }
+    let desc = List[i64]();
+    for _ in 0..32 { desc.push(0); }
+    let alloc_sz = if sz < 8 { 8 } else { sz };
+    write_le_bytes(desc, 24, alloc_sz, 8);
+    let base_off = be::define_data(lo.u, sym, SEC_DATA, desc, 8);
+    if init_sym != -1 {
+      be::add_data_reloc(lo.u, SEC_DATA, base_off + 16, init_sym, 0);
+    }
+    return;
+  }
+
+  if not g.has_init or len(g.items) == 0 {
+    be::define_bss(lo.u, sym, sz, al);
+    return;
+  }
+
+  let buf = List[i64]();
+  for _ in 0..sz { buf.push(0); }
+  let relocs = List[PendingReloc]();
+
+  for it in g.items {
+    let cv = kconst::eval_const(lo.env, it.expr);
+    if not cv.ok {
+      // Handle file-scope compound literal `(T[]){ ... }` or `&(T){ ... }`
+      match it.expr {
+        ECompoundLit(cl_items, cl_sz, cl_ty, _) => {
+          let cl_sym = emit_anon_global(lo, cl_ty, cl_sz, cl_items);
+          relocs.push(PendingReloc { off: it.offset, sym: cl_sym, addend: 0 });
+        }
+        EAddr(ECompoundLit(cl_items, cl_sz, cl_ty, _), _, _) => {
+          let cl_sym = emit_anon_global(lo, cl_ty, cl_sz, cl_items);
+          relocs.push(PendingReloc { off: it.offset, sym: cl_sym, addend: 0 });
+        }
+        ECast(ECompoundLit(cl_items, cl_sz, cl_ty, _), _, _) => {
+          let cl_sym = emit_anon_global(lo, cl_ty, cl_sz, cl_items);
+          relocs.push(PendingReloc { off: it.offset, sym: cl_sym, addend: 0 });
+        }
+        _ => {}
+      }
+      continue;
+    }
+    let esz = type_size(lo.env, it.ty);
+    if it.is_bitfield {
+      let cur = read_le_bytes(buf, it.offset, esz);
+      let mask = if it.bit_width >= 64 { -1 } else { be::bit_shl(1, it.bit_width) - 1 };
+      let cleared = cur & be::bit_not(be::bit_shl(mask, it.bit_offset));
+      let updated = cleared | be::bit_shl(cv.iv & mask, it.bit_offset);
+      write_le_bytes(buf, it.offset, updated, esz);
+    } else if cv.is_addr {
+      let target_sym = if cv.is_str {
+        intern_bytes_const(lo, cv.str_bytes, cv.str_elem_size)
+      } else {
+        be::sym_intern(lo.u, cv.sym, -1)
+      };
+      relocs.push(PendingReloc { off: it.offset, sym: target_sym, addend: cv.addend });
+    } else if is_floating(it.ty) {
+      let fv = if cv.is_float { cv.fv } else { cv.iv as f64 };
+      if esz == 4 {
+        write_le_bytes(buf, it.offset, be::f32_bits_of(fv), 4);
+      } else {
+        write_le_bytes(buf, it.offset, be::f64_bits(fv), 8);
+      }
+    } else {
+      let iv = if cv.is_float { cv.fv as i64 } else { cv.iv };
+      write_le_bytes(buf, it.offset, iv, esz);
+    }
+  }
+
+  let sect = if g.is_const_sec {
+    if len(relocs) > 0 { SEC_DATA_CONST } else { SEC_CONST }
+  } else {
+    SEC_DATA
+  };
+  let base_off = be::define_data(lo.u, sym, sect, buf, al);
+  for r in relocs {
+    be::add_data_reloc(lo.u, sect, base_off + r.off, r.sym, r.addend);
+  }
+}
+
+// ============================================================================
+// Function Compilation & Incoming C ABI Lowering
+// ============================================================================
+
+fn mark_addr_expr(e: Expr, taken: List[bool]) {
+  match e {
+    EAddr(x, _, _) => {
+      match x {
+        EVar(_, vid, false, false, _, _, _) => {
+          if vid >= 0 and vid < len(taken) { taken[vid] = true; }
+        }
+        _ => mark_addr_expr(x, taken)
+      }
+    }
+    EUnary(_, x, _, _) | ECast(x, _, _) | EDeref(x, _, _) | EIncDec(x, _, _, _, _) => mark_addr_expr(x, taken)
+    EBin(_, l, r, _, _) | EAssign(l, r, _, _) | ECompoundAssign(_, l, r, _, _, _) | EComma(l, r, _, _) => {
+      mark_addr_expr(l, taken);
+      mark_addr_expr(r, taken);
+    }
+    ECond(c, y, n, _, _) => { mark_addr_expr(c, taken); mark_addr_expr(y, taken); mark_addr_expr(n, taken); }
+    ECall(c, args, _, _) => { mark_addr_expr(c, taken); for a in args { mark_addr_expr(a, taken); } }
+    EMember(b, _, _, _, _, _, _, _) => mark_addr_expr(b, taken)
+    ECompoundLit(its, _, _, _) => { for it in its { mark_addr_expr(it.expr, taken); } }
+    EStmtExpr(ss, res, _, _) => {
+      for s in ss { mark_addr_stmt(s, taken); }
+      if let Some(re) = res { mark_addr_expr(re, taken); }
+    }
+    EVaStart(ap, _, _, _) | EVaEnd(ap, _, _) | EVaArg(ap, _, _, _) => mark_addr_expr(ap, taken)
+    EVaCopy(d, s, _, _) => { mark_addr_expr(d, taken); mark_addr_expr(s, taken); }
+    EAtomic(_, args, _, _, _) | EBuiltin(_, args, _, _) => { for a in args { mark_addr_expr(a, taken); } }
+    _ => {}
+  }
+}
+
+fn mark_addr_stmt(s: Stmt, taken: List[bool]) {
+  match s {
+    SBlock(ss, _) => { for x in ss { mark_addr_stmt(x, taken); } }
+    SExpr(e, _) | SGotoExpr(e, _) => mark_addr_expr(e, taken)
+    SIf(c, y, n, _) => {
+      mark_addr_expr(c, taken);
+      mark_addr_stmt(y, taken);
+      if let Some(ns) = n { mark_addr_stmt(ns, taken); }
+    }
+    SWhile(c, b, _) | SDoWhile(b, c, _) => { mark_addr_expr(c, taken); mark_addr_stmt(b, taken); }
+    SFor(init, cond, step, b, _) => {
+      if let Some(si) = init { mark_addr_stmt(si, taken); }
+      if let Some(sc) = cond { mark_addr_expr(sc, taken); }
+      if let Some(ss) = step { mark_addr_expr(ss, taken); }
+      mark_addr_stmt(b, taken);
+    }
+    SSwitch(e, b, _, _, _, _) => { mark_addr_expr(e, taken); mark_addr_stmt(b, taken); }
+    SCase(_, b, _) | SDefault(_, b, _) | SLabel(_, b, _) => mark_addr_stmt(b, taken)
+    SReturn(opt_e, _) => { if let Some(e) = opt_e { mark_addr_expr(e, taken); } }
+    SLocalInit(_, _, items, _, vla_e, _) => {
+      for it in items { mark_addr_expr(it.expr, taken); }
+      if let Some(ve) = vla_e { mark_addr_expr(ve, taken); }
+    }
+    _ => {}
+  }
+}
+
+fn can_widen_local(env: TypeEnv, lv: LocalVar, is_taken: bool) -> bool {
+  if is_taken or lv.is_vla or is_volatile_ty(lv.ty) { return false; }
+  match unqual(lv.ty) {
+    TyChar | TySChar | TyUChar | TyShort | TyUShort | TyInt | TyUInt | TyEnum(_) => true
+    _ => false
+  }
+}
+
+fn wide_local_id(lo: Lowerer, e: Expr) -> i64 {
+  match e {
+    EVar(_, vid, false, false, false, _, _) => {
+      if vid >= 0 and vid < len(lo.local_is_wide) and lo.local_is_wide[vid] { vid } else { -1 }
+    }
+    _ => -1
+  }
+}
+
+fn is_self_call(e: Expr, fname: Text, nparams: i64) -> bool {
+  match e {
+    ECall(EVar(nm, _, true, true, false, _, _), args, _, _) => nm == fname and len(args) == nparams
+    _ => false
+  }
+}
+
+fn scan_tail_acc_stmt(s: Stmt, fname: Text, nparams: i64, found_op: List[i64]) -> bool {
+  match s {
+    SBlock(ss, _) => {
+      for x in ss { if not scan_tail_acc_stmt(x, fname, nparams, found_op) { return false; } }
+      true
+    }
+    SIf(_, y, n, _) => {
+      if not scan_tail_acc_stmt(y, fname, nparams, found_op) { return false; }
+      match n { Some(ns) => scan_tail_acc_stmt(ns, fname, nparams, found_op), None => true }
+    }
+    SWhile(_, b, _) | SDoWhile(b, _, _) | SFor(_, _, _, b, _) | SSwitch(_, b, _, _, _, _)
+    | SCase(_, b, _) | SDefault(_, b, _) | SLabel(_, b, _) => scan_tail_acc_stmt(b, fname, nparams, found_op)
+    SReturn(opt_e, _) => {
+      match opt_e {
+        None => false
+        Some(e) => match e {
+          EBin(op, l, r, _, _) if (op == BIN_ADD or op == BIN_MUL) and (is_self_call(l, fname, nparams) or is_self_call(r, fname, nparams)) => {
+            if found_op[0] == 0 { found_op[0] = op; true }
+            else { found_op[0] == op }
+          }
+          _ => true
+        }
+      }
+    }
+    _ => true
+  }
+}
+
+fn detect_tail_acc_op(lo: Lowerer, f: FuncDef, taken: List[bool]) -> i64 {
+  if lo.opt < 2 or f.is_variadic or f.returns_twice or len(f.addr_labels) > 0 { return 0; }
+  if not is_integer(f.ret_ty) or cir_ty_of(f.ret_ty) != T_I64 { return 0; }
+  for lv in f.locals {
+    if lv.is_vla or taken[lv.id] or is_record_ty(lv.ty) { return 0; }
+  }
+  let found = [0];
+  if not scan_tail_acc_stmt(f.body, f.name, len(f.params), found) { return 0; }
+  found[0]
+}
+
+fn compile_func(lo: Lowerer, f: FuncDef) {
+  let u = lo.u;
+  lo.cur_fn = f;
+  lo.local_slots = List[i64]();
+  lo.local_is_vla = List[bool]();
+  lo.local_is_wide = List[bool]();
+  lo.sret_val = -1;
+  lo.va_area_val = -1;
+  lo.break_stack = List[i64]();
+  lo.cont_stack = List[i64]();
+  lo.label_blocks = Map[Text, i64]();
+  lo.case_blocks = Map[i64, i64]();
+  lo.inline_stack = List[Text]();
+  lo.inline_stack.push(f.name);
+  lo.in_inline = false;
+  lo.inline_ret_slot = -1;
+  lo.inline_ret_blk = -1;
+  lo.tail_acc_op = 0;
+  lo.tail_acc_slot = -1;
+  lo.tail_top_blk = -1;
+
+  let bind = if f.is_static { 0 } else { 1 };
+  let fsym = be::sym_intern(u, f.name, bind);
+  be::func_begin(u, f.name);
+  if f.returns_twice { be::func_mark_returns_twice(u); }
+
+  let entry = be::new_block(u);
+  be::set_block(u, entry);
+
+  let taken = List[bool]();
+  for _ in 0..len(f.locals) { taken.push(false); }
+  if lo.opt >= 2 {
+    mark_addr_stmt(f.body, taken);
+  }
+
+  // 1. Allocate stack slots for all locals & params
+  for lv in f.locals {
+    if lv.is_vla {
+      // Slot holds the 8-byte pointer returned by dyn_alloca
+      lo.local_slots.push(be::alloca(u, 8, 8));
+      lo.local_is_vla.push(true);
+      lo.local_is_wide.push(false);
+    } else if lo.opt >= 2 and can_widen_local(lo.env, lv, taken[lv.id]) {
+      lo.local_slots.push(be::alloca(u, 8, 8));
+      lo.local_is_vla.push(false);
+      lo.local_is_wide.push(true);
+    } else {
+      let sz = type_size(lo.env, lv.ty);
+      let al = if lv.align < 1 { 1 } else { lv.align };
+      lo.local_slots.push(be::alloca(u, if sz < 1 { 1 } else { sz }, al));
+      lo.local_is_vla.push(false);
+      lo.local_is_wide.push(false);
+    }
+  }
+
+  // 2. Hidden sret parameter if return type is AbiIndirect
+  let ret_cls = abi_class(lo.env, f.ret_ty);
+  match ret_cls {
+    AbiIndirect(_, _) => {
+      lo.sret_val = be::arg(u, T_I64, true, AF_SRET);
+    }
+    _ => {}
+  }
+
+  // 3. Incoming parameters per Apple AAPCS64 / SysV AMD64
+  for pv in f.params {
+    let slot = lo.local_slots[pv.id];
+    let pcls = abi_class(lo.env, pv.ty);
+    match pcls {
+      AbiVoid => {}
+      AbiInt(bytes, signed) => {
+        let fl = if bytes < 8 { be::arg_flags_size(bytes, signed) } else { 0 };
+        let v = be::arg(u, T_I64, false, fl);
+        if lo.local_is_wide[pv.id] {
+          be::store_mem(u, slot, extend_int_val(u, v, pv.ty), 0, 8, false);
+        } else {
+          be::store_mem(u, slot, v, 0, bytes, false);
+        }
+      }
+      AbiFloat(bytes) => {
+        let cty = if bytes == 4 { T_F32 } else { T_F64 };
+        let v = be::arg(u, cty, false, 0);
+        be::store_mem(u, slot, v, 0, bytes, false);
+      }
+      AbiWide => {
+        let v = be::arg(u, T_I128, false, 0);
+        be::store_mem(u, slot, v, 0, 16, false);
+      }
+      AbiHfa(cnt, eb) => {
+        let cty = if eb == 4 { T_F32 } else { T_F64 };
+        for i in 0..cnt {
+          let fl = if i == 0 and cnt > 1 { (cnt - 1) << 16 } else { 0 };
+          let v = be::arg(u, cty, false, fl);
+          be::store_mem(u, slot, v, i * eb, eb, false);
+        }
+      }
+      AbiWord(sz) => {
+        let v = be::arg(u, T_I64, false, 0);
+        store_partial_word(u, slot, 0, v, sz);
+      }
+      AbiPair(sz) => {
+        let v0 = be::arg(u, T_I64, false, 1 << 16);
+        let v1 = be::arg(u, T_I64, false, 0);
+        be::store_mem(u, slot, v0, 0, 8, false);
+        store_partial_word(u, slot, 8, v1, sz - 8);
+      }
+      AbiEightbytes(lo_c, hi_c, sz) => {
+        let t0 = if lo_c == 2 { T_F64 } else { T_I64 };
+        let fl0 = if hi_c != 0 { 1 << 16 } else { 0 };
+        let v0 = be::arg(u, t0, false, fl0);
+        if sz >= 8 {
+          be::store_mem(u, slot, v0, 0, 8, false);
+        } else {
+          if lo_c == 2 {
+            let tmp = be::alloca(u, 8, 8);
+            be::store_mem(u, tmp, v0, 0, 8, false);
+            be::op2(u, OP_MEMCPY, T_VOID, slot, tmp, sz, 0);
+          } else {
+            store_partial_word(u, slot, 0, v0, sz);
+          }
+        }
+        if hi_c != 0 {
+          let t1 = if hi_c == 2 { T_F64 } else { T_I64 };
+          let v1 = be::arg(u, t1, false, 0);
+          let rem = sz - 8;
+          if rem >= 8 {
+            be::store_mem(u, slot, v1, 8, 8, false);
+          } else if hi_c == 2 {
+            let tmp = be::alloca(u, 8, 8);
+            be::store_mem(u, tmp, v1, 0, 8, false);
+            be::op2(u, OP_MEMCPY, T_VOID, be::addi(u, slot, 8), tmp, rem, 0);
+          } else {
+            store_partial_word(u, slot, 8, v1, rem);
+          }
+        }
+      }
+      AbiIndirect(sz, al) => {
+        if lo.env.is_x64 {
+          let ptr_v = be::arg(u, T_I64, false, be::arg_flags_byval(sz, al));
+          be::op2(u, OP_MEMCPY, T_VOID, slot, ptr_v, sz, 0);
+        } else {
+          // AAPCS64: caller passes pointer to copy in GPR
+          let ptr_v = be::arg(u, T_I64, false, 0);
+          be::op2(u, OP_MEMCPY, T_VOID, slot, ptr_v, sz, 0);
+        }
+      }
+    }
+  }
+
+  // 4. Variadic callee anchor: trailing AF_VARIADIC | byval(8,8) arg yields address of first unnamed stack arg!
+  if f.is_variadic and not lo.env.is_x64 {
+    lo.va_area_val = be::arg(u, T_I64, false, AF_VARIADIC | be::arg_flags_byval(8, 8));
+  }
+
+  // 4b. Associative recursive tail-call accumulation loop header
+  let ta_op = detect_tail_acc_op(lo, f, taken);
+  if ta_op != 0 {
+    let acc_slot = be::alloca(u, 8, 8);
+    be::store_mem(u, acc_slot, be::iconst(u, if ta_op == BIN_MUL { 1 } else { 0 }), 0, 8, false);
+    let b_top = be::new_block(u);
+    be::br(u, b_top);
+    be::set_block(u, b_top);
+    lo.tail_acc_op = ta_op;
+    lo.tail_acc_slot = acc_slot;
+    lo.tail_top_blk = b_top;
+  }
+
+  // 5. Lower function body
+  lower_stmt(lo, f.body);
+
+  // 6. Implicit return at end of function if block not terminated
+  if not be::terminated?(u) {
+    if f.name == "main" and is_integer(f.ret_ty) {
+      // C99/C11 §5.1.2.2.3: reaching `}` of main returns 0
+      be::ret1(u, be::iconst(u, 0));
+    } else {
+      emit_default_ret(lo);
+    }
+  }
+
+  be::func_compile(u, fsym);
+}
+
+fn store_partial_word(u: i64, base: i64, off: i64, value: i64, sz: i64) {
+  if sz >= 8 { be::store_mem(u, base, value, off, 8, false); return; }
+  if sz == 4 { be::store_mem(u, base, value, off, 4, false); return; }
+  if sz == 2 { be::store_mem(u, base, value, off, 2, false); return; }
+  if sz == 1 { be::store_mem(u, base, value, off, 1, false); return; }
+  // Arbitrary 3, 5, 6, 7 byte store via temp 8-byte slot + memcpy
+  let tmp = be::alloca(u, 8, 8);
+  be::store_mem(u, tmp, value, 0, 8, false);
+  be::op2(u, OP_MEMCPY, T_VOID, be::addi(u, base, off), tmp, sz, 0);
+}
+
+fn load_partial_word(u: i64, base: i64, off: i64, sz: i64) -> i64 {
+  if sz >= 8 { return be::load_mem(u, T_I64, base, off, 8, false, false); }
+  if sz == 4 { return be::load_mem(u, T_I64, base, off, 4, false, false); }
+  if sz == 2 { return be::load_mem(u, T_I64, base, off, 2, false, false); }
+  if sz == 1 { return be::load_mem(u, T_I64, base, off, 1, false, false); }
+  let tmp = be::alloca(u, 8, 8);
+  be::op1(u, OP_MEMZERO, T_VOID, tmp, 8, 0);
+  be::op2(u, OP_MEMCPY, T_VOID, tmp, be::addi(u, base, off), sz, 0);
+  be::load_mem(u, T_I64, tmp, 0, 8, false, false)
+}
+
+fn emit_default_ret(lo: Lowerer) {
+  let u = lo.u;
+  match abi_class(lo.env, lo.cur_fn.ret_ty) {
+    AbiVoid | AbiIndirect(_, _) => be::ret0(u)
+    AbiFloat(4) => be::ret1(u, be::f32const(u, 0.0))
+    AbiFloat(_) => be::ret1(u, be::f64const(u, 0.0))
+    AbiWide => be::ret1(u, be::i128const(u, 0, 0))
+    AbiInt(_, _) | AbiWord(_) => be::ret1(u, be::iconst(u, 0))
+    AbiPair(_) => be::ret_many(u, [be::iconst(u, 0), be::iconst(u, 0)])
+    AbiHfa(cnt, eb) => {
+      let vs = List[i64]();
+      for _ in 0..cnt {
+        vs.push(if eb == 4 { be::f32const(u, 0.0) } else { be::f64const(u, 0.0) });
+      }
+      be::ret_many(u, vs);
+    }
+    AbiEightbytes(lo_c, hi_c, _) => {
+      let vs = List[i64]();
+      vs.push(if lo_c == 2 { be::f64const(u, 0.0) } else { be::iconst(u, 0) });
+      if hi_c != 0 { vs.push(if hi_c == 2 { be::f64const(u, 0.0) } else { be::iconst(u, 0) }); }
+      be::ret_many(u, vs);
+    }
+  }
+}
+
+fn emit_return_val(lo: Lowerer, e: Expr) {
+  let u = lo.u;
+  let rty = lo.cur_fn.ret_ty;
+  let rcls = abi_class(lo.env, rty);
+  match rcls {
+    AbiVoid => {
+      lower_expr(lo, e);
+      be::ret0(u);
+    }
+    AbiInt(bytes, signed) => {
+      let v = extend_int_val(u, lower_expr(lo, e), rty);
+      be::ret1(u, v);
+    }
+    AbiFloat(_) | AbiWide => {
+      let v = lower_expr(lo, e);
+      be::ret1(u, v);
+    }
+    AbiIndirect(sz, _) => {
+      let src = lower_lval_or_temp(lo, e);
+      be::op2(u, OP_MEMCPY, T_VOID, lo.sret_val, src, sz, 0);
+      be::ret0(u);
+    }
+    AbiHfa(cnt, eb) => {
+      let src = lower_lval_or_temp(lo, e);
+      let cty = if eb == 4 { T_F32 } else { T_F64 };
+      let vs = List[i64]();
+      for i in 0..cnt {
+        vs.push(be::load_mem(u, cty, src, i * eb, eb, false, false));
+      }
+      be::ret_many(u, vs);
+    }
+    AbiWord(sz) => {
+      let src = lower_lval_or_temp(lo, e);
+      be::ret1(u, load_partial_word(u, src, 0, sz));
+    }
+    AbiPair(sz) => {
+      let src = lower_lval_or_temp(lo, e);
+      let v0 = be::load_mem(u, T_I64, src, 0, 8, false, false);
+      let v1 = load_partial_word(u, src, 8, sz - 8);
+      be::ret_many(u, [v0, v1]);
+    }
+    AbiEightbytes(lo_c, hi_c, sz) => {
+      let src = lower_lval_or_temp(lo, e);
+      let vs = List[i64]();
+      if lo_c == 2 {
+        let tmp = be::alloca(u, 8, 8);
+        be::op1(u, OP_MEMZERO, T_VOID, tmp, 8, 0);
+        be::op2(u, OP_MEMCPY, T_VOID, tmp, src, if sz < 8 { sz } else { 8 }, 0);
+        vs.push(be::load_mem(u, T_F64, tmp, 0, 8, false, false));
+      } else {
+        vs.push(load_partial_word(u, src, 0, if sz < 8 { sz } else { 8 }));
+      }
+      if hi_c != 0 {
+        let rem = sz - 8;
+        if hi_c == 2 {
+          let tmp = be::alloca(u, 8, 8);
+          be::op1(u, OP_MEMZERO, T_VOID, tmp, 8, 0);
+          be::op2(u, OP_MEMCPY, T_VOID, tmp, be::addi(u, src, 8), rem, 0);
+          vs.push(be::load_mem(u, T_F64, tmp, 0, 8, false, false));
+        } else {
+          vs.push(load_partial_word(u, src, 8, rem));
+        }
+      }
+      be::ret_many(u, vs);
+    }
+  }
+}
+
+// ============================================================================
+// Integer Extension / Truncation & Truthiness Helpers
+// ============================================================================
+
+fn extend_int_val(u: i64, v: i64, t: CType) -> i64 {
+  match unqual(t) {
+    TyBool => be::op2(u, OP_ICMP, T_I64, v, be::iconst(u, 0), P_NE, 0)
+    TyChar | TySChar => be::op1(u, OP_SEXT, T_I64, v, 8, 0)
+    TyUChar => be::op1(u, OP_ZEXT, T_I64, v, 8, 0)
+    TyShort => be::op1(u, OP_SEXT, T_I64, v, 16, 0)
+    TyUShort => be::op1(u, OP_ZEXT, T_I64, v, 16, 0)
+    TyInt | TyEnum(_) => be::op1(u, OP_SEXT, T_I64, v, 32, 0)
+    TyUInt => be::op1(u, OP_ZEXT, T_I64, v, 32, 0)
+    _ => v
+  }
+}
+
+fn to_bool_cond(lo: Lowerer, e: Expr) -> i64 {
+  let u = lo.u;
+  let ty = decay(expr_ty(e));
+  let v = lower_expr(lo, e);
+  match unqual(ty) {
+    TyFloat => be::op2(u, OP_FCMP, T_I64, v, be::f32const(u, 0.0), F_UNE, 0)
+    TyDouble | TyLDouble => be::op2(u, OP_FCMP, T_I64, v, be::f64const(u, 0.0), F_UNE, 0)
+    TyI128 | TyU128 => {
+      let lo_w = be::op1(u, 31, T_I64, v, 0, 0);
+      let hi_w = be::op1(u, 32, T_I64, v, 0, 0);
+      let comb = be::op2(u, OP_OR, T_I64, lo_w, hi_w, 0, 0);
+      be::op2(u, OP_ICMP, T_I64, comb, be::iconst(u, 0), P_NE, 0)
+    }
+    _ => be::op2(u, OP_ICMP, T_I64, v, be::iconst(u, 0), P_NE, 0)
+  }
+}
+
+// ============================================================================
+// Statements Lowering
+// ============================================================================
+
+fn get_label_block(lo: Lowerer, name: Text) -> i64 {
+  if let Some(b) = lo.label_blocks.find(name) { return b; }
+  let b = be::new_block(lo.u);
+  lo.label_blocks.put(name, b);
+  b
+}
+
+fn get_case_block(lo: Lowerer, cid: i64) -> i64 {
+  if let Some(b) = lo.case_blocks.find(cid) { return b; }
+  let b = be::new_block(lo.u);
+  lo.case_blocks.put(cid, b);
+  b
+}
+
+fn expr_writes_var(e: Expr, vid: i64) -> bool {
+  match e {
+    EAssign(l, r, _, _) | ECompoundAssign(_, l, r, _, _, _) => {
+      let hit = match l { EVar(_, id, false, false, false, _, _) => id == vid, _ => false };
+      hit or expr_writes_var(l, vid) or expr_writes_var(r, vid)
+    }
+    EIncDec(x, _, _, _, _) => {
+      let hit = match x { EVar(_, id, false, false, false, _, _) => id == vid, _ => false };
+      hit or expr_writes_var(x, vid)
+    }
+    EUnary(_, x, _, _) | ECast(x, _, _) | EAddr(x, _, _) | EDeref(x, _, _) => expr_writes_var(x, vid)
+    EBin(_, l, r, _, _) | EComma(l, r, _, _) => expr_writes_var(l, vid) or expr_writes_var(r, vid)
+    ECond(c, y, n, _, _) => expr_writes_var(c, vid) or expr_writes_var(y, vid) or expr_writes_var(n, vid)
+    ECall(c, args, _, _) => {
+      if expr_writes_var(c, vid) { return true; }
+      for a in args { if expr_writes_var(a, vid) { return true; } }
+      false
+    }
+    EMember(b, _, _, _, _, _, _, _) => expr_writes_var(b, vid)
+    ECompoundLit(its, _, _, _) => {
+      for it in its { if expr_writes_var(it.expr, vid) { return true; } }
+      false
+    }
+    EStmtExpr(ss, res, _, _) => {
+      for s in ss { if stmt_writes_var(s, vid) { return true; } }
+      match res { Some(re) => expr_writes_var(re, vid), None => false }
+    }
+    EAtomic(_, args, _, _, _) | EBuiltin(_, args, _, _) => {
+      for a in args { if expr_writes_var(a, vid) { return true; } }
+      false
+    }
+    _ => false
+  }
+}
+
+fn stmt_writes_var(s: Stmt, vid: i64) -> bool {
+  match s {
+    SBlock(ss, _) => { for x in ss { if stmt_writes_var(x, vid) { return true; } } false }
+    SExpr(e, _) | SGotoExpr(e, _) => expr_writes_var(e, vid)
+    SIf(c, y, n, _) => expr_writes_var(c, vid) or stmt_writes_var(y, vid) or match n { Some(ns) => stmt_writes_var(ns, vid), None => false }
+    SWhile(c, b, _) | SDoWhile(b, c, _) => expr_writes_var(c, vid) or stmt_writes_var(b, vid)
+    SFor(init, cond, step, b, _) => {
+      let w0 = match init { Some(si) => stmt_writes_var(si, vid), None => false };
+      let w1 = match cond { Some(sc) => expr_writes_var(sc, vid), None => false };
+      let w2 = match step { Some(ss) => expr_writes_var(ss, vid), None => false };
+      w0 or w1 or w2 or stmt_writes_var(b, vid)
+    }
+    SSwitch(e, b, _, _, _, _) => expr_writes_var(e, vid) or stmt_writes_var(b, vid)
+    SCase(_, b, _) | SDefault(_, b, _) | SLabel(_, b, _) => stmt_writes_var(b, vid)
+    SReturn(opt_e, _) => match opt_e { Some(e) => expr_writes_var(e, vid), None => false }
+    SLocalInit(id, _, items, _, vla_e, _) => {
+      if id == vid { return true; }
+      for it in items { if expr_writes_var(it.expr, vid) { return true; } }
+      match vla_e { Some(ve) => expr_writes_var(ve, vid), None => false }
+    }
+    _ => false
+  }
+}
+
+// Sound check (valid even under -fwrapv): `for (...; i < bound; i++)` where `i` is a
+// non-address-taken signed 32-bit int not modified by the body can never overflow `i + 1`.
+fn safe_for_inc_vid(lo: Lowerer, cond: Option[Expr], step: Option[Expr], body: Stmt) -> i64 {
+  if lo.opt < 2 { return -1; }
+  let se = match step { Some(x) => x, None => return -1 };
+  let ce = match cond { Some(x) => x, None => return -1 };
+  let vid = match se {
+    EIncDec(EVar(_, id, false, false, false, ty, _), true, _, _, _) => {
+      match unqual(ty) { TyInt => id, _ => -1 }
+    }
+    ECompoundAssign(14, EVar(_, id, false, false, false, ty, _), EInt(1, _, _), _, _, _) => {
+      match unqual(ty) { TyInt => id, _ => -1 }
+    }
+    _ => -1
+  };
+  if vid < 0 or vid >= len(lo.local_is_wide) or not lo.local_is_wide[vid] { return -1; }
+  let cond_ok = match ce {
+    EBin(8, EVar(_, cvid, false, false, false, _, _), rhs, _, _) if cvid == vid => {
+      let rt = unqual(expr_ty(rhs));
+      is_integer(rt) and not is_unsigned_int(rt) and type_size(lo.env, rt) <= 4
+    }
+    EBin(9, EVar(_, cvid, false, false, false, _, _), EInt(k, _, _), _, _) if cvid == vid => {
+      k < 2147483647
+    }
+    _ => false
+  };
+  if not cond_ok { return -1; }
+  if stmt_writes_var(body, vid) { return -1; }
+  vid
+}
+
+fn is_pure_unroll_expr(e: Expr) -> bool {
+  match e {
+    EInt(_, _, _) | EFloat(_, _, _) | EStr(_, _, _, _) | EVar(_, _, _, _, _, _, _) | EZero(_, _) => true
+    EUnary(_, x, _, _) | ECast(x, _, _) | EAddr(x, _, _) | EDeref(x, _, _) | EIncDec(x, _, _, _, _) => is_pure_unroll_expr(x)
+    EBin(_, l, r, _, _) | EAssign(l, r, _, _) | ECompoundAssign(_, l, r, _, _, _) | EComma(l, r, _, _) => is_pure_unroll_expr(l) and is_pure_unroll_expr(r)
+    ECond(c, y, n, _, _) => is_pure_unroll_expr(c) and is_pure_unroll_expr(y) and is_pure_unroll_expr(n)
+    EMember(b, _, _, _, _, _, _, _) => is_pure_unroll_expr(b)
+    _ => false
+  }
+}
+
+fn is_simple_unroll_body(s: Stmt) -> bool {
+  if stmt_cost(s) > 12 { return false; }
+  match s {
+    SEmpty(_) => true
+    SExpr(e, _) => is_pure_unroll_expr(e)
+    SBlock(ss, _) => {
+      for x in ss { if not is_simple_unroll_body(x) { return false; } }
+      true
+    }
+    SIf(c, y, n, _) => {
+      is_pure_unroll_expr(c) and is_simple_unroll_body(y)
+      and match n { Some(ns) => is_simple_unroll_body(ns), None => true }
+    }
+    _ => false
+  }
+}
+
+fn is_inv_bound(e: Expr, body: Stmt) -> bool {
+  match e {
+    EInt(_, _, _) => true
+    EVar(_, vid, false, false, false, ty, _) => not is_volatile_ty(ty) and not stmt_writes_var(body, vid)
+    _ => false
+  }
+}
+
+// Try 4x unrolling for simple counted inner loops at -O2 (both unit-step `i++` and variable-step `j += step`).
+fn try_lower_unrolled_for(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Option[Expr], body: Stmt) -> bool {
+  if lo.opt < 2 or not is_simple_unroll_body(body) { return false; }
+  let u = lo.u;
+  let ce = match cond { Some(x) => x, None => return false };
+  let se = match step { Some(x) => x, None => return false };
+
+  // Form 1: `for (init; i < bound; i++)` with overflow-free wide `int` counter
+  let safe_inc = safe_for_inc_vid(lo, cond, step, body);
+  if safe_inc >= 0 {
+    let bnd_e = match ce {
+      EBin(8, EVar(_, cvid, false, false, false, _, _), rhs, _, _) if cvid == safe_inc and is_inv_bound(rhs, body) => rhs
+      _ => return false
+    };
+    if let Some(is) = init { lower_stmt(lo, is); }
+    if be::terminated?(u) { return true; }
+    let slot_i = lo.local_slots[safe_inc];
+    let n0 = be::load_mem(u, T_I64, slot_i, 0, 8, false, false);
+    let bnd = lower_expr(lo, bnd_e);
+    let rem = be::op2(u, OP_SUB, T_I64, bnd, n0, 0, 0);
+    let has4 = be::op2(u, OP_ICMP, T_I64, rem, be::iconst(u, 4), P_SGE, 0);
+    let b_u_pre = be::new_block(u);
+    let b_u_cond = be::new_block(u);
+    let b_u_body = be::new_block(u);
+    let b_u_done = be::new_block(u);
+    let b_tail_cond = be::new_block(u);
+    let b_tail_body = be::new_block(u);
+    let b_exit = be::new_block(u);
+
+    let slot_t = be::alloca(u, 8, 8);
+    let slot_cnt4 = be::alloca(u, 8, 8);
+    let slot_n0 = be::alloca(u, 8, 8);
+    let slot_bnd = be::alloca(u, 8, 8);
+    be::store_mem(u, slot_n0, n0, 0, 8, false);
+    be::store_mem(u, slot_bnd, bnd, 0, 8, false);
+    be::condbr(u, has4, b_u_pre, b_tail_cond);
+
+    be::set_block(u, b_u_pre);
+    let cnt4 = be::op2(u, OP_ASHR, T_I64, rem, be::iconst(u, 2), 0, 0);
+    be::store_mem(u, slot_cnt4, cnt4, 0, 8, false);
+    be::store_mem(u, slot_t, be::iconst(u, 0), 0, 8, false);
+    be::br(u, b_u_cond);
+
+    be::set_block(u, b_u_cond);
+    let tv = be::load_mem(u, T_I64, slot_t, 0, 8, false, false);
+    let c4 = be::load_mem(u, T_I64, slot_cnt4, 0, 8, false, false);
+    let u_ok = be::op2(u, OP_ICMP, T_I64, tv, c4, P_SLT, 0);
+    be::condbr(u, u_ok, b_u_body, b_u_done);
+
+    be::set_block(u, b_u_body);
+    let tv_b = be::load_mem(u, T_I64, slot_t, 0, 8, false, false);
+    let n0_b = be::load_mem(u, T_I64, slot_n0, 0, 8, false, false);
+    let t4 = be::op2(u, OP_SHL, T_I64, tv_b, be::iconst(u, 2), 0, 0);
+    let base_i = be::op2(u, OP_ADD, T_I64, n0_b, t4, 0, 0);
+    be::store_mem(u, slot_i, base_i, 0, 8, false);
+    lower_stmt(lo, body);
+    be::store_mem(u, slot_i, be::op2(u, OP_ADD, T_I64, base_i, be::iconst(u, 1), 0, 0), 0, 8, false);
+    lower_stmt(lo, body);
+    be::store_mem(u, slot_i, be::op2(u, OP_ADD, T_I64, base_i, be::iconst(u, 2), 0, 0), 0, 8, false);
+    lower_stmt(lo, body);
+    be::store_mem(u, slot_i, be::op2(u, OP_ADD, T_I64, base_i, be::iconst(u, 3), 0, 0), 0, 8, false);
+    lower_stmt(lo, body);
+    be::store_mem(u, slot_t, be::op2(u, OP_ADD, T_I64, tv_b, be::iconst(u, 1), 0, 0), 0, 8, false);
+    be::br(u, b_u_cond);
+
+    be::set_block(u, b_u_done);
+    let n0_d = be::load_mem(u, T_I64, slot_n0, 0, 8, false, false);
+    let c4_d = be::load_mem(u, T_I64, slot_cnt4, 0, 8, false, false);
+    let done_i = be::op2(u, OP_ADD, T_I64, n0_d, be::op2(u, OP_SHL, T_I64, c4_d, be::iconst(u, 2), 0, 0), 0, 0);
+    be::store_mem(u, slot_i, done_i, 0, 8, false);
+    be::br(u, b_tail_cond);
+
+    be::set_block(u, b_tail_cond);
+    let cur_i = be::load_mem(u, T_I64, slot_i, 0, 8, false, false);
+    let bnd_t = be::load_mem(u, T_I64, slot_bnd, 0, 8, false, false);
+    let t_ok = be::op2(u, OP_ICMP, T_I64, cur_i, bnd_t, P_SLT, 0);
+    be::condbr(u, t_ok, b_tail_body, b_exit);
+
+    be::set_block(u, b_tail_body);
+    lower_stmt(lo, body);
+    let ci2 = be::load_mem(u, T_I64, slot_i, 0, 8, false, false);
+    be::store_mem(u, slot_i, be::op2(u, OP_ADD, T_I64, ci2, be::iconst(u, 1), 0, 0), 0, 8, false);
+    be::br(u, b_tail_cond);
+
+    be::set_block(u, b_exit);
+    return true;
+  }
+
+  // Form 2: `for (init; j <= CONST_N; j += step_var)` where `j`, `step_var` are wide `int`s
+  var vid = -1;
+  var svid = -1;
+  match se {
+    ECompoundAssign(14, EVar(_, id, false, false, false, t1, _), EVar(_, sid, false, false, false, t2, _), _, _, _) => {
+      match unqual(t1) {
+        TyInt => match unqual(t2) {
+          TyInt => { vid = id; svid = sid; }
+          _ => {}
+        }
+        _ => {}
+      }
+    }
+    _ => {}
+  }
+  if vid < 0 or svid < 0 or vid == svid { return false; }
+  if vid >= len(lo.local_is_wide) or not lo.local_is_wide[vid] { return false; }
+  if svid >= len(lo.local_is_wide) or not lo.local_is_wide[svid] { return false; }
+  if stmt_writes_var(body, vid) or stmt_writes_var(body, svid) { return false; }
+  var pred = -1;
+  var bnd_e = ce;
+  match ce {
+    EBin(8, EVar(_, cvid, false, false, false, _, _), rhs, _, _) if cvid == vid and is_inv_bound(rhs, body) => {
+      pred = P_SLT; bnd_e = rhs;
+    }
+    EBin(9, EVar(_, cvid, false, false, false, _, _), rhs, _, _) if cvid == vid and is_inv_bound(rhs, body) => {
+      pred = P_SLE; bnd_e = rhs;
+    }
+    _ => return false
+  }
+
+  if let Some(is) = init { lower_stmt(lo, is); }
+  if be::terminated?(u) { return true; }
+  let slot_j = lo.local_slots[vid];
+  let slot_s = lo.local_slots[svid];
+  let sv = be::load_mem(u, T_I64, slot_s, 0, 8, false, false);
+  let bv = lower_expr(lo, bnd_e);
+  let pos_s = be::op2(u, OP_ICMP, T_I64, sv, be::iconst(u, 0), P_SGT, 0);
+  let small_s = be::op2(u, OP_ICMP, T_I64, sv, be::iconst(u, 500000000), P_SLT, 0);
+  let small_b = be::op2(u, OP_ICMP, T_I64, bv, be::iconst(u, 500000000), P_SLT, 0);
+  let can_u0 = be::op2(u, OP_AND, T_I64, pos_s, small_s, 0, 0);
+  let can_u = be::op2(u, OP_AND, T_I64, can_u0, small_b, 0, 0);
+
+  let b_u_pre = be::new_block(u);
+  let b_u_cond = be::new_block(u);
+  let b_u_body = be::new_block(u);
+  let b_tail_cond = be::new_block(u);
+  let b_tail_body = be::new_block(u);
+  let b_exit = be::new_block(u);
+  let slot_lim = be::alloca(u, 8, 8);
+  let slot_bnd = be::alloca(u, 8, 8);
+  be::store_mem(u, slot_bnd, bv, 0, 8, false);
+  be::condbr(u, can_u, b_u_pre, b_tail_cond);
+
+  be::set_block(u, b_u_pre);
+  let sv0 = be::load_mem(u, T_I64, slot_s, 0, 8, false, false);
+  let bv0 = be::load_mem(u, T_I64, slot_bnd, 0, 8, false, false);
+  let sv3 = be::op2(u, OP_MUL, T_I64, sv0, be::iconst(u, 3), 0, 0);
+  let lim4 = be::op2(u, OP_SUB, T_I64, bv0, sv3, 0, 0);
+  be::store_mem(u, slot_lim, lim4, 0, 8, false);
+  be::br(u, b_u_cond);
+
+  be::set_block(u, b_u_cond);
+  let jv = be::load_mem(u, T_I64, slot_j, 0, 8, false, false);
+  let lv = be::load_mem(u, T_I64, slot_lim, 0, 8, false, false);
+  let u_ok = be::op2(u, OP_ICMP, T_I64, jv, lv, pred, 0);
+  be::condbr(u, u_ok, b_u_body, b_tail_cond);
+
+  be::set_block(u, b_u_body);
+  let j0 = be::load_mem(u, T_I64, slot_j, 0, 8, false, false);
+  let st = be::load_mem(u, T_I64, slot_s, 0, 8, false, false);
+  lower_stmt(lo, body);
+  let j1 = be::op2(u, OP_ADD, T_I64, j0, st, 0, 0);
+  be::store_mem(u, slot_j, j1, 0, 8, false);
+  lower_stmt(lo, body);
+  let j2 = be::op2(u, OP_ADD, T_I64, j1, st, 0, 0);
+  be::store_mem(u, slot_j, j2, 0, 8, false);
+  lower_stmt(lo, body);
+  let j3 = be::op2(u, OP_ADD, T_I64, j2, st, 0, 0);
+  be::store_mem(u, slot_j, j3, 0, 8, false);
+  lower_stmt(lo, body);
+  let j4 = be::op2(u, OP_ADD, T_I64, j3, st, 0, 0);
+  be::store_mem(u, slot_j, j4, 0, 8, false);
+  be::br(u, b_u_cond);
+
+  be::set_block(u, b_tail_cond);
+  let jt = be::load_mem(u, T_I64, slot_j, 0, 8, false, false);
+  let bvt = be::load_mem(u, T_I64, slot_bnd, 0, 8, false, false);
+  let t_ok = be::op2(u, OP_ICMP, T_I64, jt, bvt, pred, 0);
+  be::condbr(u, t_ok, b_tail_body, b_exit);
+
+  be::set_block(u, b_tail_body);
+  lower_stmt(lo, body);
+  let jt2 = be::load_mem(u, T_I64, slot_j, 0, 8, false, false);
+  let st2 = be::load_mem(u, T_I64, slot_s, 0, 8, false, false);
+  let jnxt = extend_int_val(u, be::op2(u, OP_ADD, T_I64, jt2, st2, 0, 0), TyInt);
+  be::store_mem(u, slot_j, jnxt, 0, 8, false);
+  be::br(u, b_tail_cond);
+
+  be::set_block(u, b_exit);
+  true
+}
+
+fn lower_stmt(lo: Lowerer, s: Stmt) {
+  let u = lo.u;
+  match s {
+    SEmpty(_) => {}
+    SBlock(stmts, _) => {
+      for st in stmts { lower_stmt(lo, st); }
+    }
+    SExpr(e, _) => {
+      if not be::terminated?(u) { lower_expr(lo, e); }
+    }
+    SLocalInit(vid, ty, items, has_init, vla_len, _) => {
+      if be::terminated?(u) { return; }
+      let slot = lo.local_slots[vid];
+      if let Some(ve) = vla_len {
+        let cnt = lower_expr(lo, ve);
+        let esz = match unqual(ty) { TyArray(el, _, _, _) => type_size(lo.env, el), _ => 1 };
+        let bytes = be::op2(u, OP_MUL, T_I64, cnt, be::iconst(u, esz), 0, 0);
+        let ptr_v = be::dyn_alloca(u, bytes, 16);
+        be::store_mem(u, slot, ptr_v, 0, 8, false);
+        return;
+      }
+      if has_init {
+        if lo.local_is_wide[vid] and len(items) == 1 {
+          let v = lower_expr(lo, items[0].expr);
+          be::store_mem(u, slot, v, 0, 8, false);
+        } else {
+          emit_init_into(lo, slot, ty, items);
+        }
+      }
+    }
+    SIf(cond, yes, no, _) => {
+      if be::terminated?(u) { return; }
+      let c = to_bool_cond(lo, cond);
+      let b_then = be::new_block(u);
+      let b_end = be::new_block(u);
+      match no {
+        Some(no_s) => {
+          let b_else = be::new_block(u);
+          be::condbr(u, c, b_then, b_else);
+          be::set_block(u, b_then);
+          lower_stmt(lo, yes);
+          if not be::terminated?(u) { be::br(u, b_end); }
+          be::set_block(u, b_else);
+          lower_stmt(lo, no_s);
+          if not be::terminated?(u) { be::br(u, b_end); }
+        }
+        None => {
+          be::condbr(u, c, b_then, b_end);
+          be::set_block(u, b_then);
+          lower_stmt(lo, yes);
+          if not be::terminated?(u) { be::br(u, b_end); }
+        }
+      }
+      be::set_block(u, b_end);
+    }
+    SWhile(cond, body, _) => {
+      if be::terminated?(u) { return; }
+      let b_head = be::new_block(u);
+      let b_body = be::new_block(u);
+      let b_exit = be::new_block(u);
+      be::br(u, b_head);
+      be::set_block(u, b_head);
+      let c = to_bool_cond(lo, cond);
+      be::condbr(u, c, b_body, b_exit);
+      lo.break_stack.push(b_exit);
+      lo.cont_stack.push(b_head);
+      be::set_block(u, b_body);
+      lower_stmt(lo, body);
+      if not be::terminated?(u) { be::br(u, b_head); }
+      lo.break_stack.pop();
+      lo.cont_stack.pop();
+      be::set_block(u, b_exit);
+    }
+    SDoWhile(body, cond, _) => {
+      if be::terminated?(u) { return; }
+      let b_body = be::new_block(u);
+      let b_cond = be::new_block(u);
+      let b_exit = be::new_block(u);
+      be::br(u, b_body);
+      lo.break_stack.push(b_exit);
+      lo.cont_stack.push(b_cond);
+      be::set_block(u, b_body);
+      lower_stmt(lo, body);
+      if not be::terminated?(u) { be::br(u, b_cond); }
+      lo.break_stack.pop();
+      lo.cont_stack.pop();
+      be::set_block(u, b_cond);
+      let c = to_bool_cond(lo, cond);
+      be::condbr(u, c, b_body, b_exit);
+      be::set_block(u, b_exit);
+    }
+    SFor(init, cond, step, body, _) => {
+      if be::terminated?(u) { return; }
+      if try_lower_unrolled_for(lo, init, cond, step, body) { return; }
+      if let Some(is) = init { lower_stmt(lo, is); }
+      let b_cond = be::new_block(u);
+      let b_body = be::new_block(u);
+      let b_step = be::new_block(u);
+      let b_exit = be::new_block(u);
+      if not be::terminated?(u) { be::br(u, b_cond); }
+      be::set_block(u, b_cond);
+      match cond {
+        Some(ce) => {
+          let c = to_bool_cond(lo, ce);
+          be::condbr(u, c, b_body, b_exit);
+        }
+        None => be::br(u, b_body)
+      }
+      lo.break_stack.push(b_exit);
+      lo.cont_stack.push(b_step);
+      be::set_block(u, b_body);
+      lower_stmt(lo, body);
+      if not be::terminated?(u) { be::br(u, b_step); }
+      lo.break_stack.pop();
+      lo.cont_stack.pop();
+      be::set_block(u, b_step);
+      let safe_inc = safe_for_inc_vid(lo, cond, step, body);
+      if safe_inc >= 0 {
+        let slot = lo.local_slots[safe_inc];
+        let cur = be::load_mem(u, T_I64, slot, 0, 8, false, false);
+        let nxt = be::op2(u, OP_ADD, T_I64, cur, be::iconst(u, 1), 0, 0);
+        be::store_mem(u, slot, nxt, 0, 8, false);
+      } else if let Some(se) = step {
+        lower_expr(lo, se);
+      }
+      if not be::terminated?(u) { be::br(u, b_cond); }
+      be::set_block(u, b_exit);
+    }
+    SSwitch(expr, body, cases, has_def, def_id, _) => {
+      if be::terminated?(u) { return; }
+      let sw_ty = integer_promote(expr_ty(expr));
+      let sv = extend_int_val(u, lower_expr(lo, expr), sw_ty);
+      let b_exit = be::new_block(u);
+      let def_blk = if has_def { get_case_block(lo, def_id) } else { b_exit };
+      let cvals = List[i64]();
+      let ctgts = List[i64]();
+      for ce in cases {
+        let cb = get_case_block(lo, ce.case_id);
+        if ce.lo == ce.hi {
+          cvals.push(kconst::trunc_to_ty(ce.lo, sw_ty));
+          ctgts.push(cb);
+        } else if ce.hi > ce.lo and be::ule64(ce.hi - ce.lo, 256) {
+          let span = ce.hi - ce.lo;
+          for d in 0..span + 1 {
+            // C11 §6.8.4.2p5: convert each case constant to the promoted controlling type!
+            cvals.push(kconst::trunc_to_ty(ce.lo + d, sw_ty));
+            ctgts.push(cb);
+          }
+        } else {
+          cvals.push(kconst::trunc_to_ty(ce.lo, sw_ty));
+          ctgts.push(cb);
+        }
+      }
+      be::switch_br(u, sv, def_blk, cvals, ctgts);
+      lo.break_stack.push(b_exit);
+      let b_dead = be::new_block(u);
+      be::set_block(u, b_dead);
+      lower_stmt(lo, body);
+      if not be::terminated?(u) { be::br(u, b_exit); }
+      lo.break_stack.pop();
+      be::set_block(u, b_exit);
+    }
+    SCase(cid, inner, _) => {
+      let cb = get_case_block(lo, cid);
+      if not be::terminated?(u) { be::br(u, cb); }
+      be::set_block(u, cb);
+      lower_stmt(lo, inner);
+    }
+    SDefault(did, inner, _) => {
+      let db = get_case_block(lo, did);
+      if not be::terminated?(u) { be::br(u, db); }
+      be::set_block(u, db);
+      lower_stmt(lo, inner);
+    }
+    SBreak(_) => {
+      if not be::terminated?(u) and len(lo.break_stack) > 0 {
+        be::br(u, lo.break_stack[len(lo.break_stack) - 1]);
+      }
+    }
+    SContinue(_) => {
+      if not be::terminated?(u) and len(lo.cont_stack) > 0 {
+        be::br(u, lo.cont_stack[len(lo.cont_stack) - 1]);
+      }
+    }
+    SReturn(value, _) => {
+      if be::terminated?(u) { return; }
+      if lo.in_inline {
+        match value {
+          Some(e) => {
+            if lo.inline_ret_slot != -1 {
+              let rv = lower_expr(lo, e);
+              store_scalar(lo, lo.inline_ret_slot, lo.cur_fn.ret_ty, rv);
+            } else {
+              lower_expr(lo, e);
+            }
+          }
+          None => {}
+        }
+        be::br(u, lo.inline_ret_blk);
+        return;
+      }
+      if lo.tail_acc_op != 0 and not lo.in_inline {
+        match value {
+          Some(e) => {
+            var is_rec = false;
+            var other_e = e;
+            var rec_args = List[Expr]();
+            match e {
+              EBin(op, l, r, _, _) if op == lo.tail_acc_op => {
+                if is_self_call(r, lo.cur_fn.name, len(lo.cur_fn.params)) {
+                  is_rec = true;
+                  other_e = l;
+                  match r { ECall(_, a, _, _) => { rec_args = a; } _ => {} }
+                } else if is_self_call(l, lo.cur_fn.name, len(lo.cur_fn.params)) {
+                  is_rec = true;
+                  other_e = r;
+                  match l { ECall(_, a, _, _) => { rec_args = a; } _ => {} }
+                }
+              }
+              _ => {}
+            }
+            if is_rec {
+              let ov = lower_expr(lo, other_e);
+              let next_args = List[i64]();
+              for i in 0..len(rec_args) {
+                let av = lower_expr(lo, rec_args[i]);
+                next_args.push(cast_val(lo, av, decay(expr_ty(rec_args[i])), lo.cur_fn.params[i].ty));
+              }
+              let cur_acc = be::load_mem(u, T_I64, lo.tail_acc_slot, 0, 8, false, false);
+              let new_acc = apply_bin_val(lo, lo.tail_acc_op, cur_acc, ov, lo.cur_fn.ret_ty);
+              be::store_mem(u, lo.tail_acc_slot, new_acc, 0, 8, false);
+              for i in 0..len(lo.cur_fn.params) {
+                let p = lo.cur_fn.params[i];
+                if lo.local_is_wide[p.id] {
+                  be::store_mem(u, lo.local_slots[p.id], next_args[i], 0, 8, false);
+                } else {
+                  store_scalar(lo, lo.local_slots[p.id], p.ty, next_args[i]);
+                }
+              }
+              be::br(u, lo.tail_top_blk);
+              return;
+            }
+            let bv = lower_expr(lo, e);
+            let cur_acc = be::load_mem(u, T_I64, lo.tail_acc_slot, 0, 8, false, false);
+            let final_v = apply_bin_val(lo, lo.tail_acc_op, cur_acc, bv, lo.cur_fn.ret_ty);
+            be::ret1(u, final_v);
+            return;
+          }
+          None => {}
+        }
+      }
+      match value {
+        Some(e) => emit_return_val(lo, e)
+        None => be::ret0(u)
+      }
+    }
+    SGoto(lbl, _) => {
+      if not be::terminated?(u) {
+        let b = get_label_block(lo, lbl);
+        be::br(u, b);
+      }
+    }
+    SGotoExpr(target, _) => {
+      if not be::terminated?(u) {
+        let tv = lower_expr(lo, target);
+        let cvals = List[i64]();
+        let ctgts = List[i64]();
+        for le in lo.cur_fn.addr_labels {
+          cvals.push(le.id);
+          ctgts.push(get_label_block(lo, le.name));
+        }
+        let b_trap = be::new_block(u);
+        be::switch_br(u, tv, b_trap, cvals, ctgts);
+        be::set_block(u, b_trap);
+        be::unreachable_term(u);
+      }
+    }
+    SLabel(lbl, inner, _) => {
+      let b = get_label_block(lo, lbl);
+      if not be::terminated?(u) { be::br(u, b); }
+      be::set_block(u, b);
+      lower_stmt(lo, inner);
+    }
+  }
+}
+
+fn emit_init_into(lo: Lowerer, slot: i64, ty: CType, items: List[InitItem]) {
+  let u = lo.u;
+  let total = type_size(lo.env, ty);
+  // Zero-initialize aggregate before writing explicit fields (C11 §6.7.9p21)
+  if (is_record_ty(ty) or is_array_ty(ty)) and total > 0 {
+    be::op1(u, OP_MEMZERO, T_VOID, slot, total, 0);
+  }
+  for it in items {
+    let addr = if it.offset == 0 { slot } else { be::addi(u, slot, it.offset) };
+    if it.is_bitfield {
+      let v = lower_expr(lo, it.expr);
+      store_bitfield(lo, addr, it.ty, it.bit_offset, it.bit_width, v);
+    } else if is_record_ty(it.ty) {
+      let src = lower_lval_or_temp(lo, it.expr);
+      let sz = type_size(lo.env, it.ty);
+      if sz > 0 { be::op2(u, OP_MEMCPY, T_VOID, addr, src, sz, 0); }
+    } else {
+      let v = lower_expr(lo, it.expr);
+      store_scalar(lo, addr, it.ty, v);
+    }
+  }
+}
+
+// ============================================================================
+// Scalar / Bitfield Memory Access & Lvalue Addressing
+// ============================================================================
+
+fn load_scalar(lo: Lowerer, addr: i64, ty: CType) -> i64 {
+  let u = lo.u;
+  let vol = is_volatile_ty(ty);
+  let ut = unqual(ty);
+  match ut {
+    TyFloat => be::load_mem(u, T_F32, addr, 0, 4, false, vol)
+    TyDouble | TyLDouble => be::load_mem(u, T_F64, addr, 0, 8, false, vol)
+    TyI128 | TyU128 => be::load_mem(u, T_I128, addr, 0, 16, false, vol)
+    _ => {
+      let sz = type_size(lo.env, ut);
+      let signed = is_integer(ut) and not is_unsigned_int(ut);
+      be::load_mem(u, T_I64, addr, 0, sz, signed, vol)
+    }
+  }
+}
+
+fn store_scalar(lo: Lowerer, addr: i64, ty: CType, value: i64) -> i64 {
+  let u = lo.u;
+  let vol = is_volatile_ty(ty);
+  let ut = unqual(ty);
+  match ut {
+    TyBool => {
+      let b = be::op2(u, OP_ICMP, T_I64, value, be::iconst(u, 0), P_NE, 0);
+      be::store_mem(u, addr, b, 0, 1, vol);
+      b
+    }
+    TyFloat => { be::store_mem(u, addr, value, 0, 4, vol); value }
+    TyDouble | TyLDouble => { be::store_mem(u, addr, value, 0, 8, vol); value }
+    TyI128 | TyU128 => { be::store_mem(u, addr, value, 0, 16, vol); value }
+    _ => {
+      let sz = type_size(lo.env, ut);
+      be::store_mem(u, addr, value, 0, sz, vol);
+      value
+    }
+  }
+}
+
+fn load_bitfield(lo: Lowerer, addr: i64, ty: CType, bit_off: i64, bit_w: i64) -> i64 {
+  let u = lo.u;
+  let sz = type_size(lo.env, ty);
+  let raw = be::load_mem(u, T_I64, addr, 0, sz, false, is_volatile_ty(ty));
+  let shifted = if bit_off > 0 { be::op2(u, OP_LSHR, T_I64, raw, be::iconst(u, bit_off), 0, 0) } else { raw };
+  let is_u = is_unsigned_int(ty) or is_enum_unsigned(lo.env, ty);
+  if is_u {
+    let mask = if bit_w >= 64 { -1 } else { be::bit_shl(1, bit_w) - 1 };
+    be::op2(u, OP_AND, T_I64, shifted, be::iconst(u, mask), 0, 0)
+  } else {
+    let sh = 64 - bit_w;
+    if sh > 0 {
+      let up = be::op2(u, OP_SHL, T_I64, shifted, be::iconst(u, sh), 0, 0);
+      be::op2(u, OP_ASHR, T_I64, up, be::iconst(u, sh), 0, 0)
+    } else {
+      shifted
+    }
+  }
+}
+
+fn store_bitfield(lo: Lowerer, addr: i64, ty: CType, bit_off: i64, bit_w: i64, value: i64) -> i64 {
+  let u = lo.u;
+  let sz = type_size(lo.env, ty);
+  let vol = is_volatile_ty(ty);
+  let cur = be::load_mem(u, T_I64, addr, 0, sz, false, vol);
+  let mask = if bit_w >= 64 { -1 } else { be::bit_shl(1, bit_w) - 1 };
+  let shifted_mask = be::bit_shl(mask, bit_off);
+  let cleared = be::op2(u, OP_AND, T_I64, cur, be::iconst(u, be::bit_not(shifted_mask)), 0, 0);
+  let masked_val = be::op2(u, OP_AND, T_I64, value, be::iconst(u, mask), 0, 0);
+  let placed = if bit_off > 0 { be::op2(u, OP_SHL, T_I64, masked_val, be::iconst(u, bit_off), 0, 0) } else { masked_val };
+  let updated = be::op2(u, OP_OR, T_I64, cleared, placed, 0, 0);
+  be::store_mem(u, addr, updated, 0, sz, vol);
+  if is_unsigned_int(ty) or is_enum_unsigned(lo.env, ty) {
+    masked_val
+  } else {
+    let sh = 64 - bit_w;
+    if sh > 0 {
+      let up = be::op2(u, OP_SHL, T_I64, masked_val, be::iconst(u, sh), 0, 0);
+      be::op2(u, OP_ASHR, T_I64, up, be::iconst(u, sh), 0, 0)
+    } else {
+      masked_val
+    }
+  }
+}
+
+fn lower_lval_addr(lo: Lowerer, e: Expr) -> i64 {
+  let u = lo.u;
+  match e {
+    EVar(name, vid, is_global, is_func, is_tls, _, _) => {
+      if is_tls {
+        let sym = be::sym_intern(u, name, -1);
+        let desc = be::sym_addr(u, sym, 0);
+        if lo.tls_helper_sym == -1 {
+          lo.tls_helper_sym = be::sym_intern(u, "__stogir_tls_get", 0);
+        }
+        be::call(u, lo.tls_helper_sym, -1, [desc], [0], [T_I64], false)
+      } else if is_global or is_func {
+        let sym = be::sym_intern(u, name, -1);
+        be::sym_addr(u, sym, 0)
+      } else {
+        let slot = lo.local_slots[vid];
+        if lo.local_is_vla[vid] {
+          be::load_mem(u, T_I64, slot, 0, 8, false, false)
+        } else {
+          slot
+        }
+      }
+    }
+    EDeref(p, _, _) => lower_expr(lo, p)
+    EMember(base, is_arrow, offset, _, _, _, _, _) => {
+      let baddr = if is_arrow { lower_expr(lo, base) } else { lower_lval_or_temp(lo, base) };
+      if offset == 0 { baddr } else { be::addi(u, baddr, offset) }
+    }
+    EStr(bytes, esz, _, _) => {
+      let sym = intern_bytes_const(lo, bytes, esz);
+      be::sym_addr(u, sym, 0)
+    }
+    ECompoundLit(items, sz, ty, _) => {
+      let slot = be::alloca(u, if sz < 1 { 1 } else { sz }, type_align(lo.env, ty));
+      emit_init_into(lo, slot, ty, items);
+      slot
+    }
+    _ => lower_lval_or_temp(lo, e)
+  }
+}
+
+fn lower_lval_or_temp(lo: Lowerer, e: Expr) -> i64 {
+  let u = lo.u;
+  match e {
+    EVar(_, _, _, _, _, _, _) | EDeref(_, _, _) | EMember(_, _, _, _, _, _, _, _)
+    | EStr(_, _, _, _) | ECompoundLit(_, _, _, _) => lower_lval_addr(lo, e)
+    ECall(_, _, ty, _) if is_record_ty(ty) => lower_call_record(lo, e)
+    EAssign(_, _, ty, _) if is_record_ty(ty) => lower_expr(lo, e)
+    EComma(lhs, rhs, _, _) => { lower_expr(lo, lhs); lower_lval_or_temp(lo, rhs) }
+    ECond(c, y, n, ty, _) if is_record_ty(ty) => {
+      let sz = type_size(lo.env, ty);
+      let tmp = be::alloca(u, if sz < 1 { 1 } else { sz }, type_align(lo.env, ty));
+      let cv = to_bool_cond(lo, c);
+      let b_y = be::new_block(u);
+      let b_n = be::new_block(u);
+      let b_e = be::new_block(u);
+      be::condbr(u, cv, b_y, b_n);
+      be::set_block(u, b_y);
+      let ya = lower_lval_or_temp(lo, y);
+      if sz > 0 { be::op2(u, OP_MEMCPY, T_VOID, tmp, ya, sz, 0); }
+      be::br(u, b_e);
+      be::set_block(u, b_n);
+      let na = lower_lval_or_temp(lo, n);
+      if sz > 0 { be::op2(u, OP_MEMCPY, T_VOID, tmp, na, sz, 0); }
+      be::br(u, b_e);
+      be::set_block(u, b_e);
+      tmp
+    }
+    EStmtExpr(stmts, res, ty, _) if is_record_ty(ty) => {
+      for st in stmts { lower_stmt(lo, st); }
+      match res { Some(re) => lower_lval_or_temp(lo, re), None => be::alloca(u, 8, 8) }
+    }
+    _ => {
+      let ty = expr_ty(e);
+      let v = lower_expr(lo, e);
+      let sz = type_size(lo.env, ty);
+      let tmp = be::alloca(u, if sz < 8 { 8 } else { sz }, 8);
+      store_scalar(lo, tmp, ty, v);
+      tmp
+    }
+  }
+}
+
+// ============================================================================
+// Expression Lowering (C11 §6.5)
+// ============================================================================
+
+fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
+  let u = lo.u;
+  match e {
+    EInt(v, ty, _) => {
+      match unqual(ty) {
+        TyI128 | TyU128 => be::i128const(u, v, if v < 0 and not is_unsigned_int(ty) { -1 } else { 0 })
+        _ => be::iconst(u, v)
+      }
+    }
+    EFloat(v, ty, _) => {
+      match unqual(ty) {
+        TyFloat => be::f32const(u, v)
+        _ => be::f64const(u, v)
+      }
+    }
+    EZero(ty, _) => {
+      match unqual(ty) {
+        TyFloat => be::f32const(u, 0.0)
+        TyDouble | TyLDouble => be::f64const(u, 0.0)
+        TyI128 | TyU128 => be::i128const(u, 0, 0)
+        _ => be::iconst(u, 0)
+      }
+    }
+    EStr(bytes, esz, _, _) => {
+      let sym = intern_bytes_const(lo, bytes, esz);
+      be::sym_addr(u, sym, 0)
+    }
+    EVar(name, vid, is_global, is_func, is_tls, ty, _) => {
+      if not is_global and not is_func and not is_tls and vid >= 0 and vid < len(lo.local_is_wide) and lo.local_is_wide[vid] {
+        return be::load_mem(u, T_I64, lo.local_slots[vid], 0, 8, false, false);
+      }
+      let addr = lower_lval_addr(lo, e);
+      if is_array_ty(ty) or is_func_ty(ty) or is_record_ty(ty) {
+        addr
+      } else {
+        load_scalar(lo, addr, ty)
+      }
+    }
+    EAddr(x, _, _) => lower_lval_addr(lo, x)
+    ELabelAddr(_, lid, _, _) => be::iconst(u, lid)
+    EDeref(p, ty, _) => {
+      let addr = lower_expr(lo, p);
+      if is_array_ty(ty) or is_func_ty(ty) or is_record_ty(ty) {
+        addr
+      } else {
+        load_scalar(lo, addr, ty)
+      }
+    }
+    EMember(base, is_arrow, offset, is_bf, bit_off, bit_w, ty, _) => {
+      let addr = lower_lval_addr(lo, e);
+      if is_bf {
+        load_bitfield(lo, addr, ty, bit_off, bit_w)
+      } else if is_array_ty(ty) or is_record_ty(ty) {
+        addr
+      } else {
+        load_scalar(lo, addr, ty)
+      }
+    }
+    ECompoundLit(items, sz, ty, _) => {
+      let slot = be::alloca(u, if sz < 1 { 1 } else { sz }, type_align(lo.env, ty));
+      emit_init_into(lo, slot, ty, items);
+      if is_record_ty(ty) or is_array_ty(ty) { slot } else { load_scalar(lo, slot, ty) }
+    }
+    EStmtExpr(stmts, res, ty, _) => {
+      for st in stmts { lower_stmt(lo, st); }
+      match res {
+        Some(re) => lower_expr(lo, re)
+        None => be::iconst(u, 0)
+      }
+    }
+    EComma(lhs, rhs, _, _) => {
+      lower_expr(lo, lhs);
+      lower_expr(lo, rhs)
+    }
+    ECast(x, to_ty, _) => lower_cast(lo, x, to_ty)
+    EUnary(op, x, ty, _) => {
+      if op == UN_NOT {
+        let c = to_bool_cond(lo, x);
+        return be::op2(u, OP_ICMP, T_I64, c, be::iconst(u, 0), P_EQ, 0);
+      }
+      let v = lower_expr(lo, x);
+      if is_floating(ty) {
+        let cty = cir_ty_of(ty);
+        if op == UN_NEG { return be::op1(u, OP_FNEG, cty, v, 0, 0); }
+        return v;
+      }
+      let cty = cir_ty_of(ty);
+      match op {
+        1 => extend_int_val(u, v, ty)
+        2 => extend_int_val(u, be::op1(u, OP_NEG, cty, v, 0, 0), ty)
+        4 => extend_int_val(u, be::op1(u, OP_NOT, cty, v, 0, 0), ty)
+        _ => v
+      }
+    }
+    EBin(op, lhs, rhs, ty, _) => lower_bin(lo, op, lhs, rhs, ty)
+    EAssign(lhs, rhs, ty, _) => {
+      if is_record_ty(ty) {
+        let dst = lower_lval_addr(lo, lhs);
+        let src = lower_lval_or_temp(lo, rhs);
+        let sz = type_size(lo.env, ty);
+        if sz > 0 { be::op2(u, OP_MEMCPY, T_VOID, dst, src, sz, 0); }
+        return dst;
+      }
+      match lhs {
+        EMember(_, _, _, true, bit_off, bit_w, mty, _) => {
+          let addr = lower_lval_addr(lo, lhs);
+          let rv = lower_expr(lo, rhs);
+          return store_bitfield(lo, addr, mty, bit_off, bit_w, rv);
+        }
+        _ => {}
+      }
+      let wvid = wide_local_id(lo, lhs);
+      if wvid >= 0 {
+        let rv = lower_expr(lo, rhs);
+        be::store_mem(u, lo.local_slots[wvid], rv, 0, 8, false);
+        return rv;
+      }
+      let addr = lower_lval_addr(lo, lhs);
+      let rv = lower_expr(lo, rhs);
+      store_scalar(lo, addr, expr_ty(lhs), rv)
+    }
+    ECompoundAssign(op, lhs, rhs, op_ty, ty, _) => {
+      let rv = lower_expr(lo, rhs);
+      let wvid = wide_local_id(lo, lhs);
+      if wvid >= 0 {
+        let slot = lo.local_slots[wvid];
+        let cur_raw = be::load_mem(u, T_I64, slot, 0, 8, false, false);
+        let cur_cast = cast_val(lo, cur_raw, expr_ty(lhs), op_ty);
+        let r_cast = if op == BIN_SHL or op == BIN_SHR { rv } else { cast_val(lo, rv, expr_ty(rhs), op_ty) };
+        let res_op = apply_bin_val(lo, op, cur_cast, r_cast, op_ty);
+        let final_v = cast_val(lo, res_op, op_ty, ty);
+        be::store_mem(u, slot, final_v, 0, 8, false);
+        return final_v;
+      }
+      let is_bf = match lhs { EMember(_, _, _, true, _, _, _, _) => true, _ => false };
+      let addr = lower_lval_addr(lo, lhs);
+      let cur_raw = match lhs {
+        EMember(_, _, _, true, bo, bw, mty, _) => load_bitfield(lo, addr, mty, bo, bw)
+        _ => load_scalar(lo, addr, expr_ty(lhs))
+      };
+      let cur_cast = cast_val(lo, cur_raw, expr_ty(lhs), op_ty);
+      let res_op = if is_ptr_ty(op_ty) and (op == BIN_ADD or op == BIN_SUB) {
+        let sc = type_size(lo.env, pointee_of(op_ty));
+        let off = if sc == 1 { rv } else { be::op2(u, OP_MUL, T_I64, rv, be::iconst(u, sc), 0, 0) };
+        be::op2(u, if op == BIN_ADD { OP_ADD } else { OP_SUB }, T_I64, cur_cast, off, 0, 0)
+      } else {
+        let r_cast = if op == BIN_SHL or op == BIN_SHR { rv } else { cast_val(lo, rv, expr_ty(rhs), op_ty) };
+        apply_bin_val(lo, op, cur_cast, r_cast, op_ty)
+      };
+      let final_v = cast_val(lo, res_op, op_ty, ty);
+      match lhs {
+        EMember(_, _, _, true, bo, bw, mty, _) => store_bitfield(lo, addr, mty, bo, bw, final_v)
+        _ => store_scalar(lo, addr, expr_ty(lhs), final_v)
+      }
+    }
+    EIncDec(x, is_inc, is_post, ty, _) => {
+      let wvid = wide_local_id(lo, x);
+      if wvid >= 0 {
+        let slot = lo.local_slots[wvid];
+        let old_v = be::load_mem(u, T_I64, slot, 0, 8, false, false);
+        let res = be::op2(u, if is_inc { OP_ADD } else { OP_SUB }, T_I64, old_v, be::iconst(u, 1), 0, 0);
+        let new_v = extend_int_val(u, res, ty);
+        be::store_mem(u, slot, new_v, 0, 8, false);
+        return if is_post { old_v } else { new_v };
+      }
+      let addr = lower_lval_addr(lo, x);
+      let old_v = match x {
+        EMember(_, _, _, true, bo, bw, mty, _) => load_bitfield(lo, addr, mty, bo, bw)
+        _ => load_scalar(lo, addr, expr_ty(x))
+      };
+      let new_v = if is_floating(ty) {
+        let cty = cir_ty_of(ty);
+        let one = if cty == T_F32 { be::f32const(u, 1.0) } else { be::f64const(u, 1.0) };
+        be::op2(u, if is_inc { OP_FADD } else { OP_FSUB }, cty, old_v, one, 0, 0)
+      } else if is_ptr_ty(ty) {
+        let sc = type_size(lo.env, pointee_of(ty));
+        be::op2(u, if is_inc { OP_ADD } else { OP_SUB }, T_I64, old_v, be::iconst(u, sc), 0, 0)
+      } else {
+        let cty = cir_ty_of(ty);
+        let one = if cty == T_I128 { be::i128const(u, 1, 0) } else { be::iconst(u, 1) };
+        let res = be::op2(u, if is_inc { OP_ADD } else { OP_SUB }, cty, old_v, one, 0, 0);
+        extend_int_val(u, res, ty)
+      };
+      let stored = match x {
+        EMember(_, _, _, true, bo, bw, mty, _) => store_bitfield(lo, addr, mty, bo, bw, new_v)
+        _ => store_scalar(lo, addr, expr_ty(x), new_v)
+      };
+      if is_post { old_v } else { stored }
+    }
+    ECond(cond, yes, no, ty, _) => {
+      let c = to_bool_cond(lo, cond);
+      let b_y = be::new_block(u);
+      let b_n = be::new_block(u);
+      let b_e = be::new_block(u);
+      if is_void_ty(ty) {
+        be::condbr(u, c, b_y, b_n);
+        be::set_block(u, b_y);
+        lower_expr(lo, yes);
+        if not be::terminated?(u) { be::br(u, b_e); }
+        be::set_block(u, b_n);
+        lower_expr(lo, no);
+        if not be::terminated?(u) { be::br(u, b_e); }
+        be::set_block(u, b_e);
+        return be::iconst(u, 0);
+      }
+      if is_record_ty(ty) {
+        return lower_lval_or_temp(lo, e);
+      }
+      let cty = cir_ty_of(ty);
+      let res_v = be::new_var(u, cty);
+      be::condbr(u, c, b_y, b_n);
+      be::set_block(u, b_y);
+      let yv = lower_expr(lo, yes);
+      be::def_var(u, res_v, yv);
+      if not be::terminated?(u) { be::br(u, b_e); }
+      be::set_block(u, b_n);
+      let nv = lower_expr(lo, no);
+      be::def_var(u, res_v, nv);
+      if not be::terminated?(u) { be::br(u, b_e); }
+      be::set_block(u, b_e);
+      be::use_var(u, res_v)
+    }
+    ECall(_, _, ty, _) => {
+      if is_record_ty(ty) { lower_call_record(lo, e) } else { lower_call_scalar(lo, e) }
+    }
+    EVaStart(ap, _, _, _) => {
+      let ap_addr = lower_lval_addr(lo, ap);
+      if lo.va_area_val >= 0 {
+        be::store_mem(u, ap_addr, lo.va_area_val, 0, 8, false);
+      }
+      be::iconst(u, 0)
+    }
+    EVaEnd(_, _, _) => be::iconst(u, 0)
+    EVaCopy(dst, src, _, _) => {
+      let d_addr = lower_lval_addr(lo, dst);
+      let s_addr = lower_lval_addr(lo, src);
+      let sz = if lo.env.is_x64 { 24 } else { 8 };
+      be::op2(u, OP_MEMCPY, T_VOID, d_addr, s_addr, sz, 0);
+      be::iconst(u, 0)
+    }
+    EVaArg(ap, arg_ty, _, _) => {
+      // Apple AArch64: va_list is char* advancing by max(8, align_to(size, 8))
+      let ap_addr = lower_lval_addr(lo, ap);
+      let cur_p = be::load_mem(u, T_I64, ap_addr, 0, 8, false, false);
+      let sz = type_size(lo.env, arg_ty);
+      let step = if sz <= 8 { 8 } else { ((sz + 7) / 8) * 8 };
+      let nxt_p = be::addi(u, cur_p, step);
+      be::store_mem(u, ap_addr, nxt_p, 0, 8, false);
+      if is_record_ty(arg_ty) {
+        let tmp = be::alloca(u, sz, type_align(lo.env, arg_ty));
+        be::op2(u, OP_MEMCPY, T_VOID, tmp, cur_p, sz, 0);
+        tmp
+      } else {
+        load_scalar(lo, cur_p, arg_ty)
+      }
+    }
+    EAtomic(op, args, elem_ty, _, _) => lower_atomic(lo, op, args, elem_ty)
+    EBuiltin(op, args, ty, _) => lower_builtin(lo, op, args, ty)
+  }
+}
+
+fn lower_cast(lo: Lowerer, x: Expr, to_ty: CType) -> i64 {
+  let u = lo.u;
+  let from_ty = decay(expr_ty(x));
+  if is_void_ty(to_ty) { lower_expr(lo, x); return be::iconst(u, 0); }
+  let v = lower_expr(lo, x);
+  cast_val(lo, v, from_ty, to_ty)
+}
+
+fn cast_val(lo: Lowerer, v: i64, from_raw: CType, to_raw: CType) -> i64 {
+  let u = lo.u;
+  let from = unqual(from_raw);
+  let to = unqual(to_raw);
+  if is_void_ty(to) { return v; }
+  // Bool conversion (C11 §6.3.1.2: 0 -> 0, nonzero -> 1)
+  match to {
+    TyBool => {
+      if is_floating(from) {
+        let cty = cir_ty_of(from);
+        let z = if cty == T_F32 { be::f32const(u, 0.0) } else { be::f64const(u, 0.0) };
+        return be::op2(u, OP_FCMP, T_I64, v, z, F_UNE, 0);
+      }
+      return be::op2(u, OP_ICMP, T_I64, v, be::iconst(u, 0), P_NE, 0);
+    }
+    _ => {}
+  }
+  let ff = is_floating(from);
+  let tf = is_floating(to);
+  if ff and tf {
+    let fc = cir_ty_of(from);
+    let tc = cir_ty_of(to);
+    if fc == T_F32 and tc == T_F64 { return be::op1(u, OP_FPEXT, T_F64, v, 0, 0); }
+    if fc == T_F64 and tc == T_F32 { return be::op1(u, OP_FPTRUNC, T_F32, v, 0, 0); }
+    return v;
+  }
+  if ff and not tf {
+    let bits = if type_size(lo.env, to) <= 4 { 32 } else { 64 };
+    let r = if is_unsigned_int(to) {
+      be::op1(u, OP_FPTOUI, T_I64, v, bits, 0)
+    } else {
+      be::op1(u, OP_FPTOSI, T_I64, v, bits, 0)
+    };
+    return extend_int_val(u, r, to);
+  }
+  if not ff and tf {
+    let tc = cir_ty_of(to);
+    if is_unsigned_int(from) {
+      return be::op1(u, OP_UITOFP, tc, v, 0, 0);
+    } else {
+      return be::op1(u, OP_SITOFP, tc, v, 0, 0);
+    }
+  }
+  // Int/Ptr <-> Int/Ptr
+  let fc = cir_ty_of(from);
+  let tc = cir_ty_of(to);
+  if fc == T_I64 and tc == T_I128 {
+    let hi = if is_unsigned_int(from) { be::iconst(u, 0) }
+             else { be::op2(u, OP_ASHR, T_I64, v, be::iconst(u, 63), 0, 0) };
+    return be::op2(u, 33, T_I128, v, hi, 0, 0); // OP_PAIR
+  }
+  if fc == T_I128 and tc == T_I64 {
+    let low = be::op1(u, 31, T_I64, v, 0, 0); // OP_LO
+    return extend_int_val(u, low, to);
+  }
+  let fu = unqual(from);
+  let tu = unqual(to);
+  match tu {
+    TyBool => return extend_int_val(u, v, to)
+    _ => {}
+  }
+  let fsz = type_size(lo.env, fu);
+  let tsz = type_size(lo.env, tu);
+  let fu_u = is_unsigned_int(fu) or is_ptr_ty(fu) or is_enum_unsigned(lo.env, fu);
+  let tu_u = is_unsigned_int(tu) or is_ptr_ty(tu) or is_enum_unsigned(lo.env, tu);
+  // Skip redundant sign/zero extension when value is already validly represented in target width/signedness
+  if tsz == 8 or (fsz == tsz and fu_u == tu_u) or (fsz < tsz and (fu_u or not tu_u)) {
+    return v;
+  }
+  extend_int_val(u, v, to)
+}
+
+fn unwrap_trivial_cast(e: Expr) -> Expr {
+  match e {
+    ECast(inner, _, _) => inner
+    _ => e
+  }
+}
+
+fn same_local_var(a: Expr, b: Expr) -> bool {
+  match unwrap_trivial_cast(a) {
+    EVar(na, ida, ga, false, false, _, _) => match unwrap_trivial_cast(b) {
+      EVar(nb, idb, gb, false, false, _, _) => ga == gb and ida == idb and na == nb
+      _ => false
+    }
+    _ => false
+  }
+}
+
+// Recognize `(x >> s1) | (x << s2)` where `s1 + s2 == W` or `s2 == W - s1` -> native ROTR/ROTL
+fn try_lower_rotate(lo: Lowerer, lhs: Expr, rhs: Expr, ty: CType) -> i64 {
+  let u = lo.u;
+  let ut = unqual(ty);
+  let w = match ut {
+    TyUInt => 32
+    TyULong | TyULLong => 64
+    _ => 0
+  };
+  if w == 0 { return -1; }
+  // Check both (shr | shl) and (shl | shr)
+  var is_r = false;
+  var x_expr = lhs;
+  var s_expr = lhs;
+  var matched = false;
+
+  match lhs {
+    EBin(13, xl, sl, _, _) => match rhs {
+      EBin(12, xr, sr, _, _) if same_local_var(xl, xr) => {
+        match sl {
+          EInt(k1, _, _) => match sr {
+            EInt(k2, _, _) if k1 + k2 == w => { is_r = true; x_expr = xl; s_expr = sl; matched = true; }
+            _ => {}
+          }
+          _ => match unwrap_trivial_cast(sr) {
+            EBin(15, EInt(kw, _, _), sn, _, _) if kw == w and same_local_var(sl, sn) => {
+              is_r = true; x_expr = xl; s_expr = sl; matched = true;
+            }
+            _ => {}
+          }
+        }
+      }
+      _ => {}
+    }
+    EBin(12, xl, sl, _, _) => match rhs {
+      EBin(13, xr, sr, _, _) if same_local_var(xl, xr) => {
+        match sl {
+          EInt(k1, _, _) => match sr {
+            EInt(k2, _, _) if k1 + k2 == w => { is_r = false; x_expr = xl; s_expr = sl; matched = true; }
+            _ => {}
+          }
+          _ => match unwrap_trivial_cast(sr) {
+            EBin(15, EInt(kw, _, _), sn, _, _) if kw == w and same_local_var(sl, sn) => {
+              is_r = false; x_expr = xl; s_expr = sl; matched = true;
+            }
+            _ => {}
+          }
+        }
+      }
+      _ => {}
+    }
+    _ => {}
+  }
+
+  if not matched { return -1; }
+  let xv = lower_expr(lo, x_expr);
+  let sv = lower_expr(lo, s_expr);
+  be::op2(u, if is_r { OP_ROTR } else { OP_ROTL }, T_I64, xv, sv, w, 0)
+}
+
+fn lower_bin(lo: Lowerer, op: i64, lhs: Expr, rhs: Expr, ty: CType) -> i64 {
+  let u = lo.u;
+  // Short-circuit && and ||
+  if op == BIN_LAND or op == BIN_LOR {
+    let res = be::new_var(u, T_I64);
+    let b_rhs = be::new_block(u);
+    let b_short = be::new_block(u);
+    let b_end = be::new_block(u);
+    let lc = to_bool_cond(lo, lhs);
+    if op == BIN_LAND {
+      be::condbr(u, lc, b_rhs, b_short);
+    } else {
+      be::condbr(u, lc, b_short, b_rhs);
+    }
+    be::set_block(u, b_short);
+    be::def_var(u, res, be::iconst(u, if op == BIN_LAND { 0 } else { 1 }));
+    be::br(u, b_end);
+    be::set_block(u, b_rhs);
+    let rc = to_bool_cond(lo, rhs);
+    be::def_var(u, res, rc);
+    if not be::terminated?(u) { be::br(u, b_end); }
+    be::set_block(u, b_end);
+    return be::use_var(u, res);
+  }
+
+  if op == BIN_BOR {
+    let rot = try_lower_rotate(lo, lhs, rhs, ty);
+    if rot != -1 { return rot; }
+  }
+
+  let lt = decay(expr_ty(lhs));
+  let rt = decay(expr_ty(rhs));
+  let lv = lower_expr(lo, lhs);
+  let rv = lower_expr(lo, rhs);
+
+  // Pointer arithmetic
+  if op == BIN_ADD and is_ptr_ty(lt) {
+    let sc = type_size(lo.env, pointee_of(lt));
+    let off = if sc == 1 { rv } else { be::op2(u, OP_MUL, T_I64, rv, be::iconst(u, sc), 0, 0) };
+    return be::op2(u, OP_ADD, T_I64, lv, off, 0, 0);
+  }
+  if op == BIN_SUB and is_ptr_ty(lt) and is_ptr_ty(rt) {
+    let diff = be::op2(u, OP_SUB, T_I64, lv, rv, 0, 0);
+    let sc = type_size(lo.env, pointee_of(lt));
+    if sc <= 1 { return diff; }
+    return be::op2(u, OP_SDIV, T_I64, diff, be::iconst(u, sc), 0, 0);
+  }
+  if op == BIN_SUB and is_ptr_ty(lt) {
+    let sc = type_size(lo.env, pointee_of(lt));
+    let off = if sc == 1 { rv } else { be::op2(u, OP_MUL, T_I64, rv, be::iconst(u, sc), 0, 0) };
+    return be::op2(u, OP_SUB, T_I64, lv, off, 0, 0);
+  }
+
+  // Comparisons
+  if op >= BIN_EQ and op <= BIN_GE {
+    if is_floating(lt) {
+      let fpred = match op {
+        6 => F_OEQ
+        7 => F_UNE
+        8 => F_OLT
+        9 => F_OLE
+        10 => F_OGT
+        _ => F_OGE
+      };
+      return be::op2(u, OP_FCMP, T_I64, lv, rv, fpred, 0);
+    }
+    let is_u = is_unsigned_int(lt) or is_ptr_ty(lt);
+    let pred = match op {
+      6 => P_EQ
+      7 => P_NE
+      8 => if is_u { P_ULT } else { P_SLT }
+      9 => if is_u { P_ULE } else { P_SLE }
+      10 => if is_u { P_UGT } else { P_SGT }
+      _ => if is_u { P_UGE } else { P_SGE }
+    };
+    return be::op2(u, OP_ICMP, T_I64, lv, rv, pred, 0);
+  }
+
+  apply_bin_val(lo, op, lv, rv, ty)
+}
+
+fn apply_bin_val(lo: Lowerer, op: i64, lv: i64, rv: i64, ty: CType) -> i64 {
+  let u = lo.u;
+  if is_floating(ty) {
+    let cty = cir_ty_of(ty);
+    let fop = match op {
+      14 => OP_FADD
+      15 => OP_FSUB
+      16 => OP_FMUL
+      _ => OP_FDIV
+    };
+    return be::op2(u, fop, cty, lv, rv, 0, 0);
+  }
+  let cty = cir_ty_of(ty);
+  let is_u = is_unsigned_int(ty) or is_enum_unsigned(lo.env, ty);
+  let bits = type_size(lo.env, ty) * 8;
+  let cop = match op {
+    3 => OP_OR
+    4 => OP_XOR
+    5 => OP_AND
+    12 => OP_SHL
+    13 => if is_u { OP_LSHR } else { OP_ASHR }
+    14 => OP_ADD
+    15 => OP_SUB
+    16 => OP_MUL
+    17 => if is_u { OP_UDIV } else { OP_SDIV }
+    _ => if is_u { OP_UREM } else { OP_SREM }
+  };
+  let rhs_v = if (op == BIN_SHL or op == BIN_SHR) and bits == 32 {
+    be::op2(u, OP_AND, T_I64, rv, be::iconst(u, 31), 0, 0)
+  } else { rv };
+  let res = be::op2(u, cop, cty, lv, rhs_v, 0, 0);
+  // Bitwise ops, right shifts, and unsigned div/rem preserve upper extension bits of 32-bit values
+  if op == BIN_BOR or op == BIN_BXOR or op == BIN_BAND or op == BIN_SHR
+     or (is_u and (op == BIN_DIV or op == BIN_MOD)) {
+    return res;
+  }
+  extend_int_val(u, res, ty)
+}
+
+// ============================================================================
+// C ABI Call Lowering (Direct & Indirect, Scalars, Structs, HFAs, Variadics)
+// ============================================================================
+
+fn lower_call_common(lo: Lowerer, callee_e: Expr, args_e: List[Expr], ret_ty: CType, sret_slot: i64) -> i64 {
+  let u = lo.u;
+  // Determine direct symbol vs indirect function pointer
+  var direct_sym = -1;
+  var callee_val = -1;
+  match callee_e {
+    EVar(name, _, true, true, _, _, _) => {
+      direct_sym = be::sym_intern(u, name, -1);
+    }
+    _ => {
+      callee_val = lower_expr(lo, callee_e);
+    }
+  }
+
+  let fty = match decay(expr_ty(callee_e)) {
+    TyPtr(TyFunc(r, ps, iv, io)) => TyFunc(r, ps, iv, io)
+    TyFunc(r, ps, iv, io) => TyFunc(r, ps, iv, io)
+    _ => TyFunc(ret_ty, List[ParamType](), true, true)
+  };
+  let n_fixed = match fty { TyFunc(_, ps, _, io) => if io { 999999 } else { len(ps) }, _ => 999999 };
+  let is_var = match fty { TyFunc(_, _, iv, _) => iv, _ => false };
+
+  let c_args = List[i64]();
+  let c_flags = List[i64]();
+
+  // Hidden sret first argument if returning Indirect aggregate
+  if sret_slot >= 0 {
+    c_args.push(sret_slot);
+    c_flags.push(AF_SRET);
+  }
+
+  for i in 0..len(args_e) {
+    let ae = args_e[i];
+    let aty = decay(expr_ty(ae));
+    let is_unnamed = is_var and i >= n_fixed;
+    let var_bit = if is_unnamed { AF_VARIADIC } else { 0 };
+    let acls = abi_class(lo.env, aty);
+    match acls {
+      AbiVoid => {}
+      AbiInt(bytes, signed) => {
+        let v = extend_int_val(u, lower_expr(lo, ae), aty);
+        let sz_fl = if bytes < 8 and not is_unnamed { be::arg_flags_size(bytes, signed) } else { 0 };
+        c_args.push(v);
+        c_flags.push(sz_fl | var_bit);
+      }
+      AbiFloat(_) | AbiWide => {
+        c_args.push(lower_expr(lo, ae));
+        c_flags.push(var_bit);
+      }
+      AbiHfa(cnt, eb) => {
+        let src = lower_lval_or_temp(lo, ae);
+        let cty = if eb == 4 { T_F32 } else { T_F64 };
+        for k in 0..cnt {
+          let fl = (if k == 0 and cnt > 1 { (cnt - 1) << 16 } else { 0 }) | var_bit;
+          c_args.push(be::load_mem(u, cty, src, k * eb, eb, false, false));
+          c_flags.push(fl);
+        }
+      }
+      AbiWord(sz) => {
+        let src = lower_lval_or_temp(lo, ae);
+        c_args.push(load_partial_word(u, src, 0, sz));
+        c_flags.push(var_bit);
+      }
+      AbiPair(sz) => {
+        let src = lower_lval_or_temp(lo, ae);
+        c_args.push(be::load_mem(u, T_I64, src, 0, 8, false, false));
+        c_flags.push((1 << 16) | var_bit);
+        c_args.push(load_partial_word(u, src, 8, sz - 8));
+        c_flags.push(var_bit);
+      }
+      AbiEightbytes(lo_c, hi_c, sz) => {
+        let src = lower_lval_or_temp(lo, ae);
+        let fl0 = (if hi_c != 0 { 1 << 16 } else { 0 }) | var_bit;
+        if lo_c == 2 {
+          let tmp = be::alloca(u, 8, 8);
+          be::op1(u, OP_MEMZERO, T_VOID, tmp, 8, 0);
+          be::op2(u, OP_MEMCPY, T_VOID, tmp, src, if sz < 8 { sz } else { 8 }, 0);
+          c_args.push(be::load_mem(u, T_F64, tmp, 0, 8, false, false));
+        } else {
+          c_args.push(load_partial_word(u, src, 0, if sz < 8 { sz } else { 8 }));
+        }
+        c_flags.push(fl0);
+        if hi_c != 0 {
+          let rem = sz - 8;
+          if hi_c == 2 {
+            let tmp = be::alloca(u, 8, 8);
+            be::op1(u, OP_MEMZERO, T_VOID, tmp, 8, 0);
+            be::op2(u, OP_MEMCPY, T_VOID, tmp, be::addi(u, src, 8), rem, 0);
+            c_args.push(be::load_mem(u, T_F64, tmp, 0, 8, false, false));
+          } else {
+            c_args.push(load_partial_word(u, src, 8, rem));
+          }
+          c_flags.push(var_bit);
+        }
+      }
+      AbiIndirect(sz, al) => {
+        let src = lower_lval_or_temp(lo, ae);
+        let copy = be::alloca(u, sz, al);
+        be::op2(u, OP_MEMCPY, T_VOID, copy, src, sz, 0);
+        c_args.push(copy);
+        if lo.env.is_x64 {
+          c_flags.push(be::arg_flags_byval(sz, al) | var_bit);
+        } else {
+          c_flags.push(var_bit);
+        }
+      }
+    }
+  }
+
+  let rtypes = List[i64]();
+  match abi_class(lo.env, ret_ty) {
+    AbiVoid | AbiIndirect(_, _) => {}
+    AbiInt(_, _) | AbiWord(_) => { rtypes.push(T_I64); }
+    AbiFloat(4) => { rtypes.push(T_F32); }
+    AbiFloat(_) => { rtypes.push(T_F64); }
+    AbiWide => { rtypes.push(T_I128); }
+    AbiPair(_) => { rtypes.push(T_I64); rtypes.push(T_I64); }
+    AbiHfa(cnt, eb) => {
+      let cty = if eb == 4 { T_F32 } else { T_F64 };
+      for _ in 0..cnt { rtypes.push(cty); }
+    }
+    AbiEightbytes(lo_c, hi_c, _) => {
+      rtypes.push(if lo_c == 2 { T_F64 } else { T_I64 });
+      if hi_c != 0 { rtypes.push(if hi_c == 2 { T_F64 } else { T_I64 }); }
+    }
+  }
+
+  be::call(u, direct_sym, callee_val, c_args, c_flags, rtypes, false)
+}
+
+fn stmt_cost(s: Stmt) -> i64 {
+  match s {
+    SEmpty(_) | SBreak(_) | SContinue(_) | SGoto(_, _) => 1
+    SBlock(ss, _) => {
+      var c = 0;
+      for x in ss { c += stmt_cost(x); if c > 60 { return c; } }
+      c
+    }
+    SExpr(_, _) | SReturn(_, _) | SLocalInit(_, _, _, _, _, _) => 2
+    SIf(_, y, n, _) => 3 + stmt_cost(y) + match n { Some(ns) => stmt_cost(ns), None => 0 }
+    SWhile(_, b, _) | SDoWhile(b, _, _) => 10 + stmt_cost(b)
+    SFor(_, _, _, b, _) => 10 + stmt_cost(b)
+    SLabel(_, b, _) | SCase(_, b, _) | SDefault(_, b, _) => 1 + stmt_cost(b)
+    SSwitch(_, b, _, _, _, _) => 15 + stmt_cost(b)
+    SGotoExpr(_, _) => 100
+  }
+}
+
+fn can_inline_func(lo: Lowerer, f: FuncDef, nargs: i64) -> bool {
+  if lo.opt < 2 or len(lo.inline_stack) >= 4 { return false; }
+  if not f.has_body or f.is_variadic or f.returns_twice or len(f.addr_labels) > 0 { return false; }
+  if not (f.is_static or f.is_inline) { return false; }
+  if nargs != len(f.params) { return false; }
+  if is_record_ty(f.ret_ty) { return false; }
+  for nm in lo.inline_stack {
+    if nm == f.name { return false; }
+  }
+  for lv in f.locals {
+    if lv.is_vla or is_record_ty(lv.ty) or is_array_ty(lv.ty) { return false; }
+  }
+  stmt_cost(f.body) <= 40
+}
+
+fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType) -> i64 {
+  if lo.opt < 2 { return -1; }
+  let fname = match callee {
+    EVar(name, _, true, true, false, _, _) => name
+    _ => return -1
+  };
+  let f = match lo.fn_defs.find(fname) {
+    Some(fd) => fd
+    None => return -1
+  };
+  if not can_inline_func(lo, f, len(args)) { return -1; }
+
+  let u = lo.u;
+  // Evaluate arguments in caller context
+  let arg_vals = List[i64]();
+  for i in 0..len(args) {
+    let ae = args[i];
+    let av = lower_expr(lo, ae);
+    let pty = f.params[i].ty;
+    arg_vals.push(cast_val(lo, av, decay(expr_ty(ae)), pty));
+  }
+
+  // Save caller per-function state
+  let old_fn = lo.cur_fn;
+  let old_slots = lo.local_slots;
+  let old_vla = lo.local_is_vla;
+  let old_wide = lo.local_is_wide;
+  let old_brk = lo.break_stack;
+  let old_cnt = lo.cont_stack;
+  let old_lbls = lo.label_blocks;
+  let old_cases = lo.case_blocks;
+  let old_in_inl = lo.in_inline;
+  let old_rslot = lo.inline_ret_slot;
+  let old_rblk = lo.inline_ret_blk;
+
+  // Set up callee context inside caller's CIR function
+  let taken = List[bool]();
+  for _ in 0..len(f.locals) { taken.push(false); }
+  mark_addr_stmt(f.body, taken);
+  lo.cur_fn = f;
+  lo.local_slots = List[i64]();
+  lo.local_is_vla = List[bool]();
+  lo.local_is_wide = List[bool]();
+  for lv in f.locals {
+    if can_widen_local(lo.env, lv, taken[lv.id]) {
+      lo.local_slots.push(be::alloca(u, 8, 8));
+      lo.local_is_vla.push(false);
+      lo.local_is_wide.push(true);
+    } else {
+      let sz = type_size(lo.env, lv.ty);
+      let al = if lv.align < 1 { 1 } else { lv.align };
+      lo.local_slots.push(be::alloca(u, if sz < 1 { 1 } else { sz }, al));
+      lo.local_is_vla.push(false);
+      lo.local_is_wide.push(false);
+    }
+  }
+  for i in 0..len(f.params) {
+    let p = f.params[i];
+    if lo.local_is_wide[p.id] {
+      be::store_mem(u, lo.local_slots[p.id], arg_vals[i], 0, 8, false);
+    } else {
+      store_scalar(lo, lo.local_slots[p.id], p.ty, arg_vals[i]);
+    }
+  }
+  let rsz = if is_void_ty(f.ret_ty) { 0 } else { type_size(lo.env, f.ret_ty) };
+  let ret_slot = if rsz <= 0 { -1 } else { be::alloca(u, if rsz < 8 { 8 } else { rsz }, 8) };
+  let ret_blk = be::new_block(u);
+
+  lo.break_stack = List[i64]();
+  lo.cont_stack = List[i64]();
+  lo.label_blocks = Map[Text, i64]();
+  lo.case_blocks = Map[i64, i64]();
+  lo.in_inline = true;
+  lo.inline_ret_slot = ret_slot;
+  lo.inline_ret_blk = ret_blk;
+  lo.inline_stack.push(f.name);
+
+  lower_stmt(lo, f.body);
+  if not be::terminated?(u) {
+    if ret_slot != -1 {
+      let z = match unqual(f.ret_ty) {
+        TyFloat => be::f32const(u, 0.0)
+        TyDouble | TyLDouble => be::f64const(u, 0.0)
+        TyI128 | TyU128 => be::i128const(u, 0, 0)
+        _ => be::iconst(u, 0)
+      };
+      store_scalar(lo, ret_slot, f.ret_ty, z);
+    }
+    be::br(u, ret_blk);
+  }
+
+  // Restore caller state
+  lo.inline_stack.pop();
+  lo.cur_fn = old_fn;
+  lo.local_slots = old_slots;
+  lo.local_is_vla = old_vla;
+  lo.local_is_wide = old_wide;
+  lo.break_stack = old_brk;
+  lo.cont_stack = old_cnt;
+  lo.label_blocks = old_lbls;
+  lo.case_blocks = old_cases;
+  lo.in_inline = old_in_inl;
+  lo.inline_ret_slot = old_rslot;
+  lo.inline_ret_blk = old_rblk;
+
+  be::set_block(u, ret_blk);
+  if ret_slot == -1 { be::iconst(u, 0) }
+  else { load_scalar(lo, ret_slot, f.ret_ty) }
+}
+
+fn lower_call_scalar(lo: Lowerer, e: Expr) -> i64 {
+  match e {
+    ECall(callee, args, ret_ty, _) => {
+      // Lower standard IEEE-754 hardware math intrinsics at -O2
+      if lo.opt >= 2 and len(args) == 1 {
+        match callee {
+          EVar(name, _, true, true, false, _, _) => {
+            if name == "sqrt" and not lo.fn_defs.has?(name) {
+              let v = lower_expr(lo, args[0]);
+              return be::op1(lo.u, OP_FSQRT, T_F64, v, 0, 0);
+            }
+            if name == "sqrtf" and not lo.fn_defs.has?(name) {
+              let v = lower_expr(lo, args[0]);
+              return be::op1(lo.u, OP_FSQRT, T_F32, v, 0, 0);
+            }
+            if name == "fabs" and not lo.fn_defs.has?(name) {
+              let v = lower_expr(lo, args[0]);
+              return be::op1(lo.u, OP_FABS, T_F64, v, 0, 0);
+            }
+            if name == "fabsf" and not lo.fn_defs.has?(name) {
+              let v = lower_expr(lo, args[0]);
+              return be::op1(lo.u, OP_FABS, T_F32, v, 0, 0);
+            }
+          }
+          _ => {}
+        }
+      }
+      let inl = try_inline_call(lo, callee, args, ret_ty);
+      if inl != -1 { return inl; }
+      let cv = lower_call_common(lo, callee, args, ret_ty, -1);
+      if is_void_ty(ret_ty) { be::iconst(lo.u, 0) }
+      else if is_integer(ret_ty) { extend_int_val(lo.u, cv, ret_ty) }
+      else { cv }
+    }
+    _ => be::iconst(lo.u, 0)
+  }
+}
+
+fn lower_call_record(lo: Lowerer, e: Expr) -> i64 {
+  let u = lo.u;
+  match e {
+    ECall(callee, args, ret_ty, _) => {
+      let sz = type_size(lo.env, ret_ty);
+      let al = type_align(lo.env, ret_ty);
+      let slot = be::alloca(u, if sz < 1 { 1 } else { sz }, al);
+      let rcls = abi_class(lo.env, ret_ty);
+      match rcls {
+        AbiIndirect(_, _) => {
+          lower_call_common(lo, callee, args, ret_ty, slot);
+          slot
+        }
+        AbiHfa(cnt, eb) => {
+          let cv = lower_call_common(lo, callee, args, ret_ty, -1);
+          for i in 0..cnt {
+            be::store_mem(u, slot, be::call_result(u, cv, i), i * eb, eb, false);
+          }
+          slot
+        }
+        AbiWord(wsz) => {
+          let cv = lower_call_common(lo, callee, args, ret_ty, -1);
+          store_partial_word(u, slot, 0, cv, wsz);
+          slot
+        }
+        AbiPair(psz) => {
+          let cv = lower_call_common(lo, callee, args, ret_ty, -1);
+          be::store_mem(u, slot, be::call_result(u, cv, 0), 0, 8, false);
+          store_partial_word(u, slot, 8, be::call_result(u, cv, 1), psz - 8);
+          slot
+        }
+        AbiEightbytes(lo_c, hi_c, esz) => {
+          let cv = lower_call_common(lo, callee, args, ret_ty, -1);
+          let r0 = be::call_result(u, cv, 0);
+          if esz >= 8 { be::store_mem(u, slot, r0, 0, 8, false); }
+          else if lo_c == 2 {
+            let tmp = be::alloca(u, 8, 8);
+            be::store_mem(u, tmp, r0, 0, 8, false);
+            be::op2(u, OP_MEMCPY, T_VOID, slot, tmp, esz, 0);
+          } else { store_partial_word(u, slot, 0, r0, esz); }
+          if hi_c != 0 {
+            let r1 = be::call_result(u, cv, 1);
+            let rem = esz - 8;
+            if rem >= 8 { be::store_mem(u, slot, r1, 8, 8, false); }
+            else if hi_c == 2 {
+              let tmp = be::alloca(u, 8, 8);
+              be::store_mem(u, tmp, r1, 0, 8, false);
+              be::op2(u, OP_MEMCPY, T_VOID, be::addi(u, slot, 8), tmp, rem, 0);
+            } else { store_partial_word(u, slot, 8, r1, rem); }
+          }
+          slot
+        }
+        _ => slot
+      }
+    }
+    _ => be::alloca(u, 8, 8)
+  }
+}
+
+// ============================================================================
+// C11 Atomics & Compiler Builtins Lowering
+// ============================================================================
+
+fn lower_atomic(lo: Lowerer, op: i64, args: List[Expr], elem_ty: CType) -> i64 {
+  let u = lo.u;
+  if op == AT_FENCE {
+    be::op0(u, OP_FENCE, T_VOID, 0, 0);
+    return be::iconst(u, 0);
+  }
+  let sz = type_size(lo.env, elem_ty);
+  if op == AT_LOAD {
+    let p = lower_expr(lo, args[0]);
+    let v = be::op1(u, OP_ATOMIC_LOAD, T_I64, p, 0, sz);
+    return extend_int_val(u, v, elem_ty);
+  }
+  if op == AT_STORE {
+    let p = lower_expr(lo, args[0]);
+    let v = lower_expr(lo, args[1]);
+    be::op2(u, OP_ATOMIC_STORE, T_VOID, p, v, 0, sz);
+    return be::iconst(u, 0);
+  }
+  if op == AT_SYNC_BCAS or op == AT_SYNC_VCAS {
+    let p = lower_expr(lo, args[0]);
+    let exp_val = lower_expr(lo, args[1]);
+    let des = lower_expr(lo, args[2]);
+    let old = extend_int_val(u, be::op3(u, OP_CMPXCHG, T_I64, p, exp_val, des, 0, sz), elem_ty);
+    if op == AT_SYNC_BCAS {
+      return be::op2(u, OP_ICMP, T_I64, old, exp_val, P_EQ, 0);
+    }
+    return old;
+  }
+  if op == AT_CAS {
+    let p = lower_expr(lo, args[0]);
+    let exp_ptr = lower_expr(lo, args[1]);
+    let des = lower_expr(lo, args[2]);
+    let exp_val = load_scalar(lo, exp_ptr, elem_ty);
+    let old = extend_int_val(u, be::op3(u, OP_CMPXCHG, T_I64, p, exp_val, des, 0, sz), elem_ty);
+    let eq = be::op2(u, OP_ICMP, T_I64, old, exp_val, P_EQ, 0);
+    let b_fail = be::new_block(u);
+    let b_done = be::new_block(u);
+    be::condbr(u, eq, b_done, b_fail);
+    be::set_block(u, b_fail);
+    store_scalar(lo, exp_ptr, elem_ty, old);
+    be::br(u, b_done);
+    be::set_block(u, b_done);
+    return eq;
+  }
+  // RMW: 0=add, 1=sub, 2=and, 3=or, 4=xor, 5=xchg
+  let rmw_code = match op {
+    5 => 0 // FETCH_ADD
+    6 => 1 // FETCH_SUB
+    7 => 2 // FETCH_AND
+    8 => 3 // FETCH_OR
+    9 => 4 // FETCH_XOR
+    _ => 5 // XCHG
+  };
+  let p = lower_expr(lo, args[0]);
+  let v = lower_expr(lo, args[1]);
+  let old = be::op2(u, OP_ATOMIC_RMW, T_I64, p, v, rmw_code, sz);
+  extend_int_val(u, old, elem_ty)
+}
+
+fn lower_builtin(lo: Lowerer, op: i64, args: List[Expr], ty: CType) -> i64 {
+  let u = lo.u;
+  if op == BI_UNREACHABLE or op == BI_TRAP {
+    be::unreachable_term(u);
+    let dead = be::new_block(u);
+    be::set_block(u, dead);
+    return be::iconst(u, 0);
+  }
+  if op == BI_FRAME_ADDR {
+    return be::alloca(u, 8, 8);
+  }
+  if op == BI_ALLOCA {
+    let n = lower_expr(lo, args[0]);
+    return be::dyn_alloca(u, n, 16);
+  }
+  if op == BI_MEMCPY {
+    let dst = lower_expr(lo, args[0]);
+    let src = lower_expr(lo, args[1]);
+    let n = lower_expr(lo, args[2]);
+    be::op3(u, OP_MEMCPYV, T_VOID, dst, src, n, 0, 0);
+    return dst;
+  }
+  if op == BI_MEMMOVE {
+    let dst = lower_expr(lo, args[0]);
+    let src = lower_expr(lo, args[1]);
+    let n = lower_expr(lo, args[2]);
+    be::op3(u, OP_MEMMOVEV, T_VOID, dst, src, n, 0, 0);
+    return dst;
+  }
+  if op == BI_MEMSET {
+    let dst = lower_expr(lo, args[0]);
+    let b = lower_expr(lo, args[1]);
+    let n = lower_expr(lo, args[2]);
+    be::op3(u, OP_MEMSETV, T_VOID, dst, b, n, 0, 0);
+    return dst;
+  }
+  if op == BI_ADDO or op == BI_SUBO or op == BI_MULO {
+    let dst_ptr = lower_expr(lo, args[2]);
+    let res_ty = unqual(pointee_of(decay(expr_ty(args[2]))));
+    let w = type_size(lo.env, res_ty) * 8;
+    let sgn = if is_unsigned_int(res_ty) { 0 } else { 1 };
+    let a = cast_val(lo, lower_expr(lo, args[0]), expr_ty(args[0]), res_ty);
+    let b = cast_val(lo, lower_expr(lo, args[1]), expr_ty(args[1]), res_ty);
+    let arith_op = if op == BI_ADDO { OP_ADD } else if op == BI_SUBO { OP_SUB } else { OP_MUL };
+    let ov_op = if op == BI_ADDO { OP_ADDO } else if op == BI_SUBO { OP_SUBO } else { OP_MULO };
+    let sum = extend_int_val(u, be::op2(u, arith_op, T_I64, a, b, 0, 0), res_ty);
+    store_scalar(lo, dst_ptr, res_ty, sum);
+    return be::op2(u, ov_op, T_I64, a, b, w, sgn);
+  }
+  let a = lower_expr(lo, args[0]);
+  let aty = expr_ty(args[0]);
+  let w = type_size(lo.env, aty) * 8;
+  match op {
+    1 => be::op1(u, OP_CLZ, T_I64, a, w, 0)
+    2 => be::op1(u, OP_CTZ, T_I64, a, w, 0)
+    3 => be::op1(u, OP_POPCNT, T_I64, a, w, 0)
+    4 => extend_int_val(u, be::op1(u, OP_BSWAP, T_I64, a, w, 0), ty)
+    11 => be::op1(u, OP_FABS, cir_ty_of(ty), a, 0, 0)
+    12 => be::op1(u, OP_FSQRT, cir_ty_of(ty), a, 0, 0)
+    _ => be::iconst(u, 0)
+  }
+}

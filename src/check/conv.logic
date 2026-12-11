@@ -1,0 +1,162 @@
+// Declarative ISO C11/C17 Type Classification, Integer Promotions,
+// Usual Arithmetic Conversions, Decay, and Type Compatibility (.logic).
+//
+// Directly encodes C11 §6.2.7, §6.3.1.1, §6.3.1.8, and §6.3.2.1.
+
+use c.types *;
+
+// C11 §6.3.1.1 Integer conversion rank
+relation int_rank(t: CType) -> i64 otherwise 0 {
+  yield 1 when TyBool = unqual(t);
+  yield 2 when TyChar = unqual(t);
+  yield 2 when TySChar = unqual(t);
+  yield 2 when TyUChar = unqual(t);
+  yield 3 when TyShort = unqual(t);
+  yield 3 when TyUShort = unqual(t);
+  yield 4 when TyInt = unqual(t);
+  yield 4 when TyUInt = unqual(t);
+  yield 4 when TyEnum(_) = unqual(t);
+  yield 5 when TyLong = unqual(t);
+  yield 5 when TyULong = unqual(t);
+  yield 6 when TyLLong = unqual(t);
+  yield 6 when TyULLong = unqual(t);
+  yield 7 when TyI128 = unqual(t);
+  yield 7 when TyU128 = unqual(t);
+}
+
+relation is_integer(t: CType) -> bool otherwise false {
+  yield true when int_rank(t) > 0;
+}
+
+relation is_floating(t: CType) -> bool otherwise false {
+  yield true when TyFloat = unqual(t);
+  yield true when TyDouble = unqual(t);
+  yield true when TyLDouble = unqual(t);
+}
+
+relation is_arithmetic(t: CType) -> bool otherwise false {
+  yield true when is_integer(t);
+  yield true when is_floating(t);
+}
+
+relation is_scalar(t: CType) -> bool otherwise false {
+  yield true when is_arithmetic(t);
+  yield true when TyPtr(_) = unqual(t);
+  yield true when TyVaList = unqual(t);
+}
+
+relation is_unsigned_int(t: CType) -> bool otherwise false {
+  yield true when TyBool = unqual(t);
+  yield true when TyUChar = unqual(t);
+  yield true when TyUShort = unqual(t);
+  yield true when TyUInt = unqual(t);
+  yield true when TyULong = unqual(t);
+  yield true when TyULLong = unqual(t);
+  yield true when TyU128 = unqual(t);
+}
+
+// C11 §6.3.1.1p2: Integer promotions (under LP64 all types narrower than int fit in signed int)
+relation integer_promote(t: CType) -> CType otherwise unqual(t) {
+  yield TyInt when int_rank(t) > 0, int_rank(t) < 4;
+  yield TyInt when TyEnum(_) = unqual(t);
+}
+
+// Signed/unsigned partner at the same rank
+relation unsigned_of(t: CType) -> CType otherwise t {
+  yield TyUInt when TyInt = t;
+  yield TyULong when TyLong = t;
+  yield TyULLong when TyLLong = t;
+  yield TyU128 when TyI128 = t;
+}
+
+// Width in bits of an integer type (LP64)
+relation int_bits(t: CType) -> i64 otherwise 64 {
+  yield 1 when TyBool = unqual(t);
+  yield 8 when TyChar = unqual(t);
+  yield 8 when TySChar = unqual(t);
+  yield 8 when TyUChar = unqual(t);
+  yield 16 when TyShort = unqual(t);
+  yield 16 when TyUShort = unqual(t);
+  yield 32 when TyInt = unqual(t);
+  yield 32 when TyUInt = unqual(t);
+  yield 32 when TyEnum(_) = unqual(t);
+  yield 64 when TyLong = unqual(t);
+  yield 64 when TyULong = unqual(t);
+  yield 64 when TyLLong = unqual(t);
+  yield 64 when TyULLong = unqual(t);
+  yield 128 when TyI128 = unqual(t);
+  yield 128 when TyU128 = unqual(t);
+}
+
+// C11 §6.3.1.8: Usual arithmetic conversions
+relation usual_arith(a: CType, b: CType) -> CType otherwise a {
+  // 1. Floating-point dominance: long double > double > float
+  yield TyLDouble when TyLDouble = unqual(a);
+  yield TyLDouble when TyLDouble = unqual(b);
+  yield TyDouble when TyDouble = unqual(a);
+  yield TyDouble when TyDouble = unqual(b);
+  yield TyFloat when TyFloat = unqual(a);
+  yield TyFloat when TyFloat = unqual(b);
+  // 2. Integer promotions on both operands, then rank + signedness rules
+  yield usual_int(integer_promote(a), integer_promote(b)) when true;
+}
+
+relation usual_int(a: CType, b: CType) -> CType otherwise a {
+  // Same type
+  yield a when int_rank(a) == int_rank(b), is_unsigned_int(a) == is_unsigned_int(b);
+  // Both signed or both unsigned: higher rank wins
+  yield a when is_unsigned_int(a) == is_unsigned_int(b), int_rank(a) >= int_rank(b);
+  yield b when is_unsigned_int(a) == is_unsigned_int(b), int_rank(b) > int_rank(a);
+  // Mixed signed/unsigned: unsigned has rank >= signed -> unsigned wins
+  yield a when is_unsigned_int(a), not is_unsigned_int(b), int_rank(a) >= int_rank(b);
+  yield b when is_unsigned_int(b), not is_unsigned_int(a), int_rank(b) >= int_rank(a);
+  // Signed has strictly higher rank and strictly more bits (e.g. long vs unsigned int on LP64) -> signed wins
+  yield a when not is_unsigned_int(a), is_unsigned_int(b), int_bits(a) > int_bits(b);
+  yield b when not is_unsigned_int(b), is_unsigned_int(a), int_bits(b) > int_bits(a);
+  // Otherwise (e.g. long long vs unsigned long on LP64, both 64 bits) -> unsigned of the signed type
+  yield unsigned_of(a) when not is_unsigned_int(a);
+  yield unsigned_of(b) when not is_unsigned_int(b);
+}
+
+// C11 §6.3.2.1: Lvalue / array / function decay
+relation decay(t: CType) -> CType otherwise unqual(t) {
+  yield TyPtr(elem) when TyArray(elem, _, _, _) = unqual(t);
+  yield TyPtr(unqual(t)) when TyFunc(_, _, _, _) = unqual(t);
+}
+
+// C11 §6.2.7: Type compatibility (used for _Generic selection, redeclarations, checks)
+relation types_compat(a: CType, b: CType) -> bool otherwise false {
+  yield true when TyVoid = a, TyVoid = b;
+  yield true when TyBool = a, TyBool = b;
+  yield true when TyChar = a, TyChar = b;
+  yield true when TySChar = a, TySChar = b;
+  yield true when TyUChar = a, TyUChar = b;
+  yield true when TyShort = a, TyShort = b;
+  yield true when TyUShort = a, TyUShort = b;
+  yield true when TyInt = a, TyInt = b;
+  yield true when TyUInt = a, TyUInt = b;
+  yield true when TyLong = a, TyLong = b;
+  yield true when TyULong = a, TyULong = b;
+  yield true when TyLLong = a, TyLLong = b;
+  yield true when TyULLong = a, TyULLong = b;
+  yield true when TyI128 = a, TyI128 = b;
+  yield true when TyU128 = a, TyU128 = b;
+  yield true when TyFloat = a, TyFloat = b;
+  yield true when TyDouble = a, TyDouble = b;
+  yield true when TyLDouble = a, TyLDouble = b;
+  yield true when TyVaList = a, TyVaList = b;
+  yield true when TyStruct(ia) = a, TyStruct(ib) = b, ia == ib;
+  yield true when TyUnion(ia) = a, TyUnion(ib) = b, ia == ib;
+  yield true when TyEnum(ia) = a, TyEnum(ib) = b, ia == ib;
+  // C11 §6.7.2.2p4: enumerated type is compatible with int
+  yield true when TyEnum(_) = a, TyInt = b;
+  yield true when TyInt = a, TyEnum(_) = b;
+  yield true when TyQual(ia, ca, va, ra, aa) = a, TyQual(ib, cb, vb, rb, ab) = b,
+                  ca == cb, va == vb, ra == rb, aa == ab, types_compat(ia, ib);
+  yield true when TyPtr(pa) = a, TyPtr(pb) = b, types_compat(pa, pb);
+  yield true when TyArray(ea, ca, ha, _) = a, TyArray(eb, cb, hb, _) = b,
+                  types_compat(ea, eb), not ha or not hb or ca == cb;
+  yield true when TyFunc(ra, pa, va, oa) = a, TyFunc(rb, pb, vb, ob) = b,
+                  types_compat(ra, rb),
+                  oa or ob or (va == vb and len(pa) == len(pb));
+}

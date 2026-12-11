@@ -1,0 +1,311 @@
+;;; `.cspec`: a declarative C11/C17 specification DSL for stogir-c.
+;;;
+;;; Declares C11/C17 + GNU keywords (by role), binary operator precedence and
+;;; codes, and LP64 target models (architecture, OS, sizes, predefined macros)
+;;; in one readable declarative spec file compiled at build time into Coil.
+(module stogir_c.cspec)
+(import "coil.primitive" :as primitive)
+(import "coil.meta" :as meta)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :as str :use [StringBuilder])
+(import "langkit.reader" :as reader)
+(import "langkit.source" :use [Span])
+
+(reader-provider "stogir_c.cspec" read-cspec)
+
+(defstruct Tok [(kind i64) (text String) (lo i64) (hi i64)])
+;; kind: 0=eof, 1=ident, 2=str, 3=int, 4=punct
+
+(defstruct KwEntry [(word String) (role i64)])
+(defstruct OpEntry [(tok String) (prec i64) (code i64)])
+(defstruct MacroEntry [(name String) (val String)])
+(defstruct TargetDef
+  [(name String)
+   (is-x64 bool)
+   (is-macos bool)
+   (char-signed bool)
+   (wchar-size i64)
+   (long-double-size i64)
+   (macros (ArrayList MacroEntry))])
+
+(defn ident-start? [(c u8)] (-> bool)
+  (or (and (>= c #\a) (<= c #\z))
+      (or (and (>= c #\A) (<= c #\Z))
+          (= c #\_))))
+
+(defn ident-cont? [(c u8)] (-> bool)
+  (or (ident-start? c)
+      (or (and (>= c #\0) (<= c #\9))
+          (= c #\-))))
+
+(defn digit? [(c u8)] (-> bool)
+  (and (>= c #\0) (<= c #\9)))
+
+(defn lex-cspec [(inp reader/Input)] (-> (ArrayList Tok))
+  (let [src (.text inp)
+        n (len src)
+        a (meta/expansion-allocator)
+        (mut toks) (ArrayList::new [Tok] a)
+        (mut i) 0]
+    (while (< i n)
+      (let [c (get src i)]
+        (cond
+          (or (= c #\space) (or (= c #\tab) (or (= c #\newline) (= c #\return))))
+            (set! i (+ i 1))
+          (= c #\#)
+            (while (and (< i n) (!= (get src i) #\newline))
+              (set! i (+ i 1)))
+          (= c #\")
+            (let [lo i
+                  (mut sb) (StringBuilder::new a)]
+              (set! i (+ i 1))
+              (while (and (< i n) (!= (get src i) #\"))
+                (let [ch (get src i)]
+                  (if (and (= ch #\\) (< (+ i 1) n))
+                      (let [e (get src (+ i 1))]
+                        (cond (= e #\n) (push! (mut (.bytes sb)) #\newline)
+                              (= e #\t) (push! (mut (.bytes sb)) #\tab)
+                              (= e #\r) (push! (mut (.bytes sb)) #\return)
+                              (= e #\") (push! (mut (.bytes sb)) #\")
+                              (= e #\\) (push! (mut (.bytes sb)) #\\)
+                              :else (push! (mut (.bytes sb)) e))
+                        (set! i (+ i 2)))
+                      (do (push! (mut (.bytes sb)) ch)
+                          (set! i (+ i 1))))))
+              (when (>= i n) (reader/fail inp (Span :lo lo :hi i) "unterminated string literal"))
+              (set! i (+ i 1))
+              (push! (mut toks) (Tok :kind 2 :text (finish! (mut sb)) :lo lo :hi i)))
+          (ident-start? c)
+            (let [lo i]
+              (while (and (< i n) (ident-cont? (get src i))) (set! i (+ i 1)))
+              (push! (mut toks) (Tok :kind 1 :text (String::sub src lo i) :lo lo :hi i)))
+          (digit? c)
+            (let [lo i]
+              (while (and (< i n) (digit? (get src i))) (set! i (+ i 1)))
+              (push! (mut toks) (Tok :kind 3 :text (String::sub src lo i) :lo lo :hi i)))
+          (or (= c #\{) (or (= c #\}) (or (= c #\:) (or (= c #\;) (or (= c #\=) (= c #\,))))))
+            (let [lo i]
+              (set! i (+ i 1))
+              (push! (mut toks) (Tok :kind 4 :text (String::sub src lo i) :lo lo :hi i)))
+          :else
+            (reader/fail inp (Span :lo i :hi (+ i 1)) "unexpected character in .cspec"))))
+    (push! (mut toks) (Tok :kind 0 :text "" :lo n :hi n))
+    toks))
+
+(defstruct Cur [(inp reader/Input) (toks (ArrayList Tok)) (pos i64)])
+
+(defn peek [(c (mut Cur))] (-> Tok) (get (.toks c) (.pos c)))
+
+(defn adv! [(c (mut Cur))] (-> Tok)
+  (let [t (get (.toks c) (.pos c))]
+    (when (!= (.kind t) 0) (set! (.pos c) (+ (.pos c) 1)))
+    t))
+
+(defn fail-tok [(c (mut Cur)) (t Tok) (msg String)] (-> never)
+  (reader/fail (.inp c) (Span :lo (.lo t) :hi (.hi t)) msg))
+
+(defn expect-ident [(c (mut Cur))] (-> String)
+  (let [t (adv! (mut c))]
+    (when (!= (.kind t) 1) (fail-tok (mut c) t "expected identifier"))
+    (.text t)))
+
+(defn expect-str [(c (mut Cur))] (-> String)
+  (let [t (adv! (mut c))]
+    (when (!= (.kind t) 2) (fail-tok (mut c) t "expected string"))
+    (.text t)))
+
+(defn expect-int [(c (mut Cur))] (-> i64)
+  (let [t (adv! (mut c))]
+    (when (!= (.kind t) 3) (fail-tok (mut c) t "expected integer"))
+    (reader/decimal (.inp c) (Span :lo (.lo t) :hi (.hi t)))))
+
+(defn expect-punct [(c (mut Cur)) (want String)] (-> void)
+  (let [t (adv! (mut c))]
+    (when (or (!= (.kind t) 4) (!= (.text t) want))
+      (fail-tok (mut c) t "unexpected punctuation"))))
+
+(defn peek-punct? [(c (mut Cur)) (want String)] (-> bool)
+  (let [t (peek (mut c))]
+    (and (= (.kind t) 4) (= (.text t) want))))
+
+(defn role-code [(c (mut Cur)) (t Tok) (name String)] (-> i64)
+  (cond (= name "type") 1
+        (= name "storage") 2
+        (= name "qual") 3
+        (= name "func") 4
+        (= name "ctrl") 5
+        (= name "tag") 6
+        (= name "expr") 7
+        (= name "gnu") 8
+        :else (fail-tok (mut c) t "unknown keyword role")))
+
+(defn push-escaped! [(out (mut StringBuilder)) (s String)] (-> void)
+  (push-str! (mut out) "\"")
+  (for i (range 0 (len s))
+    (let [ch (get s i)]
+      (cond (= ch #\\) (push-str! (mut out) "\\\\")
+            (= ch #\") (push-str! (mut out) "\\\"")
+            (= ch #\newline) (push-str! (mut out) "\\n")
+            (= ch #\tab) (push-str! (mut out) "\\t")
+            (= ch #\return) (push-str! (mut out) "\\r")
+            :else (push! (mut (.bytes out)) ch))))
+  (push-str! (mut out) "\""))
+
+(defn push-i64! [(out (mut StringBuilder)) (v i64)] (-> void)
+  (if (< v 0)
+      (do (push-str! (mut out) "-") (push-i64! (mut out) (- 0 v)))
+      (if (< v 10)
+          (push! (mut (.bytes out)) (cast u8 (+ 48 v)))
+          (do
+            (push-i64! (mut out) (/ v 10))
+            (push! (mut (.bytes out)) (cast u8 (+ 48 (% v 10))))))))
+
+(defn read-cspec [(context Code)] (-> Code)
+  (let [inp (reader/context context)
+        a (meta/expansion-allocator)
+        (mut cur) (Cur :inp inp :toks (lex-cspec inp) :pos 0)
+        (mut kws) (ArrayList::new [KwEntry] a)
+        (mut ops) (ArrayList::new [OpEntry] a)
+        (mut targets) (ArrayList::new [TargetDef] a)]
+    (let [hdr (expect-ident (mut cur))]
+      (when (!= hdr "cspec") (fail-tok (mut cur) (peek (mut cur)) "expected 'cspec' header")))
+    (let [_mod-name (expect-str (mut cur))]
+      (while (!= (.kind (peek (mut cur))) 0)
+        (let [sec (expect-ident (mut cur))]
+          (cond
+            (= sec "keywords")
+              (do
+                (expect-punct (mut cur) "{")
+                (while (not (peek-punct? (mut cur) "}"))
+                  (let [rtok (adv! (mut cur))
+                        role (role-code (mut cur) rtok (.text rtok))]
+                    (expect-punct (mut cur) ":")
+                    (while (and (not (peek-punct? (mut cur) ";")) (not (peek-punct? (mut cur) "}")))
+                      (let [w (expect-ident (mut cur))]
+                        (push! (mut kws) (KwEntry :word w :role role))))
+                    (when (peek-punct? (mut cur) ";") (adv! (mut cur)))))
+                (expect-punct (mut cur) "}"))
+            (= sec "binops")
+              (do
+                (expect-punct (mut cur) "{")
+                (while (not (peek-punct? (mut cur) "}"))
+                  (let [tok (expect-str (mut cur))
+                        prec (expect-int (mut cur))
+                        code (expect-int (mut cur))]
+                    (push! (mut ops) (OpEntry :tok tok :prec prec :code code))
+                    (when (peek-punct? (mut cur) ";") (adv! (mut cur)))))
+                (expect-punct (mut cur) "}"))
+            (= sec "target")
+              (let [tname (expect-str (mut cur))
+                    (mut is-x64) false
+                    (mut is-macos) false
+                    (mut char-signed) true
+                    (mut wchar-size) 4
+                    (mut ld-size) 8
+                    (mut macros) (ArrayList::new [MacroEntry] a)]
+                (expect-punct (mut cur) "{")
+                (while (not (peek-punct? (mut cur) "}"))
+                  (let [k (expect-ident (mut cur))]
+                    (cond
+                      (= k "arch") (set! is-x64 (= (expect-ident (mut cur)) "x86_64"))
+                      (= k "os") (set! is-macos (= (expect-ident (mut cur)) "darwin"))
+                      (= k "char-signed") (set! char-signed (= (expect-ident (mut cur)) "true"))
+                      (= k "wchar-size") (set! wchar-size (expect-int (mut cur)))
+                      (= k "long-double-size") (set! ld-size (expect-int (mut cur)))
+                      (= k "define")
+                        (let [mn (expect-ident (mut cur))
+                              mv (expect-str (mut cur))]
+                          (push! (mut macros) (MacroEntry :name mn :val mv)))
+                      :else (fail-tok (mut cur) (peek (mut cur)) "unknown target field"))
+                    (when (peek-punct? (mut cur) ";") (adv! (mut cur)))))
+                (expect-punct (mut cur) "}")
+                (push! (mut targets)
+                       (TargetDef :name tname :is-x64 is-x64 :is-macos is-macos
+                                  :char-signed char-signed :wchar-size wchar-size
+                                  :long-double-size ld-size :macros macros)))
+            :else (fail-tok (mut cur) (peek (mut cur)) "unknown cspec section"))))
+      (let [(mut out) (StringBuilder::new a)]
+        (push-str! (mut out) "(do\n")
+        (push-str! (mut out) "(import \"loom.rt\" :as loom)\n")
+        ;; keyword-role
+        (push-str! (mut out) "(defn keyword-role [(s String)] (-> i64)\n  (cond\n")
+        (for i (range 0 (len kws))
+          (let [e (get kws i)]
+            (push-str! (mut out) "    (= s ")
+            (push-escaped! (mut out) (.word e))
+            (push-str! (mut out) ") ")
+            (push-i64! (mut out) (.role e))
+            (push-str! (mut out) "\n")))
+        (push-str! (mut out) "    :else 0))\n")
+        (push-str! (mut out) "(defn is-keyword [(s String)] (-> bool) (!= (keyword-role s) 0))\n")
+        ;; binop-prec
+        (push-str! (mut out) "(defn binop-prec [(s String)] (-> i64)\n  (cond\n")
+        (for i (range 0 (len ops))
+          (let [e (get ops i)]
+            (push-str! (mut out) "    (= s ")
+            (push-escaped! (mut out) (.tok e))
+            (push-str! (mut out) ") ")
+            (push-i64! (mut out) (.prec e))
+            (push-str! (mut out) "\n")))
+        (push-str! (mut out) "    :else 0))\n")
+        ;; binop-code
+        (push-str! (mut out) "(defn binop-code [(s String)] (-> i64)\n  (cond\n")
+        (for i (range 0 (len ops))
+          (let [e (get ops i)]
+            (push-str! (mut out) "    (= s ")
+            (push-escaped! (mut out) (.tok e))
+            (push-str! (mut out) ") ")
+            (push-i64! (mut out) (.code e))
+            (push-str! (mut out) "\n")))
+        (push-str! (mut out) "    :else 0))\n")
+        ;; target queries
+        (push-str! (mut out) "(defn target-x64 [(t String)] (-> bool)\n  (cond\n")
+        (for i (range 0 (len targets))
+          (let [td (get targets i)]
+            (push-str! (mut out) "    (= t ")
+            (push-escaped! (mut out) (.name td))
+            (push-str! (mut out) ") ")
+            (push-str! (mut out) (if (.is-x64 td) "true\n" "false\n"))))
+        (push-str! (mut out) "    :else false))\n")
+        (push-str! (mut out) "(defn target-macos [(t String)] (-> bool)\n  (cond\n")
+        (for i (range 0 (len targets))
+          (let [td (get targets i)]
+            (push-str! (mut out) "    (= t ")
+            (push-escaped! (mut out) (.name td))
+            (push-str! (mut out) ") ")
+            (push-str! (mut out) (if (.is-macos td) "true\n" "false\n"))))
+        (push-str! (mut out) "    :else true))\n")
+        (push-str! (mut out) "(defn target-char-signed [(t String)] (-> bool)\n  (cond\n")
+        (for i (range 0 (len targets))
+          (let [td (get targets i)]
+            (push-str! (mut out) "    (= t ")
+            (push-escaped! (mut out) (.name td))
+            (push-str! (mut out) ") ")
+            (push-str! (mut out) (if (.char-signed td) "true\n" "false\n"))))
+        (push-str! (mut out) "    :else true))\n")
+        (push-str! (mut out) "(defn target-predef-names [(t String)] (-> (loom/List String))\n  (let [xs (loom/new-list [String])]\n    (cond\n")
+        (for i (range 0 (len targets))
+          (let [td (get targets i)]
+            (push-str! (mut out) "      (= t ")
+            (push-escaped! (mut out) (.name td))
+            (push-str! (mut out) ") (do\n")
+            (for j (range 0 (len (.macros td)))
+              (push-str! (mut out) "        (loom/push xs ")
+              (push-escaped! (mut out) (.name (get (.macros td) j)))
+              (push-str! (mut out) ")\n"))
+            (push-str! (mut out) "        0)\n")))
+        (push-str! (mut out) "      :else 0)\n    xs))\n")
+        (push-str! (mut out) "(defn target-predef-vals [(t String)] (-> (loom/List String))\n  (let [xs (loom/new-list [String])]\n    (cond\n")
+        (for i (range 0 (len targets))
+          (let [td (get targets i)]
+            (push-str! (mut out) "      (= t ")
+            (push-escaped! (mut out) (.name td))
+            (push-str! (mut out) ") (do\n")
+            (for j (range 0 (len (.macros td)))
+              (push-str! (mut out) "        (loom/push xs ")
+              (push-escaped! (mut out) (.val (get (.macros td) j)))
+              (push-str! (mut out) ")\n"))
+            (push-str! (mut out) "        0)\n")))
+        (push-str! (mut out) "      :else 0)\n    xs))\n")
+        (push-str! (mut out) ")\n")
+        (primitive/code-read (finish! (mut out)) `(reader-config))))))

@@ -1,0 +1,164 @@
+// ISO C11/C17 Struct & Union Layout Engine:
+//   - Natural LP64 alignment & padding
+//   - #pragma pack(N) and __attribute__((packed, aligned(N))) and _Alignas(N)
+//   - C11 bitfields (normal, zero-width alignment boundary, signed/unsigned)
+//   - C11 §6.7.2.1p13 anonymous struct/union member lookup
+//   - C11 §6.7.2.1p18 flexible array members
+
+use c.types *;
+
+record RawMember {
+  name: Text,
+  ty: CType,
+  is_bitfield: bool,
+  bit_width: i64,
+  explicit_align: i64,
+}
+
+record FoundMember {
+  found: bool,
+  offset: i64,
+  ty: CType,
+  is_bitfield: bool,
+  bit_offset: i64,
+  bit_width: i64,
+}
+
+fn align_to(v: i64, a: i64) -> i64 {
+  if a <= 1 { v } else { (v + a - 1) & (0 - a) }
+}
+
+fn min_i64(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+fn max_i64(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+fn layout_record(env: TypeEnv, tag_id: i64, members: List[RawMember], packed: bool, pack_max: i64, explicit_align: i64) {
+  let d = env.tags[tag_id];
+  d.packed = packed;
+  d.pack_max = pack_max;
+  d.explicit_align = explicit_align;
+  let fields = List[FieldInfo]();
+
+  if d.is_union {
+    var max_sz = 0;
+    var max_al = 1;
+    for m in members {
+      var fal = type_align(env, m.ty);
+      if m.explicit_align > fal { fal = m.explicit_align; }
+      if packed { fal = 1; }
+      else if pack_max > 0 { fal = min_i64(fal, pack_max); }
+      if fal > max_al { max_al = fal; }
+      let fsz = if m.is_bitfield {
+        if m.bit_width == 0 { 0 } else { (m.bit_width + 7) / 8 }
+      } else {
+        type_size(env, m.ty)
+      };
+      if fsz > max_sz { max_sz = fsz; }
+      fields.push(FieldInfo {
+        name: m.name,
+        ty: m.ty,
+        offset: 0,
+        is_bitfield: m.is_bitfield,
+        bit_offset: 0,
+        bit_width: m.bit_width,
+      });
+    }
+    if explicit_align > max_al { max_al = explicit_align; }
+    d.fields = fields;
+    d.align = max_al;
+    d.size = align_to(max_sz, max_al);
+    d.is_complete = true;
+    return;
+  }
+
+  // Struct layout (with C11 bitfield packing)
+  var cur_bits = 0;
+  var max_al = 1;
+  for m in members {
+    var fal = type_align(env, m.ty);
+    if m.explicit_align > fal { fal = m.explicit_align; }
+    if packed { fal = 1; }
+    else if pack_max > 0 { fal = min_i64(fal, pack_max); }
+
+    if m.is_bitfield {
+      let unit_bytes = type_size(env, m.ty);
+      let unit_bits = unit_bytes * 8;
+      if m.bit_width == 0 {
+        // C11 §6.7.2.1p12: zero-width bitfield aligns to next storage unit boundary
+        cur_bits = align_to(cur_bits, fal * 8);
+        continue;
+      }
+      // Unnamed bitfields don't affect struct alignment in AAPCS64/SysV unless non-zero named
+      if m.name != "" and fal > max_al { max_al = fal; }
+      if not packed {
+        let unit_start = (cur_bits / unit_bits) * unit_bits;
+        if cur_bits + m.bit_width > unit_start + unit_bits {
+          cur_bits = unit_start + unit_bits;
+        }
+      }
+      let byte_off = (cur_bits / unit_bits) * unit_bytes;
+      let bit_off = cur_bits - byte_off * 8;
+      fields.push(FieldInfo {
+        name: m.name,
+        ty: m.ty,
+        offset: byte_off,
+        is_bitfield: true,
+        bit_offset: bit_off,
+        bit_width: m.bit_width,
+      });
+      cur_bits += m.bit_width;
+    } else {
+      if fal > max_al { max_al = fal; }
+      let byte_off = align_to((cur_bits + 7) / 8, fal);
+      fields.push(FieldInfo {
+        name: m.name,
+        ty: m.ty,
+        offset: byte_off,
+        is_bitfield: false,
+        bit_offset: 0,
+        bit_width: 0,
+      });
+      cur_bits = (byte_off + type_size(env, m.ty)) * 8;
+    }
+  }
+  if explicit_align > max_al { max_al = explicit_align; }
+  d.fields = fields;
+  d.align = max_al;
+  d.size = align_to((cur_bits + 7) / 8, max_al);
+  d.is_complete = true;
+}
+
+// Recursive member lookup (supports C11 anonymous structs/unions)
+fn find_member(env: TypeEnv, tag_id: i64, name: Text) -> FoundMember {
+  let d = env.tags[tag_id];
+  for f in d.fields {
+    if f.name == name {
+      return FoundMember {
+        found: true,
+        offset: f.offset,
+        ty: f.ty,
+        is_bitfield: f.is_bitfield,
+        bit_offset: f.bit_offset,
+        bit_width: f.bit_width,
+      };
+    }
+    if f.name == "" and not f.is_bitfield {
+      match unqual(f.ty) {
+        TyStruct(sub_id) | TyUnion(sub_id) => {
+          let sub = find_member(env, sub_id, name);
+          if sub.found {
+            return FoundMember {
+              found: true,
+              offset: f.offset + sub.offset,
+              ty: sub.ty,
+              is_bitfield: sub.is_bitfield,
+              bit_offset: sub.bit_offset,
+              bit_width: sub.bit_width,
+            };
+          }
+        }
+        _ => {}
+      }
+    }
+  }
+  FoundMember { found: false, offset: 0, ty: TyVoid, is_bitfield: false, bit_offset: 0, bit_width: 0 }
+}

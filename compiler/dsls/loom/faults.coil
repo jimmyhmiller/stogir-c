@@ -1,0 +1,476 @@
+;;; A fault the compiler's own process takes while code run at compile time
+;;; runs: its stack overflowing. The compiler runs compile-time code in its
+;;; own process, on its own thread, where a call that recursed without end
+;;; faulted on the thread's guard page and took the compiler (or the program
+;;; a session compiles in) with it. On a thread that has an alternate signal
+;;; stack (with-signal-stack), a memory fault on the thread running compile-time
+;;; code (THREAD-CELL holds its id), at an instruction of code the JIT loaded
+;;; (code-range!), next to the stack pointer, calls ON-OVERFLOW, which ends
+;;; the compile (meta.loom). An abort on that thread (SIGABRT) calls ON-ABORT,
+;;; which ends the compile as compile-time code's own abort does: a panic in
+;;; code compile-time code calls (aborted). Any other fault or abort goes to
+;;; what had the signal before.
+;;;
+;;; The instruction is checked to be the JIT's: the fault is then in code
+;;; that holds none of the C library's locks, which the compile's ending
+;;; takes (it allocates and writes).
+;;;
+;;; libc's signal records stay opaque here, as in coil.crash: their sizes and
+;;; offsets, for the platform compiled for. A context's pc and sp were read
+;;; with clang's offsetof on Darwin (arm64 and x86-64: uc_mcontext, a pointer
+;;; at 48, then __ss.__pc/__sp and __ss.__rip/__rsp) and Linux x86-64 (gregs
+;;; REG_RIP and REG_RSP); Linux AArch64's from the kernel's struct ucontext
+;;; (uc_mcontext, a struct sigcontext 16-aligned at 176, after its
+;;; fault_address and 31 registers).
+(module loom.faults)
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.os" :as os)
+(import "coil.thread" :as thread)
+(import "coil.atomic" :as atomic)
+(import "loom.region" :as region)
+
+(export install! with-signal-stack guard-bytes code-range! code-range-gone! loaded-code? compiler-failing! guard-stack-end! at-stack-end? stack-end-given?)
+
+(extern sigaction :cc (cc/C) [i32 (ptr i8) (ptr i8)] (-> i32))
+(extern sigemptyset :cc (cc/C) [(ptr i8)] (-> i32))
+(extern sigaltstack :cc (cc/C) [(ptr i8) (ptr i8)] (-> i32))
+(extern mmap :as "mmap" :cc (cc/C) [(ptr u8) i64 i32 i32 i32 i64] (-> (ptr u8)))
+(extern getpagesize :as "getpagesize" :cc (cc/C) [] (-> i32))
+(extern mprotect :as "mprotect" :cc (cc/C) [(ptr u8) i64 i32] (-> i32))
+(extern dladdr :as "dladdr" :cc (cc/C) [(ptr i8) (ptr i8)] (-> i32))
+(extern sigprocmask :as "sigprocmask" :cc (cc/C) [i32 (ptr i8) (ptr i8)] (-> i32))
+
+(defn arch-pick [(x64 Code) (a64 Code)] (-> Code)
+  (match (target-arch)
+    (X86_64 [] x64)
+    (Aarch64 [] a64)
+    (_ (primitive/error "loom.faults: the compiler runs on x86-64 or AArch64"))))
+
+(defn explicit-public-name [(name Code)] (-> Code) (primitive/syntax->datum name))
+
+(defn fault-abi [] (-> Code)
+  `(do
+     (const ~(explicit-public-name `SIGACTION_SIZE) ~(os/os-pick `152 `16 `16))
+     (const ~(explicit-public-name `SA_MASK_OFFSET) 8)
+     (const ~(explicit-public-name `SA_FLAGS_OFFSET) ~(os/os-pick `136 `12 `12))
+     (const ~(explicit-public-name `SA_SIGINFO) ~(os/os-pick `4 `64 `64))
+     (const ~(explicit-public-name `SA_ONSTACK) ~(os/os-pick `134217728 `1 `1))
+     (const ~(explicit-public-name `SIGINFO_ADDR_OFFSET) ~(os/os-pick `16 `24 `24))
+     (const ~(explicit-public-name `STACK_T_SIZE) 24)
+     (const ~(explicit-public-name `STACK_T_SIZE_OFFSET) ~(os/os-pick `16 `8 `8))
+     (const ~(explicit-public-name `STACK_T_FLAGS_OFFSET) ~(os/os-pick `8 `16 `16))
+     (const ~(explicit-public-name `SS_DISABLE) ~(os/os-pick `2 `4 `4))
+     (const ~(explicit-public-name `SIGSEGV_NUMBER) 11)
+     (const ~(explicit-public-name `SIGBUS_NUMBER) ~(os/os-pick `7 `10 `10))
+     (const ~(explicit-public-name `SIGABRT_NUMBER) 6)
+     (const ~(explicit-public-name `SIG_SETMASK_HOW) ~(os/os-pick `2 `3 `3))
+     ;; Darwin's context holds its machine context through a pointer; Linux's in place
+     (const ~(explicit-public-name `CONTEXT_INDIRECT) ~(os/os-pick `false `true `false))
+     (const ~(explicit-public-name `CONTEXT_PC) ~(os/os-pick (arch-pick `168 `440) (arch-pick `144 `272) `0))
+     (const ~(explicit-public-name `CONTEXT_SP) ~(os/os-pick (arch-pick `160 `432) (arch-pick `72 `264) `0))
+     (const ~(explicit-public-name `MAP_ANONYMOUS_PRIVATE) ~(os/os-pick `34 `4098 `0))))
+
+(fault-abi)
+
+;;; The alternate stack a guarded thread's handler runs on: enough for the
+;;; compile's ending, which renders its diagnostic there.
+(const GUARD_BYTES 1048576)
+(defn guard-bytes [] (-> i64) GUARD_BYTES)
+
+;;; How far from the stack pointer a fault is still the stack's: a frame's
+;;; first store, or its probe, below the guard page.
+(defn near-bytes [] (-> i64) 1048576)
+
+;;; ---- the code the JIT loaded --------------------------------------------------------
+;;; The ranges of addresses, [lo, hi), that hold it, each in an entry of a
+;;; table; an entry whose code is given back is the next range's.
+;;;
+;;; The handler reads the table on any thread, whatever another thread, or the
+;;; one it interrupted, is writing in it. So it waits for nothing, and takes an
+;;; entry as it is or not at all: TURN is odd while the entry is written, and
+;;; another number each time it has been, and an entry whose turn is odd, or is
+;;; not the same once its range is read, is passed over. It is never the one
+;;; asked for: code that runs was loaded before, and is given back after.
+;;; Writers are one at a time (writing).
+(defstruct Range [(turn i64) (lo i64) (hi i64) (next i64)])
+(defn range-capacity [] (-> i64) 1048576)
+
+;;; The table, how many of its entries have been used, and the first given back
+;;; (by its place and one; 0 for none), which says the NEXT.
+(defstruct Ranges [(entries i64) (count i64) (free i64)])
+(defn ranges [] (-> (ptr Ranges)) (primitive/alloc-static Ranges))
+(defn range-at [(i i64)] (-> (ptr Range))
+  (primitive/cast (ptr Range) (+ (.entries (load (ranges))) (* i (primitive/cast i64 (primitive/sizeof Range))))))
+
+(extern sched_yield :as "sched_yield" :cc (cc/C) [] (-> i32))
+(defn writing [] (-> (ptr i64)) (primitive/alloc-static i64))
+(defn write-begin! [] (-> void)
+  (loop (if (= (atomic/cas (writing) 0 1) 0) (break) (do (sched_yield) 0)))
+  (do))
+(defn write-end! [] (-> void) (atomic/store (writing) 0) (do))
+
+(defn write-range! [(e (ptr Range)) (lo i64) (hi i64)] (-> void)
+  (let [turn (load (field e turn))]
+    (atomic/store (field e turn) (+ turn 1))
+    (atomic/store (field e lo) lo)
+    (atomic/store (field e hi) hi)
+    (atomic/store (field e turn) (+ turn 2)))
+  (do))
+
+;;; Code was loaded at [LO, HI): the place of its entry.
+(defn code-range! [(lo i64) (hi i64)] (-> i64)
+  (write-begin!)
+  (let [r (ranges)]
+    (when (= (.entries (load r)) 0)
+      (let [size (* (range-capacity) (primitive/cast i64 (primitive/sizeof Range)))
+            m (primitive/cast i64 (mmap (primitive/cast (ptr u8) 0) size 3 (primitive/cast i32 MAP_ANONYMOUS_PRIVATE) -1 0))]
+        (when (= m -1) (panic "loom.faults: the system refused the table of loaded code"))
+        (store! (field r entries) m)))
+    (let [free (.free (load r))
+          at (if (= free 0) (.count (load r)) (- free 1))]
+      (when (>= at (range-capacity)) (panic "loom.faults: more code is loaded than the table of loaded code holds"))
+      (when (!= free 0) (store! (field r free) (load (field (range-at at) next))))
+      (write-range! (range-at at) lo hi)
+      (when (= free 0) (atomic/store (field r count) (+ at 1)))
+      (write-end!)
+      at)))
+
+;;; The code loaded at LO is given back.
+(defn code-range-gone! [(lo i64)] (-> void)
+  (write-begin!)
+  (let [r (ranges)
+        n (.count (load r))
+        (mut found) -1]
+    (for i (range 0 n)
+      (let [e (range-at i)]
+        (when (and (= (load (field e lo)) lo) (!= (load (field e hi)) 0))
+          (set! found i)
+          (break))))
+    (when (< found 0) (panic "loom.faults: code given back that was not loaded"))
+    (write-range! (range-at found) 0 0)
+    (store! (field (range-at found) next) (.free (load r)))
+    (store! (field r free) (+ found 1)))
+  (write-end!)
+  (do))
+
+(defn loaded-code? [(pc i64)] (-> bool)
+  (let [n (atomic/read (field (ranges) count))
+        (mut found) false]
+    (for i (range 0 n)
+      (let [e (range-at i)
+            turn (atomic/read (field e turn))
+            lo (atomic/read (field e lo))
+            hi (atomic/read (field e hi))]
+        (when (and (and (= (& turn 1) 0) (= (atomic/read (field e turn)) turn))
+                   (and (>= pc lo) (< pc hi)))
+          (set! found true))))
+    (load found)))
+
+;;; ---- the end of a thread's stack -----------------------------------------------------
+;;; The compiler does not stop where its stack ends. What compile-time code asks of
+;;; it, a form made, storage, or the end of the compile when that is cancelled, it
+;;; does on the same stack, and what it was doing when that ran out was left half
+;;; done: a count it had begun to change, a lock it held, the C library's too. A
+;;; recursion without end cancelled within some KB of the end of its stack left the
+;;; process hanging, or dead when the compiler was next left.
+;;;
+;;; So the last of the stack is kept for that. It is protected while compile-time
+;;; code runs, and what comes to it first is asked where it is. Code the JIT loaded
+;;; is compile-time code, or what it called, between two things the compiler does:
+;;; its stack overflowed. Anything else is in the middle of something, and gets what
+;;; was kept: it goes on from there, and compile-time code overflowed if it is in
+;;; what was kept at its next poll (at-stack-end?), which the request word has it
+;;; make. Once it is out again, what was kept is protected as it was.
+(defstruct End [(lo i64) (hi i64)
+                (state i64)])  ; end-free, end-kept or end-given
+(defn end-free [] (-> i64) 0)
+(defn end-kept [] (-> i64) 1)
+(defn end-given [] (-> i64) 2)
+;;; How much is kept, and how much there is past it: the C library's own at the far
+;;; end of a thread's stack, and what END's place is uncertain by.
+(defn kept-bytes [] (-> i64) 1048576)
+(defn past-bytes [] (-> i64) 131072)
+
+(defn end-key-cell [] (-> (ptr i64)) (primitive/alloc-static i64))
+;;; The running thread's, null when it has none.
+(defn end-of-thread [] (-> (ptr End))
+  (let [k (atomic/read (end-key-cell))]
+    (primitive/cast (ptr End) (if (= k 0) 0 (region/getspecific (- k 1))))))
+(defn end-of-thread! [(e i64)] (-> void)
+  (when (= (atomic/read (end-key-cell)) 0)
+    (let [(mut made) 0]
+      (when (!= (region/key-create (mut made) (primitive/cast (ptr i8) 0)) (primitive/cast i32 0))
+        (panic "loom.faults: cannot make the key of threads' stacks"))
+      ; another thread's, made as this was, is the one
+      (atomic/cas (end-key-cell) 0 (+ made 1))))
+  (region/setspecific (- (atomic/read (end-key-cell)) 1) e)
+  (do))
+
+(defn no-end? [(e (ptr End))] (-> bool) (= (primitive/cast i64 e) 0))
+(defn stack-pointer :inline (Never) [] (-> i64) (primitive/cast i64 (primitive/alloc-stack i64)))
+;;; E protected (a system that refuses leaves it as it was: any overflow is the
+;;; guard page's, as it is past this).
+(defn keep-end! [(e (ptr End))] (-> void)
+  (when (= (mprotect (primitive/cast (ptr u8) (.lo e)) (- (.hi e) (.lo e)) (primitive/cast i32 0)) (primitive/cast i32 0))
+    (store! (field e state) (end-kept)))
+  (do))
+(defn give-end! [(e (ptr End)) (state i64)] (-> void)
+  (mprotect (primitive/cast (ptr u8) (.lo e)) (- (.hi e) (.lo e)) (primitive/cast i32 3))
+  (store! (field e state) state)
+  (do))
+
+;;; Compile-time code begins on this thread: the end of its stack is kept, unless
+;;; the thread has come near it already.
+(defn guard-stack-end! [] (-> void)
+  (let [e (end-of-thread)]
+    (when (and (not (no-end? e)) (and (!= (.state e) (end-kept)) (> (stack-pointer) (+ (.hi e) (past-bytes)))))
+      (keep-end! e)))
+  (do))
+
+;;; Whether what was kept of this thread's stack is given, and not protected again.
+(defn stack-end-given? [] (-> bool)
+  (let [e (end-of-thread)] (and (not (no-end? e)) (= (.state e) (end-given)))))
+
+;;; Whether this thread is in what was kept of its stack. Protects it again when it
+;;; was given and the thread is well out of it.
+(defn at-stack-end? [] (-> bool)
+  (let [e (end-of-thread)]
+    (if (or (no-end? e) (!= (.state e) (end-given)))
+        false
+        (do (guard-stack-end!) (< (stack-pointer) (.hi e))))))
+
+;;; ---- the handler -------------------------------------------------------------------
+;;; What install! was given, and the signals' dispositions before it.
+(defstruct Installed [(thread-cell i64) (request-cell i64) (on-overflow i64) (on-abort i64) (done bool)])
+(defn installed [] (-> (ptr Installed)) (primitive/alloc-static Installed))
+(defn before-segv [] (-> (ptr (array i8 256))) (primitive/alloc-static (array i8 256)))
+(defn before-bus [] (-> (ptr (array i8 256))) (primitive/alloc-static (array i8 256)))
+(defn before-abort [] (-> (ptr (array i8 256))) (primitive/alloc-static (array i8 256)))
+;;; The signal mask the process had when the handler was installed (a
+;;; sigset_t, at most 128 bytes).
+(defn mask-before [] (-> (ptr (array i8 128))) (primitive/alloc-static (array i8 128)))
+
+(defn context-word [(context (ptr i8)) (offset i64)] (-> i64)
+  (let [base (if CONTEXT_INDIRECT
+                 (load (primitive/cast (ptr i64) (+ (primitive/cast i64 context) 48)))
+                 (primitive/cast i64 context))]
+    (load (primitive/cast (ptr i64) (+ base offset)))))
+
+(defn handler [(number i32) (info (ptr i8)) (context (ptr i8))] (-> void)
+  (if (= number (primitive/cast i32 SIGABRT_NUMBER)) (aborted number info context) (faulted number info context))
+  (do))
+
+;;; An abort on the thread running compile-time code: a panic or a failed
+;;; check in code it called that the JIT session published or the program
+;;; was built with (a REPL's or live's function, through the cell its
+;;; redefinition sets, and the program's own panic runtime), whose report
+;;; is written. Compile-time code's own abort is the host's already
+;;; (engine.logic: host_substitute). The C library raises the signal holding
+;;; none of its locks (glibc's abort lets go of its lock first; Darwin's
+;;; takes none).
+(defn aborted [(number i32) (info (ptr i8)) (context (ptr i8))] (-> void)
+  (let [i (load (installed))
+        running (atomic/read (primitive/cast (ptr i64) (.thread-cell i)))
+        me (thread/current-id)]
+    (if (and (!= running 0) (and (= running me) (and (!= (.on-abort i) 0) (!= (atomic/read (failing-cell)) me))))
+        ;; Darwin's abort blocked every other signal for the process
+        ;; before it raised this one; the compile ends and the process
+        ;; goes on, and a thread made from now on would have its stack's
+        ;; overflow blocked, its fault taken again forever: the mask is
+        ;; the process's as it was
+        (do
+          (sigprocmask (primitive/cast i32 SIG_SETMASK_HOW) (primitive/cast (ptr i8) (mask-before)) (primitive/cast (ptr i8) 0))
+          (primitive/call-ptr (primitive/cast (fnptr (cc/C) [] void) (primitive/cast (ptr i8) (.on-abort i))))
+          0)
+        (pass-on number info context)))
+  (do))
+
+;;; The thread the compiler's own code is failing on (a Loom `fail`, which
+;;; panics): its abort is the compiler's, never compile-time code's, and
+;;; takes the process down as it did, though compile-time code called it.
+(defn failing-cell [] (-> (ptr i64)) (primitive/alloc-static i64))
+
+(defn compiler-failing! [] (-> void)
+  (atomic/store (failing-cell) (thread/current-id))
+  (do))
+
+(defn faulted [(number i32) (info (ptr i8)) (context (ptr i8))] (-> void)
+  (let [i (load (installed))
+        fault (load (primitive/cast (ptr i64) (+ (primitive/cast i64 info) SIGINFO_ADDR_OFFSET)))
+        pc (context-word context CONTEXT_PC)
+        sp (context-word context CONTEXT_SP)
+        distance (if (> fault sp) (- fault sp) (- sp fault))
+        running (atomic/read (primitive/cast (ptr i64) (.thread-cell i)))
+        compile-time (and (!= running 0) (= running (thread/current-id)))
+        e (end-of-thread)
+        at-end (and (not (no-end? e)) (and (= (.state e) (end-kept)) (and (>= fault (.lo e)) (< fault (.hi e)))))]
+    (cond
+      ; the program's own text is the compiler's too
+      (and at-end (not (and compile-time (and (loaded-code? pc) (not (own-text? pc))))))
+        (do (give-end! e (end-given))
+            (when compile-time (atomic/cas (primitive/cast (ptr i64) (.request-cell i)) 0 -1) 0)
+            0)
+      (and compile-time (and (< distance (near-bytes)) (loaded-code? pc)))
+        (do (primitive/call-ptr (primitive/cast (fnptr (cc/C) [] void) (primitive/cast (ptr i8) (.on-overflow i)))) 0)
+      :else (do (pass-on number info context) 0)))
+  (do))
+
+;;; A fault that is not compile-time code's overflow: what had the signal
+;;; before handles it. A default or ignored disposition is put back, and the
+;;; fault, taken again, is the system's.
+(defn pass-on [(number i32) (info (ptr i8)) (context (ptr i8))] (-> void)
+  (let [before (primitive/cast i64 (cond (= number (primitive/cast i32 SIGSEGV_NUMBER)) (before-segv)
+                                         (= number (primitive/cast i32 SIGBUS_NUMBER)) (before-bus)
+                                         :else (before-abort)))
+        f (load (primitive/cast (ptr i64) before))
+        flags (load (primitive/cast (ptr i32) (+ before SA_FLAGS_OFFSET)))]
+    (if (or (= f 0) (= f 1))
+        (do (sigaction number (primitive/cast (ptr i8) before) (primitive/cast (ptr i8) 0)) 0)
+        (if (!= (& (primitive/cast i64 flags) SA_SIGINFO) 0)
+            (do (primitive/call-ptr (primitive/cast (fnptr (cc/C) [i32 (ptr i8) (ptr i8)] void) (primitive/cast (ptr i8) f)) number info context) 0)
+            (do (primitive/call-ptr (primitive/cast (fnptr (cc/C) [i32] void) (primitive/cast (ptr i8) f)) number) 0))))
+  (do))
+
+(defn install-one [(number i32) (before (ptr i8))] (-> void)
+  (let [action (primitive/alloc-stack (array i8 256))
+        a (primitive/cast i64 action)]
+    (for k (range 0 256) (store! (primitive/cast (ptr i8) (+ a k)) (primitive/cast i8 0)))
+    (store! (primitive/cast (ptr i64) a) (primitive/cast i64 (primitive/cast (ptr i8) (primitive/fnptr-of handler))))
+    (sigemptyset (primitive/cast (ptr i8) (+ a SA_MASK_OFFSET)))
+    (store! (primitive/cast (ptr i32) (+ a SA_FLAGS_OFFSET)) (primitive/cast i32 (+ SA_SIGINFO SA_ONSTACK)))
+    (when (!= (sigaction number (primitive/cast (ptr i8) action) before) 0)
+      (panic "loom.faults: the system refused a handler for memory faults")))
+  (do))
+
+;;; The handler, once in the process: THREAD-CELL holds the id of the thread
+;;; running compile-time code (0 when none does), and REQUEST-CELL what it polls,
+;;; made -1 when it is to ask whether it is at its stack's end; ON-OVERFLOW is called,
+;;; on that thread, when that code overflows its stack; ON-ABORT, when code
+;;; it calls aborts there (aborted). Neither returns.
+(defn install! [(thread-cell i64) (request-cell i64) (on-overflow i64) (on-abort i64)] (-> void)
+  (let [i (installed)]
+    (when (not (.done (load i)))
+      (store! i (Installed :thread-cell thread-cell :request-cell request-cell :on-overflow on-overflow :on-abort on-abort :done true))
+      (sigprocmask (primitive/cast i32 SIG_SETMASK_HOW) (primitive/cast (ptr i8) 0) (primitive/cast (ptr i8) (mask-before)))
+      (install-one (primitive/cast i32 SIGSEGV_NUMBER) (primitive/cast (ptr i8) (before-segv)))
+      (install-one (primitive/cast i32 SIGBUS_NUMBER) (primitive/cast (ptr i8) (before-bus)))
+      (install-one (primitive/cast i32 SIGABRT_NUMBER) (primitive/cast (ptr i8) (before-abort)))
+      ;; the program's own code is code compile time runs too (a function
+      ;; the program was built with, called through the cell its
+      ;; redefinition sets, and what it calls: live's stubs and runtime)
+      (register-program-text! (primitive/cast i64 (primitive/cast (ptr i8) (primitive/fnptr-of handler))))))
+  (do))
+
+;;; ---- the program's own code --------------------------------------------------------
+;;; The executable code of the image TARGET is in (this module's, the
+;;; program's): a fault there is in Coil code, which holds none of the C
+;;; library's locks, as a fault in code the JIT loaded is. Darwin: the
+;;; image's __TEXT segment, from its Mach-O load commands (an LC_SEGMENT_64,
+;;; 0x19: its name at 8, its size at 32). Linux: the executable PT_LOAD
+;;; segment of the object that holds it (dl_iterate_phdr: an object's load
+;;; address at 0 and its program headers at 16, 24 of them; a header's type
+;;; at 0, flags at 4, address at 16, size in memory at 40).
+(defstruct Text [(lo i64) (hi i64)])
+(defn own-text [] (-> (ptr Text)) (primitive/alloc-static Text))
+(defn own-text? [(pc i64)] (-> bool) (and (>= pc (.lo (load (own-text)))) (< pc (.hi (load (own-text))))))
+(defn own-text! [(lo i64) (hi i64)] (-> i64)
+  (store! (own-text) (Text :lo lo :hi hi))
+  (code-range! lo hi))
+
+(defn program-text-impl [] (-> Code)
+  (os/os-pick
+    `(do
+       (extern ~(explicit-public-name `dl-iterate-phdr) :as "dl_iterate_phdr" :cc (cc/C) [(ptr i8) (ptr i8)] (-> i32))
+       (defn ~(explicit-public-name `phdr-visit) [(info (ptr i8)) (size i64) (data (ptr i8))] (-> i32)
+         (let [target (primitive/cast i64 data)
+               i (primitive/cast i64 info)
+               load-at (load (primitive/cast (ptr i64) i))
+               headers (load (primitive/cast (ptr i64) (+ i 16)))
+               count (primitive/cast i64 (load (primitive/cast (ptr u16) (+ i 24))))]
+           (for k (range 0 count)
+             (let [h (+ headers (* k 56))
+                   kind (load (primitive/cast (ptr u32) h))
+                   flags (load (primitive/cast (ptr u32) (+ h 4)))
+                   lo (+ load-at (load (primitive/cast (ptr i64) (+ h 16))))
+                   hi (+ lo (load (primitive/cast (ptr i64) (+ h 40))))]
+               (when (and (= kind (: 1 u32)) (and (!= (& flags (: 1 u32)) (: 0 u32)) (and (>= target lo) (< target hi))))
+                 (own-text! lo hi)
+                 0)))
+           (: 0 i32)))
+       (defn ~(explicit-public-name `register-program-text!) [(target i64)] (-> void)
+         (dl-iterate-phdr (primitive/cast (ptr i8) (primitive/fnptr-of phdr-visit)) (primitive/cast (ptr i8) target))
+         (do)))
+    `(defn ~(explicit-public-name `register-program-text!) [(target i64)] (-> void)
+       (let [info (primitive/alloc-stack (array i8 32))]
+         (when (!= (dladdr (primitive/cast (ptr i8) target) (primitive/cast (ptr i8) info)) (: 0 i32))
+           (let [base (load (primitive/cast (ptr i64) (+ (primitive/cast i64 info) 8)))
+                 commands (primitive/cast i64 (load (primitive/cast (ptr u32) (+ base 16))))
+                 (mut at) (+ base 32)]
+             (for k (range 0 commands)
+               (let [cmd (load (primitive/cast (ptr u32) (load at)))
+                     size (primitive/cast i64 (load (primitive/cast (ptr u32) (+ (load at) 4))))]
+                 (when (and (= cmd (: 25 u32)) (text-segment? (+ (load at) 8)))
+                   (own-text! base (+ base (load (primitive/cast (ptr i64) (+ (load at) 32)))))
+                   0)
+                 (set! at (+ (load at) size))))
+             0)))
+       (do))
+    `(defn ~(explicit-public-name `register-program-text!) [(target i64)] (-> void) (do))))
+
+;;; Whether the 16-byte segment name at AT is __TEXT.
+(defn text-segment? [(at i64)] (-> bool)
+  (let [name "__TEXT"
+        (mut same) (= (load (primitive/cast (ptr u8) (+ at 6))) (: 0 u8))]
+    (for k (range 0 6)
+      (when (!= (load (primitive/cast (ptr u8) (+ at k))) (get name k)) (set! same false)))
+    (load same)))
+
+(program-text-impl)
+
+;;; ---- a thread's alternate stack ------------------------------------------------------
+;;; The stack the handler runs on is a part of the thread's own, at its high
+;;; end: below it are the frames of all the thread does, which grow down and
+;;; away from it, to the guard page at the low end they overflow into.
+;;;
+;;; It is not memory of its own that who joins the thread gives back. A compile
+;;; ended from the handler leaves its thread on this stack (meta.loom:
+;;; compile_ends), and on Darwin pthread_join returns while the thread it waits
+;;; for is still on its way out, in _pthread_joiner_wake: unmapped then, the
+;;; thread faulted with no stack for the fault, and the system killed the
+;;; process. The C library and the system give back a thread's own stack, and
+;;; only once the thread is gone.
+
+;;; WORK called with ARG, the running thread's handler on a stack of its own
+;;; until it returns. The thread's stack, which is STACK bytes for the work, is
+;;; larger for it by guard-bytes.
+(defn with-signal-stack [(work (fnptr (cc/C) [(ptr i8)] (ptr i8))) (arg (ptr i8)) (stack i64)] (-> (ptr i8))
+  (let [room (primitive/alloc-stack (array i8 GUARD_BYTES))
+        end (primitive/alloc-stack End)
+        page (primitive/cast i64 (getpagesize))
+        ; past where the stack ends, by what the thread has used of it so far
+        lo (* (/ (+ (+ (- (primitive/cast i64 room) stack) (past-bytes)) (- page 1)) page) page)]
+    (signal-stack! (primitive/cast i64 room) 0)
+    (store! end (End :lo lo :hi (+ lo (kept-bytes)) :state (end-free)))
+    (when (> stack (* 8 (kept-bytes))) (end-of-thread! (primitive/cast i64 end)))
+    (let [result (primitive/call-ptr work arg)]
+      ; the C library gets its stack back as it gave it
+      (when (= (.state (load end)) (end-kept)) (give-end! end (end-free)))
+      (end-of-thread! 0)
+      ; what the C library does with the thread from here on it does where
+      ; this was: a signal then is for the stack it is on
+      (signal-stack! 0 SS_DISABLE)
+      result)))
+
+;;; The running thread's handler runs on the guard-bytes at AT; with FLAGS
+;;; SS_DISABLE, on whatever stack the thread is on.
+(defn signal-stack! [(at i64) (flags i64)] (-> void)
+  (let [config (primitive/alloc-stack (array i8 64))
+        c (primitive/cast i64 config)]
+    (for k (range 0 STACK_T_SIZE) (store! (primitive/cast (ptr i8) (+ c k)) (primitive/cast i8 0)))
+    (store! (primitive/cast (ptr i64) c) at)
+    (store! (primitive/cast (ptr i64) (+ c STACK_T_SIZE_OFFSET)) (guard-bytes))
+    (store! (primitive/cast (ptr i32) (+ c STACK_T_FLAGS_OFFSET)) (primitive/cast i32 flags))
+    (when (!= (sigaltstack (primitive/cast (ptr i8) config) (primitive/cast (ptr i8) 0)) 0)
+      (panic "loom.faults: the system refused a thread's signal stack")))
+  (do))

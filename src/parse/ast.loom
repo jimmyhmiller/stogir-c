@@ -1,0 +1,248 @@
+// Typed ISO C11/C17 AST & Translation Unit Representation
+
+use c.types *;
+
+// Unary operator codes
+const UN_POS: i64 = 1;
+const UN_NEG: i64 = 2;
+const UN_NOT: i64 = 3;      // !
+const UN_BITNOT: i64 = 4;   // ~
+
+// Binary operator codes (matches c11.cspec binop_code 1..18)
+const BIN_LOR: i64 = 1;
+const BIN_LAND: i64 = 2;
+const BIN_BOR: i64 = 3;
+const BIN_BXOR: i64 = 4;
+const BIN_BAND: i64 = 5;
+const BIN_EQ: i64 = 6;
+const BIN_NE: i64 = 7;
+const BIN_LT: i64 = 8;
+const BIN_LE: i64 = 9;
+const BIN_GT: i64 = 10;
+const BIN_GE: i64 = 11;
+const BIN_SHL: i64 = 12;
+const BIN_SHR: i64 = 13;
+const BIN_ADD: i64 = 14;
+const BIN_SUB: i64 = 15;
+const BIN_MUL: i64 = 16;
+const BIN_DIV: i64 = 17;
+const BIN_MOD: i64 = 18;
+
+// Atomic op codes
+const AT_LOAD: i64 = 1;
+const AT_STORE: i64 = 2;
+const AT_XCHG: i64 = 3;
+const AT_CAS: i64 = 4;
+const AT_FETCH_ADD: i64 = 5;
+const AT_FETCH_SUB: i64 = 6;
+const AT_FETCH_AND: i64 = 7;
+const AT_FETCH_OR: i64 = 8;
+const AT_FETCH_XOR: i64 = 9;
+const AT_FENCE: i64 = 10;
+const AT_SYNC_BCAS: i64 = 11;
+const AT_SYNC_VCAS: i64 = 12;
+
+// Builtin op codes
+const BI_CLZ: i64 = 1;
+const BI_CTZ: i64 = 2;
+const BI_POPCNT: i64 = 3;
+const BI_BSWAP: i64 = 4;
+const BI_UNREACHABLE: i64 = 5;
+const BI_TRAP: i64 = 6;
+const BI_ALLOCA: i64 = 7;
+const BI_MEMCPY: i64 = 8;
+const BI_MEMMOVE: i64 = 9;
+const BI_MEMSET: i64 = 10;
+const BI_FABS: i64 = 11;
+const BI_SQRT: i64 = 12;
+const BI_ADDO: i64 = 13;
+const BI_SUBO: i64 = 14;
+const BI_MULO: i64 = 15;
+const BI_FRAME_ADDR: i64 = 16;
+
+// Storage class / linkage flags
+const SC_NONE: i64 = 0;
+const SC_EXTERN: i64 = 1;
+const SC_STATIC: i64 = 2;
+const SC_TYPEDEF: i64 = 3;
+const SC_AUTO: i64 = 4;
+const SC_REGISTER: i64 = 5;
+
+record InitItem {
+  offset: i64,
+  ty: CType,
+  is_bitfield: bool,
+  bit_offset: i64,
+  bit_width: i64,
+  expr: Expr,
+}
+
+data Expr {
+  EInt(value: i64, ty: CType, line: i64),
+  EFloat(value: f64, ty: CType, line: i64),
+  EStr(bytes: List[i64], elem_size: i64, ty: CType, line: i64),
+  EVar(name: Text, var_id: i64, is_global: bool, is_func: bool, is_tls: bool, ty: CType, line: i64),
+  EUnary(op: i64, x: Expr, ty: CType, line: i64),
+  EBin(op: i64, lhs: Expr, rhs: Expr, ty: CType, line: i64),
+  EAssign(lhs: Expr, rhs: Expr, ty: CType, line: i64),
+  ECompoundAssign(op: i64, lhs: Expr, rhs: Expr, op_ty: CType, ty: CType, line: i64),
+  ECond(cond: Expr, yes: Expr, no: Expr, ty: CType, line: i64),
+  ECall(callee: Expr, args: List[Expr], ty: CType, line: i64),
+  EMember(base: Expr, is_arrow: bool, offset: i64, is_bitfield: bool, bit_offset: i64, bit_width: i64, ty: CType, line: i64),
+  ECast(x: Expr, ty: CType, line: i64),
+  EAddr(x: Expr, ty: CType, line: i64),
+  ELabelAddr(label: Text, label_id: i64, ty: CType, line: i64),
+  EDeref(x: Expr, ty: CType, line: i64),
+  EIncDec(x: Expr, is_inc: bool, is_post: bool, ty: CType, line: i64),
+  EComma(lhs: Expr, rhs: Expr, ty: CType, line: i64),
+  ECompoundLit(items: List[InitItem], total_size: i64, ty: CType, line: i64),
+  EStmtExpr(stmts: List[Stmt], result: Option[Expr], ty: CType, line: i64),
+  EVaStart(ap: Expr, last_param_idx: i64, ty: CType, line: i64),
+  EVaEnd(ap: Expr, ty: CType, line: i64),
+  EVaArg(ap: Expr, arg_ty: CType, ty: CType, line: i64),
+  EVaCopy(dst: Expr, src: Expr, ty: CType, line: i64),
+  EAtomic(op: i64, args: List[Expr], elem_ty: CType, ty: CType, line: i64),
+  EBuiltin(op: i64, args: List[Expr], ty: CType, line: i64),
+  EZero(ty: CType, line: i64),
+}
+
+data Stmt {
+  SEmpty(line: i64),
+  SBlock(stmts: List[Stmt], line: i64),
+  SExpr(expr: Expr, line: i64),
+  SIf(cond: Expr, yes: Stmt, no: Option[Stmt], line: i64),
+  SWhile(cond: Expr, body: Stmt, line: i64),
+  SDoWhile(body: Stmt, cond: Expr, line: i64),
+  SFor(init: Option[Stmt], cond: Option[Expr], step: Option[Expr], body: Stmt, line: i64),
+  SSwitch(expr: Expr, body: Stmt, cases: List[CaseEntry], has_default: bool, default_id: i64, line: i64),
+  SCase(case_id: i64, stmt: Stmt, line: i64),
+  SDefault(default_id: i64, stmt: Stmt, line: i64),
+  SBreak(line: i64),
+  SContinue(line: i64),
+  SReturn(value: Option[Expr], line: i64),
+  SGoto(label: Text, line: i64),
+  SGotoExpr(target: Expr, line: i64),
+  SLabel(label: Text, stmt: Stmt, line: i64),
+  SLocalInit(var_id: i64, ty: CType, items: List[InitItem], has_init: bool, vla_len: Option[Expr], line: i64),
+}
+
+record CaseEntry {
+  lo: i64,
+  hi: i64,
+  case_id: i64,
+}
+
+record LocalVar {
+  id: i64,
+  name: Text,
+  ty: CType,
+  align: i64,
+  is_param: bool,
+  param_idx: i64,
+  is_vla: bool,
+}
+
+record GlobalVar {
+  name: Text,
+  sym_name: Text,
+  ty: CType,
+  align: i64,
+  is_static: bool,
+  is_extern: bool,
+  is_tls: bool,
+  is_const_sec: bool,
+  has_init: bool,
+  is_tentative: bool,
+  items: List[InitItem],
+}
+
+record LabelIdEntry {
+  name: Text,
+  id: i64,
+}
+
+record FuncDef {
+  name: Text,
+  ty: CType,
+  ret_ty: CType,
+  params: List[LocalVar],
+  locals: List[LocalVar],
+  is_static: bool,
+  is_inline: bool,
+  is_gnu_inline: bool,
+  has_ext_decl: bool,
+  is_variadic: bool,
+  has_body: bool,
+  returns_twice: bool,
+  addr_labels: List[LabelIdEntry],
+  body: Stmt,
+}
+
+record TransUnit {
+  env: TypeEnv,
+  globals: List[GlobalVar],
+  funcs: List[FuncDef],
+  errors: List[Text],
+}
+
+fn expr_ty(e: Expr) -> CType {
+  match e {
+    EInt(_, t, _) => t
+    EFloat(_, t, _) => t
+    EStr(_, _, t, _) => t
+    EVar(_, _, _, _, _, t, _) => t
+    EUnary(_, _, t, _) => t
+    EBin(_, _, _, t, _) => t
+    EAssign(_, _, t, _) => t
+    ECompoundAssign(_, _, _, _, t, _) => t
+    ECond(_, _, _, t, _) => t
+    ECall(_, _, t, _) => t
+    EMember(_, _, _, _, _, _, t, _) => t
+    ECast(_, t, _) => t
+    EAddr(_, t, _) => t
+    ELabelAddr(_, _, t, _) => t
+    EDeref(_, t, _) => t
+    EIncDec(_, _, _, t, _) => t
+    EComma(_, _, t, _) => t
+    ECompoundLit(_, _, t, _) => t
+    EStmtExpr(_, _, t, _) => t
+    EVaStart(_, _, t, _) => t
+    EVaEnd(_, t, _) => t
+    EVaArg(_, _, t, _) => t
+    EVaCopy(_, _, t, _) => t
+    EAtomic(_, _, _, t, _) => t
+    EBuiltin(_, _, t, _) => t
+    EZero(t, _) => t
+  }
+}
+
+fn expr_line(e: Expr) -> i64 {
+  match e {
+    EInt(_, _, l) => l
+    EFloat(_, _, l) => l
+    EStr(_, _, _, l) => l
+    EVar(_, _, _, _, _, _, l) => l
+    EUnary(_, _, _, l) => l
+    EBin(_, _, _, _, l) => l
+    EAssign(_, _, _, l) => l
+    ECompoundAssign(_, _, _, _, _, l) => l
+    ECond(_, _, _, _, l) => l
+    ECall(_, _, _, l) => l
+    EMember(_, _, _, _, _, _, _, l) => l
+    ECast(_, _, l) => l
+    EAddr(_, _, l) => l
+    ELabelAddr(_, _, _, l) => l
+    EDeref(_, _, l) => l
+    EIncDec(_, _, _, _, l) => l
+    EComma(_, _, _, l) => l
+    ECompoundLit(_, _, _, l) => l
+    EStmtExpr(_, _, _, l) => l
+    EVaStart(_, _, _, l) => l
+    EVaEnd(_, _, l) => l
+    EVaArg(_, _, _, l) => l
+    EVaCopy(_, _, _, l) => l
+    EAtomic(_, _, _, _, l) => l
+    EBuiltin(_, _, _, l) => l
+    EZero(_, l) => l
+  }
+}

@@ -1,0 +1,231 @@
+// ISO C11/C17 Type System & Tag Table (structs, unions, enums, qualifiers, bitfields)
+//
+// Targets LP64 (arm64-apple-darwin & x86_64-unknown-linux-gnu):
+//   char=1, short=2, int=4, long=8, long long=8, ptr=8, float=4, double=8,
+//   long double=8, __int128=16, _Bool=1.
+
+record FieldInfo {
+  name: Text,         // "" for anonymous struct/union or unnamed bitfield
+  ty: CType,
+  offset: i64,        // byte offset within enclosing record
+  is_bitfield: bool,
+  bit_offset: i64,    // bit offset within storage unit (0..width*8-1)
+  bit_width: i64,     // width in bits (0 for zero-width alignment boundary)
+}
+
+record TagDef {
+  id: i64,
+  name: Text,
+  is_union: bool,
+  is_enum: bool,
+  enum_unsigned: bool,
+  is_complete: bool,
+  size: i64,
+  align: i64,
+  packed: bool,
+  pack_max: i64,      // 0 = natural, else #pragma pack(N)
+  explicit_align: i64,
+  fields: List[FieldInfo],
+}
+
+record ParamType {
+  name: Text,
+  ty: CType,
+}
+
+data CType {
+  TyVoid,
+  TyBool,
+  TyChar,
+  TySChar,
+  TyUChar,
+  TyShort,
+  TyUShort,
+  TyInt,
+  TyUInt,
+  TyLong,
+  TyULong,
+  TyLLong,
+  TyULLong,
+  TyI128,
+  TyU128,
+  TyFloat,
+  TyDouble,
+  TyLDouble,
+  TyPtr(to: CType),
+  TyArray(elem: CType, count: i64, has_len: bool, is_vla: bool),
+  TyFunc(ret: CType, params: List[ParamType], is_variadic: bool, is_oldstyle: bool),
+  TyStruct(id: i64),
+  TyUnion(id: i64),
+  TyEnum(id: i64),
+  TyQual(inner: CType, is_const: bool, is_volatile: bool, is_restrict: bool, is_atomic: bool),
+  TyVaList,
+}
+
+record TypeEnv {
+  tags: List[TagDef],
+  is_x64: bool,
+  char_signed: bool,
+}
+
+fn new_type_env(is_x64: bool, char_signed: bool) -> TypeEnv {
+  TypeEnv {
+    tags: List[TagDef](),
+    is_x64: is_x64,
+    char_signed: char_signed,
+  }
+}
+
+fn new_tag(env: TypeEnv, name: Text, is_union: bool, is_enum: bool) -> i64 {
+  let id = len(env.tags);
+  env.tags.push(TagDef {
+    id: id,
+    name: name,
+    is_union: is_union,
+    is_enum: is_enum,
+    enum_unsigned: is_enum,
+    is_complete: is_enum,
+    size: if is_enum { 4 } else { 0 },
+    align: if is_enum { 4 } else { 1 },
+    packed: false,
+    pack_max: 0,
+    explicit_align: 0,
+    fields: List[FieldInfo](),
+  });
+  id
+}
+
+fn unqual(t: CType) -> CType {
+  match t {
+    TyQual(inner, _, _, _, _) => unqual(inner)
+    _ => t
+  }
+}
+
+fn is_volatile_ty(t: CType) -> bool {
+  match t {
+    TyQual(inner, _, v, _, a) => v or a or is_volatile_ty(inner)
+    _ => false
+  }
+}
+
+fn is_atomic_ty(t: CType) -> bool {
+  match t {
+    TyQual(inner, _, _, _, a) => a or is_atomic_ty(inner)
+    _ => false
+  }
+}
+
+fn is_const_ty(t: CType) -> bool {
+  match t {
+    TyQual(inner, c, _, _, _) => c or is_const_ty(inner)
+    _ => false
+  }
+}
+
+fn add_quals(t: CType, c: bool, v: bool, r: bool, a: bool) -> CType {
+  if not c and not v and not r and not a { return t; }
+  match t {
+    TyQual(inner, ic, iv, ir, ia) => TyQual(inner, ic or c, iv or v, ir or r, ia or a)
+    _ => TyQual(t, c, v, r, a)
+  }
+}
+
+fn is_record_ty(t: CType) -> bool {
+  match unqual(t) {
+    TyStruct(_) | TyUnion(_) => true
+    _ => false
+  }
+}
+
+fn is_array_ty(t: CType) -> bool {
+  match unqual(t) {
+    TyArray(_, _, _, _) => true
+    _ => false
+  }
+}
+
+fn is_func_ty(t: CType) -> bool {
+  match unqual(t) {
+    TyFunc(_, _, _, _) => true
+    _ => false
+  }
+}
+
+fn is_ptr_ty(t: CType) -> bool {
+  match unqual(t) {
+    TyPtr(_) => true
+    _ => false
+  }
+}
+
+fn is_void_ty(t: CType) -> bool {
+  match unqual(t) {
+    TyVoid => true
+    _ => false
+  }
+}
+
+fn pointee_of(t: CType) -> CType {
+  match unqual(t) {
+    TyPtr(to) => to
+    TyArray(elem, _, _, _) => elem
+    _ => TyVoid
+  }
+}
+
+// Size and alignment of any C11 type under LP64
+fn type_size(env: TypeEnv, t: CType) -> i64 {
+  match unqual(t) {
+    TyVoid => 1 // GNU extension: sizeof(void) == 1 in ptr arithmetic
+    TyBool => 1
+    TyChar | TySChar | TyUChar => 1
+    TyShort | TyUShort => 2
+    TyInt | TyUInt | TyEnum(_) => 4
+    TyLong | TyULong | TyLLong | TyULLong => 8
+    TyI128 | TyU128 => 16
+    TyFloat => 4
+    TyDouble | TyLDouble => 8
+    TyPtr(_) => 8
+    TyFunc(_, _, _, _) => 1
+    TyArray(elem, count, has_len, _) => if has_len { type_size(env, elem) * count } else { 0 }
+    TyStruct(id) | TyUnion(id) => env.tags[id].size
+    TyVaList => if env.is_x64 { 24 } else { 8 }
+    TyQual(inner, _, _, _, _) => type_size(env, inner)
+  }
+}
+
+fn type_align(env: TypeEnv, t: CType) -> i64 {
+  match unqual(t) {
+    TyVoid => 1
+    TyBool | TyChar | TySChar | TyUChar => 1
+    TyShort | TyUShort => 2
+    TyInt | TyUInt | TyEnum(_) => 4
+    TyLong | TyULong | TyLLong | TyULLong => 8
+    TyI128 | TyU128 => 16
+    TyFloat => 4
+    TyDouble | TyLDouble => 8
+    TyPtr(_) => 8
+    TyFunc(_, _, _, _) => 1
+    TyArray(elem, _, _, _) => type_align(env, elem)
+    TyStruct(id) | TyUnion(id) => env.tags[id].align
+    TyVaList => 8
+    TyQual(inner, _, _, _, _) => type_align(env, inner)
+  }
+}
+
+fn is_enum_unsigned(env: TypeEnv, t: CType) -> bool {
+  match unqual(t) {
+    TyEnum(id) => env.tags[id].enum_unsigned
+    _ => false
+  }
+}
+
+fn is_complete_ty(env: TypeEnv, t: CType) -> bool {
+  match unqual(t) {
+    TyVoid => false
+    TyArray(elem, _, has_len, is_vla) => (has_len or is_vla) and is_complete_ty(env, elem)
+    TyStruct(id) | TyUnion(id) => env.tags[id].is_complete
+    _ => true
+  }
+}

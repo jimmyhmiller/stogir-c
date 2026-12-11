@@ -1,0 +1,2765 @@
+// Complete ISO C11/C17 + pragmatic GNU typedef-aware Parser & Semantic Analyzer.
+//
+// Uses:
+//   - c.spec  (.cspec)  for keyword roles & binary operator precedence/codes
+//   - c.conv  (.logic)  for C11 integer promotions, usual arithmetic conversions,
+//                       array/function decay, and type compatibility
+//   - c.layout (.loom)  for struct/union/bitfield layout & anonymous member lookup
+//   - c.const  (.loom)  for C11 integer & address constant expression evaluation
+
+use c.spec as spec;
+use c.lex *;
+use c.types *;
+use c.conv *;
+use c.layout *;
+use c.ast *;
+use c.const as kconst;
+
+data SymKind {
+  SymVar(var_id: i64, sym_name: Text, is_global: bool, is_func: bool, is_tls: bool, ty: CType),
+  SymTypedef(ty: CType),
+  SymEnumConst(value: i64),
+}
+
+record Scope {
+  syms: Map[Text, SymKind],
+  tags: Map[Text, i64],
+}
+
+record DeclSpecs {
+  ty: CType,
+  storage: i64,
+  is_inline: bool,
+  is_noreturn: bool,
+  is_thread_local: bool,
+  packed: bool,
+  explicit_align: i64,
+  returns_twice: bool,
+  gnu_inline: bool,
+}
+
+record DeclResult {
+  name: Text,
+  ty: CType,
+  param_names: List[Text],
+  is_kr: bool,
+  vla_expr: Option[Expr],
+}
+
+record SwitchCtx {
+  cases: List[CaseEntry],
+  has_default: bool,
+  default_id: i64,
+}
+
+record Parser {
+  toks: List[Token],
+  pos: i64,
+  env: TypeEnv,
+  scopes: List[Scope],
+  globals: List[GlobalVar],
+  global_idx: Map[Text, i64],
+  funcs: List[FuncDef],
+  func_idx: Map[Text, i64],
+  errors: List[Text],
+  // Active function state
+  in_func: bool,
+  cur_func_name: Text,
+  cur_ret_ty: CType,
+  cur_locals: List[LocalVar],
+  cur_params: List[LocalVar],
+  cur_returns_twice: bool,
+  cur_addr_labels: Map[Text, i64],
+  cur_addr_label_list: List[LabelIdEntry],
+  // Switch stack & unique IDs
+  switches: List[SwitchCtx],
+  next_id: i64,
+  // #pragma pack stack
+  pack_stack: List[i64],
+  cur_pack: i64,
+}
+
+fn new_scope() -> Scope {
+  Scope { syms: Map[Text, SymKind](), tags: Map[Text, i64]() }
+}
+
+fn new_parser(toks: List[Token], is_x64: bool, char_signed: bool) -> Parser {
+  let scopes = List[Scope]();
+  scopes.push(new_scope());
+  let env = new_type_env(is_x64, char_signed);
+  let p = Parser {
+    toks: toks,
+    pos: 0,
+    env: env,
+    scopes: scopes,
+    globals: List[GlobalVar](),
+    global_idx: Map[Text, i64](),
+    funcs: List[FuncDef](),
+    func_idx: Map[Text, i64](),
+    errors: List[Text](),
+    in_func: false,
+    cur_func_name: "",
+    cur_ret_ty: TyVoid,
+    cur_locals: List[LocalVar](),
+    cur_params: List[LocalVar](),
+    cur_returns_twice: false,
+    cur_addr_labels: Map[Text, i64](),
+    cur_addr_label_list: List[LabelIdEntry](),
+    switches: List[SwitchCtx](),
+    next_id: 1,
+    pack_stack: List[i64](),
+    cur_pack: 0,
+  };
+  // Predefine __builtin_va_list and common Darwin/GCC builtin typedefs
+  p.scopes[0].syms.put("__builtin_va_list", SymTypedef(TyVaList));
+  p.scopes[0].syms.put("__int128_t", SymTypedef(TyI128));
+  p.scopes[0].syms.put("__uint128_t", SymTypedef(TyU128));
+  p
+}
+
+fn fresh_id(p: Parser) -> i64 {
+  let id = p.next_id;
+  p.next_id += 1;
+  id
+}
+
+fn p_err(p: Parser, t: Token, msg: Text) {
+  p.errors.push("{t.file}:{t.line}: error: {msg}");
+}
+
+// Skip any synthetic #pragma pack tokens while updating parser pack state
+fn consume_pragmas(p: Parser) {
+  while p.pos < len(p.toks) {
+    let t = p.toks[p.pos];
+    match t.kind {
+      TkPragmaPack => {
+        apply_pragma_pack(p, t.pragma_arg);
+        p.pos += 1;
+      }
+      _ => break
+    }
+  }
+}
+
+fn apply_pragma_pack(p: Parser, arg: Text) {
+  if arg == "" {
+    p.cur_pack = 0;
+  } else if arg == "push" {
+    p.pack_stack.push(p.cur_pack);
+  } else if arg == "pop" {
+    if len(p.pack_stack) > 0 {
+      p.cur_pack = p.pack_stack[len(p.pack_stack) - 1];
+      p.pack_stack.pop();
+    } else {
+      p.cur_pack = 0;
+    }
+  } else if len(arg) > 5 and loom::slice_text(arg, 0, 5) == "push," {
+    p.pack_stack.push(p.cur_pack);
+    let num = loom::slice_text(arg, 5, len(arg));
+    p.cur_pack = decode_int(num).value;
+  } else {
+    p.cur_pack = decode_int(arg).value;
+  }
+}
+
+fn peek(p: Parser) -> Token {
+  consume_pragmas(p);
+  if p.pos < len(p.toks) { p.toks[p.pos] }
+  else { mk_tok(TkEof, "", "", 0, false, false) }
+}
+
+fn peek_at(p: Parser, delta: i64) -> Token {
+  consume_pragmas(p);
+  var i = p.pos;
+  var rem = delta;
+  while i < len(p.toks) {
+    match p.toks[i].kind {
+      TkPragmaPack => { i += 1; }
+      _ => {
+        if rem == 0 { return p.toks[i]; }
+        rem -= 1;
+        i += 1;
+      }
+    }
+  }
+  mk_tok(TkEof, "", "", 0, false, false)
+}
+
+fn adv(p: Parser) -> Token {
+  let t = peek(p);
+  match t.kind {
+    TkEof => {}
+    _ => { p.pos += 1; }
+  }
+  t
+}
+
+fn at_eof(p: Parser) -> bool {
+  match peek(p).kind { TkEof => true, _ => false }
+}
+
+fn is_tok(p: Parser, s: Text) -> bool { peek(p).text == s }
+
+fn eat(p: Parser, s: Text) -> bool {
+  if is_tok(p, s) { adv(p); true } else { false }
+}
+
+fn expect(p: Parser, s: Text) {
+  if not eat(p, s) {
+    let t = peek(p);
+    p_err(p, t, "expected '{s}', got '{t.text}'");
+  }
+}
+
+fn push_scope(p: Parser) { p.scopes.push(new_scope()); }
+fn pop_scope(p: Parser) { if len(p.scopes) > 1 { p.scopes.pop(); } }
+
+fn cur_scope(p: Parser) -> Scope { p.scopes[len(p.scopes) - 1] }
+
+fn lookup_sym(p: Parser, name: Text) -> Option[SymKind] {
+  var i = len(p.scopes) - 1;
+  while i >= 0 {
+    if let Some(s) = p.scopes[i].syms.find(name) { return Some(s); }
+    i -= 1;
+  }
+  None
+}
+
+fn lookup_tag(p: Parser, name: Text) -> Option[i64] {
+  var i = len(p.scopes) - 1;
+  while i >= 0 {
+    if let Some(id) = p.scopes[i].tags.find(name) { return Some(id); }
+    i -= 1;
+  }
+  None
+}
+
+fn lookup_tag_cur(p: Parser, name: Text) -> Option[i64] {
+  cur_scope(p).tags.find(name)
+}
+
+fn is_typedef_name(p: Parser, name: Text) -> bool {
+  if let Some(SymTypedef(_)) = lookup_sym(p, name) { true } else { false }
+}
+
+// ============================================================================
+// GNU __attribute__((...)) and __asm__(...) helpers
+// ============================================================================
+
+record AttrInfo {
+  packed: bool,
+  align: i64,
+  noreturn: bool,
+  returns_twice: bool,
+  gnu_inline: bool,
+  asm_name: Text,
+}
+
+fn empty_attrs() -> AttrInfo {
+  AttrInfo { packed: false, align: 0, noreturn: false, returns_twice: false, gnu_inline: false, asm_name: "" }
+}
+
+fn skip_balanced_parens(p: Parser) {
+  if not eat(p, "(") { return; }
+  var depth = 1;
+  while not at_eof(p) and depth > 0 {
+    let t = adv(p);
+    if t.text == "(" { depth += 1; }
+    else if t.text == ")" { depth -= 1; }
+  }
+}
+
+fn parse_gnu_attrs(p: Parser, a: AttrInfo) {
+  loop {
+    let t = peek(p).text;
+    if t == "__attribute__" or t == "__attribute" {
+      adv(p);
+      if eat(p, "(") and eat(p, "(") {
+        while not at_eof(p) and not is_tok(p, ")") {
+          if eat(p, ",") { continue; }
+          let nm = adv(p).text;
+          if nm == "packed" or nm == "__packed__" {
+            a.packed = true;
+          } else if nm == "aligned" or nm == "__aligned__" {
+            if eat(p, "(") {
+              let e = parse_assign_expr(p);
+              let cv = kconst::eval_const(p.env, e);
+              if cv.ok and cv.iv > a.align { a.align = cv.iv; }
+              expect(p, ")");
+            } else {
+              if 16 > a.align { a.align = 16; }
+            }
+          } else if nm == "noreturn" or nm == "__noreturn__" {
+            a.noreturn = true;
+          } else if nm == "returns_twice" or nm == "__returns_twice__" {
+            a.returns_twice = true;
+          } else if nm == "gnu_inline" or nm == "__gnu_inline__" {
+            a.gnu_inline = true;
+          } else if is_tok(p, "(") {
+            skip_balanced_parens(p);
+          }
+        }
+        eat(p, ")");
+        eat(p, ")");
+      }
+    } else if t == "__asm" or t == "__asm__" or t == "asm" {
+      adv(p);
+      if is_tok(p, "volatile") or is_tok(p, "__volatile__") or is_tok(p, "__volatile") or is_tok(p, "goto") {
+        adv(p);
+      }
+      if eat(p, "(") {
+        var depth = 1;
+        // Capture asm symbol label if simple string literal (e.g. macOS __DARWIN_ALIAS)
+        let first = peek(p);
+        match first.kind {
+          TkStr => {
+            if peek_at(p, 1).text == ")" {
+              let lit = decode_string_parts([first.text]);
+              let sb = loom::text_builder();
+              for k in 0..len(lit.bytes) - 1 { loom::add_byte(sb, lit.bytes[k] as u8); }
+              let raw_nm = loom::finish_text(sb);
+              // On Darwin, __asm("_foo") gives Mach-O symbol name with leading '_'
+              if len(raw_nm) > 0 and raw_nm[0] == '_' and not p.env.is_x64 {
+                a.asm_name = loom::slice_text(raw_nm, 1, len(raw_nm));
+              } else {
+                a.asm_name = raw_nm;
+              }
+            }
+          }
+          _ => {}
+        }
+        while not at_eof(p) and depth > 0 {
+          let x = adv(p);
+          if x.text == "(" { depth += 1; }
+          else if x.text == ")" { depth -= 1; }
+        }
+      }
+    } else if t == "__extension__" {
+      adv(p);
+    } else {
+      break;
+    }
+  }
+}
+
+// ============================================================================
+// Declaration Specifiers & Type Names
+// ============================================================================
+
+fn is_type_start(p: Parser) -> bool {
+  let t = peek(p);
+  match t.kind {
+    TkIdent => {
+      let r = spec::keyword_role(t.text);
+      if r == 1 or r == 2 or r == 3 or r == 4 or r == 6 { return true; }
+      if t.text == "_Alignas" or t.text == "typeof" or t.text == "__typeof" or t.text == "__typeof__"
+         or t.text == "__attribute__" or t.text == "__attribute" or t.text == "__extension__"
+         or t.text == "__signed" or t.text == "__signed__" or t.text == "__auto_type" {
+        return true;
+      }
+      is_typedef_name(p, t.text)
+    }
+    _ => false
+  }
+}
+
+fn is_type_name_start(p: Parser) -> bool {
+  let t = peek(p);
+  match t.kind {
+    TkIdent => {
+      let r = spec::keyword_role(t.text);
+      if r == 1 or r == 3 or r == 6 { return true; }
+      if t.text == "typeof" or t.text == "__typeof" or t.text == "__typeof__"
+         or t.text == "__signed" or t.text == "__signed__"
+         or t.text == "__attribute__" or t.text == "__attribute" or t.text == "__extension__" {
+        return true;
+      }
+      is_typedef_name(p, t.text)
+    }
+    _ => false
+  }
+}
+
+fn parse_decl_specs(p: Parser) -> DeclSpecs {
+  var storage = SC_NONE;
+  var is_inline = false;
+  var is_noreturn = false;
+  var is_tls = false;
+  var q_const = false;
+  var q_vol = false;
+  var q_rest = false;
+  var q_atom = false;
+  var explicit_align = 0;
+  let attrs = empty_attrs();
+
+  // Type specifier counters (C11 §6.7.2)
+  var has_ty = false;
+  var base_ty = TyInt;
+  var c_void = 0;
+  var c_bool = 0;
+  var c_char = 0;
+  var c_short = 0;
+  var c_int = 0;
+  var c_long = 0;
+  var c_float = 0;
+  var c_double = 0;
+  var c_signed = 0;
+  var c_unsigned = 0;
+  var c_i128 = 0;
+
+  while not at_eof(p) {
+    let t = peek(p);
+    match t.kind {
+      TkIdent => {}
+      _ => break
+    }
+    let w = t.text;
+    if w == "__attribute__" or w == "__attribute" or w == "__extension__" {
+      parse_gnu_attrs(p, attrs);
+      continue;
+    }
+    // Storage class
+    if w == "typedef" { adv(p); storage = SC_TYPEDEF; continue; }
+    if w == "extern" { adv(p); storage = SC_EXTERN; continue; }
+    if w == "static" { adv(p); storage = SC_STATIC; continue; }
+    if w == "auto" { adv(p); if storage == SC_NONE { storage = SC_AUTO; } continue; }
+    if w == "register" { adv(p); if storage == SC_NONE { storage = SC_REGISTER; } continue; }
+    if w == "_Thread_local" or w == "__thread" { adv(p); is_tls = true; continue; }
+    // Function specifiers
+    if w == "inline" or w == "__inline" or w == "__inline__" { adv(p); is_inline = true; continue; }
+    if w == "_Noreturn" { adv(p); is_noreturn = true; continue; }
+    // Type qualifiers
+    if w == "const" or w == "__const" or w == "__const__" { adv(p); q_const = true; continue; }
+    if w == "volatile" or w == "__volatile" or w == "__volatile__" { adv(p); q_vol = true; continue; }
+    if w == "restrict" or w == "__restrict" or w == "__restrict__" { adv(p); q_rest = true; continue; }
+    if w == "_Atomic" {
+      adv(p);
+      if eat(p, "(") {
+        // C11 §6.7.2.4 atomic-type-specifier: _Atomic(type-name)
+        let inner = parse_type_name(p);
+        expect(p, ")");
+        base_ty = add_quals(inner, false, false, false, true);
+        has_ty = true;
+      } else {
+        q_atom = true;
+      }
+      continue;
+    }
+    // _Alignas(type-name | constant-expr)
+    if w == "_Alignas" {
+      adv(p);
+      expect(p, "(");
+      let al = if is_type_name_start(p) {
+        type_align(p.env, parse_type_name(p))
+      } else {
+        let e = parse_assign_expr(p);
+        kconst::eval_const(p.env, e).iv
+      };
+      expect(p, ")");
+      if al > explicit_align { explicit_align = al; }
+      continue;
+    }
+    // typeof(type | expr)
+    if w == "typeof" or w == "__typeof" or w == "__typeof__" {
+      adv(p);
+      expect(p, "(");
+      if is_type_name_start(p) {
+        base_ty = parse_type_name(p);
+      } else {
+        let e = parse_expr(p);
+        base_ty = expr_ty(e);
+      }
+      expect(p, ")");
+      has_ty = true;
+      continue;
+    }
+    // Primitive type keywords
+    if w == "void" { adv(p); c_void += 1; continue; }
+    if w == "_Bool" { adv(p); c_bool += 1; continue; }
+    if w == "char" { adv(p); c_char += 1; continue; }
+    if w == "short" { adv(p); c_short += 1; continue; }
+    if w == "int" { adv(p); c_int += 1; continue; }
+    if w == "long" { adv(p); c_long += 1; continue; }
+    if w == "float" or w == "_Float16" or w == "__fp16" or w == "_Float32" { adv(p); c_float += 1; continue; }
+    if w == "double" or w == "_Float64" { adv(p); c_double += 1; continue; }
+    if w == "signed" or w == "__signed" or w == "__signed__" { adv(p); c_signed += 1; continue; }
+    if w == "unsigned" { adv(p); c_unsigned += 1; continue; }
+    if w == "__int128" { adv(p); c_i128 += 1; continue; }
+    if w == "_Complex" { adv(p); continue; }
+    // struct / union / enum
+    if w == "struct" or w == "union" {
+      if has_ty or c_void + c_bool + c_char + c_short + c_int + c_long + c_float + c_double + c_signed + c_unsigned + c_i128 > 0 {
+        break;
+      }
+      base_ty = parse_struct_or_union(p);
+      has_ty = true;
+      continue;
+    }
+    if w == "enum" {
+      if has_ty or c_void + c_bool + c_char + c_short + c_int + c_long + c_float + c_double + c_signed + c_unsigned + c_i128 > 0 {
+        break;
+      }
+      base_ty = parse_enum(p);
+      has_ty = true;
+      continue;
+    }
+    // Typedef name (only if no other type specifier has been seen yet!)
+    let any_prim = has_ty or (c_void + c_bool + c_char + c_short + c_int + c_long + c_float + c_double + c_signed + c_unsigned + c_i128 > 0);
+    if not any_prim {
+      if let Some(SymTypedef(td_ty)) = lookup_sym(p, w) {
+        adv(p);
+        base_ty = td_ty;
+        has_ty = true;
+        continue;
+      }
+    }
+    break;
+  }
+
+  let ty = if has_ty {
+    base_ty
+  } else if c_void > 0 { TyVoid }
+  else if c_bool > 0 { TyBool }
+  else if c_float > 0 { TyFloat }
+  else if c_double > 0 { if c_long > 0 { TyLDouble } else { TyDouble } }
+  else if c_i128 > 0 { if c_unsigned > 0 { TyU128 } else { TyI128 } }
+  else if c_char > 0 {
+    if c_unsigned > 0 { TyUChar }
+    else if c_signed > 0 { TySChar }
+    else { TyChar }
+  } else if c_short > 0 {
+    if c_unsigned > 0 { TyUShort } else { TyShort }
+  } else if c_long >= 2 {
+    if c_unsigned > 0 { TyULLong } else { TyLLong }
+  } else if c_long == 1 {
+    if c_unsigned > 0 { TyULong } else { TyLong }
+  } else if c_unsigned > 0 {
+    TyUInt
+  } else {
+    TyInt
+  };
+
+  let al = if attrs.align > explicit_align { attrs.align } else { explicit_align };
+  DeclSpecs {
+    ty: add_quals(ty, q_const, q_vol, q_rest, q_atom),
+    storage: storage,
+    is_inline: is_inline,
+    is_noreturn: is_noreturn or attrs.noreturn,
+    is_thread_local: is_tls,
+    packed: attrs.packed,
+    explicit_align: al,
+    returns_twice: attrs.returns_twice,
+    gnu_inline: attrs.gnu_inline,
+  }
+}
+
+// ============================================================================
+// Struct, Union, and Enum parsing
+// ============================================================================
+
+fn parse_struct_or_union(p: Parser) -> CType {
+  let kw = adv(p).text;
+  let is_union = kw == "union";
+  let attrs = empty_attrs();
+  parse_gnu_attrs(p, attrs);
+
+  var tag_name = "";
+  match peek(p).kind {
+    TkIdent => {
+      if not spec::is_keyword(peek(p).text) {
+        tag_name = adv(p).text;
+      }
+    }
+    _ => {}
+  }
+
+  if not is_tok(p, "\{") {
+    // Forward reference or existing tag
+    let tid = if tag_name != "" {
+      if let Some(existing) = lookup_tag(p, tag_name) {
+        existing
+      } else {
+        let nid = new_tag(p.env, tag_name, is_union, false);
+        cur_scope(p).tags.put(tag_name, nid);
+        nid
+      }
+    } else {
+      new_tag(p.env, "", is_union, false)
+    };
+    return if is_union { TyUnion(tid) } else { TyStruct(tid) };
+  }
+
+  // Definition `{ ... }`: look up in CURRENT scope only (C11 §6.7.2.3p5)
+  let tid = if tag_name != "" {
+    if let Some(existing) = lookup_tag_cur(p, tag_name) {
+      existing
+    } else {
+      let nid = new_tag(p.env, tag_name, is_union, false);
+      cur_scope(p).tags.put(tag_name, nid);
+      nid
+    }
+  } else {
+    new_tag(p.env, "", is_union, false)
+  };
+
+  expect(p, "\{");
+  let members = List[RawMember]();
+  while not at_eof(p) and not is_tok(p, "}") {
+    if eat(p, ";") { continue; }
+    if eat(p, "__extension__") { continue; }
+    if is_tok(p, "_Static_assert") {
+      parse_static_assert(p);
+      continue;
+    }
+    let ds = parse_decl_specs(p);
+    if eat(p, ";") {
+      // Anonymous struct or union member (C11 §6.7.2.1p13)
+      if is_record_ty(ds.ty) {
+        members.push(RawMember {
+          name: "", ty: ds.ty, is_bitfield: false, bit_width: 0, explicit_align: ds.explicit_align,
+        });
+      }
+      continue;
+    }
+    loop {
+      var mname = "";
+      var mty = ds.ty;
+      var is_bf = false;
+      var bw = 0;
+      let mattrs = empty_attrs();
+      if not is_tok(p, ":") {
+        let dr = parse_declarator(p, ds.ty, false);
+        mname = dr.name;
+        mty = dr.ty;
+        parse_gnu_attrs(p, mattrs);
+      }
+      if eat(p, ":") {
+        is_bf = true;
+        let bwe = parse_cond_expr(p);
+        bw = kconst::eval_const(p.env, bwe).iv;
+        parse_gnu_attrs(p, mattrs);
+      }
+      let mal = if mattrs.align > ds.explicit_align { mattrs.align } else { ds.explicit_align };
+      members.push(RawMember {
+        name: mname, ty: mty, is_bitfield: is_bf, bit_width: bw, explicit_align: mal,
+      });
+      if not eat(p, ",") { break; }
+    }
+    expect(p, ";");
+  }
+  expect(p, "}");
+  parse_gnu_attrs(p, attrs);
+  layout_record(p.env, tid, members, attrs.packed, p.cur_pack, attrs.align);
+  if is_union { TyUnion(tid) } else { TyStruct(tid) }
+}
+
+fn parse_enum(p: Parser) -> CType {
+  adv(p); // 'enum'
+  let attrs = empty_attrs();
+  parse_gnu_attrs(p, attrs);
+  var tag_name = "";
+  match peek(p).kind {
+    TkIdent => {
+      if not spec::is_keyword(peek(p).text) {
+        tag_name = adv(p).text;
+      }
+    }
+    _ => {}
+  }
+  // C23 / Apple SDK fixed underlying type: `enum foo : uint64_t { ... }`
+  if eat(p, ":") {
+    parse_type_name(p);
+  }
+  let tid = if tag_name != "" {
+    if is_tok(p, "\{") {
+      if let Some(ex) = lookup_tag_cur(p, tag_name) { ex }
+      else {
+        let nid = new_tag(p.env, tag_name, false, true);
+        cur_scope(p).tags.put(tag_name, nid);
+        nid
+      }
+    } else {
+      if let Some(ex) = lookup_tag(p, tag_name) { ex }
+      else {
+        let nid = new_tag(p.env, tag_name, false, true);
+        cur_scope(p).tags.put(tag_name, nid);
+        nid
+      }
+    }
+  } else {
+    new_tag(p.env, "", false, true)
+  };
+  if eat(p, "\{") {
+    var next_val = 0;
+    var has_neg = false;
+    while not at_eof(p) and not is_tok(p, "}") {
+      let etok = adv(p);
+      let ename = etok.text;
+      parse_gnu_attrs(p, empty_attrs());
+      if eat(p, "=") {
+        let ce = parse_cond_expr(p);
+        next_val = kconst::eval_const(p.env, ce).iv;
+      }
+      if next_val < 0 { has_neg = true; }
+      cur_scope(p).syms.put(ename, SymEnumConst(next_val));
+      next_val += 1;
+      if not eat(p, ",") { break; }
+    }
+    expect(p, "}");
+    parse_gnu_attrs(p, empty_attrs());
+    p.env.tags[tid].enum_unsigned = not has_neg;
+  }
+  TyEnum(tid)
+}
+
+// ============================================================================
+// Declarators & Abstract Declarators (C11 §6.7.6)
+// ============================================================================
+// Uses the clean inside-out placeholder approach: parse outer pointers, then
+// direct-declarator (inner group or name), then suffixes ([], ()), and stitch
+// inner declarator around the suffixed outer type!
+
+data DeclSuffix {
+  SufArray(count: i64, has_len: bool, is_vla: bool, vla_expr: Option[Expr]),
+  SufFunc(params: List[ParamType], param_names: List[Text], is_variadic: bool, is_oldstyle: bool),
+}
+
+fn parse_pointers(p: Parser, base: CType) -> CType {
+  var ty = base;
+  while eat(p, "*") {
+    var qc = false;
+    var qv = false;
+    var qr = false;
+    var qa = false;
+    loop {
+      let w = peek(p).text;
+      if w == "const" or w == "__const" or w == "__const__" { adv(p); qc = true; }
+      else if w == "volatile" or w == "__volatile" or w == "__volatile__" { adv(p); qv = true; }
+      else if w == "restrict" or w == "__restrict" or w == "__restrict__" { adv(p); qr = true; }
+      else if w == "_Atomic" { adv(p); qa = true; }
+      else if w == "__attribute__" or w == "__attribute" { parse_gnu_attrs(p, empty_attrs()); }
+      else if w == "_Nonnull" or w == "_Nullable" or w == "_Null_unspecified" { adv(p); } // Apple SDK nullability
+      else { break; }
+    }
+    ty = add_quals(TyPtr(ty), qc, qv, qr, qa);
+  }
+  ty
+}
+
+fn apply_suffixes(base: CType, sufs: List[DeclSuffix]) -> CType {
+  var ty = base;
+  var i = len(sufs) - 1;
+  while i >= 0 {
+    match sufs[i] {
+      SufArray(cnt, has_len, is_vla, _) => { ty = TyArray(ty, cnt, has_len, is_vla); }
+      SufFunc(params, _, is_var, is_old) => { ty = TyFunc(ty, params, is_var, is_old); }
+    }
+    i -= 1;
+  }
+  ty
+}
+
+fn parse_suffixes(p: Parser) -> List[DeclSuffix] {
+  let sufs = List[DeclSuffix]();
+  loop {
+    if eat(p, "[") {
+      // Optional C99/C11 array parameter qualifiers: static, const, restrict, volatile
+      loop {
+        let w = peek(p).text;
+        if w == "static" or w == "const" or w == "restrict" or w == "volatile"
+           or w == "__restrict" or w == "__restrict__" {
+          adv(p);
+        } else { break; }
+      }
+      if eat(p, "]") {
+        sufs.push(SufArray(0, false, false, None));
+      } else if is_tok(p, "*") and peek_at(p, 1).text == "]" {
+        adv(p);
+        expect(p, "]");
+        sufs.push(SufArray(0, false, true, None));
+      } else {
+        let e = parse_assign_expr(p);
+        expect(p, "]");
+        let cv = kconst::eval_const(p.env, e);
+        if cv.ok and not cv.is_addr and not cv.is_float {
+          sufs.push(SufArray(cv.iv, true, false, None));
+        } else {
+          sufs.push(SufArray(0, false, true, Some(e)));
+        }
+      }
+    } else if eat(p, "(") {
+      let params = List[ParamType]();
+      let pnames = List[Text]();
+      var is_var = false;
+      var is_old = false;
+      if eat(p, ")") {
+        // C11 §6.7.6.3p14: empty `()` is old-style/unspecified parameters
+        is_old = true;
+      } else if is_tok(p, "void") and peek_at(p, 1).text == ")" {
+        adv(p);
+        expect(p, ")");
+      } else if not is_type_start(p) and not is_tok(p, "...") {
+        // K&R identifier list: f(a, b) int a; double b; { ... }
+        is_old = true;
+        while not at_eof(p) and not is_tok(p, ")") {
+          let nm = adv(p).text;
+          pnames.push(nm);
+          params.push(ParamType { name: nm, ty: TyInt });
+          if not eat(p, ",") { break; }
+        }
+        expect(p, ")");
+      } else {
+        while not at_eof(p) and not is_tok(p, ")") {
+          if eat(p, "...") {
+            is_var = true;
+            break;
+          }
+          let pds = parse_decl_specs(p);
+          let pdr = parse_declarator(p, pds.ty, true);
+          parse_gnu_attrs(p, empty_attrs());
+          // C11 §6.7.6.3p7-8: adjust array -> ptr, func -> func ptr
+          let adj = match unqual(pdr.ty) {
+            TyArray(el, _, _, _) => TyPtr(el)
+            TyFunc(_, _, _, _) => TyPtr(unqual(pdr.ty))
+            _ => pdr.ty
+          };
+          pnames.push(pdr.name);
+          params.push(ParamType { name: pdr.name, ty: adj });
+          if not eat(p, ",") { break; }
+        }
+        expect(p, ")");
+      }
+      sufs.push(SufFunc(params, pnames, is_var, is_old));
+    } else {
+      break;
+    }
+  }
+  sufs
+}
+
+// Check if '(' starts a parenthesized inner declarator rather than a parameter list
+fn is_grouped_declarator(p: Parser, allow_abstract: bool) -> bool {
+  if not is_tok(p, "(") { return false; }
+  let nxt = peek_at(p, 1);
+  if nxt.text == ")" { return false; } // empty parameter list `()`
+  if nxt.text == "*" { return true; }
+  if nxt.text == "(" { return true; }
+  if nxt.text == "[" { return true; }
+  if nxt.text == "__attribute__" or nxt.text == "__attribute" { return true; }
+  // `(` followed by a non-keyword, non-typedef identifier is a parenthesized declarator `(name)`
+  match nxt.kind {
+    TkIdent => {
+      if spec::keyword_role(nxt.text) == 0 and not is_typedef_name(p, nxt.text) {
+        return true;
+      }
+    }
+    _ => {}
+  }
+  false
+}
+
+// Placeholder substitution for nested declarators (`int (*f)(int)` etc.)
+const PLACEHOLDER_TAG: i64 = -999999;
+
+fn subst_placeholder(t: CType, repl: CType) -> CType {
+  match t {
+    TyStruct(id) if id == PLACEHOLDER_TAG => repl
+    TyPtr(to) => TyPtr(subst_placeholder(to, repl))
+    TyArray(el, cnt, hl, vla) => TyArray(subst_placeholder(el, repl), cnt, hl, vla)
+    TyFunc(ret, params, iv, io) => TyFunc(subst_placeholder(ret, repl), params, iv, io)
+    TyQual(inner, c, v, r, a) => TyQual(subst_placeholder(inner, repl), c, v, r, a)
+    _ => t
+  }
+}
+
+fn parse_declarator(p: Parser, base: CType, allow_abstract: bool) -> DeclResult {
+  let ptr_ty = parse_pointers(p, base);
+  parse_gnu_attrs(p, empty_attrs());
+  var name = "";
+  var inner_has_group = false;
+  var inner_dr = DeclResult { name: "", ty: TyVoid, param_names: List[Text](), is_kr: false, vla_expr: None };
+
+  if is_grouped_declarator(p, allow_abstract) {
+    adv(p); // '('
+    inner_dr = parse_declarator(p, TyStruct(PLACEHOLDER_TAG), allow_abstract);
+    expect(p, ")");
+    inner_has_group = true;
+    name = inner_dr.name;
+  } else {
+    let t = peek(p);
+    match t.kind {
+      TkIdent => {
+        if not spec::is_keyword(t.text) {
+          name = adv(p).text;
+        }
+      }
+      _ => {}
+    }
+  }
+
+  let sufs = parse_suffixes(p);
+  var vla_e: Option[Expr] = None;
+  var pnames = List[Text]();
+  var is_kr = false;
+  for s in sufs {
+    match s {
+      SufArray(_, _, true, ve) => { vla_e = ve; }
+      SufFunc(_, pns, _, kr) => {
+        if len(pnames) == 0 { pnames = pns; is_kr = kr; }
+      }
+      _ => {}
+    }
+  }
+
+  let outer_ty = apply_suffixes(ptr_ty, sufs);
+  let final_ty = if inner_has_group {
+    if len(inner_dr.param_names) > 0 { pnames = inner_dr.param_names; is_kr = inner_dr.is_kr; }
+    subst_placeholder(inner_dr.ty, outer_ty)
+  } else {
+    outer_ty
+  };
+
+  DeclResult {
+    name: name,
+    ty: final_ty,
+    param_names: pnames,
+    is_kr: is_kr,
+    vla_expr: vla_e,
+  }
+}
+
+fn parse_type_name(p: Parser) -> CType {
+  let ds = parse_decl_specs(p);
+  let dr = parse_declarator(p, ds.ty, true);
+  dr.ty
+}
+
+// ============================================================================
+// Initializers (C11 §6.7.9: scalars, strings, designated & nested aggregates)
+// ============================================================================
+
+record ParsedInit {
+  items: List[InitItem],
+  inferred_ty: CType,
+}
+
+record InitBuilder {
+  items: List[InitItem],
+  max_off: i64,
+  has_map: bool,
+  off_map: Map[i64, i64],
+}
+
+fn push_init_override(ib: InitBuilder, item: InitItem) {
+  // Fast path: strictly increasing offsets with no out-of-order designators yet (O(1)).
+  if not ib.has_map and item.offset > ib.max_off {
+    ib.max_off = item.offset;
+    ib.items.push(item);
+    return;
+  }
+  // Upgrade to hash-indexed override lookup once an initializer grows past 32 items
+  // and encounters an out-of-order / overlapping offset.
+  if not ib.has_map and len(ib.items) > 32 {
+    ib.has_map = true;
+    for i in 0..len(ib.items) {
+      let cur = ib.items[i];
+      if cur.is_bitfield {
+        ib.off_map.put(cur.offset, -1);
+      } else {
+        if let Some(prev) = ib.off_map.find(cur.offset) {
+          if prev != -1 { ib.off_map.put(cur.offset, i); }
+        } else {
+          ib.off_map.put(cur.offset, i);
+        }
+      }
+    }
+  }
+  if ib.has_map {
+    if item.offset > ib.max_off { ib.max_off = item.offset; }
+    if not item.is_bitfield {
+      if let Some(idx) = ib.off_map.find(item.offset) {
+        if idx >= 0 {
+          ib.items[idx] = item;
+          return;
+        }
+        // idx == -1 means a bitfield shares this offset; fall through to exact scan.
+      } else {
+        ib.off_map.put(item.offset, len(ib.items));
+        ib.items.push(item);
+        return;
+      }
+    } else {
+      ib.off_map.put(item.offset, -1);
+    }
+  }
+  // C11 §6.7.9p19: later designated initializer overrides earlier one at same offset/bit
+  for i in 0..len(ib.items) {
+    let cur = ib.items[i];
+    if cur.offset == item.offset and cur.is_bitfield == item.is_bitfield
+       and cur.bit_offset == item.bit_offset and cur.bit_width == item.bit_width {
+      ib.items[i] = item;
+      return;
+    }
+  }
+  if item.offset > ib.max_off { ib.max_off = item.offset; }
+  ib.items.push(item);
+}
+
+fn is_char_array(t: CType) -> bool {
+  match unqual(t) {
+    TyArray(el, _, _, _) => match unqual(el) {
+      TyChar | TySChar | TyUChar => true
+      _ => false
+    }
+    _ => false
+  }
+}
+
+fn is_wide_array(t: CType) -> i64 {
+  match unqual(t) {
+    TyArray(el, _, _, _) => match unqual(el) {
+      TyUShort => 2
+      TyInt | TyUInt => 4
+      _ => 0
+    }
+    _ => 0
+  }
+}
+
+fn parse_initializer(p: Parser, ty: CType) -> ParsedInit {
+  let ib = InitBuilder {
+    items: List[InitItem](),
+    max_off: -1,
+    has_map: false,
+    off_map: Map[i64, i64](),
+  };
+  let inf_ty = parse_init_into(p, ty, 0, ib, true);
+  ParsedInit { items: ib.items, inferred_ty: inf_ty }
+}
+
+fn try_parse_str_for_array(p: Parser) -> List[Text] {
+  let save = p.pos;
+  let had_brace = eat(p, "\{");
+  var parens = 0;
+  while eat(p, "(") { parens += 1; }
+  let parts = List[Text]();
+  while match peek(p).kind { TkStr => true, _ => false } {
+    parts.push(adv(p).text);
+  }
+  if len(parts) == 0 {
+    p.pos = save;
+    return parts;
+  }
+  var ok = true;
+  for _ in 0..parens {
+    if not eat(p, ")") { ok = false; break; }
+  }
+  if ok and had_brace {
+    eat(p, ",");
+    if not eat(p, "}") { ok = false; }
+  }
+  // Ensure next token terminates the initializer (not e.g. `"abc"[0]` or `"abc" + 1`)
+  if ok {
+    let nxt = peek(p).text;
+    if nxt != "," and nxt != "}" and nxt != ";" and nxt != ")" and nxt != "" {
+      ok = false;
+    }
+  }
+  if not ok {
+    p.pos = save;
+    return List[Text]();
+  }
+  parts
+}
+
+fn parse_init_into(p: Parser, ty: CType, base_off: i64, ib: InitBuilder, top_level: bool) -> CType {
+  let ut = unqual(ty);
+
+  // String literal initializing char[] or wchar_t[] (with optional surrounding braces/parens)
+  if is_char_array(ut) or is_wide_array(ut) > 0 {
+    let ln = peek(p).line;
+    let parts = try_parse_str_for_array(p);
+    if len(parts) > 0 {
+      let lit = decode_string_parts(parts);
+      match ut {
+        TyArray(el, cnt, has_len, _) => {
+          let esz = type_size(p.env, el);
+          let n_elems = len(lit.bytes) / lit.elem_size;
+          let final_cnt = if has_len { cnt } else { n_elems };
+          let to_copy = if final_cnt < n_elems { final_cnt } else { n_elems };
+          for i in 0..to_copy {
+            var v = 0;
+            for b in 0..lit.elem_size {
+              v = v | (lit.bytes[i * lit.elem_size + b] << (b * 8));
+            }
+            push_init_override(ib, InitItem {
+              offset: base_off + i * esz,
+              ty: el,
+              is_bitfield: false,
+              bit_offset: 0,
+              bit_width: 0,
+              expr: EInt(v, el, ln),
+            });
+          }
+          return TyArray(el, final_cnt, true, false);
+        }
+        _ => {}
+      }
+    }
+  }
+
+  // Scalar initializer (including braced scalar `{ expr }`)
+  if not is_record_ty(ut) and not is_array_ty(ut) {
+    if eat(p, "\{") {
+      let e = if is_tok(p, "}") { EZero(ty, peek(p).line) } else { parse_assign_expr(p) };
+      eat(p, ",");
+      expect(p, "}");
+      push_init_override(ib, InitItem {
+        offset: base_off, ty: ty, is_bitfield: false, bit_offset: 0, bit_width: 0,
+        expr: implicit_cast(p.env, e, ty),
+      });
+    } else {
+      let e = parse_assign_expr(p);
+      push_init_override(ib, InitItem {
+        offset: base_off, ty: ty, is_bitfield: false, bit_offset: 0, bit_width: 0,
+        expr: implicit_cast(p.env, e, ty),
+      });
+    }
+    return ty;
+  }
+
+  // Struct/union initialized by another expression of compatible record type (not `{`)
+  if is_record_ty(ut) and not is_tok(p, "\{") {
+    let save = p.pos;
+    let err_cnt = len(p.errors);
+    let e = parse_assign_expr(p);
+    if is_record_ty(expr_ty(e)) or top_level {
+      push_init_override(ib, InitItem {
+        offset: base_off, ty: ty, is_bitfield: false, bit_offset: 0, bit_width: 0, expr: e,
+      });
+      return ty;
+    }
+    // Not a record expression: rewind and parse as brace-elided field list!
+    p.pos = save;
+    while len(p.errors) > err_cnt { p.errors.pop(); }
+  }
+
+  // Aggregate brace-enclosed initializer `{ ... }`
+  let has_brace = eat(p, "\{");
+  if has_brace and eat(p, "}") {
+    // Empty `{}` (C23 / GNU zero init)
+    return match ut {
+      TyArray(el, _, false, _) => TyArray(el, 0, true, false)
+      _ => ty
+    };
+  }
+
+  match ut {
+    TyArray(el, cnt, has_len, _) => {
+      let esz = type_size(p.env, el);
+      var idx = 0;
+      var max_idx = 0;
+      while not at_eof(p) and not is_tok(p, "}") {
+        if is_tok(p, "[") or is_tok(p, ".") {
+          // Designated initializer
+          if eat(p, "[") {
+            let ie = parse_cond_expr(p);
+            let lo = kconst::eval_const(p.env, ie).iv;
+            var hi = lo;
+            if eat(p, "...") {
+              let he = parse_cond_expr(p);
+              hi = kconst::eval_const(p.env, he).iv;
+            }
+            expect(p, "]");
+            if is_tok(p, ".") or is_tok(p, "[") {
+              // Nested designator chain `[idx].field... = value`
+              parse_designator_chain(p, el, base_off + lo * esz, ib);
+            } else {
+              eat(p, "=");
+              if hi > lo {
+                let val_e = parse_assign_expr(p);
+                for r in lo..hi + 1 {
+                  push_init_override(ib, InitItem {
+                    offset: base_off + r * esz, ty: el, is_bitfield: false, bit_offset: 0, bit_width: 0,
+                    expr: implicit_cast(p.env, val_e, el),
+                  });
+                }
+              } else {
+                parse_init_into(p, el, base_off + lo * esz, ib, false);
+              }
+            }
+            if hi + 1 > max_idx { max_idx = hi + 1; }
+            idx = hi + 1;
+          } else {
+            break;
+          }
+        } else {
+          if has_len and idx >= cnt and not has_brace { break; }
+          if not has_len or idx < cnt {
+            parse_init_into(p, el, base_off + idx * esz, ib, false);
+          } else {
+            // Skip excess elements cleanly
+            parse_assign_expr(p);
+          }
+          idx += 1;
+          if idx > max_idx { max_idx = idx; }
+        }
+        if not has_brace and has_len and idx >= cnt { break; }
+        if not eat(p, ",") { break; }
+        if has_brace and is_tok(p, "}") { break; }
+      }
+      if has_brace { expect(p, "}"); }
+      if has_len { ty } else { TyArray(el, max_idx, true, false) }
+    }
+    TyStruct(tid) | TyUnion(tid) => {
+      let d = p.env.tags[tid];
+      var fidx = 0;
+      while not at_eof(p) and not is_tok(p, "}") {
+        if is_tok(p, ".") {
+          adv(p);
+          let fname = adv(p).text;
+          let fm = find_member(p.env, tid, fname);
+          if not fm.found {
+            p_err(p, peek(p), "no member named '{fname}' in record");
+          }
+          // Update sequential field cursor to right after designated field
+          for k in 0..len(d.fields) {
+            if d.fields[k].name == fname { fidx = k + 1; break; }
+          }
+          if is_tok(p, ".") or is_tok(p, "[") {
+            parse_designator_chain(p, fm.ty, base_off + fm.offset, ib);
+          } else {
+            eat(p, "=");
+            if fm.is_bitfield {
+              let e = parse_assign_expr(p);
+              push_init_override(ib, InitItem {
+                offset: base_off + fm.offset, ty: fm.ty,
+                is_bitfield: true, bit_offset: fm.bit_offset, bit_width: fm.bit_width,
+                expr: implicit_cast(p.env, e, fm.ty),
+              });
+            } else {
+              parse_init_into(p, fm.ty, base_off + fm.offset, ib, false);
+            }
+          }
+        } else {
+          // Skip unnamed padding bitfields (bit_width == 0 or name == "" bitfield)
+          while fidx < len(d.fields) and d.fields[fidx].is_bitfield and d.fields[fidx].name == "" {
+            fidx += 1;
+          }
+          if fidx >= len(d.fields) {
+            if not has_brace { break; }
+            parse_assign_expr(p);
+          } else {
+            let f = d.fields[fidx];
+            if f.is_bitfield {
+              let e = parse_assign_expr(p);
+              push_init_override(ib, InitItem {
+                offset: base_off + f.offset, ty: f.ty,
+                is_bitfield: true, bit_offset: f.bit_offset, bit_width: f.bit_width,
+                expr: implicit_cast(p.env, e, f.ty),
+              });
+            } else {
+              parse_init_into(p, f.ty, base_off + f.offset, ib, false);
+            }
+            fidx += 1;
+            if d.is_union { fidx = len(d.fields); }
+          }
+        }
+        if not has_brace and fidx >= len(d.fields) { break; }
+        if not eat(p, ",") { break; }
+        if has_brace and is_tok(p, "}") { break; }
+      }
+      if has_brace { expect(p, "}"); }
+      ty
+    }
+    _ => ty
+  }
+}
+
+fn parse_designator_chain(p: Parser, ty: CType, off: i64, ib: InitBuilder) {
+  let ut = unqual(ty);
+  if eat(p, ".") {
+    let fname = adv(p).text;
+    match ut {
+      TyStruct(tid) | TyUnion(tid) => {
+        let fm = find_member(p.env, tid, fname);
+        if is_tok(p, ".") or is_tok(p, "[") {
+          parse_designator_chain(p, fm.ty, off + fm.offset, ib);
+        } else {
+          eat(p, "=");
+          if fm.is_bitfield {
+            let e = parse_assign_expr(p);
+            push_init_override(ib, InitItem {
+              offset: off + fm.offset, ty: fm.ty,
+              is_bitfield: true, bit_offset: fm.bit_offset, bit_width: fm.bit_width,
+              expr: implicit_cast(p.env, e, fm.ty),
+            });
+          } else {
+            parse_init_into(p, fm.ty, off + fm.offset, ib, false);
+          }
+        }
+      }
+      _ => {}
+    }
+  } else if eat(p, "[") {
+    let ie = parse_cond_expr(p);
+    let idx = kconst::eval_const(p.env, ie).iv;
+    expect(p, "]");
+    match ut {
+      TyArray(el, _, _, _) => {
+        let esz = type_size(p.env, el);
+        if is_tok(p, ".") or is_tok(p, "[") {
+          parse_designator_chain(p, el, off + idx * esz, ib);
+        } else {
+          eat(p, "=");
+          parse_init_into(p, el, off + idx * esz, ib, false);
+        }
+      }
+      _ => {}
+    }
+  }
+}
+
+// ============================================================================
+// Implicit Conversions & Type Helpers
+// ============================================================================
+
+fn implicit_cast(env: TypeEnv, e: Expr, target: CType) -> Expr {
+  let from = unqual(expr_ty(e));
+  let to = unqual(target);
+  if is_void_ty(to) { return e; }
+  // Array/function decay when target is a pointer
+  let decayed = decay(from);
+  if types_compat(decayed, to) { return e; }
+  if is_record_ty(to) { return e; }
+  ECast(e, to, expr_line(e))
+}
+
+fn is_null_ptr_const(env: TypeEnv, e: Expr) -> bool {
+  match e {
+    EInt(0, _, _) => true
+    ECast(EInt(0, _, _), TyPtr(TyVoid), _) => true
+    _ => {
+      if is_integer(expr_ty(e)) {
+        let cv = kconst::eval_const(env, e);
+        cv.ok and not cv.is_addr and not cv.is_float and cv.iv == 0
+      } else { false }
+    }
+  }
+}
+
+// ============================================================================
+// Expressions (C11 §6.5)
+// ============================================================================
+
+fn parse_expr(p: Parser) -> Expr {
+  var e = parse_assign_expr(p);
+  while eat(p, ",") {
+    let ln = peek(p).line;
+    let r = parse_assign_expr(p);
+    e = EComma(e, r, decay(expr_ty(r)), ln);
+  }
+  e
+}
+
+fn compound_assign_op(s: Text) -> i64 {
+  match s {
+    "+=" => BIN_ADD
+    "-=" => BIN_SUB
+    "*=" => BIN_MUL
+    "/=" => BIN_DIV
+    "%=" => BIN_MOD
+    "<<=" => BIN_SHL
+    ">>=" => BIN_SHR
+    "&=" => BIN_BAND
+    "^=" => BIN_BXOR
+    "|=" => BIN_BOR
+    _ => 0
+  }
+}
+
+fn parse_assign_expr(p: Parser) -> Expr {
+  let lhs = parse_cond_expr(p);
+  let t = peek(p);
+  if eat(p, "=") {
+    let rhs = parse_assign_expr(p);
+    let lty = unqual(expr_ty(lhs));
+    return EAssign(lhs, implicit_cast(p.env, rhs, lty), lty, t.line);
+  }
+  let cop = compound_assign_op(t.text);
+  if cop != 0 {
+    adv(p);
+    let rhs = parse_assign_expr(p);
+    let lty = unqual(expr_ty(lhs));
+    let rty = decay(expr_ty(rhs));
+    let op_ty = if is_ptr_ty(lty) and (cop == BIN_ADD or cop == BIN_SUB) {
+      lty
+    } else if cop == BIN_SHL or cop == BIN_SHR {
+      integer_promote(lty)
+    } else {
+      usual_arith(lty, rty)
+    };
+    return ECompoundAssign(cop, lhs, rhs, op_ty, lty, t.line);
+  }
+  lhs
+}
+
+fn parse_cond_expr(p: Parser) -> Expr {
+  let c = parse_bin_expr(p, 1);
+  if not eat(p, "?") { return c; }
+  let ln = peek(p).line;
+  // GNU extension: `a ?: b` (omitted middle expression)
+  if eat(p, ":") {
+    let no = parse_cond_expr(p);
+    let ty = cond_result_type(p.env, c, no);
+    return ECond(c, implicit_cast(p.env, c, ty), implicit_cast(p.env, no, ty), ty, ln);
+  }
+  let yes = parse_expr(p);
+  expect(p, ":");
+  let no = parse_cond_expr(p);
+  let ty = cond_result_type(p.env, yes, no);
+  ECond(c, implicit_cast(p.env, yes, ty), implicit_cast(p.env, no, ty), ty, ln)
+}
+
+fn cond_result_type(env: TypeEnv, a: Expr, b: Expr) -> CType {
+  let ta = decay(expr_ty(a));
+  let tb = decay(expr_ty(b));
+  if is_void_ty(ta) or is_void_ty(tb) { return TyVoid; }
+  if is_arithmetic(ta) and is_arithmetic(tb) { return usual_arith(ta, tb); }
+  if is_ptr_ty(ta) and is_null_ptr_const(env, b) { return ta; }
+  if is_ptr_ty(tb) and is_null_ptr_const(env, a) { return tb; }
+  if is_ptr_ty(ta) and is_ptr_ty(tb) {
+    if is_void_ty(pointee_of(ta)) { return ta; }
+    if is_void_ty(pointee_of(tb)) { return tb; }
+    return ta;
+  }
+  ta
+}
+
+// Precedence climbing driven by c11.cspec's binop_prec / binop_code
+fn parse_bin_expr(p: Parser, min_prec: i64) -> Expr {
+  var lhs = parse_cast_expr(p);
+  loop {
+    let t = peek(p);
+    let prec = spec::binop_prec(t.text);
+    if prec < min_prec { break; }
+    let op = spec::binop_code(t.text);
+    adv(p);
+    let rhs = parse_bin_expr(p, prec + 1);
+    lhs = make_bin_expr(p.env, op, lhs, rhs, t.line);
+  }
+  lhs
+}
+
+fn make_bin_expr(env: TypeEnv, op: i64, lhs: Expr, rhs: Expr, line: i64) -> Expr {
+  let lt = decay(expr_ty(lhs));
+  let rt = decay(expr_ty(rhs));
+  if op == BIN_LAND or op == BIN_LOR {
+    return EBin(op, lhs, rhs, TyInt, line);
+  }
+  // Pointer arithmetic
+  if op == BIN_ADD {
+    if is_ptr_ty(lt) { return EBin(op, lhs, rhs, lt, line); }
+    if is_ptr_ty(rt) { return EBin(op, rhs, lhs, rt, line); }
+  }
+  if op == BIN_SUB {
+    if is_ptr_ty(lt) and is_ptr_ty(rt) { return EBin(op, lhs, rhs, TyLong, line); }
+    if is_ptr_ty(lt) { return EBin(op, lhs, rhs, lt, line); }
+  }
+  // Shifts: result type is integer-promoted LHS
+  if op == BIN_SHL or op == BIN_SHR {
+    let pt = integer_promote(lt);
+    return EBin(op, implicit_cast(env, lhs, pt), implicit_cast(env, rhs, TyInt), pt, line);
+  }
+  // Comparisons: result is always int
+  if op >= BIN_EQ and op <= BIN_GE {
+    if is_ptr_ty(lt) or is_ptr_ty(rt) {
+      let ct = if is_ptr_ty(lt) { lt } else { rt };
+      return EBin(op, implicit_cast(env, lhs, ct), implicit_cast(env, rhs, ct), TyInt, line);
+    }
+    let ct = usual_arith(lt, rt);
+    return EBin(op, implicit_cast(env, lhs, ct), implicit_cast(env, rhs, ct), TyInt, line);
+  }
+  // Arithmetic & bitwise: usual arithmetic conversions
+  let ct = usual_arith(lt, rt);
+  EBin(op, implicit_cast(env, lhs, ct), implicit_cast(env, rhs, ct), ct, line)
+}
+
+fn parse_cast_expr(p: Parser) -> Expr {
+  let t = peek(p);
+  if t.text == "(" {
+    let save = p.pos;
+    adv(p);
+    if is_type_name_start(p) {
+      let ty = parse_type_name(p);
+      if eat(p, ")") {
+        // Compound literal `(T){ ... }` (C99/C11 §6.5.2.5)
+        if is_tok(p, "\{") {
+          let pi = parse_initializer(p, ty);
+          let cty = pi.inferred_ty;
+          let cl = ECompoundLit(pi.items, type_size(p.env, cty), cty, t.line);
+          return parse_postfix_tail(p, cl);
+        }
+        let inner = parse_cast_expr(p);
+        return ECast(inner, ty, t.line);
+      }
+    }
+    p.pos = save;
+  }
+  parse_unary_expr(p)
+}
+
+fn parse_unary_expr(p: Parser) -> Expr {
+  let t = peek(p);
+  let w = t.text;
+  if w == "__extension__" { adv(p); return parse_unary_expr(p); }
+  if w == "++" {
+    adv(p);
+    let x = parse_unary_expr(p);
+    return EIncDec(x, true, false, unqual(expr_ty(x)), t.line);
+  }
+  if w == "--" {
+    adv(p);
+    let x = parse_unary_expr(p);
+    return EIncDec(x, false, false, unqual(expr_ty(x)), t.line);
+  }
+  if w == "&&" {
+    // GNU labels-as-values: `&&label` (used by QuickJS & CPython computed gotos!)
+    adv(p);
+    let lname = adv(p).text;
+    let lid = if let Some(ex) = p.cur_addr_labels.find(lname) {
+      ex
+    } else {
+      let nid = len(p.cur_addr_label_list) + 1;
+      p.cur_addr_labels.put(lname, nid);
+      p.cur_addr_label_list.push(LabelIdEntry { name: lname, id: nid });
+      nid
+    };
+    return ELabelAddr(lname, lid, TyPtr(TyVoid), t.line);
+  }
+  if w == "&" {
+    adv(p);
+    let x = parse_cast_expr(p);
+    return EAddr(x, TyPtr(expr_ty(x)), t.line);
+  }
+  if w == "*" {
+    adv(p);
+    let x = parse_cast_expr(p);
+    let pt = decay(expr_ty(x));
+    let res_ty = match pt {
+      TyPtr(to) => to
+      _ => TyInt
+    };
+    return EDeref(x, res_ty, t.line);
+  }
+  if w == "+" {
+    adv(p);
+    let x = parse_cast_expr(p);
+    let ty = if is_integer(expr_ty(x)) { integer_promote(expr_ty(x)) } else { unqual(expr_ty(x)) };
+    return EUnary(UN_POS, implicit_cast(p.env, x, ty), ty, t.line);
+  }
+  if w == "-" {
+    adv(p);
+    let x = parse_cast_expr(p);
+    let ty = if is_integer(expr_ty(x)) { integer_promote(expr_ty(x)) } else { unqual(expr_ty(x)) };
+    return EUnary(UN_NEG, implicit_cast(p.env, x, ty), ty, t.line);
+  }
+  if w == "~" {
+    adv(p);
+    let x = parse_cast_expr(p);
+    let ty = integer_promote(expr_ty(x));
+    return EUnary(UN_BITNOT, implicit_cast(p.env, x, ty), ty, t.line);
+  }
+  if w == "!" {
+    adv(p);
+    let x = parse_cast_expr(p);
+    return EUnary(UN_NOT, x, TyInt, t.line);
+  }
+  if w == "sizeof" {
+    adv(p);
+    if is_tok(p, "(") {
+      let save = p.pos;
+      adv(p);
+      if is_type_name_start(p) {
+        let ty = parse_type_name(p);
+        if eat(p, ")") {
+          if is_tok(p, "\{") {
+            // sizeof((T){...})
+            p.pos = save;
+            let e = parse_unary_expr(p);
+            return EInt(type_size(p.env, expr_ty(e)), TyULong, t.line);
+          }
+          return EInt(type_size(p.env, ty), TyULong, t.line);
+        }
+      }
+      p.pos = save;
+    }
+    let e = parse_unary_expr(p);
+    return EInt(type_size(p.env, expr_ty(e)), TyULong, t.line);
+  }
+  if w == "_Alignof" or w == "__alignof" or w == "__alignof__" {
+    adv(p);
+    if eat(p, "(") {
+      let al = if is_type_name_start(p) {
+        type_align(p.env, parse_type_name(p))
+      } else {
+        let e = parse_expr(p);
+        type_align(p.env, expr_ty(e))
+      };
+      expect(p, ")");
+      return EInt(al, TyULong, t.line);
+    }
+    let e = parse_unary_expr(p);
+    return EInt(type_align(p.env, expr_ty(e)), TyULong, t.line);
+  }
+  parse_postfix_expr(p)
+}
+
+fn parse_postfix_expr(p: Parser) -> Expr {
+  let base = parse_primary_expr(p);
+  parse_postfix_tail(p, base)
+}
+
+fn parse_postfix_tail(p: Parser, start: Expr) -> Expr {
+  var e = start;
+  loop {
+    let t = peek(p);
+    if eat(p, "[") {
+      let idx = parse_expr(p);
+      expect(p, "]");
+      let lt = decay(expr_ty(e));
+      let rt = decay(expr_ty(idx));
+      let ptr_e = if is_ptr_ty(lt) { e } else { idx };
+      let off_e = if is_ptr_ty(lt) { idx } else { e };
+      let pty = if is_ptr_ty(lt) { lt } else { rt };
+      let elem_ty = pointee_of(pty);
+      let addr = EBin(BIN_ADD, ptr_e, off_e, pty, t.line);
+      e = EDeref(addr, elem_ty, t.line);
+    } else if eat(p, "(") {
+      let args = List[Expr]();
+      while not at_eof(p) and not is_tok(p, ")") {
+        args.push(parse_assign_expr(p));
+        if not eat(p, ",") { break; }
+      }
+      expect(p, ")");
+      let ct = decay(expr_ty(e));
+      let fty = match ct {
+        TyPtr(TyFunc(r, ps, iv, io)) => TyFunc(r, ps, iv, io)
+        TyFunc(r, ps, iv, io) => TyFunc(r, ps, iv, io)
+        _ => TyFunc(TyInt, List[ParamType](), true, true)
+      };
+      match fty {
+        TyFunc(ret, params, _, is_old) => {
+          // Apply implicit parameter conversions (and default argument promotions for variadic/K&R)
+          let conv_args = List[Expr]();
+          for i in 0..len(args) {
+            let a = args[i];
+            if not is_old and i < len(params) {
+              conv_args.push(implicit_cast(p.env, a, params[i].ty));
+            } else {
+              // C11 §6.5.2.2p6: default argument promotions (float -> double, narrow int -> int)
+              let at = decay(expr_ty(a));
+              let prom = match at {
+                TyFloat => TyDouble
+                _ => if is_integer(at) { integer_promote(at) } else { at }
+              };
+              conv_args.push(implicit_cast(p.env, a, prom));
+            }
+          }
+          e = ECall(e, conv_args, unqual(ret), t.line);
+        }
+        _ => {
+          e = ECall(e, args, TyInt, t.line);
+        }
+      }
+    } else if eat(p, ".") {
+      let mname = adv(p).text;
+      let bt = unqual(expr_ty(e));
+      match bt {
+        TyStruct(tid) | TyUnion(tid) => {
+          let fm = find_member(p.env, tid, mname);
+          if not fm.found {
+            p_err(p, t, "no member named '{mname}'");
+            e = EInt(0, TyInt, t.line);
+          } else {
+            e = EMember(e, false, fm.offset, fm.is_bitfield, fm.bit_offset, fm.bit_width, fm.ty, t.line);
+          }
+        }
+        _ => {
+          p_err(p, t, "member access '.' on non-record type");
+          e = EInt(0, TyInt, t.line);
+        }
+      }
+    } else if eat(p, "->") {
+      let mname = adv(p).text;
+      let bt = decay(expr_ty(e));
+      let rec_ty = unqual(pointee_of(bt));
+      match rec_ty {
+        TyStruct(tid) | TyUnion(tid) => {
+          let fm = find_member(p.env, tid, mname);
+          if not fm.found {
+            p_err(p, t, "no member named '{mname}'");
+            e = EInt(0, TyInt, t.line);
+          } else {
+            e = EMember(e, true, fm.offset, fm.is_bitfield, fm.bit_offset, fm.bit_width, fm.ty, t.line);
+          }
+        }
+        _ => {
+          p_err(p, t, "member access '->' on non-pointer-to-record type");
+          e = EInt(0, TyInt, t.line);
+        }
+      }
+    } else if eat(p, "++") {
+      e = EIncDec(e, true, true, unqual(expr_ty(e)), t.line);
+    } else if eat(p, "--") {
+      e = EIncDec(e, false, true, unqual(expr_ty(e)), t.line);
+    } else {
+      break;
+    }
+  }
+  e
+}
+
+fn int_lit_type(il: IntLit) -> CType {
+  // C11 §6.4.4.1p5 integer constant type selection (LP64)
+  let fits_i32 = il.value >= 0 and il.value <= 2147483647;
+  let fits_u32 = il.value >= 0 and il.value <= 4294967295;
+  let fits_i64 = il.value >= 0; // non-negative signed 64-bit
+  if il.is_unsigned {
+    if il.is_llong { TyULLong }
+    else if il.is_long { TyULong }
+    else if fits_u32 { TyUInt }
+    else { TyULong }
+  } else if il.is_llong {
+    if fits_i64 { TyLLong } else { TyULLong }
+  } else if il.is_long {
+    if fits_i64 { TyLong } else { TyULong }
+  } else if il.is_hex_or_oct {
+    if fits_i32 { TyInt }
+    else if fits_u32 { TyUInt }
+    else if fits_i64 { TyLong }
+    else { TyULong }
+  } else {
+    if fits_i32 { TyInt }
+    else if fits_i64 { TyLong }
+    else { TyULLong }
+  }
+}
+
+fn parse_primary_expr(p: Parser) -> Expr {
+  let t = peek(p);
+  match t.kind {
+    TkNum => {
+      adv(p);
+      if is_float_lit(t.text) {
+        let fl = decode_float(t.text);
+        let ty = if fl.is_float { TyFloat } else if fl.is_ldouble { TyLDouble } else { TyDouble };
+        return EFloat(fl.value, ty, t.line);
+      } else {
+        let il = decode_int(t.text);
+        return EInt(il.value, int_lit_type(il), t.line);
+      }
+    }
+    TkChar => {
+      adv(p);
+      let v = decode_char(t.text);
+      let ty = if len(t.text) >= 2 and t.text[0] == 'u' { TyUShort }
+               else if len(t.text) >= 2 and t.text[0] == 'U' { TyUInt }
+               else { TyInt };
+      return EInt(v, ty, t.line);
+    }
+    TkStr => {
+      // Phase 6: adjacent string literal concatenation (C11 §6.4.5)
+      let parts = List[Text]();
+      while match peek(p).kind { TkStr => true, _ => false } {
+        parts.push(adv(p).text);
+      }
+      let lit = decode_string_parts(parts);
+      let elem_ty = if lit.elem_size == 1 { TyChar } else if lit.elem_size == 2 { TyUShort } else { TyInt };
+      let n_elems = len(lit.bytes) / lit.elem_size;
+      return EStr(lit.bytes, lit.elem_size, TyArray(elem_ty, n_elems, true, false), t.line);
+    }
+    TkPunct => {
+      if eat(p, "(") {
+        // GNU statement expression `({ ... })`
+        if is_tok(p, "\{") {
+          return parse_stmt_expr(p, t.line);
+        }
+        let e = parse_expr(p);
+        expect(p, ")");
+        return e;
+      }
+      p_err(p, t, "unexpected token '{t.text}' in expression");
+      adv(p);
+      return EInt(0, TyInt, t.line);
+    }
+    TkIdent => {
+      let w = t.text;
+      // C11 §6.5.1.1 _Generic selection
+      if w == "_Generic" { return parse_generic(p); }
+      // C11 §6.4.2.2 __func__
+      if w == "__func__" or w == "__FUNCTION__" or w == "__PRETTY_FUNCTION__" {
+        adv(p);
+        let nm = if p.in_func { p.cur_func_name } else { "" };
+        let bs = List[i64]();
+        for i in 0..len(nm) { bs.push(nm[i] as i64); }
+        bs.push(0);
+        return EStr(bs, 1, TyArray(TyChar, len(bs), true, false), t.line);
+      }
+      // Compiler builtins
+      if len(w) >= 6 and (loom::slice_text(w, 0, 6) == "__sync"
+         or (len(w) >= 8 and loom::slice_text(w, 0, 8) == "__atomic")
+         or (len(w) >= 9 and (loom::slice_text(w, 0, 9) == "__builtin" or loom::slice_text(w, 0, 9) == "__c11_ato"))) {
+        if let Some(be_expr) = try_parse_builtin(p) { return be_expr; }
+      }
+      adv(p);
+      if let Some(sym) = lookup_sym(p, w) {
+        return match sym {
+          SymVar(vid, sname, is_g, is_f, is_t, vty) => EVar(sname, vid, is_g, is_f, is_t, vty, t.line)
+          SymEnumConst(value) => EInt(value, TyInt, t.line)
+          SymTypedef(_) => {
+            p_err(p, t, "unexpected typedef name '{w}' in expression");
+            EInt(0, TyInt, t.line)
+          }
+        };
+      }
+      // Implicit function declaration tolerance (for undeclared calls)
+      if is_tok(p, "(") {
+        let fty = TyFunc(TyInt, List[ParamType](), true, true);
+        return EVar(w, -1, true, true, false, fty, t.line);
+      }
+      p_err(p, t, "undeclared identifier '{w}'");
+      EInt(0, TyInt, t.line)
+    }
+    _ => {
+      p_err(p, t, "expected expression");
+      EInt(0, TyInt, t.line)
+    }
+  }
+}
+
+fn parse_stmt_expr(p: Parser, line: i64) -> Expr {
+  expect(p, "\{");
+  push_scope(p);
+  let stmts = List[Stmt]();
+  while not at_eof(p) and not is_tok(p, "}") {
+    let before = p.pos;
+    parse_block_item(p, stmts);
+    if p.pos == before { adv(p); }
+  }
+  pop_scope(p);
+  expect(p, "}");
+  expect(p, ")");
+  if len(stmts) > 0 {
+    let last = stmts[len(stmts) - 1];
+    match last {
+      SExpr(e, _) => {
+        stmts.pop();
+        return EStmtExpr(stmts, Some(e), decay(expr_ty(e)), line);
+      }
+      _ => {}
+    }
+  }
+  EStmtExpr(stmts, None, TyVoid, line)
+}
+
+// C11 §6.5.1.1 _Generic(controlling-expression, assoc-list)
+fn parse_generic(p: Parser) -> Expr {
+  let ln = adv(p).line;
+  expect(p, "(");
+  let ctrl = parse_assign_expr(p);
+  let ctrl_ty = decay(expr_ty(ctrl));
+  expect(p, ",");
+  var chosen: Option[Expr] = None;
+  var def_expr: Option[Expr] = None;
+  while not at_eof(p) and not is_tok(p, ")") {
+    if eat(p, "default") {
+      expect(p, ":");
+      let e = parse_assign_expr(p);
+      def_expr = Some(e);
+    } else {
+      let ty = parse_type_name(p);
+      expect(p, ":");
+      let e = parse_assign_expr(p);
+      if types_compat(ctrl_ty, unqual(ty)) {
+        chosen = Some(e);
+      }
+    }
+    if not eat(p, ",") { break; }
+  }
+  expect(p, ")");
+  match chosen {
+    Some(e) => e
+    None => match def_expr {
+      Some(e) => e
+      None => {
+        p_err(p, peek(p), "no matching association in _Generic");
+        EInt(0, TyInt, ln)
+      }
+    }
+  }
+}
+
+fn try_parse_builtin(p: Parser) -> Option[Expr] {
+  let t = peek(p);
+  let w = t.text;
+  let ln = t.line;
+  if w == "__builtin_offsetof" {
+    adv(p);
+    expect(p, "(");
+    var cur_ty = unqual(parse_type_name(p));
+    expect(p, ",");
+    var total_off = 0;
+    loop {
+      let mname = adv(p).text;
+      match cur_ty {
+        TyStruct(tid) | TyUnion(tid) => {
+          let fm = find_member(p.env, tid, mname);
+          total_off += fm.offset;
+          cur_ty = unqual(fm.ty);
+        }
+        _ => {}
+      }
+      while eat(p, "[") {
+        let ie = parse_expr(p);
+        let idx = kconst::eval_const(p.env, ie).iv;
+        expect(p, "]");
+        match cur_ty {
+          TyArray(el, _, _, _) => {
+            total_off += idx * type_size(p.env, el);
+            cur_ty = unqual(el);
+          }
+          _ => {}
+        }
+      }
+      if not eat(p, ".") { break; }
+    }
+    expect(p, ")");
+    return Some(EInt(total_off, TyULong, ln));
+  }
+  if w == "__builtin_va_start" {
+    adv(p);
+    expect(p, "(");
+    let ap = parse_assign_expr(p);
+    var last_idx = len(p.cur_params) - 1;
+    if eat(p, ",") {
+      let last_e = parse_assign_expr(p);
+      match last_e {
+        EVar(nm, _, _, _, _, _, _) => {
+          for k in 0..len(p.cur_params) {
+            if p.cur_params[k].name == nm { last_idx = k; }
+          }
+        }
+        _ => {}
+      }
+    }
+    expect(p, ")");
+    return Some(EVaStart(ap, last_idx, TyVoid, ln));
+  }
+  if w == "__builtin_va_end" {
+    adv(p);
+    expect(p, "(");
+    let ap = parse_assign_expr(p);
+    expect(p, ")");
+    return Some(EVaEnd(ap, TyVoid, ln));
+  }
+  if w == "__builtin_va_arg" {
+    adv(p);
+    expect(p, "(");
+    let ap = parse_assign_expr(p);
+    expect(p, ",");
+    let aty = parse_type_name(p);
+    expect(p, ")");
+    return Some(EVaArg(ap, aty, aty, ln));
+  }
+  if w == "__builtin_va_copy" {
+    adv(p);
+    expect(p, "(");
+    let dst = parse_assign_expr(p);
+    expect(p, ",");
+    let src = parse_assign_expr(p);
+    expect(p, ")");
+    return Some(EVaCopy(dst, src, TyVoid, ln));
+  }
+  if w == "__builtin_expect" {
+    adv(p);
+    expect(p, "(");
+    let x = parse_assign_expr(p);
+    if eat(p, ",") { parse_assign_expr(p); }
+    expect(p, ")");
+    return Some(x);
+  }
+  if w == "__builtin_constant_p" {
+    adv(p);
+    expect(p, "(");
+    let x = parse_assign_expr(p);
+    expect(p, ")");
+    let cv = kconst::eval_const(p.env, x);
+    return Some(EInt(if cv.ok { 1 } else { 0 }, TyInt, ln));
+  }
+  if w == "__builtin_types_compatible_p" {
+    adv(p);
+    expect(p, "(");
+    let t1 = unqual(parse_type_name(p));
+    expect(p, ",");
+    let t2 = unqual(parse_type_name(p));
+    expect(p, ")");
+    return Some(EInt(if types_compat(t1, t2) { 1 } else { 0 }, TyInt, ln));
+  }
+  if w == "__builtin_frame_address" or w == "__builtin_return_address" {
+    adv(p); expect(p, "(");
+    let lvl = parse_assign_expr(p); expect(p, ")");
+    return Some(EBuiltin(BI_FRAME_ADDR, [lvl], TyPtr(TyVoid), ln));
+  }
+  if w == "__builtin_prefetch" {
+    adv(p); expect(p, "(");
+    while not at_eof(p) and not is_tok(p, ")") {
+      parse_assign_expr(p);
+      if not eat(p, ",") { break; }
+    }
+    expect(p, ")");
+    return Some(EInt(0, TyVoid, ln));
+  }
+  if w == "__builtin_object_size" or w == "__builtin_dynamic_object_size" {
+    adv(p); expect(p, "(");
+    parse_assign_expr(p); expect(p, ",");
+    let ty_arg = parse_assign_expr(p); expect(p, ")");
+    let tv = kconst::eval_const(p.env, ty_arg);
+    let res = if tv.ok and (tv.iv & 2) != 0 { 0 } else { -1 };
+    return Some(EInt(res, TyULong, ln));
+  }
+  if w == "__builtin_unreachable" {
+    adv(p); expect(p, "("); expect(p, ")");
+    return Some(EBuiltin(BI_UNREACHABLE, List[Expr](), TyVoid, ln));
+  }
+  if w == "__builtin_trap" {
+    adv(p); expect(p, "("); expect(p, ")");
+    return Some(EBuiltin(BI_TRAP, List[Expr](), TyVoid, ln));
+  }
+  if w == "__builtin_inf" or w == "__builtin_huge_val" or w == "__builtin_infl" or w == "__builtin_huge_vall" {
+    adv(p); expect(p, "("); expect(p, ")");
+    return Some(EFloat(1.0 / 0.0, TyDouble, ln));
+  }
+  if w == "__builtin_inff" or w == "__builtin_huge_valf" {
+    adv(p); expect(p, "("); expect(p, ")");
+    return Some(EFloat(1.0 / 0.0, TyFloat, ln));
+  }
+  if w == "__builtin_nan" or w == "__builtin_nanf" or w == "__builtin_nanl" {
+    let is_f = w == "__builtin_nanf";
+    adv(p); expect(p, "("); parse_assign_expr(p); expect(p, ")");
+    return Some(EFloat(0.0 / 0.0, if is_f { TyFloat } else { TyDouble }, ln));
+  }
+  if w == "__builtin_clz" or w == "__builtin_clzl" or w == "__builtin_clzll"
+     or w == "__builtin_ctz" or w == "__builtin_ctzl" or w == "__builtin_ctzll"
+     or w == "__builtin_popcount" or w == "__builtin_popcountl" or w == "__builtin_popcountll"
+     or w == "__builtin_bswap16" or w == "__builtin_bswap32" or w == "__builtin_bswap64"
+     or w == "__builtin_fabs" or w == "__builtin_fabsf" or w == "__builtin_fabsl"
+     or w == "__builtin_sqrt" or w == "__builtin_sqrtf" or w == "__builtin_sqrtl"
+     or w == "__builtin_alloca" {
+    adv(p);
+    expect(p, "(");
+    let a = parse_assign_expr(p);
+    expect(p, ")");
+    let bi_op = if w == "__builtin_clz" or w == "__builtin_clzl" or w == "__builtin_clzll" { BI_CLZ }
+                else if w == "__builtin_ctz" or w == "__builtin_ctzl" or w == "__builtin_ctzll" { BI_CTZ }
+                else if w == "__builtin_popcount" or w == "__builtin_popcountl" or w == "__builtin_popcountll" { BI_POPCNT }
+                else if w == "__builtin_bswap16" or w == "__builtin_bswap32" or w == "__builtin_bswap64" { BI_BSWAP }
+                else if w == "__builtin_fabs" or w == "__builtin_fabsf" or w == "__builtin_fabsl" { BI_FABS }
+                else if w == "__builtin_sqrt" or w == "__builtin_sqrtf" or w == "__builtin_sqrtl" { BI_SQRT }
+                else { BI_ALLOCA };
+    let arg_ty = if w == "__builtin_clz" or w == "__builtin_ctz" or w == "__builtin_popcount" or w == "__builtin_bswap32" { TyUInt }
+                 else if w == "__builtin_bswap16" { TyUShort }
+                 else if w == "__builtin_fabsf" or w == "__builtin_sqrtf" { TyFloat }
+                 else if w == "__builtin_fabs" or w == "__builtin_fabsl" or w == "__builtin_sqrt" or w == "__builtin_sqrtl" { TyDouble }
+                 else { TyULong };
+    let ret_ty = if bi_op == BI_ALLOCA { TyPtr(TyVoid) }
+                 else if bi_op == BI_BSWAP or bi_op == BI_FABS or bi_op == BI_SQRT { arg_ty }
+                 else { TyInt };
+    return Some(EBuiltin(bi_op, [implicit_cast(p.env, a, arg_ty)], ret_ty, ln));
+  }
+  if w == "__builtin_bzero" {
+    adv(p); expect(p, "(");
+    let dst = parse_assign_expr(p); expect(p, ",");
+    let sz = parse_assign_expr(p); expect(p, ")");
+    return Some(EBuiltin(BI_MEMSET, [dst, EInt(0, TyInt, ln), implicit_cast(p.env, sz, TyULong)], TyVoid, ln));
+  }
+  if w == "__builtin_memcpy" or w == "__builtin_memmove" or w == "__builtin_memset" {
+    let op = if w == "__builtin_memcpy" { BI_MEMCPY } else if w == "__builtin_memmove" { BI_MEMMOVE } else { BI_MEMSET };
+    adv(p); expect(p, "(");
+    let a0 = parse_assign_expr(p); expect(p, ",");
+    let a1 = parse_assign_expr(p); expect(p, ",");
+    let a2 = parse_assign_expr(p); expect(p, ")");
+    return Some(EBuiltin(op, [a0, a1, implicit_cast(p.env, a2, TyULong)], TyPtr(TyVoid), ln));
+  }
+  if w == "__builtin_add_overflow" or w == "__builtin_sub_overflow" or w == "__builtin_mul_overflow" {
+    let op = if w == "__builtin_add_overflow" { BI_ADDO } else if w == "__builtin_sub_overflow" { BI_SUBO } else { BI_MULO };
+    adv(p); expect(p, "(");
+    let a0 = parse_assign_expr(p); expect(p, ",");
+    let a1 = parse_assign_expr(p); expect(p, ",");
+    let a2 = parse_assign_expr(p); expect(p, ")");
+    return Some(EBuiltin(op, [a0, a1, a2], TyBool, ln));
+  }
+  // C11 & GNU atomics
+  if w == "__c11_atomic_thread_fence" or w == "__atomic_thread_fence" {
+    adv(p); expect(p, "(");
+    let ord = parse_assign_expr(p);
+    expect(p, ")");
+    return Some(EAtomic(AT_FENCE, [ord], TyVoid, TyVoid, ln));
+  }
+  if w == "__c11_atomic_load" or w == "__atomic_load_n" {
+    adv(p); expect(p, "(");
+    let ptr_e = parse_assign_expr(p); expect(p, ",");
+    let ord = parse_assign_expr(p); expect(p, ")");
+    let ety = unqual(pointee_of(decay(expr_ty(ptr_e))));
+    return Some(EAtomic(AT_LOAD, [ptr_e, ord], ety, ety, ln));
+  }
+  if w == "__c11_atomic_store" or w == "__atomic_store_n" {
+    adv(p); expect(p, "(");
+    let ptr_e = parse_assign_expr(p); expect(p, ",");
+    let val_e = parse_assign_expr(p); expect(p, ",");
+    let ord = parse_assign_expr(p); expect(p, ")");
+    let ety = unqual(pointee_of(decay(expr_ty(ptr_e))));
+    return Some(EAtomic(AT_STORE, [ptr_e, implicit_cast(p.env, val_e, ety), ord], ety, TyVoid, ln));
+  }
+  if w == "__c11_atomic_exchange" or w == "__atomic_exchange_n" {
+    adv(p); expect(p, "(");
+    let ptr_e = parse_assign_expr(p); expect(p, ",");
+    let val_e = parse_assign_expr(p); expect(p, ",");
+    let ord = parse_assign_expr(p); expect(p, ")");
+    let ety = unqual(pointee_of(decay(expr_ty(ptr_e))));
+    return Some(EAtomic(AT_XCHG, [ptr_e, implicit_cast(p.env, val_e, ety), ord], ety, ety, ln));
+  }
+  if w == "__c11_atomic_compare_exchange_strong" or w == "__c11_atomic_compare_exchange_weak" {
+    adv(p); expect(p, "(");
+    let ptr_e = parse_assign_expr(p); expect(p, ",");
+    let exp_e = parse_assign_expr(p); expect(p, ",");
+    let des_e = parse_assign_expr(p); expect(p, ",");
+    let s_ord = parse_assign_expr(p); expect(p, ",");
+    let f_ord = parse_assign_expr(p); expect(p, ")");
+    let ety = unqual(pointee_of(decay(expr_ty(ptr_e))));
+    return Some(EAtomic(AT_CAS, [ptr_e, exp_e, implicit_cast(p.env, des_e, ety), s_ord, f_ord], ety, TyBool, ln));
+  }
+  if w == "__atomic_compare_exchange_n" or w == "__atomic_compare_exchange" {
+    let is_ptr_des = w == "__atomic_compare_exchange";
+    adv(p); expect(p, "(");
+    let ptr_e = parse_assign_expr(p); expect(p, ",");
+    let exp_e = parse_assign_expr(p); expect(p, ",");
+    let des_raw = parse_assign_expr(p); expect(p, ",");
+    let _weak = parse_assign_expr(p); expect(p, ",");
+    let s_ord = parse_assign_expr(p); expect(p, ",");
+    let f_ord = parse_assign_expr(p); expect(p, ")");
+    let ety = unqual(pointee_of(decay(expr_ty(ptr_e))));
+    let des_e = if is_ptr_des { EDeref(des_raw, ety, ln) } else { implicit_cast(p.env, des_raw, ety) };
+    return Some(EAtomic(AT_CAS, [ptr_e, exp_e, des_e, s_ord, f_ord], ety, TyBool, ln));
+  }
+  if w == "__c11_atomic_fetch_add" or w == "__c11_atomic_fetch_sub"
+     or w == "__c11_atomic_fetch_and" or w == "__c11_atomic_fetch_or" or w == "__c11_atomic_fetch_xor"
+     or w == "__atomic_fetch_add" or w == "__atomic_fetch_sub"
+     or w == "__atomic_fetch_and" or w == "__atomic_fetch_or" or w == "__atomic_fetch_xor" {
+    let op = if w == "__c11_atomic_fetch_add" or w == "__atomic_fetch_add" { AT_FETCH_ADD }
+             else if w == "__c11_atomic_fetch_sub" or w == "__atomic_fetch_sub" { AT_FETCH_SUB }
+             else if w == "__c11_atomic_fetch_and" or w == "__atomic_fetch_and" { AT_FETCH_AND }
+             else if w == "__c11_atomic_fetch_or" or w == "__atomic_fetch_or" { AT_FETCH_OR }
+             else { AT_FETCH_XOR };
+    adv(p); expect(p, "(");
+    let ptr_e = parse_assign_expr(p); expect(p, ",");
+    let val_e = parse_assign_expr(p); expect(p, ",");
+    let ord = parse_assign_expr(p); expect(p, ")");
+    let ety = unqual(pointee_of(decay(expr_ty(ptr_e))));
+    return Some(EAtomic(op, [ptr_e, implicit_cast(p.env, val_e, ety), ord], ety, ety, ln));
+  }
+  // Legacy GNU __sync_* atomic builtins
+  if w == "__sync_synchronize" {
+    adv(p); expect(p, "("); expect(p, ")");
+    return Some(EAtomic(AT_FENCE, [EInt(5, TyInt, ln)], TyVoid, TyVoid, ln));
+  }
+  if w == "__sync_fetch_and_add" or w == "__sync_fetch_and_sub"
+     or w == "__sync_fetch_and_and" or w == "__sync_fetch_and_or" or w == "__sync_fetch_and_xor"
+     or w == "__sync_lock_test_and_set" {
+    let op = if w == "__sync_fetch_and_add" { AT_FETCH_ADD }
+             else if w == "__sync_fetch_and_sub" { AT_FETCH_SUB }
+             else if w == "__sync_fetch_and_and" { AT_FETCH_AND }
+             else if w == "__sync_fetch_and_or" { AT_FETCH_OR }
+             else if w == "__sync_fetch_and_xor" { AT_FETCH_XOR }
+             else { AT_XCHG };
+    adv(p); expect(p, "(");
+    let ptr_e = parse_assign_expr(p); expect(p, ",");
+    let val_e = parse_assign_expr(p); expect(p, ")");
+    let ety = unqual(pointee_of(decay(expr_ty(ptr_e))));
+    return Some(EAtomic(op, [ptr_e, implicit_cast(p.env, val_e, ety), EInt(5, TyInt, ln)], ety, ety, ln));
+  }
+  if w == "__sync_lock_release" {
+    adv(p); expect(p, "(");
+    let ptr_e = parse_assign_expr(p); expect(p, ")");
+    let ety = unqual(pointee_of(decay(expr_ty(ptr_e))));
+    return Some(EAtomic(AT_STORE, [ptr_e, EInt(0, ety, ln), EInt(3, TyInt, ln)], ety, TyVoid, ln));
+  }
+  if w == "__sync_bool_compare_and_swap" or w == "__sync_val_compare_and_swap" {
+    let is_bool = w == "__sync_bool_compare_and_swap";
+    adv(p); expect(p, "(");
+    let ptr_e = parse_assign_expr(p); expect(p, ",");
+    let old_e = parse_assign_expr(p); expect(p, ",");
+    let new_e = parse_assign_expr(p); expect(p, ")");
+    let ety = unqual(pointee_of(decay(expr_ty(ptr_e))));
+    let op = if is_bool { AT_SYNC_BCAS } else { AT_SYNC_VCAS };
+    return Some(EAtomic(op, [ptr_e, implicit_cast(p.env, old_e, ety), implicit_cast(p.env, new_e, ety)], ety, if is_bool { TyBool } else { ety }, ln));
+  }
+  None
+}
+
+// ============================================================================
+// Statements & Local Declarations (C11 §6.8)
+// ============================================================================
+
+fn parse_static_assert(p: Parser) {
+  let ln = adv(p).line; // _Static_assert
+  expect(p, "(");
+  let e = parse_cond_expr(p);
+  var msg = "static assertion failed";
+  if eat(p, ",") {
+    let st = adv(p);
+    msg = st.text;
+  }
+  expect(p, ")");
+  eat(p, ";");
+  let cv = kconst::eval_const(p.env, e);
+  if not cv.ok or cv.iv == 0 {
+    p.errors.push("{peek(p).file}:{ln}: error: _Static_assert failed: {msg}");
+  }
+}
+
+fn parse_compound_stmt(p: Parser) -> Stmt {
+  let ln = peek(p).line;
+  expect(p, "\{");
+  push_scope(p);
+  let stmts = List[Stmt]();
+  while not at_eof(p) and not is_tok(p, "}") {
+    let before = p.pos;
+    parse_block_item(p, stmts);
+    if p.pos == before { adv(p); }
+  }
+  pop_scope(p);
+  expect(p, "}");
+  SBlock(stmts, ln)
+}
+
+fn parse_block_item(p: Parser, out: List[Stmt]) {
+  let t = peek(p);
+  if t.text == "_Static_assert" {
+    parse_static_assert(p);
+    return;
+  }
+  if t.text == "__label__" {
+    adv(p);
+    while not at_eof(p) and not is_tok(p, ";") { adv(p); }
+    eat(p, ";");
+    return;
+  }
+  // Check for label `ident:` before checking type start (a typedef name can also be a label!)
+  match t.kind {
+    TkIdent => {
+      if peek_at(p, 1).text == ":" and t.text != "default" {
+        out.push(parse_stmt(p));
+        return;
+      }
+    }
+    _ => {}
+  }
+  if is_type_start(p) {
+    parse_local_decl(p, out);
+  } else {
+    out.push(parse_stmt(p));
+  }
+}
+
+fn parse_local_decl(p: Parser, out: List[Stmt]) {
+  let ln = peek(p).line;
+  let ds = parse_decl_specs(p);
+  if eat(p, ";") { return; }
+  loop {
+    let dr = parse_declarator(p, ds.ty, false);
+    let attrs = empty_attrs();
+    parse_gnu_attrs(p, attrs);
+    let al = if attrs.align > ds.explicit_align { attrs.align } else { ds.explicit_align };
+
+    if ds.storage == SC_TYPEDEF {
+      if dr.name != "" { cur_scope(p).syms.put(dr.name, SymTypedef(dr.ty)); }
+    } else if is_func_ty(dr.ty) or ds.storage == SC_EXTERN {
+      let sym_nm = if attrs.asm_name != "" { attrs.asm_name } else { dr.name };
+      cur_scope(p).syms.put(dr.name, SymVar(-1, sym_nm, true, is_func_ty(dr.ty), ds.is_thread_local, dr.ty));
+    } else if ds.storage == SC_STATIC or ds.is_thread_local {
+      // Lift block-scope static or _Thread_local variable to file-scope global with unique internal symbol
+      let uid = fresh_id(p);
+      let sym_nm = "__stogir_static_{p.cur_func_name}_{dr.name}_{uid}";
+      var vty = dr.ty;
+      var items = List[InitItem]();
+      var has_init = false;
+      if eat(p, "=") {
+        let pi = parse_initializer(p, vty);
+        vty = pi.inferred_ty;
+        items = pi.items;
+        has_init = true;
+      }
+      cur_scope(p).syms.put(dr.name, SymVar(-1, sym_nm, true, false, ds.is_thread_local, vty));
+      let val_al = if al > type_align(p.env, vty) { al } else { type_align(p.env, vty) };
+      p.globals.push(GlobalVar {
+        name: sym_nm,
+        sym_name: sym_nm,
+        ty: vty,
+        align: val_al,
+        is_static: true,
+        is_extern: false,
+        is_tls: ds.is_thread_local,
+        is_const_sec: is_const_ty(vty),
+        has_init: has_init,
+        is_tentative: not has_init,
+        items: items,
+      });
+    } else {
+      var vty = dr.ty;
+      var items = List[InitItem]();
+      var has_init = false;
+      let vid = len(p.cur_locals);
+      let is_vla = match unqual(vty) { TyArray(_, _, _, true) => true, _ => false };
+      let lv = LocalVar {
+        id: vid, name: dr.name, ty: vty,
+        align: if al > type_align(p.env, vty) { al } else { type_align(p.env, vty) },
+        is_param: false, param_idx: -1, is_vla: is_vla,
+      };
+      p.cur_locals.push(lv);
+      // C11 §6.2.1p7: declarator is in scope before its initializer
+      cur_scope(p).syms.put(dr.name, SymVar(vid, dr.name, false, false, false, vty));
+      if eat(p, "=") {
+        let pi = parse_initializer(p, vty);
+        vty = pi.inferred_ty;
+        lv.ty = vty;
+        if type_align(p.env, vty) > lv.align { lv.align = type_align(p.env, vty); }
+        cur_scope(p).syms.put(dr.name, SymVar(vid, dr.name, false, false, false, vty));
+        items = pi.items;
+        has_init = true;
+      }
+      if has_init or is_vla {
+        out.push(SLocalInit(vid, vty, items, has_init, dr.vla_expr, ln));
+      }
+    }
+    if not eat(p, ",") { break; }
+  }
+  expect(p, ";");
+}
+
+fn parse_stmt(p: Parser) -> Stmt {
+  let t = peek(p);
+  let w = t.text;
+  let ln = t.line;
+  if eat(p, ";") { return SEmpty(ln); }
+  if is_tok(p, "\{") { return parse_compound_stmt(p); }
+  if w == "if" {
+    adv(p);
+    expect(p, "(");
+    let cond = parse_expr(p);
+    expect(p, ")");
+    let yes = parse_stmt(p);
+    let no = if eat(p, "else") { Some(parse_stmt(p)) } else { None };
+    return SIf(cond, yes, no, ln);
+  }
+  if w == "while" {
+    adv(p);
+    expect(p, "(");
+    let cond = parse_expr(p);
+    expect(p, ")");
+    let body = parse_stmt(p);
+    return SWhile(cond, body, ln);
+  }
+  if w == "do" {
+    adv(p);
+    let body = parse_stmt(p);
+    expect(p, "while");
+    expect(p, "(");
+    let cond = parse_expr(p);
+    expect(p, ")");
+    expect(p, ";");
+    return SDoWhile(body, cond, ln);
+  }
+  if w == "for" {
+    adv(p);
+    expect(p, "(");
+    push_scope(p);
+    var init_s: Option[Stmt] = None;
+    if not eat(p, ";") {
+      if is_type_start(p) {
+        let decls = List[Stmt]();
+        parse_local_decl(p, decls);
+        init_s = Some(SBlock(decls, ln));
+      } else {
+        let ie = parse_expr(p);
+        expect(p, ";");
+        init_s = Some(SExpr(ie, ln));
+      }
+    }
+    var cond_e: Option[Expr] = None;
+    if not is_tok(p, ";") { cond_e = Some(parse_expr(p)); }
+    expect(p, ";");
+    var step_e: Option[Expr] = None;
+    if not is_tok(p, ")") { step_e = Some(parse_expr(p)); }
+    expect(p, ")");
+    let body = parse_stmt(p);
+    pop_scope(p);
+    return SFor(init_s, cond_e, step_e, body, ln);
+  }
+  if w == "switch" {
+    adv(p);
+    expect(p, "(");
+    let expr = parse_expr(p);
+    expect(p, ")");
+    let ctx = SwitchCtx { cases: List[CaseEntry](), has_default: false, default_id: -1 };
+    p.switches.push(ctx);
+    let body = parse_stmt(p);
+    p.switches.pop();
+    return SSwitch(expr, body, ctx.cases, ctx.has_default, ctx.default_id, ln);
+  }
+  if w == "case" {
+    adv(p);
+    let lo_e = parse_cond_expr(p);
+    let lo = kconst::eval_const(p.env, lo_e).iv;
+    var hi = lo;
+    if eat(p, "...") {
+      let hi_e = parse_cond_expr(p);
+      hi = kconst::eval_const(p.env, hi_e).iv;
+    }
+    expect(p, ":");
+    let cid = fresh_id(p);
+    if len(p.switches) > 0 {
+      p.switches[len(p.switches) - 1].cases.push(CaseEntry { lo: lo, hi: hi, case_id: cid });
+    } else {
+      p_err(p, t, "'case' statement not in switch");
+    }
+    let inner = if is_tok(p, "}") { SEmpty(ln) } else { parse_stmt(p) };
+    return SCase(cid, inner, ln);
+  }
+  if w == "default" {
+    adv(p);
+    expect(p, ":");
+    let did = fresh_id(p);
+    if len(p.switches) > 0 {
+      let sw = p.switches[len(p.switches) - 1];
+      sw.has_default = true;
+      sw.default_id = did;
+    } else {
+      p_err(p, t, "'default' statement not in switch");
+    }
+    let inner = if is_tok(p, "}") { SEmpty(ln) } else { parse_stmt(p) };
+    return SDefault(did, inner, ln);
+  }
+  if w == "break" { adv(p); expect(p, ";"); return SBreak(ln); }
+  if w == "continue" { adv(p); expect(p, ";"); return SContinue(ln); }
+  if w == "return" {
+    adv(p);
+    if eat(p, ";") { return SReturn(None, ln); }
+    let e = parse_expr(p);
+    expect(p, ";");
+    return SReturn(Some(implicit_cast(p.env, e, p.cur_ret_ty)), ln);
+  }
+  if w == "goto" {
+    adv(p);
+    if eat(p, "*") {
+      let target = parse_expr(p);
+      expect(p, ";");
+      return SGotoExpr(target, ln);
+    }
+    let lbl = adv(p).text;
+    expect(p, ";");
+    return SGoto(lbl, ln);
+  }
+  if w == "__asm" or w == "__asm__" or w == "asm" {
+    adv(p);
+    while is_tok(p, "volatile") or is_tok(p, "__volatile__") or is_tok(p, "__volatile")
+          or is_tok(p, "inline") or is_tok(p, "__inline__") or is_tok(p, "goto") {
+      adv(p);
+    }
+    if eat(p, "(") {
+      let parts = List[Text]();
+      loop {
+        match peek(p).kind {
+          TkStr => { parts.push(adv(p).text); }
+          _ => break
+        }
+      }
+      if len(parts) > 0 {
+        let lit = decode_string_parts(parts);
+        var has_code = false;
+        for k in 0..len(lit.bytes) - 1 {
+          let ch = lit.bytes[k];
+          if ch != 32 and ch != 9 and ch != 10 and ch != 13 { has_code = true; }
+        }
+        if has_code {
+          p_err(p, t, "inline assembly instructions are not supported");
+        }
+      }
+      var depth = 1;
+      while not at_eof(p) and depth > 0 {
+        let x = adv(p);
+        if x.text == "(" { depth += 1; }
+        else if x.text == ")" { depth -= 1; }
+      }
+    }
+    eat(p, ";");
+    return SExpr(EAtomic(AT_FENCE, List[Expr](), TyInt, TyVoid, ln), ln);
+  }
+  // Labeled statement `label: stmt`
+  match t.kind {
+    TkIdent => {
+      if peek_at(p, 1).text == ":" {
+        adv(p);
+        adv(p); // ':'
+        let inner = if is_tok(p, "}") { SEmpty(ln) } else { parse_stmt(p) };
+        return SLabel(w, inner, ln);
+      }
+    }
+    _ => {}
+  }
+  let e = parse_expr(p);
+  expect(p, ";");
+  SExpr(e, ln)
+}
+
+// ============================================================================
+// Translation Unit (C11 §6.9)
+// ============================================================================
+
+fn register_func_decl(p: Parser, name: Text, sym_name: Text, ty: CType, is_static: bool, is_inline: bool, is_gnu_inline: bool, is_extern_decl: bool, returns_twice: bool) {
+  cur_scope(p).syms.put(name, SymVar(-1, sym_name, true, true, false, ty));
+  // C11 §6.7.4p7: a non-static declaration that is either non-inline or explicitly `extern`
+  // (without gnu_inline) marks the function as providing an external definition.
+  let ext_decl = not is_static and not is_gnu_inline and (not is_inline or is_extern_decl);
+  if not p.func_idx.has?(sym_name) {
+    let idx = len(p.funcs);
+    let ret = match unqual(ty) { TyFunc(r, _, _, _) => unqual(r), _ => TyInt };
+    let is_var = match unqual(ty) { TyFunc(_, _, iv, _) => iv, _ => false };
+    p.funcs.push(FuncDef {
+      name: sym_name, ty: ty, ret_ty: ret,
+      params: List[LocalVar](), locals: List[LocalVar](),
+      is_static: is_static, is_inline: is_inline, is_gnu_inline: is_gnu_inline,
+      has_ext_decl: ext_decl, is_variadic: is_var,
+      has_body: false, returns_twice: returns_twice, addr_labels: List[LabelIdEntry](), body: SEmpty(0),
+    });
+    p.func_idx.put(sym_name, idx);
+  } else {
+    if let Some(idx) = p.func_idx.find(sym_name) {
+      let fd = p.funcs[idx];
+      if is_gnu_inline { fd.is_gnu_inline = true; }
+      if ext_decl { fd.has_ext_decl = true; }
+      if is_static {
+        fd.is_static = true;
+      } else if not fd.is_gnu_inline and fd.has_ext_decl and fd.is_inline {
+        // C11 §6.7.4p7: plain `inline` def + non-inline/extern decl => external linkage
+        fd.is_static = false;
+      }
+      if returns_twice { fd.returns_twice = true; }
+    }
+  }
+}
+
+fn register_global_decl(p: Parser, name: Text, sym_name: Text, ty: CType, align: i64, storage: i64, is_tls: bool, has_init: bool, items: List[InitItem]) {
+  let is_static = storage == SC_STATIC;
+  let is_extern = storage == SC_EXTERN;
+  let al = if align > type_align(p.env, ty) { align } else { type_align(p.env, ty) };
+  cur_scope(p).syms.put(name, SymVar(-1, sym_name, true, false, is_tls, ty));
+
+  if let Some(idx) = p.global_idx.find(sym_name) {
+    let g = p.globals[idx];
+    // Complete array type if previously incomplete (`extern int a[]; int a[] = {1,2};`)
+    if is_complete_ty(p.env, ty) { g.ty = ty; }
+    if al > g.align { g.align = al; }
+    if is_tls { g.is_tls = true; }
+    if has_init {
+      g.has_init = true;
+      g.is_tentative = false;
+      g.is_extern = false;
+      g.items = items;
+    } else if not is_extern and g.is_extern {
+      g.is_extern = false;
+      g.is_tentative = true;
+    }
+    return;
+  }
+
+  let idx = len(p.globals);
+  p.globals.push(GlobalVar {
+    name: name,
+    sym_name: sym_name,
+    ty: ty,
+    align: al,
+    is_static: is_static,
+    is_extern: is_extern and not has_init,
+    is_tls: is_tls,
+    is_const_sec: is_const_ty(ty),
+    has_init: has_init,
+    is_tentative: not is_extern and not has_init,
+    items: items,
+  });
+  p.global_idx.put(sym_name, idx);
+}
+
+fn parse_func_def(p: Parser, ds: DeclSpecs, dr: DeclResult, sym_name: Text, returns_twice: bool, gnu_inline: bool) {
+  let fty = unqual(dr.ty);
+  // Handle K&R parameter declarations before `{` (e.g. `int f(a, b) int a; double b; { ... }`)
+  var params_list = match fty { TyFunc(_, ps, _, _) => ps, _ => List[ParamType]() };
+  let ret_ty = match fty { TyFunc(r, _, _, _) => unqual(r), _ => TyInt };
+  let is_var = match fty { TyFunc(_, _, iv, _) => iv, _ => false };
+
+  if dr.is_kr and not is_tok(p, "\{") {
+    while not at_eof(p) and not is_tok(p, "\{") {
+      let kds = parse_decl_specs(p);
+      loop {
+        let kdr = parse_declarator(p, kds.ty, false);
+        let adj = match unqual(kdr.ty) {
+          TyArray(el, _, _, _) => TyPtr(el)
+          TyFunc(_, _, _, _) => TyPtr(unqual(kdr.ty))
+          _ => kdr.ty
+        };
+        for pt in params_list {
+          if pt.name == kdr.name { pt.ty = adj; }
+        }
+        if not eat(p, ",") { break; }
+      }
+      expect(p, ";");
+    }
+  }
+
+  let final_fty = TyFunc(ret_ty, params_list, is_var, false);
+  let is_static = ds.storage == SC_STATIC;
+  let is_gi = ds.gnu_inline or gnu_inline;
+  var had_ext_decl = false;
+  if let Some(pidx) = p.func_idx.find(sym_name) {
+    had_ext_decl = p.funcs[pidx].has_ext_decl;
+  }
+  // C99/C11 §6.7.4p7 + GNU gnu_inline:
+  // - `static`: internal
+  // - `gnu_inline` + `inline`: internal (GNU89 inline-only def)
+  // - C11 `inline` without `extern` and without any prior non-inline/extern decl: internal
+  let effective_static = if is_static { true }
+    else if is_gi and ds.is_inline { true }
+    else if ds.is_inline and ds.storage != SC_EXTERN and not had_ext_decl { true }
+    else { false };
+  register_func_decl(p, dr.name, sym_name, final_fty, effective_static, ds.is_inline, is_gi, ds.storage == SC_EXTERN, returns_twice or ds.returns_twice);
+
+  p.in_func = true;
+  p.cur_func_name = dr.name;
+  p.cur_ret_ty = ret_ty;
+  p.cur_locals = List[LocalVar]();
+  p.cur_params = List[LocalVar]();
+  p.cur_returns_twice = returns_twice or ds.returns_twice;
+  p.cur_addr_labels = Map[Text, i64]();
+  p.cur_addr_label_list = List[LabelIdEntry]();
+
+  push_scope(p);
+  for i in 0..len(params_list) {
+    let pt = params_list[i];
+    let vid = len(p.cur_locals);
+    let lv = LocalVar {
+      id: vid, name: pt.name, ty: pt.ty,
+      align: type_align(p.env, pt.ty),
+      is_param: true, param_idx: i, is_vla: false,
+    };
+    p.cur_locals.push(lv);
+    p.cur_params.push(lv);
+    if pt.name != "" {
+      cur_scope(p).syms.put(pt.name, SymVar(vid, pt.name, false, false, false, pt.ty));
+    }
+  }
+
+  let body = parse_compound_stmt(p);
+  pop_scope(p);
+  p.in_func = false;
+
+  if let Some(idx) = p.func_idx.find(sym_name) {
+    let fd = p.funcs[idx];
+    fd.ty = final_fty;
+    fd.ret_ty = ret_ty;
+    fd.params = p.cur_params;
+    fd.locals = p.cur_locals;
+    fd.is_static = effective_static;
+    fd.is_inline = ds.is_inline;
+    fd.is_variadic = is_var;
+    fd.has_body = true;
+    fd.returns_twice = p.cur_returns_twice;
+    fd.addr_labels = p.cur_addr_label_list;
+    fd.body = body;
+  }
+}
+
+fn parse_external_decl(p: Parser) {
+  if eat(p, ";") { return; }
+  if is_tok(p, "_Static_assert") {
+    parse_static_assert(p);
+    return;
+  }
+  if is_tok(p, "__asm") or is_tok(p, "__asm__") or is_tok(p, "asm") {
+    parse_gnu_attrs(p, empty_attrs());
+    eat(p, ";");
+    return;
+  }
+  let ds = parse_decl_specs(p);
+  if eat(p, ";") { return; }
+
+  var first = true;
+  loop {
+    let dr = parse_declarator(p, ds.ty, false);
+    let attrs = empty_attrs();
+    parse_gnu_attrs(p, attrs);
+    let sym_nm = if attrs.asm_name != "" { attrs.asm_name } else { dr.name };
+    let al = if attrs.align > ds.explicit_align { attrs.align } else { ds.explicit_align };
+
+    // Function definition?
+    if first and is_func_ty(dr.ty) and (is_tok(p, "\{") or (dr.is_kr and is_type_start(p))) {
+      parse_func_def(p, ds, dr, sym_nm, attrs.returns_twice, attrs.gnu_inline);
+      return;
+    }
+
+    if ds.storage == SC_TYPEDEF {
+      if dr.name != "" { cur_scope(p).syms.put(dr.name, SymTypedef(dr.ty)); }
+    } else if is_func_ty(dr.ty) {
+      let is_rt = attrs.returns_twice or ds.returns_twice or dr.name == "setjmp" or dr.name == "_setjmp" or dr.name == "sigsetjmp";
+      register_func_decl(p, dr.name, sym_nm, dr.ty, ds.storage == SC_STATIC, ds.is_inline, attrs.gnu_inline or ds.gnu_inline, ds.storage == SC_EXTERN, is_rt);
+    } else {
+      var vty = dr.ty;
+      var items = List[InitItem]();
+      var has_init = false;
+      // Register before initializer so self-referential `Node n = { &n };` works!
+      if dr.name != "" {
+        cur_scope(p).syms.put(dr.name, SymVar(-1, sym_nm, true, false, ds.is_thread_local, vty));
+      }
+      if eat(p, "=") {
+        let pi = parse_initializer(p, vty);
+        vty = pi.inferred_ty;
+        items = pi.items;
+        has_init = true;
+      }
+      if dr.name != "" {
+        register_global_decl(p, dr.name, sym_nm, vty, al, ds.storage, ds.is_thread_local, has_init, items);
+      }
+    }
+
+    first = false;
+    if not eat(p, ",") { break; }
+  }
+  expect(p, ";");
+}
+
+fn parse_unit(toks: List[Token], is_x64: bool, char_signed: bool) -> TransUnit {
+  let p = new_parser(toks, is_x64, char_signed);
+  while not at_eof(p) {
+    let before = p.pos;
+    parse_external_decl(p);
+    if p.pos == before {
+      let t = adv(p);
+      p_err(p, t, "unexpected top-level token '{t.text}'");
+    }
+  }
+  TransUnit {
+    env: p.env,
+    globals: p.globals,
+    funcs: p.funcs,
+    errors: p.errors,
+  }
+}

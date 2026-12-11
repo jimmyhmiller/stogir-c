@@ -1,0 +1,46 @@
+# stogir-c: a declarative, standards-compliant C11/C17 compiler targeting
+# coil-stogir-declarative (native-backend).
+#
+# All compiler logic lives in small declarative languages under src/:
+#   .cspec   C11/C17 specification tables (keywords, operators, targets, predefines)
+#   .logic   declarative relations (integer promotions, usual arithmetic conversions,
+#            type compatibility, Apple AAPCS64 & System V AMD64 ABI classification)
+#   .loom    typed declarative compiler modules (lexer, preprocessor, AST, constant
+#            evaluator, layout engine, typedef-aware parser, CIR lowering, CLI driver)
+#
+# compiler/ holds only the language readers (dsls/), the 3-line Coil entry point,
+# and the thin FFI bridge to native-backend + Mach-O/ELF object emission.
+[package]
+name = "stogir-c"
+entry = "compiler/boot/main.coil"
+source-roots = ["compiler"]
+exclude = ["./out", "./build", "./tests", "./include"]
+
+[dependencies]
+native-backend = { path = "../coil-stogir-declarative" }
+
+[readers]
+".loom" = "loom.reader"
+".logic" = "logic.reader"
+".syntax" = "langkit.syntax"
+".format" = "langkit.format"
+".cspec" = "stogir_c.cspec"
+
+[modules]
+"expr.brackets-format" = "compiler/dsls/expr/brackets.format"
+"expr.format" = "compiler/dsls/expr/expr.format"
+"logic.relations-format" = "compiler/dsls/logic/relations.format"
+"loom.format" = "compiler/dsls/loom/loom.format"
+"logic.format" = "compiler/dsls/logic/logic.format"
+"c.spec" = "src/spec/c11.cspec"
+"c.lex" = "src/pp/lex.loom"
+"c.pp" = "src/pp/pp.loom"
+"c.types" = "src/check/types.loom"
+"c.conv" = "src/check/conv.logic"
+"c.abi" = "src/check/abi.logic"
+"c.layout" = "src/check/layout.loom"
+"c.ast" = "src/parse/ast.loom"
+"c.const" = "src/check/const.loom"
+"c.parse" = "src/parse/parse.loom"
+"c.lower" = "src/lower/cir.loom"
+"c.driver" = "src/driver/driver.loom"

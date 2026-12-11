@@ -1,0 +1,41 @@
+// Cross-ABI caller: tests binary compatibility between clang and stogir-cc
+#include <stdio.h>
+#include <stdint.h>
+
+struct Small { int a; short b; char c; };
+struct Pair { long a; long b; };
+struct Big { long a; long b; long c; long d; };
+struct Hfa2 { float x; float y; };
+struct Hfa4 { double a; double b; double c; double d; };
+
+struct Small make_small(int a, short b, char c);
+int sum_small(struct Small s);
+struct Pair add_pair(struct Pair p, struct Pair q);
+struct Big make_big(long a, long b, long c, long d);
+long sum_big(struct Big x);
+struct Hfa2 add_hfa2(struct Hfa2 u, struct Hfa2 v);
+struct Hfa4 scale_hfa4(struct Hfa4 h, double k);
+long many_args(int a1, short a2, char a3, int a4, long a5, int a6, long a7, int a8,
+               int a9, short a10, char a11, long a12);
+
+int main(void) {
+  struct Small s = make_small(100, -20, 5);
+  printf("small=%d\n", sum_small(s));
+
+  struct Pair p1 = { 10, 20 }, p2 = { 30, 40 };
+  struct Pair pr = add_pair(p1, p2);
+  printf("pair=%ld,%ld\n", pr.a, pr.b);
+
+  struct Big b = make_big(1, 2, 3, 4);
+  printf("big=%ld\n", sum_big(b));
+
+  struct Hfa2 h2 = add_hfa2((struct Hfa2){ 1.5f, 2.5f }, (struct Hfa2){ 3.0f, 4.0f });
+  printf("hfa2=%.1f,%.1f\n", h2.x, h2.y);
+
+  struct Hfa4 h4 = scale_hfa4((struct Hfa4){ 1.0, 2.0, 3.0, 4.0 }, 2.5);
+  printf("hfa4=%.1f,%.1f,%.1f,%.1f\n", h4.a, h4.b, h4.c, h4.d);
+
+  long m = many_args(1, -2, 3, -4, 5, -6, 7, -8, 9, -10, 11, -12);
+  printf("many=%ld\n", m);
+  return 0;
+}

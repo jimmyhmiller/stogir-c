@@ -1,0 +1,282 @@
+// ISO C11/C17 Constant Expression Evaluator (C11 §6.6):
+//   - Integer constant expressions (ICE) with exact width/signedness truncation
+//   - Floating constant expressions
+//   - Static address constant expressions (&global + offset, string literals)
+
+use c.types *;
+use c.conv *;
+use c.ast *;
+use stogir_c.backend as be;
+
+record ConstVal {
+  ok: bool,
+  is_float: bool,
+  is_addr: bool,
+  iv: i64,
+  fv: f64,
+  sym: Text,
+  addend: i64,
+  str_bytes: List[i64],
+  str_elem_size: i64,
+  is_str: bool,
+}
+
+fn cv_fail() -> ConstVal {
+  ConstVal {
+    ok: false, is_float: false, is_addr: false, iv: 0, fv: 0.0,
+    sym: "", addend: 0, str_bytes: List[i64](), str_elem_size: 1, is_str: false,
+  }
+}
+
+fn cv_int(v: i64) -> ConstVal {
+  ConstVal {
+    ok: true, is_float: false, is_addr: false, iv: v, fv: 0.0,
+    sym: "", addend: 0, str_bytes: List[i64](), str_elem_size: 1, is_str: false,
+  }
+}
+
+fn cv_float(v: f64) -> ConstVal {
+  ConstVal {
+    ok: true, is_float: true, is_addr: false, iv: 0, fv: v,
+    sym: "", addend: 0, str_bytes: List[i64](), str_elem_size: 1, is_str: false,
+  }
+}
+
+fn cv_addr(sym: Text, addend: i64) -> ConstVal {
+  ConstVal {
+    ok: true, is_float: false, is_addr: true, iv: 0, fv: 0.0,
+    sym: sym, addend: addend, str_bytes: List[i64](), str_elem_size: 1, is_str: false,
+  }
+}
+
+fn cv_str(bytes: List[i64], esz: i64, addend: i64) -> ConstVal {
+  ConstVal {
+    ok: true, is_float: false, is_addr: true, iv: 0, fv: 0.0,
+    sym: "", addend: addend, str_bytes: bytes, str_elem_size: esz, is_str: true,
+  }
+}
+
+// Truncate/sign-extend an integer value to match target CType (LP64)
+fn trunc_to_ty(v: i64, t: CType) -> i64 {
+  match unqual(t) {
+    TyBool => if v != 0 { 1 } else { 0 }
+    TyChar | TySChar => {
+      let b = v & 255;
+      if b >= 128 { b - 256 } else { b }
+    }
+    TyUChar => v & 255
+    TyShort => {
+      let s = v & 65535;
+      if s >= 32768 { s - 65536 } else { s }
+    }
+    TyUShort => v & 65535
+    TyInt | TyEnum(_) => {
+      let x = v & 0xffffffff;
+      if x >= 0x80000000 { x - 0x100000000 } else { x }
+    }
+    TyUInt => v & 0xffffffff
+    _ => v
+  }
+}
+
+fn eval_const(env: TypeEnv, e: Expr) -> ConstVal {
+  match e {
+    EInt(v, ty, _) => cv_int(trunc_to_ty(v, ty))
+    EFloat(v, _, _) => cv_float(v)
+    EZero(ty, _) => if is_floating(ty) { cv_float(0.0) } else { cv_int(0) }
+    EStr(bytes, esz, _, _) => cv_str(bytes, esz, 0)
+    EVar(name, _, is_global, is_func, _, ty, _) => {
+      if is_global or is_func {
+        if is_array_ty(ty) or is_func_ty(ty) {
+          return cv_addr(name, 0);
+        }
+      }
+      cv_fail()
+    }
+    EMember(_, _, _, _, _, _, ty, _) => {
+      if is_array_ty(ty) { eval_addr_of(env, e) } else { cv_fail() }
+    }
+    EDeref(p, ty, _) => {
+      if is_array_ty(ty) { eval_const(env, p) } else { cv_fail() }
+    }
+    EAddr(x, _, _) => eval_addr_of(env, x)
+    ELabelAddr(_, lid, _, _) => cv_int(lid)
+    ECast(x, to_ty, _) => {
+      let v = eval_const(env, x);
+      if not v.ok { return cv_fail(); }
+      if v.is_addr {
+        if is_ptr_ty(to_ty) or is_integer(to_ty) { return v; }
+        return cv_fail();
+      }
+      if is_floating(to_ty) {
+        if v.is_float { return cv_float(v.fv); }
+        let fv = v.iv as f64;
+        return cv_float(fv);
+      }
+      if v.is_float {
+        return cv_int(trunc_to_ty(v.fv as i64, to_ty));
+      }
+      cv_int(trunc_to_ty(v.iv, to_ty))
+    }
+    EUnary(op, x, ty, _) => {
+      let v = eval_const(env, x);
+      if not v.ok or v.is_addr { return cv_fail(); }
+      if v.is_float {
+        match op {
+          1 => cv_float(v.fv)
+          2 => cv_float(0.0 - v.fv)
+          3 => cv_int(if v.fv == 0.0 { 1 } else { 0 })
+          _ => cv_fail()
+        }
+      } else {
+        match op {
+          1 => cv_int(trunc_to_ty(v.iv, ty))
+          2 => cv_int(trunc_to_ty(0 - v.iv, ty))
+          3 => cv_int(if v.iv == 0 { 1 } else { 0 })
+          4 => cv_int(trunc_to_ty(be::bit_not(v.iv), ty))
+          _ => cv_fail()
+        }
+      }
+    }
+    ECond(c, y, n, ty, _) => {
+      let cv = eval_const(env, c);
+      if not cv.ok { return cv_fail(); }
+      let truth = if cv.is_addr { true } else if cv.is_float { cv.fv != 0.0 } else { cv.iv != 0 };
+      if truth { eval_const(env, y) } else { eval_const(env, n) }
+    }
+    EComma(lhs, rhs, _, _) => {
+      let lv = eval_const(env, lhs);
+      if not lv.ok { return cv_fail(); }
+      eval_const(env, rhs)
+    }
+    EBin(op, lhs, rhs, ty, _) => {
+      // Short-circuit && and ||
+      if op == BIN_LAND {
+        let lv = eval_const(env, lhs);
+        if not lv.ok { return cv_fail(); }
+        let lt = if lv.is_addr { true } else if lv.is_float { lv.fv != 0.0 } else { lv.iv != 0 };
+        if not lt { return cv_int(0); }
+        let rv = eval_const(env, rhs);
+        if not rv.ok { return cv_fail(); }
+        let rt = if rv.is_addr { true } else if rv.is_float { rv.fv != 0.0 } else { rv.iv != 0 };
+        return cv_int(if rt { 1 } else { 0 });
+      }
+      if op == BIN_LOR {
+        let lv = eval_const(env, lhs);
+        if not lv.ok { return cv_fail(); }
+        let lt = if lv.is_addr { true } else if lv.is_float { lv.fv != 0.0 } else { lv.iv != 0 };
+        if lt { return cv_int(1); }
+        let rv = eval_const(env, rhs);
+        if not rv.ok { return cv_fail(); }
+        let rt = if rv.is_addr { true } else if rv.is_float { rv.fv != 0.0 } else { rv.iv != 0 };
+        return cv_int(if rt { 1 } else { 0 });
+      }
+      let lv = eval_const(env, lhs);
+      let rv = eval_const(env, rhs);
+      if not lv.ok or not rv.ok { return cv_fail(); }
+
+      // Address + integer / Address - integer (pointer arithmetic in static initializers!)
+      if lv.is_addr and not rv.is_addr and not rv.is_float {
+        let lpty = unqual(expr_ty(lhs));
+        let scale = match lpty {
+          TyPtr(to) => type_size(env, to)
+          TyArray(elem, _, _, _) => type_size(env, elem)
+          _ => 1
+        };
+        if op == BIN_ADD {
+          if lv.is_str { return cv_str(lv.str_bytes, lv.str_elem_size, lv.addend + rv.iv * scale); }
+          return cv_addr(lv.sym, lv.addend + rv.iv * scale);
+        }
+        if op == BIN_SUB {
+          if lv.is_str { return cv_str(lv.str_bytes, lv.str_elem_size, lv.addend - rv.iv * scale); }
+          return cv_addr(lv.sym, lv.addend - rv.iv * scale);
+        }
+        return cv_fail();
+      }
+      if rv.is_addr and not lv.is_addr and not lv.is_float and op == BIN_ADD {
+        let rpty = unqual(expr_ty(rhs));
+        let scale = match rpty {
+          TyPtr(to) => type_size(env, to)
+          TyArray(elem, _, _, _) => type_size(env, elem)
+          _ => 1
+        };
+        if rv.is_str { return cv_str(rv.str_bytes, rv.str_elem_size, rv.addend + lv.iv * scale); }
+        return cv_addr(rv.sym, rv.addend + lv.iv * scale);
+      }
+      // Pointer difference of two offsets into the same global symbol
+      if lv.is_addr and rv.is_addr and op == BIN_SUB and not lv.is_str and not rv.is_str and lv.sym == rv.sym {
+        let lpty = unqual(expr_ty(lhs));
+        let scale = match lpty {
+          TyPtr(to) => type_size(env, to)
+          TyArray(elem, _, _, _) => type_size(env, elem)
+          _ => 1
+        };
+        let sc = if scale > 0 { scale } else { 1 };
+        return cv_int((lv.addend - rv.addend) / sc);
+      }
+      if lv.is_addr or rv.is_addr { return cv_fail(); }
+
+      if lv.is_float or rv.is_float {
+        let a = if lv.is_float { lv.fv } else { lv.iv as f64 };
+        let b = if rv.is_float { rv.fv } else { rv.iv as f64 };
+        return match op {
+          14 => cv_float(a + b)
+          15 => cv_float(a - b)
+          16 => cv_float(a * b)
+          17 => cv_float(a / b)
+          6 => cv_int(if a == b { 1 } else { 0 })
+          7 => cv_int(if a != b { 1 } else { 0 })
+          8 => cv_int(if a < b { 1 } else { 0 })
+          9 => cv_int(if a <= b { 1 } else { 0 })
+          10 => cv_int(if a > b { 1 } else { 0 })
+          11 => cv_int(if a >= b { 1 } else { 0 })
+          _ => cv_fail()
+        };
+      }
+
+      let lty = expr_ty(lhs);
+      let rty = expr_ty(rhs);
+      let is_u = is_unsigned_int(lty) or is_unsigned_int(rty);
+      let a = lv.iv;
+      let b = rv.iv;
+      let res = match op {
+        3 => a | b
+        4 => a ^ b
+        5 => a & b
+        6 => if a == b { 1 } else { 0 }
+        7 => if a != b { 1 } else { 0 }
+        8 => if (if is_u { be::ult64(a, b) } else { a < b }) { 1 } else { 0 }
+        9 => if (if is_u { be::ule64(a, b) } else { a <= b }) { 1 } else { 0 }
+        10 => if (if is_u { be::ult64(b, a) } else { a > b }) { 1 } else { 0 }
+        11 => if (if is_u { be::ule64(b, a) } else { a >= b }) { 1 } else { 0 }
+        12 => be::bit_shl(a, b)
+        13 => if is_unsigned_int(lty) { be::bit_shr(a, b) } else { be::bit_sar(a, b) }
+        14 => a + b
+        15 => a - b
+        16 => a * b
+        17 => if b == 0 { 0 } else if is_u { be::udiv64(a, b) } else { a / b }
+        18 => if b == 0 { 0 } else if is_u { be::urem64(a, b) } else { a % b }
+        _ => 0
+      };
+      cv_int(trunc_to_ty(res, ty))
+    }
+    _ => cv_fail()
+  }
+}
+
+fn eval_addr_of(env: TypeEnv, x: Expr) -> ConstVal {
+  match x {
+    EVar(name, _, is_global, is_func, _, _, _) => {
+      if is_global or is_func { cv_addr(name, 0) } else { cv_fail() }
+    }
+    EStr(bytes, esz, _, _) => cv_str(bytes, esz, 0)
+    EDeref(p, _, _) => eval_const(env, p)
+    EMember(base, is_arrow, offset, _, _, _, _, _) => {
+      let bv = if is_arrow { eval_const(env, base) } else { eval_addr_of(env, base) };
+      if not bv.ok or not bv.is_addr { return cv_fail(); }
+      if bv.is_str { cv_str(bv.str_bytes, bv.str_elem_size, bv.addend + offset) }
+      else { cv_addr(bv.sym, bv.addend + offset) }
+    }
+    _ => cv_fail()
+  }
+}

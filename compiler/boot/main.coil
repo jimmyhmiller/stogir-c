@@ -1,0 +1,6 @@
+;;; Three-line Coil entry point: all CLI and compiler logic lives in src/driver/driver.loom.
+(module stogir_c.boot)
+(import "c.driver" :as driver)
+
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (driver/run argc argv))

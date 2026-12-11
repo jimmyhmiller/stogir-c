@@ -1,2 +1,9 @@
 .DS_Store
 .claude/settings.local.json
+/build
+/.coil
+/out
+*.o
+a.out
+__pycache__/
+*.pyc

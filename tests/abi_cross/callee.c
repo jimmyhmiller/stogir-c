@@ -1,0 +1,46 @@
+// Cross-ABI callee: compiled with stogir-cc and called from clang (and vice versa!)
+#include <stdint.h>
+
+struct Small { int a; short b; char c; };         // 8B (Word)
+struct Pair { long a; long b; };                  // 16B (Pair)
+struct Big { long a; long b; long c; long d; };   // 32B (Indirect / sret)
+struct Hfa2 { float x; float y; };                // HFA 2x float
+struct Hfa4 { double a; double b; double c; double d; }; // HFA 4x double
+
+struct Small make_small(int a, short b, char c) {
+  struct Small s = { a, b, c };
+  return s;
+}
+
+int sum_small(struct Small s) {
+  return s.a + s.b + s.c;
+}
+
+struct Pair add_pair(struct Pair p, struct Pair q) {
+  struct Pair r = { p.a + q.a, p.b + q.b };
+  return r;
+}
+
+struct Big make_big(long a, long b, long c, long d) {
+  struct Big r = { a, b, c, d };
+  return r;
+}
+
+long sum_big(struct Big x) {
+  return x.a * 1 + x.b * 2 + x.c * 3 + x.d * 4;
+}
+
+struct Hfa2 add_hfa2(struct Hfa2 u, struct Hfa2 v) {
+  struct Hfa2 r = { u.x + v.x, u.y + v.y };
+  return r;
+}
+
+struct Hfa4 scale_hfa4(struct Hfa4 h, double k) {
+  struct Hfa4 r = { h.a * k, h.b * k, h.c * k, h.d * k };
+  return r;
+}
+
+long many_args(int a1, short a2, char a3, int a4, long a5, int a6, long a7, int a8,
+               int a9, short a10, char a11, long a12) {
+  return (long)a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11 + a12;
+}

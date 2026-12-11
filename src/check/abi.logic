@@ -1,0 +1,128 @@
+// Declarative C Calling Convention Classification (.logic)
+//   - Apple AAPCS64 (arm64-apple-darwin): HFA (1-4 float/double), 1-8B Word,
+//     9-16B Pair, >16B Indirect (x8 sret / copy), i128 Wide, variadic stack.
+//   - System V AMD64 (x86_64-unknown-linux-gnu): eightbyte INTEGER/SSE merging
+//     for <=16B aggregates, >16B Memory (byval / hidden rdi sret), i128 Wide.
+
+use c.types *;
+use c.conv *;
+
+data AbiClass {
+  AbiVoid,
+  AbiInt(bytes: i64, signed: bool),
+  AbiFloat(bytes: i64),
+  AbiWide,
+  AbiHfa(count: i64, elem_bytes: i64),
+  AbiWord(bytes: i64),
+  AbiPair(bytes: i64),
+  AbiEightbytes(lo: i64, hi: i64, size: i64),
+  AbiIndirect(size: i64, align: i64),
+}
+
+// Check if a record is a Homogeneous Floating-point Aggregate (AAPCS64 §4.3.5.1)
+// Returns elem_bytes (4 or 8) if all leaf fields have identical float type, else 0.
+relation hfa_elem_bytes(env: TypeEnv, t: CType) -> i64 otherwise 0 {
+  yield 4 when TyFloat = unqual(t);
+  yield 8 when TyDouble = unqual(t);
+  yield 8 when TyLDouble = unqual(t);
+  yield eb when TyArray(elem, cnt, true, _) = unqual(t), cnt > 0, cnt <= 4,
+                eb = hfa_elem_bytes(env, elem), eb > 0;
+  yield eb when TyStruct(id) = unqual(t), d = env.tags[id], len(d.fields) > 0,
+                eb = hfa_elem_bytes(env, d.fields[0].ty), eb > 0,
+                every f in d.fields satisfies {
+                  not f.is_bitfield,
+                  hfa_elem_bytes(env, f.ty) == eb
+                };
+  yield eb when TyUnion(id) = unqual(t), d = env.tags[id], len(d.fields) > 0,
+                eb = hfa_elem_bytes(env, d.fields[0].ty), eb > 0,
+                every f in d.fields satisfies {
+                  not f.is_bitfield,
+                  hfa_elem_bytes(env, f.ty) == eb
+                };
+}
+
+relation hfa_leaf_count(env: TypeEnv, t: CType) -> i64 otherwise 0 {
+  yield 1 when TyFloat = unqual(t);
+  yield 1 when TyDouble = unqual(t);
+  yield 1 when TyLDouble = unqual(t);
+  yield cnt * hfa_leaf_count(env, elem) when TyArray(elem, cnt, true, _) = unqual(t);
+  yield total when TyStruct(id) = unqual(t), d = env.tags[id],
+                   total = sum hfa_leaf_count(env, f.ty) for f in d.fields;
+  yield mx when TyUnion(id) = unqual(t), d = env.tags[id],
+                mx = max hfa_leaf_count(env, f.ty) for f in d.fields;
+}
+
+// Classify one 8-byte slice [lo, hi) of type t at base offset `base` (0=NO_CLASS, 1=INTEGER, 2=SSE)
+relation sysv_slice(env: TypeEnv, t: CType, base: i64, lo: i64, hi: i64) -> i64 otherwise 0 {
+  yield 0 when base >= hi;
+  yield 0 when base + type_size(env, t) <= lo;
+  yield 2 when TyFloat = unqual(t);
+  yield 2 when TyDouble = unqual(t);
+  yield 2 when TyLDouble = unqual(t);
+  yield 1 when is_integer(t);
+  yield 1 when TyPtr(_) = unqual(t);
+  yield sysv_array_slice(env, elem, type_size(env, elem), cnt, base, lo, hi)
+    when TyArray(elem, cnt, true, _) = unqual(t);
+  yield sysv_record_slice(env, env.tags[id].fields, base, lo, hi)
+    when TyStruct(id) = unqual(t);
+  yield sysv_record_slice(env, env.tags[id].fields, base, lo, hi)
+    when TyUnion(id) = unqual(t);
+}
+
+relation sysv_array_slice(env: TypeEnv, elem: CType, esz: i64, cnt: i64, base: i64, lo: i64, hi: i64) -> i64 otherwise 0 {
+  yield 1 when i in 0..cnt, sysv_slice(env, elem, base + i * esz, lo, hi) == 1;
+  yield 2 when i in 0..cnt, sysv_slice(env, elem, base + i * esz, lo, hi) == 2;
+}
+
+relation sysv_record_slice(env: TypeEnv, fields: List[FieldInfo], base: i64, lo: i64, hi: i64) -> i64 otherwise 0 {
+  yield 1 when f in fields, f.is_bitfield, base + f.offset < hi, base + f.offset + type_size(env, f.ty) > lo;
+  yield 1 when f in fields, not f.is_bitfield, sysv_slice(env, f.ty, base + f.offset, lo, hi) == 1;
+  yield 2 when f in fields, not f.is_bitfield, sysv_slice(env, f.ty, base + f.offset, lo, hi) == 2;
+}
+
+// Top-level AArch64 (Apple AAPCS64) classification
+relation a64_abi_class(env: TypeEnv, t: CType) -> AbiClass otherwise AbiIndirect(type_size(env, t), type_align(env, t)) {
+  yield AbiVoid when TyVoid = unqual(t);
+  yield AbiWide when TyI128 = unqual(t);
+  yield AbiWide when TyU128 = unqual(t);
+  yield AbiFloat(4) when TyFloat = unqual(t);
+  yield AbiFloat(8) when TyDouble = unqual(t);
+  yield AbiFloat(8) when TyLDouble = unqual(t);
+  yield AbiInt(8, false) when TyPtr(_) = unqual(t);
+  yield AbiInt(8, false) when TyVaList = unqual(t);
+  yield AbiInt(type_size(env, t), not is_unsigned_int(t)) when is_integer(t);
+  yield AbiHfa(cnt, eb)
+    when is_record_ty(t), sz = type_size(env, t), sz > 0,
+         eb = hfa_elem_bytes(env, t), eb > 0,
+         cnt = hfa_leaf_count(env, t), cnt >= 1, cnt <= 4,
+         sz == cnt * eb;
+  yield AbiVoid when is_record_ty(t), type_size(env, t) == 0;
+  yield AbiWord(sz) when is_record_ty(t), sz = type_size(env, t), sz <= 8;
+  yield AbiPair(sz) when is_record_ty(t), sz = type_size(env, t), sz <= 16;
+}
+
+// Top-level x86-64 (System V AMD64) classification
+relation x64_abi_class(env: TypeEnv, t: CType) -> AbiClass otherwise AbiIndirect(type_size(env, t), type_align(env, t)) {
+  yield AbiVoid when TyVoid = unqual(t);
+  yield AbiWide when TyI128 = unqual(t);
+  yield AbiWide when TyU128 = unqual(t);
+  yield AbiFloat(4) when TyFloat = unqual(t);
+  yield AbiFloat(8) when TyDouble = unqual(t);
+  yield AbiFloat(8) when TyLDouble = unqual(t);
+  yield AbiInt(8, false) when TyPtr(_) = unqual(t);
+  yield AbiInt(8, false) when TyVaList = unqual(t);
+  yield AbiInt(type_size(env, t), not is_unsigned_int(t)) when is_integer(t);
+  yield AbiVoid when is_record_ty(t), type_size(env, t) == 0;
+  yield AbiIndirect(sz, type_align(env, t)) when is_record_ty(t), sz = type_size(env, t), sz > 16;
+  yield AbiEightbytes(if lo == 0 { 1 } else { lo }, 0, sz)
+    when is_record_ty(t), sz = type_size(env, t), sz <= 8,
+         lo = sysv_slice(env, t, 0, 0, 8);
+  yield AbiEightbytes(if lo == 0 { 1 } else { lo }, hi, sz)
+    when is_record_ty(t), sz = type_size(env, t), sz <= 16,
+         lo = sysv_slice(env, t, 0, 0, 8),
+         hi = sysv_slice(env, t, 0, 8, 16);
+}
+
+relation abi_class(env: TypeEnv, t: CType) -> AbiClass otherwise a64_abi_class(env, t) {
+  yield x64_abi_class(env, t) when env.is_x64;
+}

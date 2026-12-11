@@ -1,0 +1,420 @@
+;;; Thin FFI bridge between `.rules` modules and `coil-stogir-declarative`
+;;; (`native.cir`, `native.asm`, `native-backend.cir`) + `stogir_c.obj`.
+;;;
+;;; Zero C language logic lives here: only handle-based construction of CIR
+;;; functions, global data sections/relocations, native-backend compilation
+;;; (-O0..-O3, AArch64 macOS & x86-64 Linux), object emission, and linking.
+(module stogir_c.backend)
+(import "coil.alloc" :as alloc :use [malloc-allocator box!])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.string" :as str :use [StringBuilder])
+(import "coil.fs" :as fs)
+(import "coil.os" :as os)
+(import "loom.rt" :as loom)
+(import "native.buf" :as buf)
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as cop)
+(import "native.asm" :as asm)
+(import "native-backend.cir" :as nb)
+(import "stogir_c.obj" :as obj)
+
+(defstruct Unit
+  [(x64 bool)
+   (opt i32)
+   (ta (ptr asm/Asm))
+   (work (ptr nb/Work))
+   (func (ptr cir/Func))
+   (has-func bool)
+   (sym-map (HashMap String u32))])
+
+(defn get-unit [(h i64)] (-> (ptr Unit))
+  (primitive/cast (ptr Unit) h))
+
+(defn copy-to-malloc [(s String)] (-> String)
+  (let [(mut sb) (StringBuilder::new (malloc-allocator))]
+    (push-str! (mut sb) s)
+    (finish! (mut sb))))
+
+;; Create a compilation unit for a target (x64=false -> arm64 macOS Mach-O, x64=true -> x86-64 Linux ELF)
+(defn unit-new [(x64 bool) (opt i64)] (-> i64)
+  (let [ta (box! (malloc-allocator) asm/Asm (asm/Asm::new))
+        work (nb/work-create x64)
+        dummy-f (primitive/cast (ptr cir/Func) 0)
+        u (box! (malloc-allocator) Unit
+                (Unit :x64 x64
+                      :opt (cast i32 opt)
+                      :ta ta
+                      :work work
+                      :func dummy-f
+                      :has-func false
+                      :sym-map (HashMap::new [String u32] (malloc-allocator))))]
+    (primitive/cast i64 u)))
+
+(defn unit-free [(h i64)] (-> void)
+  (let [u (get-unit h)]
+    (when (.has-func u)
+      (cir/func-free! (.func u))
+      (alloc/destroy [cir/Func] (malloc-allocator) (.func u))
+      (set! (.has-func u) false))
+    (nb/work-free! (.work u))
+    (asm/asm-free! (.ta u))
+    (alloc/destroy [asm/Asm] (malloc-allocator) (.ta u))
+    (free! (field u sym-map))
+    (alloc/destroy [Unit] (malloc-allocator) u)
+    0))
+
+;; Symbols: binding 0=local, 1=global, 2=weak, -1=lookup existing or create extern undef
+(defn sym-intern [(h i64) (name String) (binding i64)] (-> i64)
+  (let [u (get-unit h)]
+    (match (get (field u sym-map) name)
+      (Some [found]
+        (when (> binding 0)
+          (let [sp (asm/sym-at (.ta u) found)]
+            (when (< (.sect sp) 0)
+              (set! (.binding sp) (cast u8 binding)))))
+        (cast i64 found))
+      (None []
+        (let [owned (copy-to-malloc name)
+              eff-bind (if (< binding 0) (: 1 u8) (cast u8 binding))
+              sid (asm/sym-add-undef! (.ta u) owned eff-bind)]
+          (insert! (mut (field u sym-map)) owned sid)
+          (cast i64 sid))))))
+
+;; Always creates a fresh unique local symbol (for string literals, static locals, etc.)
+(defn sym-fresh-local [(h i64) (name String)] (-> i64)
+  (let [u (get-unit h)
+        owned (copy-to-malloc name)
+        sid (asm/sym-add-undef! (.ta u) owned (: 0 u8))]
+    (cast i64 sid)))
+
+;; Global data emission: sect 1=CONST, 2=CSTRING, 3=DATA, 4=DATA_CONST, 5=BSS
+(defn define-data [(h i64) (sym i64) (sect i64) (bytes (loom/List i64)) (align i64)] (-> i64)
+  (let [u (get-unit h)
+        al (if (< align 1) 1 align)
+        n (len bytes)]
+    (if (= sect asm/SEC-BSS)
+        (let [off (asm/bss-reserve! (.ta u) n al)]
+          (asm/sym-def! (.ta u) (cast u32 sym) asm/SEC-BSS off n)
+          off)
+        (let [(mut tmp) (buf/Buf::new)
+              tp (primitive/cast (ptr buf/Buf) (mut tmp))]
+          (for i (range 0 n)
+            (buf/emit8! tp (cast u8 (get bytes i))))
+          (let [off (asm/sect-append! (.ta u) sect (.data tmp) n al)]
+            (buf/buf-free! tp)
+            (asm/sym-def! (.ta u) (cast u32 sym) sect off n)
+            off)))))
+
+(defn define-bss [(h i64) (sym i64) (size i64) (align i64)] (-> i64)
+  (let [u (get-unit h)
+        al (if (< align 1) 1 align)
+        sz (if (< size 1) 1 size)
+        off (asm/bss-reserve! (.ta u) sz al)]
+    (asm/sym-def! (.ta u) (cast u32 sym) asm/SEC-BSS off sz)
+    off))
+
+(defn define-cstring [(h i64) (sym i64) (text String)] (-> i64)
+  (let [u (get-unit h)
+        bs (cast (slice u8) text)
+        (mut tmp) (buf/Buf::new)
+        tp (primitive/cast (ptr buf/Buf) (mut tmp))]
+    (for i (range 0 (len bs)) (buf/emit8! tp (get bs i)))
+    (buf/emit8! tp (: 0 u8))
+    (let [off (asm/sect-append! (.ta u) asm/SEC-CSTRING (.data tmp) (.len tmp) 1)]
+      (buf/buf-free! tp)
+      (asm/sym-def! (.ta u) (cast u32 sym) asm/SEC-CSTRING off (+ (len bs) 1))
+      off)))
+
+(defn add-data-reloc [(h i64) (sect i64) (off i64) (target-sym i64) (addend i64)] (-> void)
+  (let [u (get-unit h)]
+    (asm/reloc! (.ta u) sect off (cast u32 target-sym) asm/R-ABS64 addend)
+    0))
+
+;; ============================================================================
+;; Function & CIR Builder API
+;; ============================================================================
+
+(defn func-begin [(h i64) (name String)] (-> void)
+  (let [u (get-unit h)]
+    (when (.has-func u)
+      (cir/func-free! (.func u))
+      (alloc/destroy [cir/Func] (malloc-allocator) (.func u)))
+    (let [f (box! (malloc-allocator) cir/Func (cir/Func::new))]
+      (set! (.name f) (copy-to-malloc name))
+      (set! (.func u) f)
+      (set! (.has-func u) true)
+      0)))
+
+(defn func-mark-returns-twice [(h i64)] (-> void)
+  (let [u (get-unit h)]
+    (set! (.returns-twice (.func u)) true)
+    0))
+
+(defn func-mark-frame-escapes [(h i64)] (-> void)
+  (let [u (get-unit h)]
+    (set! (.frame-escapes (.func u)) true)
+    0))
+
+(defn func-compile [(h i64) (sym i64)] (-> void)
+  (let [u (get-unit h)
+        f (.func u)]
+    (cir/finish! f)
+    (nb/compile! f (.ta u) (cast u32 sym) (.opt u) (.work u))
+    (cir/func-free! f)
+    (alloc/destroy [cir/Func] (malloc-allocator) f)
+    (set! (.has-func u) false)
+    0))
+
+(defn new-block [(h i64)] (-> i64)
+  (cast i64 (cir/new-block! (.func (get-unit h)))))
+
+(defn set-block [(h i64) (b i64)] (-> void)
+  (cir/set-block! (.func (get-unit h)) (cast u32 b))
+  0)
+
+(defn cur-block [(h i64)] (-> i64)
+  (cast i64 (cir/cur-block (.func (get-unit h)))))
+
+(defn terminated? [(h i64)] (-> bool)
+  (cir/terminated? (.func (get-unit h))))
+
+(defn seal-block [(h i64) (b i64)] (-> void)
+  (cir/seal-block! (.func (get-unit h)) (cast u32 b))
+  0)
+
+;; Parameters & allocas
+(defn arg [(h i64) (ty i64) (sret bool) (flags i64)] (-> i64)
+  (cast i64 (cir/arg-flagged! (.func (get-unit h)) ty sret (cast u32 flags))))
+
+(defn arg-flags-byval [(size i64) (align i64)] (-> i64)
+  (cast i64 (cir/af-byval size align)))
+
+(defn arg-flags-size [(bytes i64) (signed bool)] (-> i64)
+  (let [sz (cir/af-size bytes)]
+    (cast i64 (if signed (| sz (cast u32 cir/AF-SIGNED)) sz))))
+
+(defn alloca [(h i64) (size i64) (align i64)] (-> i64)
+  (let [sz (if (< size 1) 1 size)
+        al (if (< align 1) 1 align)]
+    (cast i64 (cir/alloca! (.func (get-unit h)) sz al))))
+
+(defn dyn-alloca [(h i64) (bytes-val i64) (align i64)] (-> i64)
+  (let [al (if (< align 16) 16 align)]
+    (cast i64 (cir/op1! (.func (get-unit h)) cop/OP-DYNALLOCA cop/T-I64 (cast u32 bytes-val) al 0))))
+
+;; Constants & symbols
+(defn iconst [(h i64) (v i64)] (-> i64)
+  (cast i64 (cir/const! (.func (get-unit h)) cop/T-I64 (cast u64 v) (: 0 u64))))
+
+(defn i128const [(h i64) (lo i64) (hi i64)] (-> i64)
+  (cast i64 (cir/const! (.func (get-unit h)) cop/T-I128 (cast u64 lo) (cast u64 hi))))
+
+(defn f32-bits-u32 [(v f64)] (-> u32)
+  (let [(mut f) (cast f32 v)]
+    (load (primitive/cast (ptr u32) (mut f)))))
+
+(defn f64-bits-u64 [(v f64)] (-> u64)
+  (let [(mut d) v]
+    (load (primitive/cast (ptr u64) (mut d)))))
+
+(defn f32const [(h i64) (v f64)] (-> i64)
+  (let [bits (f32-bits-u32 v)]
+    (cast i64 (cir/const! (.func (get-unit h)) cop/T-F32 (cast u64 bits) (: 0 u64)))))
+
+(defn f64const [(h i64) (v f64)] (-> i64)
+  (let [bits (f64-bits-u64 v)]
+    (cast i64 (cir/const! (.func (get-unit h)) cop/T-F64 bits (: 0 u64)))))
+
+(defn f64-bits [(v f64)] (-> i64)
+  (cast i64 (f64-bits-u64 v)))
+
+(defn f32-bits-of [(v f64)] (-> i64)
+  (cast i64 (f32-bits-u32 v)))
+
+(defn sym-addr [(h i64) (sym i64) (addend i64)] (-> i64)
+  (cast i64 (cir/sym! (.func (get-unit h)) (cast u32 sym) addend)))
+
+;; SSA variables (Braun et al.)
+(defn new-var [(h i64) (ty i64)] (-> i64)
+  (cast i64 (cir/new-var! (.func (get-unit h)) ty)))
+
+(defn def-var [(h i64) (var-id i64) (v i64)] (-> void)
+  (cir/def-var! (.func (get-unit h)) (cast u32 var-id) (cast u32 v))
+  0)
+
+(defn use-var [(h i64) (var-id i64)] (-> i64)
+  (cast i64 (cir/use-var! (.func (get-unit h)) (cast u32 var-id))))
+
+;; Generic CIR instructions
+(defn op0 [(h i64) (op i64) (ty i64) (imm i64) (imm2 i64)] (-> i64)
+  (cast i64 (cir/op0! (.func (get-unit h)) op ty imm imm2)))
+
+(defn op1 [(h i64) (op i64) (ty i64) (a i64) (imm i64) (imm2 i64)] (-> i64)
+  (cast i64 (cir/op1! (.func (get-unit h)) op ty (cast u32 a) imm imm2)))
+
+(defn op2 [(h i64) (op i64) (ty i64) (a i64) (b i64) (imm i64) (imm2 i64)] (-> i64)
+  (cast i64 (cir/op2! (.func (get-unit h)) op ty (cast u32 a) (cast u32 b) imm imm2)))
+
+(defn op3 [(h i64) (op i64) (ty i64) (a i64) (b i64) (c i64) (imm i64) (imm2 i64)] (-> i64)
+  (cast i64 (cir/op3! (.func (get-unit h)) op ty (cast u32 a) (cast u32 b) (cast u32 c) imm imm2)))
+
+(defn load-mem [(h i64) (ty i64) (p i64) (off i64) (bytes i64) (signed bool) (vol bool)] (-> i64)
+  (let [f (.func (get-unit h))
+        v (cir/load-mem! f ty (cast u32 p) off bytes signed)]
+    (when vol (cir/mark-volatile! f v))
+    (cast i64 v)))
+
+(defn store-mem [(h i64) (p i64) (v i64) (off i64) (bytes i64) (vol bool)] (-> i64)
+  (let [f (.func (get-unit h))
+        st (cir/store-mem! f (cast u32 p) (cast u32 v) off bytes)]
+    (when vol (cir/mark-volatile! f st))
+    (cast i64 st)))
+
+(defn addi [(h i64) (p i64) (off i64)] (-> i64)
+  (cast i64 (cir/addi! (.func (get-unit h)) (cast u32 p) off)))
+
+;; Calls (direct: sym >= 0; indirect: sym = -1 and callee is function pointer value)
+(defn call [(h i64) (sym i64) (callee i64) (args (loom/List i64)) (flags (loom/List i64)) (rtypes (loom/List i64)) (tail bool)] (-> i64)
+  (let [f (.func (get-unit h))
+        (mut a32) (ArrayList::new [u32] (malloc-allocator))
+        (mut f32) (ArrayList::new [u32] (malloc-allocator))
+        (mut r8) (ArrayList::new [u8] (malloc-allocator))]
+    (for i (range 0 (len args)) (push! (mut a32) (cast u32 (get args i))))
+    (for i (range 0 (len flags)) (push! (mut f32) (cast u32 (get flags i))))
+    (for i (range 0 (len rtypes)) (push! (mut r8) (cast u8 (get rtypes i))))
+    (let [tgt (if (< sym 0) (cir/none) (cast u32 sym))
+          cal (if (< sym 0) (cast u32 callee) (cir/none))
+          res (cir/call! f tgt cal (primitive/cast (ptr (ArrayList u32)) (mut a32))
+                         (primitive/cast (ptr (ArrayList u32)) (mut f32))
+                         (primitive/cast (ptr (ArrayList u8)) (mut r8))
+                         tail)]
+      (free! (mut a32))
+      (free! (mut f32))
+      (free! (mut r8))
+      (cast i64 res))))
+
+(defn call-result [(h i64) (call-val i64) (idx i64)] (-> i64)
+  (cast i64 (cir/call-result (.func (get-unit h)) (cast u32 call-val) idx)))
+
+;; Terminators
+(defn br [(h i64) (target i64)] (-> void)
+  (cir/br! (.func (get-unit h)) (cast u32 target))
+  0)
+
+(defn condbr [(h i64) (c i64) (t i64) (e i64)] (-> void)
+  (cir/condbr! (.func (get-unit h)) (cast u32 c) (cast u32 t) (cast u32 e))
+  0)
+
+(defn switch-br [(h i64) (v i64) (def-blk i64) (vals (loom/List i64)) (targets (loom/List i64))] (-> void)
+  (let [(mut vs) (ArrayList::new [u64] (malloc-allocator))
+        (mut ts) (ArrayList::new [u32] (malloc-allocator))]
+    (for i (range 0 (len vals)) (push! (mut vs) (cast u64 (get vals i))))
+    (for i (range 0 (len targets)) (push! (mut ts) (cast u32 (get targets i))))
+    (cir/switch! (.func (get-unit h)) (cast u32 v) (cast u32 def-blk)
+                 (primitive/cast (ptr (ArrayList u64)) (mut vs))
+                 (primitive/cast (ptr (ArrayList u32)) (mut ts)))
+    (free! (mut vs))
+    (free! (mut ts))
+    0))
+
+(defn ret0 [(h i64)] (-> void)
+  (cir/ret0! (.func (get-unit h)))
+  0)
+
+(defn ret1 [(h i64) (v i64)] (-> void)
+  (cir/ret1! (.func (get-unit h)) (cast u32 v))
+  0)
+
+(defn ret-many [(h i64) (vals (loom/List i64))] (-> void)
+  (let [(mut vs) (ArrayList::new [u32] (malloc-allocator))]
+    (for i (range 0 (len vals)) (push! (mut vs) (cast u32 (get vals i))))
+    (cir/ret! (.func (get-unit h)) (primitive/cast (ptr (ArrayList u32)) (mut vs)))
+    (free! (mut vs))
+    0))
+
+(defn unreachable-term [(h i64)] (-> void)
+  (cir/unreachable! (.func (get-unit h)))
+  0)
+
+;; Object emission & linking
+(defn emit-object [(h i64) (path String)] (-> bool)
+  (let [u (get-unit h)]
+    (if (.x64 u)
+        (obj/emit-elf! (.ta u) path)
+        (obj/emit-macho! (.ta u) path))))
+
+(defn run-linker [(args (loom/List String))] (-> i64)
+  (obj/run-cmd args))
+
+(defn write-stderr [(msg String)] (-> void)
+  (eprintln "{}" msg)
+  0)
+
+(extern exit :cc (cc/C) [i32] (-> never))
+(extern strtod :cc (cc/C) [(ptr i8) (ptr (ptr i8))] (-> f64))
+(extern access :cc (cc/C) [(ptr i8) i32] (-> i32))
+(extern getenv :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+(extern getpid :cc (cc/C) [] (-> i32))
+(extern unlink :cc (cc/C) [(ptr i8)] (-> i32))
+(extern clock_gettime_nsec_np :cc (cc/C) [i32] (-> u64))
+
+(defn get-pid [] (-> i64) (cast i64 (getpid)))
+(defn now-us [] (-> i64) (cast i64 (/ (clock_gettime_nsec_np (: 6 i32)) (: 1000 u64))))
+
+(defn remove-file [(path String)] (-> void)
+  (let [c (str/to-cstr (malloc-allocator) path)]
+    (unlink c)
+    (primitive/free (primitive/cast (ptr i8) c))
+    0))
+
+(defn exit-code [(code i64)] (-> void)
+  (exit (cast i32 code)))
+
+(defn argv-list [(argc i32) (argv (ptr (ptr i8)))] (-> (loom/List String))
+  (let [out (loom/new-list [String])]
+    (for i (range 0 (cast i64 argc))
+      (let [p (load (index argv i))
+            s (copy-to-malloc (str/from-cstr p))]
+        (loom/push out s)))
+    out))
+
+(defn file-exists [(path String)] (-> bool)
+  (let [c (str/to-cstr (malloc-allocator) path)
+        r (access c (: 0 i32))]
+    (primitive/free (primitive/cast (ptr i8) c))
+    (= r (: 0 i32))))
+
+(defn read-file [(path String)] (-> String)
+  (match (fs/read-file (malloc-allocator) path)
+    (Ok [bytes] (cast String bytes))
+    (Err [_] "")))
+
+(defn write-text-file [(path String) (content String)] (-> bool)
+  (match (fs/write-file (malloc-allocator) path (cast (slice u8) content))
+    (Ok [_] true)
+    (Err [_] false)))
+
+(defn env-get [(name String)] (-> String)
+  (let [c (str/to-cstr (malloc-allocator) name)
+        p (getenv c)]
+    (primitive/free (primitive/cast (ptr i8) c))
+    (if (= (primitive/cast i64 p) 0) "" (copy-to-malloc (str/from-cstr p)))))
+
+(defn parse-f64 [(s String)] (-> f64)
+  (let [c (str/to-cstr (malloc-allocator) s)
+        (mut end) (primitive/cast (ptr i8) 0)
+        v (strtod c (mut end))]
+    (primitive/free (primitive/cast (ptr i8) c))
+    v))
+
+(defn bit-shl [(a i64) (b i64)] (-> i64) (<< a (& b 63)))
+(defn bit-shr [(a i64) (b i64)] (-> i64) (cast i64 (>> (cast u64 a) (cast u64 (& b 63)))))
+(defn bit-sar [(a i64) (b i64)] (-> i64) (>> a (& b 63)))
+(defn bit-not [(a i64)] (-> i64) (^ a -1))
+(defn udiv64 [(a i64) (b i64)] (-> i64) (if (= b 0) 0 (cast i64 (/ (cast u64 a) (cast u64 b)))))
+(defn urem64 [(a i64) (b i64)] (-> i64) (if (= b 0) 0 (cast i64 (% (cast u64 a) (cast u64 b)))))
+(defn ult64 [(a i64) (b i64)] (-> bool) (< (cast u64 a) (cast u64 b)))
+(defn ule64 [(a i64) (b i64)] (-> bool) (<= (cast u64 a) (cast u64 b)))
