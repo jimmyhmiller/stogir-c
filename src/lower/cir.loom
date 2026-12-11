@@ -70,6 +70,8 @@ const OP_CMPXCHG: i64 = 88;
 const OP_ATOMIC_LOAD: i64 = 89;
 const OP_ATOMIC_STORE: i64 = 90;
 const OP_FENCE: i64 = 91;
+const OP_STACKSAVE: i64 = 96;
+const OP_STACKRESTORE: i64 = 97;
 const OP_MEMCPYV: i64 = 92;
 const OP_MEMMOVEV: i64 = 93;
 const OP_MEMSETV: i64 = 94;
@@ -129,6 +131,14 @@ record Lowerer {
   va_area_val: i64,          // pointer to unnamed variadic args if variadic, else -1
   break_stack: List[i64],
   cont_stack: List[i64],
+  // Variable length array scopes: the slot holding the stack as it was on
+  // entering each enclosing one, innermost last; how many enclosed each break
+  // and continue target; and how many enclosed the function being lowered
+  // (more than 0 only for a function inlined inside one).
+  vla_saves: List[i64],
+  break_vla: List[i64],
+  cont_vla: List[i64],
+  vla_base: i64,
   label_blocks: Map[Text, i64],
   case_blocks: Map[i64, i64],
   // Inlining state
@@ -182,7 +192,7 @@ fn count_calls_expr(e: Expr, counts: Map[Text, i64]) {
 
 fn count_calls_stmt(s: Stmt, counts: Map[Text, i64]) {
   match s {
-    SBlock(ss, _) => { for x in ss { count_calls_stmt(x, counts); } }
+    SBlock(ss, _) | SVlaScope(ss, _) => { for x in ss { count_calls_stmt(x, counts); } }
     SExpr(e, _) | SGotoExpr(e, _) => count_calls_expr(e, counts)
     SIf(c, y, n, _) => {
       count_calls_expr(c, counts);
@@ -249,7 +259,7 @@ fn mark_fn_refs_expr(e: Expr, fn_defs: Map[Text, FuncDef], live: Map[Text, bool]
 
 fn mark_fn_refs_stmt(s: Stmt, fn_defs: Map[Text, FuncDef], live: Map[Text, bool], work: List[Text]) {
   match s {
-    SBlock(stmts, _) => { for st in stmts { mark_fn_refs_stmt(st, fn_defs, live, work); } }
+    SBlock(stmts, _) | SVlaScope(stmts, _) => { for st in stmts { mark_fn_refs_stmt(st, fn_defs, live, work); } }
     SExpr(e, _) | SGotoExpr(e, _) => mark_fn_refs_expr(e, fn_defs, live, work)
     SIf(c, y, n, _) => {
       mark_fn_refs_expr(c, fn_defs, live, work);
@@ -337,7 +347,8 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, obj_path: Text) -> bool {
       name: "", ty: TyVoid, ret_ty: TyVoid,
       params: List[LocalVar](), locals: List[LocalVar](),
       is_static: false, is_inline: false, is_gnu_inline: false, has_ext_decl: false, is_variadic: false,
-      has_body: false, returns_twice: false, addr_labels: List[LabelIdEntry](), body: SEmpty(0),
+      has_body: false, returns_twice: false, addr_labels: List[LabelIdEntry](),
+      label_vla_depth: Map[Text, i64](), body: SEmpty(0),
     },
     local_slots: List[i64](),
     local_is_vla: List[bool](),
@@ -346,6 +357,10 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, obj_path: Text) -> bool {
     va_area_val: -1,
     break_stack: List[i64](),
     cont_stack: List[i64](),
+    vla_saves: List[i64](),
+    break_vla: List[i64](),
+    cont_vla: List[i64](),
+    vla_base: 0,
     label_blocks: Map[Text, i64](),
     case_blocks: Map[i64, i64](),
     inline_stack: List[Text](),
@@ -682,7 +697,7 @@ fn mark_addr_expr(e: Expr, taken: List[bool]) {
 
 fn mark_addr_stmt(s: Stmt, taken: List[bool]) {
   match s {
-    SBlock(ss, _) => { for x in ss { mark_addr_stmt(x, taken); } }
+    SBlock(ss, _) | SVlaScope(ss, _) => { for x in ss { mark_addr_stmt(x, taken); } }
     SExpr(e, _) | SGotoExpr(e, _) => mark_addr_expr(e, taken)
     SIf(c, y, n, _) => {
       mark_addr_expr(c, taken);
@@ -732,7 +747,7 @@ fn is_self_call(e: Expr, fname: Text, nparams: i64) -> bool {
 
 fn scan_tail_acc_stmt(s: Stmt, fname: Text, nparams: i64, found_op: List[i64]) -> bool {
   match s {
-    SBlock(ss, _) => {
+    SBlock(ss, _) | SVlaScope(ss, _) => {
       for x in ss { if not scan_tail_acc_stmt(x, fname, nparams, found_op) { return false; } }
       true
     }
@@ -779,6 +794,10 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
   lo.va_area_val = -1;
   lo.break_stack = List[i64]();
   lo.cont_stack = List[i64]();
+  lo.vla_saves = List[i64]();
+  lo.break_vla = List[i64]();
+  lo.cont_vla = List[i64]();
+  lo.vla_base = 0;
   lo.label_blocks = Map[Text, i64]();
   lo.case_blocks = Map[i64, i64]();
   lo.inline_stack = List[Text]();
@@ -1105,6 +1124,32 @@ fn to_bool_cond(lo: Lowerer, e: Expr) -> i64 {
 // Statements Lowering
 // ============================================================================
 
+// The stack given back to what the slot `slot` holds (see SVlaScope).
+fn stack_restore(lo: Lowerer, slot: i64) {
+  let mark = be::load_mem(lo.u, T_I64, slot, 0, 8, false, false);
+  be::op1(lo.u, OP_STACKRESTORE, T_VOID, mark, 0, 0);
+}
+
+// Leaving every variable length array scope deeper than `depth`: their
+// storage given back at once, to the stack as the outermost found it.
+fn vla_unwind(lo: Lowerer, depth: i64) {
+  if len(lo.vla_saves) > depth and not be::terminated?(lo.u) {
+    stack_restore(lo, lo.vla_saves[depth]);
+  }
+}
+
+// How many variable length array scopes enclose label `name`, counting those
+// around the function being lowered when it is inlined.
+fn label_vla_depth(lo: Lowerer, name: Text) -> i64 {
+  match lo.cur_fn.label_vla_depth.find(name) {
+    Some(d) => lo.vla_base + d
+    None => {
+      internal_error("label '{name}' of function '{lo.cur_fn.name}' has no recorded scope depth");
+      0
+    }
+  }
+}
+
 fn get_label_block(lo: Lowerer, name: Text) -> i64 {
   if let Some(b) = lo.label_blocks.find(name) { return b; }
   let b = be::new_block(lo.u);
@@ -1156,7 +1201,7 @@ fn expr_writes_var(e: Expr, vid: i64) -> bool {
 
 fn stmt_writes_var(s: Stmt, vid: i64) -> bool {
   match s {
-    SBlock(ss, _) => { for x in ss { if stmt_writes_var(x, vid) { return true; } } false }
+    SBlock(ss, _) | SVlaScope(ss, _) => { for x in ss { if stmt_writes_var(x, vid) { return true; } } false }
     SExpr(e, _) | SGotoExpr(e, _) => expr_writes_var(e, vid)
     SIf(c, y, n, _) => expr_writes_var(c, vid) or stmt_writes_var(y, vid) or match n { Some(ns) => stmt_writes_var(ns, vid), None => false }
     SWhile(c, b, _) | SDoWhile(b, c, _) => expr_writes_var(c, vid) or stmt_writes_var(b, vid)
@@ -1501,11 +1546,15 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
       be::condbr(u, c, b_body, b_exit);
       lo.break_stack.push(b_exit);
       lo.cont_stack.push(b_head);
+      lo.break_vla.push(len(lo.vla_saves));
+      lo.cont_vla.push(len(lo.vla_saves));
       be::set_block(u, b_body);
       lower_stmt(lo, body);
       if not be::terminated?(u) { be::br(u, b_head); }
       lo.break_stack.pop();
       lo.cont_stack.pop();
+      lo.break_vla.pop();
+      lo.cont_vla.pop();
       be::set_block(u, b_exit);
     }
     SDoWhile(body, cond, _) => {
@@ -1516,11 +1565,15 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
       be::br(u, b_body);
       lo.break_stack.push(b_exit);
       lo.cont_stack.push(b_cond);
+      lo.break_vla.push(len(lo.vla_saves));
+      lo.cont_vla.push(len(lo.vla_saves));
       be::set_block(u, b_body);
       lower_stmt(lo, body);
       if not be::terminated?(u) { be::br(u, b_cond); }
       lo.break_stack.pop();
       lo.cont_stack.pop();
+      lo.break_vla.pop();
+      lo.cont_vla.pop();
       be::set_block(u, b_cond);
       let c = to_bool_cond(lo, cond);
       be::condbr(u, c, b_body, b_exit);
@@ -1545,11 +1598,15 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
       }
       lo.break_stack.push(b_exit);
       lo.cont_stack.push(b_step);
+      lo.break_vla.push(len(lo.vla_saves));
+      lo.cont_vla.push(len(lo.vla_saves));
       be::set_block(u, b_body);
       lower_stmt(lo, body);
       if not be::terminated?(u) { be::br(u, b_step); }
       lo.break_stack.pop();
       lo.cont_stack.pop();
+      lo.break_vla.pop();
+      lo.cont_vla.pop();
       be::set_block(u, b_step);
       let safe_inc = safe_for_inc_vid(lo, cond, step, body);
       if safe_inc >= 0 {
@@ -1590,11 +1647,13 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
       }
       be::switch_br(u, sv, def_blk, cvals, ctgts);
       lo.break_stack.push(b_exit);
+      lo.break_vla.push(len(lo.vla_saves));
       let b_dead = be::new_block(u);
       be::set_block(u, b_dead);
       lower_stmt(lo, body);
       if not be::terminated?(u) { be::br(u, b_exit); }
       lo.break_stack.pop();
+      lo.break_vla.pop();
       be::set_block(u, b_exit);
     }
     SCase(cid, inner, _) => {
@@ -1611,13 +1670,27 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
     }
     SBreak(_) => {
       if not be::terminated?(u) and len(lo.break_stack) > 0 {
+        vla_unwind(lo, lo.break_vla[len(lo.break_vla) - 1]);
         be::br(u, lo.break_stack[len(lo.break_stack) - 1]);
       }
     }
     SContinue(_) => {
       if not be::terminated?(u) and len(lo.cont_stack) > 0 {
+        vla_unwind(lo, lo.cont_vla[len(lo.cont_vla) - 1]);
         be::br(u, lo.cont_stack[len(lo.cont_stack) - 1]);
       }
+    }
+    SVlaScope(stmts, _) => {
+      // The stack as it is before the array, given back when the scope is left.
+      let slot = be::alloca(u, 8, 8);
+      if not be::terminated?(u) {
+        let mark = be::op0(u, OP_STACKSAVE, T_I64, 0, 0);
+        be::store_mem(u, slot, mark, 0, 8, false);
+      }
+      lo.vla_saves.push(slot);
+      for st in stmts { lower_stmt(lo, st); }
+      lo.vla_saves.pop();
+      if not be::terminated?(u) { stack_restore(lo, slot); }
     }
     SReturn(value, _) => {
       if be::terminated?(u) { return; }
@@ -1633,6 +1706,7 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
           }
           None => {}
         }
+        vla_unwind(lo, lo.vla_base);
         be::br(u, lo.inline_ret_blk);
         return;
       }
@@ -1674,6 +1748,7 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
                   store_scalar(lo, lo.local_slots[p.id], p.ty, next_args[i]);
                 }
               }
+              vla_unwind(lo, lo.vla_base);
               be::br(u, lo.tail_top_blk);
               return;
             }
@@ -1694,6 +1769,7 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
     SGoto(lbl, _) => {
       if not be::terminated?(u) {
         let b = get_label_block(lo, lbl);
+        vla_unwind(lo, label_vla_depth(lo, lbl));
         be::br(u, b);
       }
     }
@@ -1702,12 +1778,32 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
         let tv = lower_expr(lo, target);
         let cvals = List[i64]();
         let ctgts = List[i64]();
+        // A label outside variable length array scopes this goto is in is
+        // reached through a block that gives their storage back first.
+        let via = List[i64]();
+        let via_depth = List[i64]();
+        let via_to = List[i64]();
         for le in lo.cur_fn.addr_labels {
           cvals.push(le.id);
-          ctgts.push(get_label_block(lo, le.name));
+          let dest = get_label_block(lo, le.name);
+          let d = label_vla_depth(lo, le.name);
+          if len(lo.vla_saves) > d {
+            let vb = be::new_block(u);
+            via.push(vb);
+            via_depth.push(d);
+            via_to.push(dest);
+            ctgts.push(vb);
+          } else {
+            ctgts.push(dest);
+          }
         }
         let b_trap = be::new_block(u);
         be::switch_br(u, tv, b_trap, cvals, ctgts);
+        for k in 0..len(via) {
+          be::set_block(u, via[k]);
+          stack_restore(lo, lo.vla_saves[via_depth[k]]);
+          be::br(u, via_to[k]);
+        }
         be::set_block(u, b_trap);
         be::unreachable_term(u);
       }
@@ -2636,7 +2732,7 @@ fn lower_call_common(lo: Lowerer, callee_e: Expr, args_e: List[Expr], ret_ty: CT
 fn stmt_cost(s: Stmt) -> i64 {
   match s {
     SEmpty(_) | SBreak(_) | SContinue(_) | SGoto(_, _) => 1
-    SBlock(ss, _) => {
+    SBlock(ss, _) | SVlaScope(ss, _) => {
       var c = 0;
       for x in ss { c += stmt_cost(x); if c > 60 { return c; } }
       c
@@ -2695,6 +2791,9 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType) -
   let old_wide = lo.local_is_wide;
   let old_brk = lo.break_stack;
   let old_cnt = lo.cont_stack;
+  let old_brk_vla = lo.break_vla;
+  let old_cnt_vla = lo.cont_vla;
+  let old_vla_base = lo.vla_base;
   let old_lbls = lo.label_blocks;
   let old_cases = lo.case_blocks;
   let old_in_inl = lo.in_inline;
@@ -2736,6 +2835,9 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType) -
 
   lo.break_stack = List[i64]();
   lo.cont_stack = List[i64]();
+  lo.break_vla = List[i64]();
+  lo.cont_vla = List[i64]();
+  lo.vla_base = len(lo.vla_saves);
   lo.label_blocks = Map[Text, i64]();
   lo.case_blocks = Map[i64, i64]();
   lo.in_inline = true;
@@ -2765,6 +2867,9 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType) -
   lo.local_is_wide = old_wide;
   lo.break_stack = old_brk;
   lo.cont_stack = old_cnt;
+  lo.break_vla = old_brk_vla;
+  lo.cont_vla = old_cnt_vla;
+  lo.vla_base = old_vla_base;
   lo.label_blocks = old_lbls;
   lo.case_blocks = old_cases;
   lo.in_inline = old_in_inl;

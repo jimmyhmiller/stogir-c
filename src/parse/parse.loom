@@ -60,6 +60,17 @@ record SwitchCtx {
   cases: List[CaseEntry],
   has_default: bool,
   default_id: i64,
+  // How many scopes of variably modified identifiers enclose the switch.
+  vm_depth: i64,
+}
+
+// A goto, or with `indirect` a `goto *`, waiting for the end of the function
+// to be checked against where its labels are (§6.8.6.1p1).
+record PendingJump {
+  label: Text,
+  path: List[i64],
+  tok: Token,
+  indirect: bool,
 }
 
 record Parser {
@@ -96,6 +107,17 @@ record Parser {
   proto_stack: List[Map[Text, SymKind]],
   vla_eval_protos: i64,
   vla_dims_seen: i64,
+  // Scopes of variably modified identifiers enclosing the current point, by
+  // id, and whether each is a variable length array's (whose storage must be
+  // given back); the same at each label, and the jumps still to check.
+  vm_path: List[i64],
+  vm_alloc: List[bool],
+  vm_next: i64,
+  cur_label_paths: Map[Text, List[i64]],
+  cur_label_vla_depth: Map[Text, i64],
+  cur_jumps: List[PendingJump],
+  // Where each label whose address is taken (`&&label`) was first named.
+  cur_addr_label_toks: Map[Text, Token],
 }
 
 fn new_scope() -> Scope {
@@ -133,6 +155,13 @@ fn new_parser(toks: List[Token], is_x64: bool, char_signed: bool) -> Parser {
     proto_stack: List[Map[Text, SymKind]](),
     vla_eval_protos: 0,
     vla_dims_seen: 0,
+    vm_path: List[i64](),
+    vm_alloc: List[bool](),
+    vm_next: 0,
+    cur_label_paths: Map[Text, List[i64]](),
+    cur_label_vla_depth: Map[Text, i64](),
+    cur_jumps: List[PendingJump](),
+    cur_addr_label_toks: Map[Text, Token](),
   };
   // Predefine __builtin_va_list and common Darwin/GCC builtin typedefs
   p.scopes[0].syms.put("__builtin_va_list", SymTypedef(TyVaList));
@@ -1861,6 +1890,7 @@ fn parse_unary_expr(p: Parser) -> Expr {
       let nid = len(p.cur_addr_label_list) + 1;
       p.cur_addr_labels.put(lname, nid);
       p.cur_addr_label_list.push(LabelIdEntry { name: lname, id: nid });
+      p.cur_addr_label_toks.put(lname, t);
       nid
     };
     return ELabelAddr(lname, lid, TyPtr(TyVoid), t.line);
@@ -2198,15 +2228,20 @@ fn parse_primary_expr(p: Parser) -> Expr {
 fn parse_stmt_expr(p: Parser, line: i64) -> Expr {
   expect(p, "\{");
   push_scope(p);
+  let vm_mark = len(p.vm_path);
   let stmts = List[Stmt]();
   while not at_eof(p) and not is_tok(p, "}") {
     let before = p.pos;
     parse_block_item(p, stmts);
     if p.pos == before { adv(p); }
   }
+  close_vm_scopes(p, vm_mark);
   pop_scope(p);
   expect(p, "}");
   expect(p, ")");
+  if has_vla_decl(p, stmts) {
+    return stmt_expr_with_vla(p, stmts, line);
+  }
   if len(stmts) > 0 {
     let last = stmts[len(stmts) - 1];
     match last {
@@ -2218,6 +2253,37 @@ fn parse_stmt_expr(p: Parser, line: i64) -> Expr {
     }
   }
   EStmtExpr(stmts, None, TyVoid, line)
+}
+
+// A statement expression that declares a variable length array at its top
+// level: the array's storage is given back at its end, so the value is taken
+// into a hidden local inside the array's scope and read from there after.
+fn stmt_expr_with_vla(p: Parser, stmts: List[Stmt], line: i64) -> Expr {
+  var result: Option[Expr] = None;
+  let last = stmts[len(stmts) - 1];
+  match last {
+    SExpr(e, ln) => {
+      let ty = decay(expr_ty(e));
+      if not is_void_ty(ty) {
+        stmts.pop();
+        let vid = len(p.cur_locals);
+        p.cur_locals.push(LocalVar {
+          id: vid, name: "__stmt_expr_value_{vid}", ty: ty, align: type_align(p.env, ty),
+          is_param: false, param_idx: -1, is_vla: false,
+        });
+        let item = InitItem {
+          offset: 0, ty: ty, is_bitfield: false, bit_offset: 0, bit_width: 0, expr: e,
+        };
+        stmts.push(SLocalInit(vid, ty, [item], true, ln));
+        result = Some(EVar("__stmt_expr_value_{vid}", vid, false, false, false, ty, line));
+      }
+    }
+    _ => {}
+  }
+  match result {
+    Some(r) => EStmtExpr(wrap_vla_scopes(p, stmts, 0), Some(r), expr_ty(r), line)
+    None => EStmtExpr(wrap_vla_scopes(p, stmts, 0), None, TyVoid, line)
+  }
 }
 
 // C11 §6.5.1.1 _Generic(controlling-expression, assoc-list)
@@ -2590,15 +2656,132 @@ fn parse_compound_stmt(p: Parser) -> Stmt {
   let ln = peek(p).line;
   expect(p, "\{");
   push_scope(p);
+  let vm_mark = len(p.vm_path);
   let stmts = List[Stmt]();
   while not at_eof(p) and not is_tok(p, "}") {
     let before = p.pos;
     parse_block_item(p, stmts);
     if p.pos == before { adv(p); }
   }
+  close_vm_scopes(p, vm_mark);
   pop_scope(p);
   expect(p, "}");
-  SBlock(stmts, ln)
+  SBlock(wrap_vla_scopes(p, stmts, 0), ln)
+}
+
+// ---- Scopes of variably modified identifiers ----
+
+fn copy_vm_path(p: Parser) -> List[i64] {
+  let out = List[i64]();
+  for id in p.vm_path { out.push(id); }
+  out
+}
+
+// A variably modified identifier was declared: its scope runs to the end of
+// the enclosing block. `alloc`: it is a variable length array object.
+fn open_vm_scope(p: Parser, alloc: bool) {
+  p.vm_next += 1;
+  p.vm_path.push(p.vm_next);
+  p.vm_alloc.push(alloc);
+}
+
+fn close_vm_scopes(p: Parser, mark: i64) {
+  while len(p.vm_path) > mark {
+    p.vm_path.pop();
+    p.vm_alloc.pop();
+  }
+}
+
+// How many variable length array scopes enclose the current point.
+fn vla_scope_depth(p: Parser) -> i64 {
+  var n = 0;
+  for a in p.vm_alloc { if a { n += 1; } }
+  n
+}
+
+fn vm_path_prefix(outer: List[i64], inner: List[i64]) -> bool {
+  if len(outer) > len(inner) { return false; }
+  for i in 0..len(outer) {
+    if outer[i] != inner[i] { return false; }
+  }
+  true
+}
+
+// §6.8.4.2p2: a case or default label inside the scope of a variably modified
+// identifier needs the whole switch statement inside that scope.
+fn check_case_vm_scope(p: Parser, t: Token) {
+  let sw = p.switches[len(p.switches) - 1];
+  if len(p.vm_path) > sw.vm_depth {
+    p_err(p, t, "cannot jump from switch statement to this case label: it enters the scope of a variably modified type");
+  }
+}
+
+// §6.8.6.1p1: a goto names a label of the enclosing function, and does not
+// jump from outside the scope of a variably modified identifier into it. A
+// `goto *` may go to any label whose address is taken.
+fn check_vm_jumps(p: Parser) {
+  for le in p.cur_addr_label_list {
+    if not p.cur_label_paths.has?(le.name) {
+      match p.cur_addr_label_toks.find(le.name) {
+        Some(lt) => p_err(p, lt, "use of undeclared label '{le.name}'")
+        None => p_err(p, p.toks[p.pos], "use of undeclared label '{le.name}'")
+      }
+    }
+  }
+  for j in p.cur_jumps {
+    if j.indirect {
+      for le in p.cur_addr_label_list {
+        if let Some(lp) = p.cur_label_paths.find(le.name) {
+          if not vm_path_prefix(lp, j.path) {
+            p_err(p, j.tok, "cannot jump from this indirect goto statement to label '{le.name}': it enters the scope of a variably modified type");
+          }
+        }
+      }
+    } else {
+      match p.cur_label_paths.find(j.label) {
+        Some(lp) => {
+          if not vm_path_prefix(lp, j.path) {
+            p_err(p, j.tok, "cannot jump from this goto statement to label '{j.label}': it enters the scope of a variably modified type");
+          }
+        }
+        None => p_err(p, j.tok, "use of undeclared label '{j.label}'")
+      }
+    }
+  }
+}
+
+fn is_vla_decl(p: Parser, s: Stmt) -> bool {
+  match s {
+    SLocalInit(vid, _, _, _, _) => p.cur_locals[vid].is_vla
+    _ => false
+  }
+}
+
+// Each variable length array's declaration, with the rest of its block, as
+// the scope its storage lives in (SVlaScope), nested for each further one.
+fn wrap_vla_scopes(p: Parser, stmts: List[Stmt], from: i64) -> List[Stmt] {
+  let out = List[Stmt]();
+  for i in from..len(stmts) {
+    match stmts[i] {
+      SLocalInit(vid, _, _, _, ln) if p.cur_locals[vid].is_vla => {
+        let inner = List[Stmt]();
+        inner.push(stmts[i]);
+        for s in wrap_vla_scopes(p, stmts, i + 1) { inner.push(s); }
+        out.push(SVlaScope(inner, ln));
+        return out;
+      }
+      _ => {}
+    }
+    out.push(stmts[i]);
+  }
+  out
+}
+
+fn has_vla_decl(p: Parser, stmts: List[Stmt]) -> bool {
+  for s in stmts {
+    if is_vla_decl(p, s) { return true; }
+  }
+  false
 }
 
 fn parse_block_item(p: Parser, out: List[Stmt]) {
@@ -2655,6 +2838,7 @@ fn parse_local_decl(p: Parser, out: List[Stmt]) {
 
     if ds.storage == SC_TYPEDEF {
       if dr.name != "" { cur_scope(p).syms.put(dr.name, SymTypedef(dr.ty)); }
+      if is_vm_ty(dr.ty) { open_vm_scope(p, false); }
     } else if is_func_ty(dr.ty) or ds.storage == SC_EXTERN {
       // §6.7.6.2p2: a variably modified type cannot have linkage.
       if is_vm_ty(dr.ty) {
@@ -2726,6 +2910,7 @@ fn parse_local_decl(p: Parser, out: List[Stmt]) {
       if has_init or is_vla {
         out.push(SLocalInit(vid, vty, items, has_init, ln));
       }
+      if is_vm_ty(vty) { open_vm_scope(p, is_vla); }
     }
     if not eat(p, ",") { break; }
   }
@@ -2769,11 +2954,14 @@ fn parse_stmt(p: Parser) -> Stmt {
     adv(p);
     expect(p, "(");
     push_scope(p);
+    let vm_mark = len(p.vm_path);
     var init_s: Option[Stmt] = None;
+    var init_decls = List[Stmt]();
     if not eat(p, ";") {
       if is_type_start(p) {
         let decls = List[Stmt]();
         parse_local_decl(p, decls);
+        init_decls = decls;
         init_s = Some(SBlock(decls, ln));
       } else {
         let ie = parse_expr(p);
@@ -2788,7 +2976,15 @@ fn parse_stmt(p: Parser) -> Stmt {
     if not is_tok(p, ")") { step_e = Some(parse_expr(p)); }
     expect(p, ")");
     let body = parse_stmt(p);
+    close_vm_scopes(p, vm_mark);
     pop_scope(p);
+    if has_vla_decl(p, init_decls) {
+      // The array lives as long as the loop: its scope is the whole statement.
+      let whole = List[Stmt]();
+      for d in init_decls { whole.push(d); }
+      whole.push(SFor(None, cond_e, step_e, body, ln));
+      return SBlock(wrap_vla_scopes(p, whole, 0), ln);
+    }
     return SFor(init_s, cond_e, step_e, body, ln);
   }
   if w == "switch" {
@@ -2796,7 +2992,7 @@ fn parse_stmt(p: Parser) -> Stmt {
     expect(p, "(");
     let expr = parse_expr(p);
     expect(p, ")");
-    let ctx = SwitchCtx { cases: List[CaseEntry](), has_default: false, default_id: -1 };
+    let ctx = SwitchCtx { cases: List[CaseEntry](), has_default: false, default_id: -1, vm_depth: len(p.vm_path) };
     p.switches.push(ctx);
     let body = parse_stmt(p);
     p.switches.pop();
@@ -2814,6 +3010,7 @@ fn parse_stmt(p: Parser) -> Stmt {
     expect(p, ":");
     let cid = fresh_id(p);
     if len(p.switches) > 0 {
+      check_case_vm_scope(p, t);
       p.switches[len(p.switches) - 1].cases.push(CaseEntry { lo: lo, hi: hi, case_id: cid });
     } else {
       p_err(p, t, "'case' statement not in switch");
@@ -2826,6 +3023,7 @@ fn parse_stmt(p: Parser) -> Stmt {
     expect(p, ":");
     let did = fresh_id(p);
     if len(p.switches) > 0 {
+      check_case_vm_scope(p, t);
       let sw = p.switches[len(p.switches) - 1];
       sw.has_default = true;
       sw.default_id = did;
@@ -2855,10 +3053,12 @@ fn parse_stmt(p: Parser) -> Stmt {
     if eat(p, "*") {
       let target = parse_expr(p);
       expect(p, ";");
+      p.cur_jumps.push(PendingJump { label: "", path: copy_vm_path(p), tok: t, indirect: true });
       return SGotoExpr(target, ln);
     }
     let lbl = adv(p).text;
     expect(p, ";");
+    p.cur_jumps.push(PendingJump { label: lbl, path: copy_vm_path(p), tok: t, indirect: false });
     return SGoto(lbl, ln);
   }
   if w == "__asm" or w == "__asm__" or w == "asm" {
@@ -2902,6 +3102,8 @@ fn parse_stmt(p: Parser) -> Stmt {
       if peek_at(p, 1).text == ":" {
         adv(p);
         adv(p); // ':'
+        p.cur_label_paths.put(w, copy_vm_path(p));
+        p.cur_label_vla_depth.put(w, vla_scope_depth(p));
         let inner = if is_tok(p, "}") { SEmpty(ln) } else { parse_stmt(p) };
         return SLabel(w, inner, ln);
       }
@@ -2931,7 +3133,8 @@ fn register_func_decl(p: Parser, name: Text, sym_name: Text, ty: CType, is_stati
       params: List[LocalVar](), locals: List[LocalVar](),
       is_static: is_static, is_inline: is_inline, is_gnu_inline: is_gnu_inline,
       has_ext_decl: ext_decl, is_variadic: is_var,
-      has_body: false, returns_twice: returns_twice, addr_labels: List[LabelIdEntry](), body: SEmpty(0),
+      has_body: false, returns_twice: returns_twice, addr_labels: List[LabelIdEntry](),
+      label_vla_depth: Map[Text, i64](), body: SEmpty(0),
     });
     p.func_idx.put(sym_name, idx);
   } else {
@@ -3092,6 +3295,12 @@ fn parse_func_def(p: Parser, ds: DeclSpecs, dr: DeclResult, sym_name: Text, retu
   p.cur_returns_twice = returns_twice or ds.returns_twice;
   p.cur_addr_labels = Map[Text, i64]();
   p.cur_addr_label_list = List[LabelIdEntry]();
+  p.vm_path = List[i64]();
+  p.vm_alloc = List[bool]();
+  p.cur_label_paths = Map[Text, List[i64]]();
+  p.cur_label_vla_depth = Map[Text, i64]();
+  p.cur_jumps = List[PendingJump]();
+  p.cur_addr_label_toks = Map[Text, Token]();
 
   push_scope(p);
   for i in 0..len(params_list) {
@@ -3120,6 +3329,7 @@ fn parse_func_def(p: Parser, ds: DeclSpecs, dr: DeclResult, sym_name: Text, retu
     SBlock(entry, body_line)
   };
   pop_scope(p);
+  check_vm_jumps(p);
   p.in_func = false;
 
   if let Some(idx) = p.func_idx.find(sym_name) {
@@ -3134,6 +3344,7 @@ fn parse_func_def(p: Parser, ds: DeclSpecs, dr: DeclResult, sym_name: Text, retu
     fd.has_body = true;
     fd.returns_twice = p.cur_returns_twice;
     fd.addr_labels = p.cur_addr_label_list;
+    fd.label_vla_depth = p.cur_label_vla_depth;
     fd.body = body;
   }
 }

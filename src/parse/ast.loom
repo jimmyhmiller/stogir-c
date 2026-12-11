@@ -124,6 +124,9 @@ data Stmt {
   SGotoExpr(target: Expr, line: i64),
   SLabel(label: Text, stmt: Stmt, line: i64),
   SLocalInit(var_id: i64, ty: CType, items: List[InitItem], has_init: bool, line: i64),
+  // The scope of a variable length array: its declaration and the rest of the
+  // block. Its storage is given back when control leaves the scope (§6.2.4p7).
+  SVlaScope(stmts: List[Stmt], line: i64),
 }
 
 record CaseEntry {
@@ -175,6 +178,8 @@ record FuncDef {
   has_body: bool,
   returns_twice: bool,
   addr_labels: List[LabelIdEntry],
+  // For each label, how many variable length array scopes (SVlaScope) enclose it.
+  label_vla_depth: Map[Text, i64],
   body: Stmt,
 }
 
