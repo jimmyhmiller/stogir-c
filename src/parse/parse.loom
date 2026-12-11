@@ -43,7 +43,9 @@ record DeclResult {
   ty: CType,
   param_names: List[Text],
   is_kr: bool,
-  vla_expr: Option[Expr],
+  // From the declarator's own parameter list (see SufFunc); -1 / false if none.
+  params_pos: i64,
+  params_have_vla: bool,
 }
 
 // A file-scope tentative definition whose type must be complete by the end of
@@ -86,6 +88,14 @@ record Parser {
   pack_stack: List[i64],
   cur_pack: i64,
   pending_tentative: List[PendingObj],
+  // Variable length arrays: statements setting bound locals not yet placed
+  // (see vla_bound_var), parameter names visible in the prototypes being
+  // parsed, how many of those prototypes (outermost first) have evaluated
+  // bounds, and a count of variable bounds seen.
+  vla_inits: List[Stmt],
+  proto_stack: List[Map[Text, SymKind]],
+  vla_eval_protos: i64,
+  vla_dims_seen: i64,
 }
 
 fn new_scope() -> Scope {
@@ -119,6 +129,10 @@ fn new_parser(toks: List[Token], is_x64: bool, char_signed: bool) -> Parser {
     pack_stack: List[i64](),
     cur_pack: 0,
     pending_tentative: List[PendingObj](),
+    vla_inits: List[Stmt](),
+    proto_stack: List[Map[Text, SymKind]](),
+    vla_eval_protos: 0,
+    vla_dims_seen: 0,
   };
   // Predefine __builtin_va_list and common Darwin/GCC builtin typedefs
   p.scopes[0].syms.put("__builtin_va_list", SymTypedef(TyVaList));
@@ -227,6 +241,11 @@ fn pop_scope(p: Parser) { if len(p.scopes) > 1 { p.scopes.pop(); } }
 fn cur_scope(p: Parser) -> Scope { p.scopes[len(p.scopes) - 1] }
 
 fn lookup_sym(p: Parser, name: Text) -> Option[SymKind] {
+  var k = len(p.proto_stack) - 1;
+  while k >= 0 {
+    if let Some(s) = p.proto_stack[k].find(name) { return Some(s); }
+    k -= 1;
+  }
   var i = len(p.scopes) - 1;
   while i >= 0 {
     if let Some(s) = p.scopes[i].syms.find(name) { return Some(s); }
@@ -469,7 +488,7 @@ fn parse_decl_specs(p: Parser) -> DeclSpecs {
       adv(p);
       expect(p, "(");
       let al = if is_type_name_start(p) {
-        type_align(p.env, parse_type_name(p))
+        type_align(p.env, parse_unevaluated_type_name(p))
       } else {
         let e = parse_assign_expr(p);
         kconst::eval_const(p.env, e).iv
@@ -487,6 +506,11 @@ fn parse_decl_specs(p: Parser) -> DeclSpecs {
       } else {
         let e = parse_expr(p);
         base_ty = expr_ty(e);
+        // The operand is evaluated when its type is variably modified (C23
+        // §6.7.3.6p4): its bounds may be set inside it, e.g. by a cast.
+        if is_vm_ty(base_ty) and p.in_func and len(p.proto_stack) <= p.vla_eval_protos {
+          p.vla_inits.push(SExpr(e, expr_line(e)));
+        }
       }
       expect(p, ")");
       has_ty = true;
@@ -651,9 +675,16 @@ fn parse_struct_or_union(p: Parser) -> CType {
       var bw = 0;
       let mattrs = empty_attrs();
       if not is_tok(p, ":") {
+        let mt = peek(p);
+        let vmark = len(p.vla_inits);
         let dr = parse_declarator(p, ds.ty, false);
+        discard_vla_inits(p, vmark);
         mname = dr.name;
         mty = dr.ty;
+        // §6.7.2.1p9: a member cannot have a variably modified type.
+        if is_vm_ty(mty) {
+          p_err(p, mt, "member '{mname}' has variably modified type '{type_name(p.env, mty)}'");
+        }
         parse_gnu_attrs(p, mattrs);
       }
       if eat(p, ":") {
@@ -691,7 +722,7 @@ fn parse_enum(p: Parser) -> CType {
   }
   // C23 / Apple SDK fixed underlying type: `enum foo : uint64_t { ... }`
   if eat(p, ":") {
-    parse_type_name(p);
+    parse_unevaluated_type_name(p);
   }
   let tid = if tag_name != "" {
     if is_tok(p, "\{") {
@@ -743,8 +774,13 @@ fn parse_enum(p: Parser) -> CType {
 // inner declarator around the suffixed outer type!
 
 data DeclSuffix {
-  SufArray(count: i64, has_len: bool, is_vla: bool, vla_expr: Option[Expr]),
-  SufFunc(params: List[ParamType], param_names: List[Text], is_variadic: bool, is_oldstyle: bool),
+  // len_var: see TyArray.
+  SufArray(count: i64, has_len: bool, is_vla: bool, len_var: i64),
+  // params_pos is the token just after `(`, so a definition can parse the list
+  // again once its parameters exist (see reparse_vla_params); has_vla records
+  // whether the list declares any variable length array.
+  SufFunc(params: List[ParamType], param_names: List[Text], is_variadic: bool, is_oldstyle: bool,
+          params_pos: i64, has_vla: bool),
 }
 
 fn parse_pointers(p: Parser, base: CType) -> CType {
@@ -774,12 +810,60 @@ fn apply_suffixes(base: CType, sufs: List[DeclSuffix]) -> CType {
   var i = len(sufs) - 1;
   while i >= 0 {
     match sufs[i] {
-      SufArray(cnt, has_len, is_vla, _) => { ty = TyArray(ty, cnt, has_len, is_vla); }
-      SufFunc(params, _, is_var, is_old) => { ty = TyFunc(ty, params, is_var, is_old); }
+      SufArray(cnt, has_len, is_vla, len_var) => { ty = TyArray(ty, cnt, has_len, is_vla, len_var); }
+      SufFunc(params, _, is_var, is_old, _, _) => { ty = TyFunc(ty, params, is_var, is_old); }
     }
     i -= 1;
   }
   ty
+}
+
+// The bound of a variable length array: a hidden local holding the element
+// count, set where the declaration or type name is evaluated (the statement goes
+// to p.vla_inits). Returns the local's id, or -1 inside a prototype whose
+// bounds are never evaluated (§6.7.6.2p5, §6.9.1p10).
+// Move the bound statements queued since `mark` to `out`.
+fn take_vla_inits(p: Parser, mark: i64, out: List[Stmt]) {
+  for i in mark..len(p.vla_inits) { out.push(p.vla_inits[i]); }
+  discard_vla_inits(p, mark);
+}
+
+// Drop bound statements queued since `mark`: their type name is not evaluated
+// (_Alignof, _Generic, offsetof, ...), or a speculative parse was undone.
+fn discard_vla_inits(p: Parser, mark: i64) {
+  while len(p.vla_inits) > mark { p.vla_inits.pop(); }
+}
+
+// An expression whose type name declared variable bounds since `mark`: set the
+// bounds, then evaluate `e`, each time the expression is evaluated.
+fn wrap_vla_inits(p: Parser, mark: i64, e: Expr) -> Expr {
+  if len(p.vla_inits) == mark { return e; }
+  let stmts = List[Stmt]();
+  take_vla_inits(p, mark, stmts);
+  EStmtExpr(stmts, Some(e), expr_ty(e), expr_line(e))
+}
+
+fn vla_bound_var(p: Parser, t: Token, e: Expr) -> i64 {
+  p.vla_dims_seen += 1;
+  if len(p.proto_stack) > p.vla_eval_protos { return -1; }
+  if not p.in_func {
+    p_err(p, t, "variable length array declaration not allowed at file scope");
+    return -1;
+  }
+  if not is_integer(decay(expr_ty(e))) {
+    p_err(p, t, "size of array has non-integer type '{type_name(p.env, decay(expr_ty(e)))}'");
+  }
+  let vid = len(p.cur_locals);
+  p.cur_locals.push(LocalVar {
+    id: vid, name: "__vla_bound_{vid}", ty: TyULong, align: 8,
+    is_param: false, param_idx: -1, is_vla: false,
+  });
+  let item = InitItem {
+    offset: 0, ty: TyULong, is_bitfield: false, bit_offset: 0, bit_width: 0,
+    expr: implicit_cast(p.env, e, TyULong),
+  };
+  p.vla_inits.push(SLocalInit(vid, TyULong, [item], true, t.line));
+  vid
 }
 
 fn parse_suffixes(p: Parser) -> List[DeclSuffix] {
@@ -795,69 +879,91 @@ fn parse_suffixes(p: Parser) -> List[DeclSuffix] {
         } else { break; }
       }
       if eat(p, "]") {
-        sufs.push(SufArray(0, false, false, None));
+        sufs.push(SufArray(0, false, false, -1));
       } else if is_tok(p, "*") and peek_at(p, 1).text == "]" {
-        adv(p);
+        // `[*]`: a variable length array of unspecified size (§6.7.6.2p4).
+        let st = adv(p);
         expect(p, "]");
-        sufs.push(SufArray(0, false, true, None));
+        p.vla_dims_seen += 1;
+        if len(p.proto_stack) == 0 {
+          p_err(p, st, "star modifier used outside of a function prototype");
+        }
+        sufs.push(SufArray(0, false, true, -1));
       } else {
+        let et = peek(p);
         let e = parse_assign_expr(p);
         expect(p, "]");
         let cv = kconst::eval_const(p.env, e);
         if cv.ok and not cv.is_addr and not cv.is_float {
-          sufs.push(SufArray(cv.iv, true, false, None));
+          sufs.push(SufArray(cv.iv, true, false, -1));
         } else {
-          sufs.push(SufArray(0, false, true, Some(e)));
+          sufs.push(SufArray(0, false, true, vla_bound_var(p, et, e)));
         }
       }
     } else if eat(p, "(") {
-      let params = List[ParamType]();
-      let pnames = List[Text]();
-      var is_var = false;
-      var is_old = false;
-      if eat(p, ")") {
-        // C11 §6.7.6.3p14: empty `()` is old-style/unspecified parameters
-        is_old = true;
-      } else if is_tok(p, "void") and peek_at(p, 1).text == ")" {
-        adv(p);
-        expect(p, ")");
-      } else if not is_type_start(p) and not is_tok(p, "...") {
-        // K&R identifier list: f(a, b) int a; double b; { ... }
-        is_old = true;
-        while not at_eof(p) and not is_tok(p, ")") {
-          let nm = adv(p).text;
-          pnames.push(nm);
-          params.push(ParamType { name: nm, ty: TyInt });
-          if not eat(p, ",") { break; }
-        }
-        expect(p, ")");
-      } else {
-        while not at_eof(p) and not is_tok(p, ")") {
-          if eat(p, "...") {
-            is_var = true;
-            break;
-          }
-          let pds = parse_decl_specs(p);
-          let pdr = parse_declarator(p, pds.ty, true);
-          parse_gnu_attrs(p, empty_attrs());
-          // C11 §6.7.6.3p7-8: adjust array -> ptr, func -> func ptr
-          let adj = match unqual(pdr.ty) {
-            TyArray(el, _, _, _) => TyPtr(el)
-            TyFunc(_, _, _, _) => TyPtr(unqual(pdr.ty))
-            _ => pdr.ty
-          };
-          pnames.push(pdr.name);
-          params.push(ParamType { name: pdr.name, ty: adj });
-          if not eat(p, ",") { break; }
-        }
-        expect(p, ")");
-      }
-      sufs.push(SufFunc(params, pnames, is_var, is_old));
+      sufs.push(parse_param_list(p));
     } else {
       break;
     }
   }
   sufs
+}
+
+// A parameter list, after its `(`. Earlier parameters are visible to later
+// ones' declarators (prototype scope, §6.2.1p4) through p.proto_stack; in a
+// list whose bounds are evaluated, the parameters are already in scope.
+fn parse_param_list(p: Parser) -> DeclSuffix {
+  let params_pos = p.pos;
+  let dims_before = p.vla_dims_seen;
+  let params = List[ParamType]();
+  let pnames = List[Text]();
+  var is_var = false;
+  var is_old = false;
+  let proto = Map[Text, SymKind]();
+  p.proto_stack.push(proto);
+  let evaluated = len(p.proto_stack) <= p.vla_eval_protos;
+  if eat(p, ")") {
+    // C11 §6.7.6.3p14: empty `()` is old-style/unspecified parameters
+    is_old = true;
+  } else if is_tok(p, "void") and peek_at(p, 1).text == ")" {
+    adv(p);
+    expect(p, ")");
+  } else if not is_type_start(p) and not is_tok(p, "...") {
+    // K&R identifier list: f(a, b) int a; double b; { ... }
+    is_old = true;
+    while not at_eof(p) and not is_tok(p, ")") {
+      let nm = adv(p).text;
+      pnames.push(nm);
+      params.push(ParamType { name: nm, ty: TyInt });
+      if not eat(p, ",") { break; }
+    }
+    expect(p, ")");
+  } else {
+    while not at_eof(p) and not is_tok(p, ")") {
+      if eat(p, "...") {
+        is_var = true;
+        break;
+      }
+      let pds = parse_decl_specs(p);
+      let pdr = parse_declarator(p, pds.ty, true);
+      parse_gnu_attrs(p, empty_attrs());
+      // C11 §6.7.6.3p7-8: adjust array -> ptr, func -> func ptr
+      let adj = match unqual(pdr.ty) {
+        TyArray(el, _, _, _, _) => TyPtr(el)
+        TyFunc(_, _, _, _) => TyPtr(unqual(pdr.ty))
+        _ => pdr.ty
+      };
+      pnames.push(pdr.name);
+      params.push(ParamType { name: pdr.name, ty: adj });
+      if pdr.name != "" and not evaluated {
+        proto.put(pdr.name, SymVar(-1, pdr.name, false, false, false, adj));
+      }
+      if not eat(p, ",") { break; }
+    }
+    expect(p, ")");
+  }
+  p.proto_stack.pop();
+  SufFunc(params, pnames, is_var, is_old, params_pos, p.vla_dims_seen > dims_before)
 }
 
 // Check if '(' starts a parenthesized inner declarator rather than a parameter list
@@ -888,7 +994,7 @@ fn subst_placeholder(t: CType, repl: CType) -> CType {
   match t {
     TyStruct(id) if id == PLACEHOLDER_TAG => repl
     TyPtr(to) => TyPtr(subst_placeholder(to, repl))
-    TyArray(el, cnt, hl, vla) => TyArray(subst_placeholder(el, repl), cnt, hl, vla)
+    TyArray(el, cnt, hl, vla, lv) => TyArray(subst_placeholder(el, repl), cnt, hl, vla, lv)
     TyFunc(ret, params, iv, io) => TyFunc(subst_placeholder(ret, repl), params, iv, io)
     TyQual(inner, c, v, r, a) => TyQual(subst_placeholder(inner, repl), c, v, r, a)
     _ => t
@@ -900,7 +1006,7 @@ fn parse_declarator(p: Parser, base: CType, allow_abstract: bool) -> DeclResult 
   parse_gnu_attrs(p, empty_attrs());
   var name = "";
   var inner_has_group = false;
-  var inner_dr = DeclResult { name: "", ty: TyVoid, param_names: List[Text](), is_kr: false, vla_expr: None };
+  var inner_dr = DeclResult { name: "", ty: TyVoid, param_names: List[Text](), is_kr: false, params_pos: -1, params_have_vla: false };
 
   if is_grouped_declarator(p, allow_abstract) {
     adv(p); // '('
@@ -921,14 +1027,14 @@ fn parse_declarator(p: Parser, base: CType, allow_abstract: bool) -> DeclResult 
   }
 
   let sufs = parse_suffixes(p);
-  var vla_e: Option[Expr] = None;
   var pnames = List[Text]();
   var is_kr = false;
+  var params_pos = -1;
+  var params_have_vla = false;
   for s in sufs {
     match s {
-      SufArray(_, _, true, ve) => { vla_e = ve; }
-      SufFunc(_, pns, _, kr) => {
-        if len(pnames) == 0 { pnames = pns; is_kr = kr; }
+      SufFunc(_, pns, _, kr, ppos, hv) => {
+        if params_pos < 0 { pnames = pns; is_kr = kr; params_pos = ppos; params_have_vla = hv; }
       }
       _ => {}
     }
@@ -936,7 +1042,13 @@ fn parse_declarator(p: Parser, base: CType, allow_abstract: bool) -> DeclResult 
 
   let outer_ty = apply_suffixes(ptr_ty, sufs);
   let final_ty = if inner_has_group {
-    if len(inner_dr.param_names) > 0 { pnames = inner_dr.param_names; is_kr = inner_dr.is_kr; }
+    // In `T (*f(params))[N]` the parameters belong to the inner declarator.
+    if inner_dr.params_pos >= 0 {
+      pnames = inner_dr.param_names;
+      is_kr = inner_dr.is_kr;
+      params_pos = inner_dr.params_pos;
+      params_have_vla = inner_dr.params_have_vla;
+    }
     subst_placeholder(inner_dr.ty, outer_ty)
   } else {
     outer_ty
@@ -947,8 +1059,18 @@ fn parse_declarator(p: Parser, base: CType, allow_abstract: bool) -> DeclResult 
     ty: final_ty,
     param_names: pnames,
     is_kr: is_kr,
-    vla_expr: vla_e,
+    params_pos: params_pos,
+    params_have_vla: params_have_vla,
   }
+}
+
+// A type name whose variable bounds are never evaluated (_Alignof, _Generic,
+// offsetof, __builtin_types_compatible_p): drop the statements that set them.
+fn parse_unevaluated_type_name(p: Parser) -> CType {
+  let vmark = len(p.vla_inits);
+  let ty = parse_type_name(p);
+  discard_vla_inits(p, vmark);
+  ty
 }
 
 fn parse_type_name(p: Parser) -> CType {
@@ -1030,7 +1152,7 @@ fn push_init_override(ib: InitBuilder, item: InitItem) {
 
 fn is_char_array(t: CType) -> bool {
   match unqual(t) {
-    TyArray(el, _, _, _) => match unqual(el) {
+    TyArray(el, _, _, _, _) => match unqual(el) {
       TyChar | TySChar | TyUChar => true
       _ => false
     }
@@ -1040,7 +1162,7 @@ fn is_char_array(t: CType) -> bool {
 
 fn is_wide_array(t: CType) -> i64 {
   match unqual(t) {
-    TyArray(el, _, _, _) => match unqual(el) {
+    TyArray(el, _, _, _, _) => match unqual(el) {
       TyUShort => 2
       TyInt | TyUInt => 4
       _ => 0
@@ -1105,7 +1227,7 @@ fn parse_init_into(p: Parser, ty: CType, base_off: i64, ib: InitBuilder, top_lev
     if len(parts) > 0 {
       let lit = decode_string_parts(parts);
       match ut {
-        TyArray(el, cnt, has_len, _) => {
+        TyArray(el, cnt, has_len, _, _) => {
           let esz = type_size(p.env, el);
           let n_elems = len(lit.bytes) / lit.elem_size;
           let final_cnt = if has_len { cnt } else { n_elems };
@@ -1124,7 +1246,7 @@ fn parse_init_into(p: Parser, ty: CType, base_off: i64, ib: InitBuilder, top_lev
               expr: EInt(v, el, ln),
             });
           }
-          return TyArray(el, final_cnt, true, false);
+          return TyArray(el, final_cnt, true, false, -1);
         }
         _ => {}
       }
@@ -1178,13 +1300,13 @@ fn parse_init_into(p: Parser, ty: CType, base_off: i64, ib: InitBuilder, top_lev
   if has_brace and eat(p, "}") {
     // Empty `{}` (C23 / GNU zero init)
     return match ut {
-      TyArray(el, _, false, _) => TyArray(el, 0, true, false)
+      TyArray(el, _, false, _, _) => TyArray(el, 0, true, false, -1)
       _ => ty
     };
   }
 
   match ut {
-    TyArray(el, cnt, has_len, _) => {
+    TyArray(el, cnt, has_len, _, _) => {
       let esz = type_size(p.env, el);
       var idx = 0;
       var max_idx = 0;
@@ -1238,7 +1360,7 @@ fn parse_init_into(p: Parser, ty: CType, base_off: i64, ib: InitBuilder, top_lev
         if has_brace and is_tok(p, "}") { break; }
       }
       if has_brace { expect(p, "}"); }
-      if has_len { ty } else { TyArray(el, max_idx, true, false) }
+      if has_len { ty } else { TyArray(el, max_idx, true, false, -1) }
     }
     TyStruct(tid) | TyUnion(tid) => {
       let d = p.env.tags[tid];
@@ -1335,7 +1457,7 @@ fn parse_designator_chain(p: Parser, ty: CType, off: i64, ib: InitBuilder) {
     let idx = kconst::eval_const(p.env, ie).iv;
     expect(p, "]");
     match ut {
-      TyArray(el, _, _, _) => {
+      TyArray(el, _, _, _, _) => {
         let esz = type_size(p.env, el);
         if is_tok(p, ".") or is_tok(p, "[") {
           parse_designator_chain(p, el, off + idx * esz, ib);
@@ -1447,7 +1569,7 @@ fn convert_as_if_assigned(p: Parser, t: Token, e: Expr, target: CType) -> Expr {
 fn has_const_part(env: TypeEnv, t: CType) -> bool {
   if is_const_ty(t) { return true; }
   match unqual(t) {
-    TyArray(el, _, _, _) => has_const_part(env, el)
+    TyArray(el, _, _, _, _) => has_const_part(env, el)
     TyStruct(id) | TyUnion(id) => {
       var found = false;
       for f in env.tags[id].fields {
@@ -1643,18 +1765,25 @@ fn parse_cast_expr(p: Parser) -> Expr {
     let save = p.pos;
     adv(p);
     if is_type_name_start(p) {
+      let vmark = len(p.vla_inits);
       let ty = parse_type_name(p);
       if eat(p, ")") {
         // Compound literal `(T){ ... }` (C99/C11 §6.5.2.5)
         if is_tok(p, "\{") {
+          if has_runtime_size(ty) {
+            // §6.5.2.5p1
+            p_err(p, t, "compound literal has variable-size type '{type_name(p.env, ty)}'");
+          }
+          discard_vla_inits(p, vmark);
           let pi = parse_initializer(p, ty);
           let cty = pi.inferred_ty;
           let cl = ECompoundLit(pi.items, type_size(p.env, cty), cty, t.line);
           return parse_postfix_tail(p, cl);
         }
         let inner = parse_cast_expr(p);
-        return ECast(inner, ty, t.line);
+        return wrap_vla_inits(p, vmark, ECast(inner, ty, t.line));
       }
+      discard_vla_inits(p, vmark);
     }
     p.pos = save;
   }
@@ -1663,6 +1792,41 @@ fn parse_cast_expr(p: Parser) -> Expr {
 
 // §6.5.3.4p1: sizeof needs a complete type. void and function types are
 // accepted with size 1, as the GNU extension.
+// sizeof: a constant, or for a runtime-sized type an expression reading its
+// bounds. An operand of such a type is evaluated (§6.5.3.4p2).
+fn sizeof_expr(p: Parser, t: Token, ty: CType, operand: Option[Expr]) -> Expr {
+  if not has_runtime_size(ty) {
+    return EInt(checked_sizeof(p, t, ty), TyULong, t.line);
+  }
+  let sz = runtime_size_expr(p, t, ty);
+  match operand {
+    Some(e) => EComma(e, sz, TyULong, t.line)
+    None => sz
+  }
+}
+
+// The size of `ty` in bytes, reading the bound locals of its variable lengths.
+fn runtime_size_expr(p: Parser, t: Token, ty: CType) -> Expr {
+  match unqual(ty) {
+    TyArray(el, cnt, _, is_vla, len_var) => {
+      let esz = runtime_size_expr(p, t, el);
+      if not is_vla {
+        return EBin(BIN_MUL, EInt(cnt, TyULong, t.line), esz, TyULong, t.line);
+      }
+      if len_var < 0 {
+        // Bounds of a prototype that is not evaluated: nothing reads this size.
+        if len(p.proto_stack) <= p.vla_eval_protos {
+          p_err(p, t, "size of '{type_name(p.env, ty)}' is not known here");
+        }
+        return EInt(0, TyULong, t.line);
+      }
+      let count = EVar(p.cur_locals[len_var].name, len_var, false, false, false, TyULong, t.line);
+      EBin(BIN_MUL, count, esz, TyULong, t.line)
+    }
+    _ => EInt(type_size(p.env, ty), TyULong, t.line)
+  }
+}
+
 fn checked_sizeof(p: Parser, t: Token, ty: CType) -> i64 {
   if not is_void_ty(ty) and not is_func_ty(ty) and not is_complete_ty(p.env, ty) {
     p_err(p, t, "invalid application of 'sizeof' to an incomplete type '{type_name(p.env, ty)}'");
@@ -1745,27 +1909,30 @@ fn parse_unary_expr(p: Parser) -> Expr {
       let save = p.pos;
       adv(p);
       if is_type_name_start(p) {
+        let vmark = len(p.vla_inits);
         let ty = parse_type_name(p);
         if eat(p, ")") {
           if is_tok(p, "\{") {
             // sizeof((T){...})
+            discard_vla_inits(p, vmark);
             p.pos = save;
             let e = parse_unary_expr(p);
-            return EInt(checked_sizeof(p, t, expr_ty(e)), TyULong, t.line);
+            return sizeof_expr(p, t, expr_ty(e), Some(e));
           }
-          return EInt(checked_sizeof(p, t, ty), TyULong, t.line);
+          return wrap_vla_inits(p, vmark, sizeof_expr(p, t, ty, None));
         }
+        discard_vla_inits(p, vmark);
       }
       p.pos = save;
     }
     let e = parse_unary_expr(p);
-    return EInt(checked_sizeof(p, t, expr_ty(e)), TyULong, t.line);
+    return sizeof_expr(p, t, expr_ty(e), Some(e));
   }
   if w == "_Alignof" or w == "__alignof" or w == "__alignof__" {
     adv(p);
     if eat(p, "(") {
       let al = if is_type_name_start(p) {
-        type_align(p.env, parse_type_name(p))
+        type_align(p.env, parse_unevaluated_type_name(p))
       } else {
         let e = parse_expr(p);
         type_align(p.env, expr_ty(e))
@@ -1960,7 +2127,7 @@ fn parse_primary_expr(p: Parser) -> Expr {
       let lit = decode_string_parts(parts);
       let elem_ty = if lit.elem_size == 1 { TyChar } else if lit.elem_size == 2 { TyUShort } else { TyInt };
       let n_elems = len(lit.bytes) / lit.elem_size;
-      return EStr(lit.bytes, lit.elem_size, TyArray(elem_ty, n_elems, true, false), t.line);
+      return EStr(lit.bytes, lit.elem_size, TyArray(elem_ty, n_elems, true, false, -1), t.line);
     }
     TkPunct => {
       if eat(p, "(") {
@@ -1987,7 +2154,7 @@ fn parse_primary_expr(p: Parser) -> Expr {
         let bs = List[i64]();
         for i in 0..len(nm) { bs.push(nm[i] as i64); }
         bs.push(0);
-        return EStr(bs, 1, TyArray(TyChar, len(bs), true, false), t.line);
+        return EStr(bs, 1, TyArray(TyChar, len(bs), true, false, -1), t.line);
       }
       // Compiler builtins
       if len(w) >= 6 and (loom::slice_text(w, 0, 6) == "__sync"
@@ -2068,7 +2235,7 @@ fn parse_generic(p: Parser) -> Expr {
       let e = parse_assign_expr(p);
       def_expr = Some(e);
     } else {
-      let ty = parse_type_name(p);
+      let ty = parse_unevaluated_type_name(p);
       expect(p, ":");
       let e = parse_assign_expr(p);
       if types_compat(ctrl_ty, unqual(ty)) {
@@ -2097,7 +2264,7 @@ fn try_parse_builtin(p: Parser) -> Option[Expr] {
   if w == "__builtin_offsetof" {
     adv(p);
     expect(p, "(");
-    var cur_ty = unqual(parse_type_name(p));
+    var cur_ty = unqual(parse_unevaluated_type_name(p));
     expect(p, ",");
     var total_off = 0;
     loop {
@@ -2115,7 +2282,7 @@ fn try_parse_builtin(p: Parser) -> Option[Expr] {
         let idx = kconst::eval_const(p.env, ie).iv;
         expect(p, "]");
         match cur_ty {
-          TyArray(el, _, _, _) => {
+          TyArray(el, _, _, _, _) => {
             total_off += idx * type_size(p.env, el);
             cur_ty = unqual(el);
           }
@@ -2158,9 +2325,10 @@ fn try_parse_builtin(p: Parser) -> Option[Expr] {
     expect(p, "(");
     let ap = parse_assign_expr(p);
     expect(p, ",");
+    let vmark = len(p.vla_inits);
     let aty = parse_type_name(p);
     expect(p, ")");
-    return Some(EVaArg(ap, aty, aty, ln));
+    return Some(wrap_vla_inits(p, vmark, EVaArg(ap, aty, aty, ln)));
   }
   if w == "__builtin_va_copy" {
     adv(p);
@@ -2190,9 +2358,9 @@ fn try_parse_builtin(p: Parser) -> Option[Expr] {
   if w == "__builtin_types_compatible_p" {
     adv(p);
     expect(p, "(");
-    let t1 = unqual(parse_type_name(p));
+    let t1 = unqual(parse_unevaluated_type_name(p));
     expect(p, ",");
-    let t2 = unqual(parse_type_name(p));
+    let t2 = unqual(parse_unevaluated_type_name(p));
     expect(p, ")");
     return Some(EInt(if types_compat(t1, t2) { 1 } else { 0 }, TyInt, ln));
   }
@@ -2472,6 +2640,7 @@ fn check_complete_object(p: Parser, t: Token, name: Text, ty: CType) {
 
 fn parse_local_decl(p: Parser, out: List[Stmt]) {
   let ln = peek(p).line;
+  let vmark = len(p.vla_inits);
   let ds = parse_decl_specs(p);
   if eat(p, ";") { return; }
   loop {
@@ -2480,10 +2649,17 @@ fn parse_local_decl(p: Parser, out: List[Stmt]) {
     let attrs = empty_attrs();
     parse_gnu_attrs(p, attrs);
     let al = if attrs.align > ds.explicit_align { attrs.align } else { ds.explicit_align };
+    // Variable bounds in the specifiers and declarator are evaluated when the
+    // declaration is reached, before any initializer (§6.8p3).
+    take_vla_inits(p, vmark, out);
 
     if ds.storage == SC_TYPEDEF {
       if dr.name != "" { cur_scope(p).syms.put(dr.name, SymTypedef(dr.ty)); }
     } else if is_func_ty(dr.ty) or ds.storage == SC_EXTERN {
+      // §6.7.6.2p2: a variably modified type cannot have linkage.
+      if is_vm_ty(dr.ty) {
+        p_err(p, dt, "variably modified type '{type_name(p.env, dr.ty)}' cannot have 'extern' linkage");
+      }
       let sym_nm = if attrs.asm_name != "" { attrs.asm_name } else { dr.name };
       cur_scope(p).syms.put(dr.name, SymVar(-1, sym_nm, true, is_func_ty(dr.ty), ds.is_thread_local, dr.ty));
     } else if ds.storage == SC_STATIC or ds.is_thread_local {
@@ -2491,6 +2667,10 @@ fn parse_local_decl(p: Parser, out: List[Stmt]) {
       let uid = fresh_id(p);
       let sym_nm = "__stogir_static_{p.cur_func_name}_{dr.name}_{uid}";
       var vty = dr.ty;
+      // §6.7.6.2p2: no variable length array with static or thread storage duration.
+      if has_runtime_size(vty) {
+        p_err(p, dt, "variable length array '{dr.name}' cannot have static or thread storage duration");
+      }
       var items = List[InitItem]();
       var has_init = false;
       if eat(p, "=") {
@@ -2520,7 +2700,7 @@ fn parse_local_decl(p: Parser, out: List[Stmt]) {
       var items = List[InitItem]();
       var has_init = false;
       let vid = len(p.cur_locals);
-      let is_vla = match unqual(vty) { TyArray(_, _, _, true) => true, _ => false };
+      let is_vla = has_runtime_size(vty);
       let lv = LocalVar {
         id: vid, name: dr.name, ty: vty,
         align: if al > type_align(p.env, vty) { al } else { type_align(p.env, vty) },
@@ -2529,6 +2709,10 @@ fn parse_local_decl(p: Parser, out: List[Stmt]) {
       p.cur_locals.push(lv);
       // C11 §6.2.1p7: declarator is in scope before its initializer
       cur_scope(p).syms.put(dr.name, SymVar(vid, dr.name, false, false, false, vty));
+      if is_tok(p, "=") and is_vla {
+        // §6.7.9p3
+        p_err(p, peek(p), "variable-sized object '{dr.name}' may not be initialized");
+      }
       if eat(p, "=") {
         let pi = parse_initializer(p, vty);
         vty = pi.inferred_ty;
@@ -2540,7 +2724,7 @@ fn parse_local_decl(p: Parser, out: List[Stmt]) {
       }
       check_complete_object(p, dt, dr.name, vty);
       if has_init or is_vla {
-        out.push(SLocalInit(vid, vty, items, has_init, dr.vla_expr, ln));
+        out.push(SLocalInit(vid, vty, items, has_init, ln));
       }
     }
     if not eat(p, ",") { break; }
@@ -2807,6 +2991,46 @@ fn register_global_decl(p: Parser, name: Text, sym_name: Text, ty: CType, align:
   p.global_idx.put(sym_name, idx);
 }
 
+// §6.9.1p10: on entry to a function, the size expressions of its variably
+// modified parameters are evaluated. The first parse of the list, before the
+// parameters existed, could not bind them, so parse it again now that they are
+// locals in scope: this gives the parameters' types their bound locals and
+// queues the statements setting them into `entry`. Diagnostics the first parse
+// already reported are not repeated.
+fn reparse_vla_params(p: Parser, params_pos: i64, entry: List[Stmt]) {
+  let resume = p.pos;
+  let err_mark = len(p.errors);
+  let vmark = len(p.vla_inits);
+  p.pos = params_pos;
+  p.vla_eval_protos = 1;
+  let suf = parse_param_list(p);
+  p.vla_eval_protos = 0;
+  p.pos = resume;
+  take_vla_inits(p, vmark, entry);
+  let new_errs = List[Text]();
+  for k in err_mark..len(p.errors) { new_errs.push(p.errors[k]); }
+  while len(p.errors) > err_mark { p.errors.pop(); }
+  for msg in new_errs {
+    var seen = false;
+    for k in 0..err_mark { if p.errors[k] == msg { seen = true; } }
+    if not seen { p.errors.push(msg); }
+  }
+  match suf {
+    SufFunc(params, _, _, _, _, _) => {
+      for k in 0..len(params) {
+        if k < len(p.cur_params) and is_vm_ty(params[k].ty) {
+          let lv = p.cur_params[k];
+          lv.ty = params[k].ty;
+          if lv.name != "" {
+            cur_scope(p).syms.put(lv.name, SymVar(lv.id, lv.name, false, false, false, lv.ty));
+          }
+        }
+      }
+    }
+    _ => {}
+  }
+}
+
 fn parse_func_def(p: Parser, ds: DeclSpecs, dr: DeclResult, sym_name: Text, returns_twice: bool, gnu_inline: bool) {
   let fty = unqual(dr.ty);
   // Handle K&R parameter declarations before `{` (e.g. `int f(a, b) int a; double b; { ... }`)
@@ -2815,12 +3039,21 @@ fn parse_func_def(p: Parser, ds: DeclSpecs, dr: DeclResult, sym_name: Text, retu
   let is_var = match fty { TyFunc(_, _, iv, _) => iv, _ => false };
 
   if dr.is_kr and not is_tok(p, "\{") {
+    // The declarations' bounds are not evaluated here: parse them as a prototype.
+    let kr_proto = Map[Text, SymKind]();
+    for pt in params_list { kr_proto.put(pt.name, SymVar(-1, pt.name, false, false, false, TyInt)); }
+    p.proto_stack.push(kr_proto);
     while not at_eof(p) and not is_tok(p, "\{") {
       let kds = parse_decl_specs(p);
       loop {
+        let kt = peek(p);
+        let dims_before = p.vla_dims_seen;
         let kdr = parse_declarator(p, kds.ty, false);
+        if p.vla_dims_seen > dims_before {
+          p_err(p, kt, "variable length array parameters are not supported in old-style function definitions");
+        }
         let adj = match unqual(kdr.ty) {
-          TyArray(el, _, _, _) => TyPtr(el)
+          TyArray(el, _, _, _, _) => TyPtr(el)
           TyFunc(_, _, _, _) => TyPtr(unqual(kdr.ty))
           _ => kdr.ty
         };
@@ -2831,6 +3064,7 @@ fn parse_func_def(p: Parser, ds: DeclSpecs, dr: DeclResult, sym_name: Text, retu
       }
       expect(p, ";");
     }
+    p.proto_stack.pop();
   }
 
   let final_fty = TyFunc(ret_ty, params_list, is_var, false);
@@ -2875,7 +3109,16 @@ fn parse_func_def(p: Parser, ds: DeclSpecs, dr: DeclResult, sym_name: Text, retu
     }
   }
 
-  let body = parse_compound_stmt(p);
+  let entry = List[Stmt]();
+  if dr.params_have_vla and not dr.is_kr {
+    reparse_vla_params(p, dr.params_pos, entry);
+  }
+  let body_line = peek(p).line;
+  let parsed_body = parse_compound_stmt(p);
+  let body = if len(entry) == 0 { parsed_body } else {
+    entry.push(parsed_body);
+    SBlock(entry, body_line)
+  };
   pop_scope(p);
   p.in_func = false;
 
@@ -2969,7 +3212,7 @@ fn check_tentative_definitions(p: Parser) {
     if let Some(idx) = p.global_idx.find(po.sym_name) {
       let g = p.globals[idx];
       let obj_ty = match unqual(g.ty) {
-        TyArray(el, _, false, false) => el
+        TyArray(el, _, false, false, _) => el
         _ => g.ty
       };
       if not g.is_extern and not is_complete_ty(p.env, obj_ty) {

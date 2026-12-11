@@ -123,7 +123,7 @@ data Stmt {
   SGoto(label: Text, line: i64),
   SGotoExpr(target: Expr, line: i64),
   SLabel(label: Text, stmt: Stmt, line: i64),
-  SLocalInit(var_id: i64, ty: CType, items: List[InitItem], has_init: bool, vla_len: Option[Expr], line: i64),
+  SLocalInit(var_id: i64, ty: CType, items: List[InitItem], has_init: bool, line: i64),
 }
 
 record CaseEntry {

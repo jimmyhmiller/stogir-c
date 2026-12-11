@@ -199,9 +199,8 @@ fn count_calls_stmt(s: Stmt, counts: Map[Text, i64]) {
     SSwitch(e, b, _, _, _, _) => { count_calls_expr(e, counts); count_calls_stmt(b, counts); }
     SCase(_, b, _) | SDefault(_, b, _) | SLabel(_, b, _) => count_calls_stmt(b, counts)
     SReturn(opt_e, _) => { if let Some(e) = opt_e { count_calls_expr(e, counts); } }
-    SLocalInit(_, _, items, _, vla_e, _) => {
+    SLocalInit(_, _, items, _, _) => {
       for it in items { count_calls_expr(it.expr, counts); }
-      if let Some(ve) = vla_e { count_calls_expr(ve, counts); }
     }
     _ => {}
   }
@@ -277,9 +276,8 @@ fn mark_fn_refs_stmt(s: Stmt, fn_defs: Map[Text, FuncDef], live: Map[Text, bool]
     SReturn(opt_e, _) => {
       if let Some(e) = opt_e { mark_fn_refs_expr(e, fn_defs, live, work); }
     }
-    SLocalInit(_, _, items, _, vla, _) => {
+    SLocalInit(_, _, items, _, _) => {
       for it in items { mark_fn_refs_expr(it.expr, fn_defs, live, work); }
-      if let Some(ve) = vla { mark_fn_refs_expr(ve, fn_defs, live, work); }
     }
     _ => {}
   }
@@ -701,9 +699,8 @@ fn mark_addr_stmt(s: Stmt, taken: List[bool]) {
     SSwitch(e, b, _, _, _, _) => { mark_addr_expr(e, taken); mark_addr_stmt(b, taken); }
     SCase(_, b, _) | SDefault(_, b, _) | SLabel(_, b, _) => mark_addr_stmt(b, taken)
     SReturn(opt_e, _) => { if let Some(e) = opt_e { mark_addr_expr(e, taken); } }
-    SLocalInit(_, _, items, _, vla_e, _) => {
+    SLocalInit(_, _, items, _, _) => {
       for it in items { mark_addr_expr(it.expr, taken); }
-      if let Some(ve) = vla_e { mark_addr_expr(ve, taken); }
     }
     _ => {}
   }
@@ -1172,10 +1169,10 @@ fn stmt_writes_var(s: Stmt, vid: i64) -> bool {
     SSwitch(e, b, _, _, _, _) => expr_writes_var(e, vid) or stmt_writes_var(b, vid)
     SCase(_, b, _) | SDefault(_, b, _) | SLabel(_, b, _) => stmt_writes_var(b, vid)
     SReturn(opt_e, _) => match opt_e { Some(e) => expr_writes_var(e, vid), None => false }
-    SLocalInit(id, _, items, _, vla_e, _) => {
+    SLocalInit(id, _, items, _, _) => {
       if id == vid { return true; }
       for it in items { if expr_writes_var(it.expr, vid) { return true; } }
-      match vla_e { Some(ve) => expr_writes_var(ve, vid), None => false }
+      false
     }
     _ => false
   }
@@ -1449,13 +1446,12 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
     SExpr(e, _) => {
       if not be::terminated?(u) { lower_expr(lo, e); }
     }
-    SLocalInit(vid, ty, items, has_init, vla_len, _) => {
+    SLocalInit(vid, ty, items, has_init, _) => {
       if be::terminated?(u) { return; }
       let slot = lo.local_slots[vid];
-      if let Some(ve) = vla_len {
-        let cnt = lower_expr(lo, ve);
-        let esz = match unqual(ty) { TyArray(el, _, _, _) => type_size(lo.env, el), _ => 1 };
-        let bytes = be::op2(u, OP_MUL, T_I64, cnt, be::iconst(u, esz), 0, 0);
+      if lo.local_is_vla[vid] {
+        // Runtime-sized array: its bounds were set by earlier statements.
+        let bytes = lower_runtime_size(lo, ty);
         let ptr_v = be::dyn_alloca(u, bytes, 16);
         be::store_mem(u, slot, ptr_v, 0, 8, false);
         return;
@@ -2063,8 +2059,7 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
       };
       let cur_cast = cast_val(lo, cur_raw, expr_ty(lhs), op_ty);
       let res_op = if is_ptr_ty(op_ty) and (op == BIN_ADD or op == BIN_SUB) {
-        let sc = type_size(lo.env, pointee_of(op_ty));
-        let off = if sc == 1 { rv } else { be::op2(u, OP_MUL, T_I64, rv, be::iconst(u, sc), 0, 0) };
+        let off = scaled_offset(lo, rv, pointee_of(op_ty));
         be::op2(u, if op == BIN_ADD { OP_ADD } else { OP_SUB }, T_I64, cur_cast, off, 0, 0)
       } else {
         let r_cast = if op == BIN_SHL or op == BIN_SHR { rv } else { cast_val(lo, rv, expr_ty(rhs), op_ty) };
@@ -2096,8 +2091,8 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
         let one = if cty == T_F32 { be::f32const(u, 1.0) } else { be::f64const(u, 1.0) };
         be::op2(u, if is_inc { OP_FADD } else { OP_FSUB }, cty, old_v, one, 0, 0)
       } else if is_ptr_ty(ty) {
-        let sc = type_size(lo.env, pointee_of(ty));
-        be::op2(u, if is_inc { OP_ADD } else { OP_SUB }, T_I64, old_v, be::iconst(u, sc), 0, 0)
+        let step = elem_size_val(lo, pointee_of(ty));
+        be::op2(u, if is_inc { OP_ADD } else { OP_SUB }, T_I64, old_v, step, 0, 0)
       } else {
         let cty = cir_ty_of(ty);
         let one = if cty == T_I128 { be::i128const(u, 1, 0) } else { be::iconst(u, 1) };
@@ -2339,6 +2334,49 @@ fn try_lower_rotate(lo: Lowerer, lhs: Expr, rhs: Expr, ty: CType) -> i64 {
   be::op2(u, if is_r { OP_ROTR } else { OP_ROTL }, T_I64, xv, sv, w, 0)
 }
 
+// A compiler invariant broke: stop rather than emit wrong code.
+fn internal_error(msg: Text) {
+  be::write_stderr("stogir-cc: internal error: {msg}");
+  be::exit_code(70);
+}
+
+// Size in bytes of a runtime-sized array type, read from its bound locals
+// (see TyArray.len_var); other types give their constant size.
+fn lower_runtime_size(lo: Lowerer, ty: CType) -> i64 {
+  let u = lo.u;
+  match unqual(ty) {
+    TyArray(el, cnt, _, is_vla, len_var) => {
+      if not has_runtime_size(ty) { return be::iconst(u, type_size(lo.env, ty)); }
+      let esz = lower_runtime_size(lo, el);
+      if is_vla {
+        if len_var < 0 {
+          internal_error("variable length array of unspecified size reached code generation");
+        }
+        let n = lower_expr(lo, EVar("", len_var, false, false, false, TyULong, 0));
+        be::op2(u, OP_MUL, T_I64, n, esz, 0, 0)
+      } else {
+        be::op2(u, OP_MUL, T_I64, be::iconst(u, cnt), esz, 0, 0)
+      }
+    }
+    _ => be::iconst(u, type_size(lo.env, ty))
+  }
+}
+
+// The step of a pointer to `pointee`.
+fn elem_size_val(lo: Lowerer, pointee: CType) -> i64 {
+  if has_runtime_size(pointee) { lower_runtime_size(lo, pointee) } else { be::iconst(lo.u, type_size(lo.env, pointee)) }
+}
+
+// `idx` elements of `pointee`, in bytes.
+fn scaled_offset(lo: Lowerer, idx: i64, pointee: CType) -> i64 {
+  let u = lo.u;
+  if has_runtime_size(pointee) {
+    return be::op2(u, OP_MUL, T_I64, idx, lower_runtime_size(lo, pointee), 0, 0);
+  }
+  let sc = type_size(lo.env, pointee);
+  if sc == 1 { idx } else { be::op2(u, OP_MUL, T_I64, idx, be::iconst(u, sc), 0, 0) }
+}
+
 fn lower_bin(lo: Lowerer, op: i64, lhs: Expr, rhs: Expr, ty: CType) -> i64 {
   let u = lo.u;
   // Short-circuit && and ||
@@ -2376,19 +2414,21 @@ fn lower_bin(lo: Lowerer, op: i64, lhs: Expr, rhs: Expr, ty: CType) -> i64 {
 
   // Pointer arithmetic
   if op == BIN_ADD and is_ptr_ty(lt) {
-    let sc = type_size(lo.env, pointee_of(lt));
-    let off = if sc == 1 { rv } else { be::op2(u, OP_MUL, T_I64, rv, be::iconst(u, sc), 0, 0) };
+    let off = scaled_offset(lo, rv, pointee_of(lt));
     return be::op2(u, OP_ADD, T_I64, lv, off, 0, 0);
   }
   if op == BIN_SUB and is_ptr_ty(lt) and is_ptr_ty(rt) {
     let diff = be::op2(u, OP_SUB, T_I64, lv, rv, 0, 0);
-    let sc = type_size(lo.env, pointee_of(lt));
+    let pt = pointee_of(lt);
+    if has_runtime_size(pt) {
+      return be::op2(u, OP_SDIV, T_I64, diff, lower_runtime_size(lo, pt), 0, 0);
+    }
+    let sc = type_size(lo.env, pt);
     if sc <= 1 { return diff; }
     return be::op2(u, OP_SDIV, T_I64, diff, be::iconst(u, sc), 0, 0);
   }
   if op == BIN_SUB and is_ptr_ty(lt) {
-    let sc = type_size(lo.env, pointee_of(lt));
-    let off = if sc == 1 { rv } else { be::op2(u, OP_MUL, T_I64, rv, be::iconst(u, sc), 0, 0) };
+    let off = scaled_offset(lo, rv, pointee_of(lt));
     return be::op2(u, OP_SUB, T_I64, lv, off, 0, 0);
   }
 
@@ -2601,7 +2641,7 @@ fn stmt_cost(s: Stmt) -> i64 {
       for x in ss { c += stmt_cost(x); if c > 60 { return c; } }
       c
     }
-    SExpr(_, _) | SReturn(_, _) | SLocalInit(_, _, _, _, _, _) => 2
+    SExpr(_, _) | SReturn(_, _) | SLocalInit(_, _, _, _, _) => 2
     SIf(_, y, n, _) => 3 + stmt_cost(y) + match n { Some(ns) => stmt_cost(ns), None => 0 }
     SWhile(_, b, _) | SDoWhile(b, _, _) => 10 + stmt_cost(b)
     SFor(_, _, _, b, _) => 10 + stmt_cost(b)

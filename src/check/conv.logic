@@ -120,7 +120,7 @@ relation usual_int(a: CType, b: CType) -> CType otherwise a {
 
 // C11 §6.3.2.1: Lvalue / array / function decay
 relation decay(t: CType) -> CType otherwise unqual(t) {
-  yield TyPtr(elem) when TyArray(elem, _, _, _) = unqual(t);
+  yield TyPtr(elem) when TyArray(elem, _, _, _, _) = unqual(t);
   yield TyPtr(unqual(t)) when TyFunc(_, _, _, _) = unqual(t);
 }
 
@@ -154,7 +154,7 @@ relation types_compat(a: CType, b: CType) -> bool otherwise false {
   yield true when TyQual(ia, ca, va, ra, aa) = a, TyQual(ib, cb, vb, rb, ab) = b,
                   ca == cb, va == vb, ra == rb, aa == ab, types_compat(ia, ib);
   yield true when TyPtr(pa) = a, TyPtr(pb) = b, types_compat(pa, pb);
-  yield true when TyArray(ea, ca, ha, _) = a, TyArray(eb, cb, hb, _) = b,
+  yield true when TyArray(ea, ca, ha, _, _) = a, TyArray(eb, cb, hb, _, _) = b,
                   types_compat(ea, eb), not ha or not hb or ca == cb;
   yield true when TyFunc(ra, pa, va, oa) = a, TyFunc(rb, pb, vb, ob) = b,
                   types_compat(ra, rb),

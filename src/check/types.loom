@@ -53,7 +53,11 @@ data CType {
   TyDouble,
   TyLDouble,
   TyPtr(to: CType),
-  TyArray(elem: CType, count: i64, has_len: bool, is_vla: bool),
+  // A variable length array (is_vla) has no compile-time count. Its len_var is the
+  // id of the hidden function local holding the element count, evaluated when the
+  // declaration or type name is reached; -1 when the bound is unspecified (`[*]`,
+  // or a parameter of a prototype that is not a definition). -1 for other arrays.
+  TyArray(elem: CType, count: i64, has_len: bool, is_vla: bool, len_var: i64),
   TyFunc(ret: CType, params: List[ParamType], is_variadic: bool, is_oldstyle: bool),
   TyStruct(id: i64),
   TyUnion(id: i64),
@@ -140,7 +144,7 @@ fn is_record_ty(t: CType) -> bool {
 
 fn is_array_ty(t: CType) -> bool {
   match unqual(t) {
-    TyArray(_, _, _, _) => true
+    TyArray(_, _, _, _, _) => true
     _ => false
   }
 }
@@ -169,7 +173,7 @@ fn is_void_ty(t: CType) -> bool {
 fn pointee_of(t: CType) -> CType {
   match unqual(t) {
     TyPtr(to) => to
-    TyArray(elem, _, _, _) => elem
+    TyArray(elem, _, _, _, _) => elem
     _ => TyVoid
   }
 }
@@ -188,7 +192,7 @@ fn type_size(env: TypeEnv, t: CType) -> i64 {
     TyDouble | TyLDouble => 8
     TyPtr(_) => 8
     TyFunc(_, _, _, _) => 1
-    TyArray(elem, count, has_len, _) => if has_len { type_size(env, elem) * count } else { 0 }
+    TyArray(elem, count, has_len, _, _) => if has_len { type_size(env, elem) * count } else { 0 }
     TyStruct(id) | TyUnion(id) => env.tags[id].size
     TyVaList => if env.is_x64 { 24 } else { 8 }
     TyQual(inner, _, _, _, _) => type_size(env, inner)
@@ -207,7 +211,7 @@ fn type_align(env: TypeEnv, t: CType) -> i64 {
     TyDouble | TyLDouble => 8
     TyPtr(_) => 8
     TyFunc(_, _, _, _) => 1
-    TyArray(elem, _, _, _) => type_align(env, elem)
+    TyArray(elem, _, _, _, _) => type_align(env, elem)
     TyStruct(id) | TyUnion(id) => env.tags[id].align
     TyVaList => 8
     TyQual(inner, _, _, _, _) => type_align(env, inner)
@@ -224,7 +228,7 @@ fn is_enum_unsigned(env: TypeEnv, t: CType) -> bool {
 fn is_complete_ty(env: TypeEnv, t: CType) -> bool {
   match unqual(t) {
     TyVoid => false
-    TyArray(elem, _, has_len, is_vla) => (has_len or is_vla) and is_complete_ty(env, elem)
+    TyArray(elem, _, has_len, is_vla, _) => (has_len or is_vla) and is_complete_ty(env, elem)
     TyStruct(id) | TyUnion(id) => env.tags[id].is_complete
     _ => true
   }
@@ -235,8 +239,23 @@ fn tag_spelling(env: TypeEnv, kw: Text, id: i64) -> Text {
   if nm == "" { "{kw} (anonymous)" } else { "{kw} {nm}" }
 }
 
-// C spelling of a type, for diagnostics.
+// C spelling of a type, for diagnostics: `int (*)[4]`, `const char *`,
+// `int *const`, `void (int, ...)`.
 fn type_name(env: TypeEnv, t: CType) -> Text {
+  spell_type(env, t, "")
+}
+
+fn quals_text(c: bool, v: bool, r: bool, a: bool) -> Text {
+  let b = loom::text_builder();
+  var first = true;
+  if c { loom::add_text(b, "const"); first = false; }
+  if v { if not first { loom::add_text(b, " "); } loom::add_text(b, "volatile"); first = false; }
+  if r { if not first { loom::add_text(b, " "); } loom::add_text(b, "restrict"); first = false; }
+  if a { if not first { loom::add_text(b, " "); } loom::add_text(b, "_Atomic"); }
+  loom::finish_text(b)
+}
+
+fn base_type_text(env: TypeEnv, t: CType) -> Text {
   match t {
     TyVoid => "void"
     TyBool => "_Bool"
@@ -256,12 +275,33 @@ fn type_name(env: TypeEnv, t: CType) -> Text {
     TyFloat => "float"
     TyDouble => "double"
     TyLDouble => "long double"
-    TyPtr(to) => "{type_name(env, to)} *"
-    TyArray(elem, count, has_len, _) => if has_len { "{type_name(env, elem)}[{count}]" } else { "{type_name(env, elem)}[]" }
+    TyStruct(id) => tag_spelling(env, "struct", id)
+    TyUnion(id) => tag_spelling(env, "union", id)
+    TyEnum(id) => tag_spelling(env, "enum", id)
+    TyVaList => "va_list"
+    _ => "?"
+  }
+}
+
+// `t` declaring `decl` (the declarator built so far, inside out).
+fn spell_type(env: TypeEnv, t: CType, decl: Text) -> Text {
+  match t {
+    TyPtr(to) => spell_pointer(env, to, "", decl)
+    TyQual(inner, c, v, r, a) => {
+      match inner {
+        // Qualifiers of the pointer itself follow its `*`.
+        TyPtr(to) => spell_pointer(env, to, quals_text(c, v, r, a), decl)
+        _ => "{quals_text(c, v, r, a)} {spell_type(env, inner, decl)}"
+      }
+    }
+    TyArray(elem, count, has_len, is_vla, _) => {
+      let dim = if has_len { "[{count}]" } else if is_vla { "[*]" } else { "[]" };
+      spell_type(env, elem, "{decl}{dim}")
+    }
     TyFunc(ret, params, is_variadic, is_oldstyle) => {
       let b = loom::text_builder();
-      loom::add_text(b, type_name(env, ret));
-      loom::add_text(b, " (");
+      loom::add_text(b, decl);
+      loom::add_text(b, "(");
       // Old-style declarations have unspecified parameters: `()`.
       if not is_oldstyle {
         if len(params) == 0 and not is_variadic {
@@ -278,20 +318,38 @@ fn type_name(env: TypeEnv, t: CType) -> Text {
         }
       }
       loom::add_text(b, ")");
-      loom::finish_text(b)
+      spell_type(env, ret, loom::finish_text(b))
     }
-    TyStruct(id) => tag_spelling(env, "struct", id)
-    TyUnion(id) => tag_spelling(env, "union", id)
-    TyEnum(id) => tag_spelling(env, "enum", id)
-    TyQual(inner, c, v, r, a) => {
-      let b = loom::text_builder();
-      if c { loom::add_text(b, "const "); }
-      if v { loom::add_text(b, "volatile "); }
-      if a { loom::add_text(b, "_Atomic "); }
-      loom::add_text(b, type_name(env, inner));
-      if r { loom::add_text(b, " restrict"); }
-      loom::finish_text(b)
+    _ => {
+      let base = base_type_text(env, t);
+      if decl == "" { base } else if decl[0] == '[' { "{base}{decl}" } else { "{base} {decl}" }
     }
-    TyVaList => "va_list"
+  }
+}
+
+fn spell_pointer(env: TypeEnv, to: CType, quals: Text, decl: Text) -> Text {
+  let star = if quals == "" { "*{decl}" } else if decl == "" { "*{quals}" } else { "*{quals} {decl}" };
+  match unqual(to) {
+    TyArray(_, _, _, _, _) | TyFunc(_, _, _, _) => spell_type(env, to, "({star})")
+    _ => spell_type(env, to, star)
+  }
+}
+
+// True when the type's size is known only at run time: it is a variable length
+// array, or an array of one (§6.7.6.2p4).
+fn has_runtime_size(t: CType) -> bool {
+  match unqual(t) {
+    TyArray(elem, _, _, is_vla, _) => is_vla or has_runtime_size(elem)
+    _ => false
+  }
+}
+
+// §6.7.6p3: a variably modified type has a variable length array somewhere in
+// its derivation (an array of one, a pointer to one, ...).
+fn is_vm_ty(t: CType) -> bool {
+  match unqual(t) {
+    TyArray(elem, _, _, is_vla, _) => is_vla or is_vm_ty(elem)
+    TyPtr(to) => is_vm_ty(to)
+    _ => false
   }
 }

@@ -180,7 +180,7 @@ fn eval_const(env: TypeEnv, e: Expr) -> ConstVal {
         let lpty = unqual(expr_ty(lhs));
         let scale = match lpty {
           TyPtr(to) => type_size(env, to)
-          TyArray(elem, _, _, _) => type_size(env, elem)
+          TyArray(elem, _, _, _, _) => type_size(env, elem)
           _ => 1
         };
         if op == BIN_ADD {
@@ -197,7 +197,7 @@ fn eval_const(env: TypeEnv, e: Expr) -> ConstVal {
         let rpty = unqual(expr_ty(rhs));
         let scale = match rpty {
           TyPtr(to) => type_size(env, to)
-          TyArray(elem, _, _, _) => type_size(env, elem)
+          TyArray(elem, _, _, _, _) => type_size(env, elem)
           _ => 1
         };
         if rv.is_str { return cv_str(rv.str_bytes, rv.str_elem_size, rv.addend + lv.iv * scale); }
@@ -208,7 +208,7 @@ fn eval_const(env: TypeEnv, e: Expr) -> ConstVal {
         let lpty = unqual(expr_ty(lhs));
         let scale = match lpty {
           TyPtr(to) => type_size(env, to)
-          TyArray(elem, _, _, _) => type_size(env, elem)
+          TyArray(elem, _, _, _, _) => type_size(env, elem)
           _ => 1
         };
         let sc = if scale > 0 { scale } else { 1 };

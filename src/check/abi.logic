@@ -25,7 +25,7 @@ relation hfa_elem_bytes(env: TypeEnv, t: CType) -> i64 otherwise 0 {
   yield 4 when TyFloat = unqual(t);
   yield 8 when TyDouble = unqual(t);
   yield 8 when TyLDouble = unqual(t);
-  yield eb when TyArray(elem, cnt, true, _) = unqual(t), cnt > 0, cnt <= 4,
+  yield eb when TyArray(elem, cnt, true, _, _) = unqual(t), cnt > 0, cnt <= 4,
                 eb = hfa_elem_bytes(env, elem), eb > 0;
   yield eb when TyStruct(id) = unqual(t), d = env.tags[id], len(d.fields) > 0,
                 eb = hfa_elem_bytes(env, d.fields[0].ty), eb > 0,
@@ -45,7 +45,7 @@ relation hfa_leaf_count(env: TypeEnv, t: CType) -> i64 otherwise 0 {
   yield 1 when TyFloat = unqual(t);
   yield 1 when TyDouble = unqual(t);
   yield 1 when TyLDouble = unqual(t);
-  yield cnt * hfa_leaf_count(env, elem) when TyArray(elem, cnt, true, _) = unqual(t);
+  yield cnt * hfa_leaf_count(env, elem) when TyArray(elem, cnt, true, _, _) = unqual(t);
   yield total when TyStruct(id) = unqual(t), d = env.tags[id],
                    total = sum hfa_leaf_count(env, f.ty) for f in d.fields;
   yield mx when TyUnion(id) = unqual(t), d = env.tags[id],
@@ -62,7 +62,7 @@ relation sysv_slice(env: TypeEnv, t: CType, base: i64, lo: i64, hi: i64) -> i64 
   yield 1 when is_integer(t);
   yield 1 when TyPtr(_) = unqual(t);
   yield sysv_array_slice(env, elem, type_size(env, elem), cnt, base, lo, hi)
-    when TyArray(elem, cnt, true, _) = unqual(t);
+    when TyArray(elem, cnt, true, _, _) = unqual(t);
   yield sysv_record_slice(env, env.tags[id].fields, base, lo, hi)
     when TyStruct(id) = unqual(t);
   yield sysv_record_slice(env, env.tags[id].fields, base, lo, hi)
