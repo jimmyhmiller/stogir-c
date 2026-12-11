@@ -9,6 +9,9 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STOGIR_CC = os.path.join(ROOT, "out", "bin", "stogir-cc")
 TESTS_DIR = os.path.join(ROOT, "tests")
+# The reference compiler: clang by name (on Linux `cc` is usually gcc, which only
+# warns on several constraint violations the error tests rely on clang rejecting).
+CLANG = os.environ.get("CLANG", "clang")
 ENV = dict(os.environ)
 ENV.setdefault("DEVELOPER_DIR", "/Library/Developer/CommandLineTools")
 
@@ -21,7 +24,7 @@ def test_single(c_file, opts=("-O0", "-O2")):
     name = os.path.relpath(c_file, TESTS_DIR)
     with tempfile.TemporaryDirectory() as td:
         ref_bin = os.path.join(td, "ref")
-        r = run_cmd(["cc", "-std=c11", "-Wno-everything", c_file, "-lm", "-o", ref_bin])
+        r = run_cmd([CLANG, "-std=c11", "-Wno-everything", c_file, "-lm", "-o", ref_bin])
         if r.returncode != 0:
             return False, f"{name}: reference cc failed:\n{r.stderr}"
         ref_run = run_cmd([ref_bin])
@@ -50,7 +53,7 @@ def test_abi_crosslink():
         return True, "SKIP abi_cross"
     with tempfile.TemporaryDirectory() as td:
         ref_bin = os.path.join(td, "ref")
-        r = run_cmd(["cc", "-std=c11", a_c, b_c, "-o", ref_bin])
+        r = run_cmd([CLANG, "-std=c11", a_c, b_c, "-o", ref_bin])
         if r.returncode != 0:
             return False, f"abi_cross ref cc failed:\n{r.stderr}"
         ref_run = run_cmd([ref_bin])
@@ -63,16 +66,16 @@ def test_abi_crosslink():
                 if mode in ("stogir_callee", "both_stogir"):
                     c1 = run_cmd([STOGIR_CC, opt, "-c", a_c, "-o", o1])
                 else:
-                    c1 = run_cmd(["cc", "-std=c11", "-c", a_c, "-o", o1])
+                    c1 = run_cmd([CLANG, "-std=c11", "-c", a_c, "-o", o1])
                 if c1.returncode != 0:
                     return False, f"abi_cross ({opt}/{mode}) callee compile failed:\n{c1.stderr}"
                 if mode in ("stogir_caller", "both_stogir"):
                     c2 = run_cmd([STOGIR_CC, opt, "-c", b_c, "-o", o2])
                 else:
-                    c2 = run_cmd(["cc", "-std=c11", "-c", b_c, "-o", o2])
+                    c2 = run_cmd([CLANG, "-std=c11", "-c", b_c, "-o", o2])
                 if c2.returncode != 0:
                     return False, f"abi_cross ({opt}/{mode}) caller compile failed:\n{c2.stderr}"
-                lk = run_cmd(["cc", o1, o2, "-o", exe])
+                lk = run_cmd([CLANG, o1, o2, "-o", exe])
                 if lk.returncode != 0:
                     return False, f"abi_cross ({opt}/{mode}) link failed:\n{lk.stderr}"
                 rr = run_cmd([exe])
@@ -112,7 +115,7 @@ def test_multi_tu():
         return True, "SKIP multi_tu"
     with tempfile.TemporaryDirectory() as td:
         ref_bin = os.path.join(td, "ref")
-        r = run_cmd(["cc", "-std=c11", *srcs, "-o", ref_bin])
+        r = run_cmd([CLANG, "-std=c11", *srcs, "-o", ref_bin])
         if r.returncode != 0:
             return False, f"multi_tu ref cc failed:\n{r.stderr}"
         ref_run = run_cmd([ref_bin])
@@ -144,7 +147,7 @@ def test_errors():
                 problems.append(f"{name}: no `// expect-error:` lines")
                 continue
             if "clang-accepts:" not in src:
-                r = run_cmd(["cc", "-std=c11", "-c", f, "-o", obj])
+                r = run_cmd([CLANG, "-std=c11", "-c", f, "-o", obj])
                 if r.returncode == 0:
                     problems.append(f"{name}: clang accepts it, so it is not a constraint violation")
                     continue

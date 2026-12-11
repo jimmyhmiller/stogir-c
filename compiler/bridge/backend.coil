@@ -363,10 +363,16 @@
 (extern getenv :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
 (extern getpid :cc (cc/C) [] (-> i32))
 (extern unlink :cc (cc/C) [(ptr i8)] (-> i32))
-(extern clock_gettime_nsec_np :cc (cc/C) [i32] (-> u64))
+(defstruct ClockTime [(sec i64) (nsec i64)])
+(extern clock_gettime :cc (cc/C) [i32 (ptr ClockTime)] (-> i32))
 
 (defn get-pid [] (-> i64) (cast i64 (getpid)))
-(defn now-us [] (-> i64) (cast i64 (/ (clock_gettime_nsec_np (: 6 i32)) (: 1000 u64))))
+;; CLOCK_MONOTONIC is 1 on Linux and 6 on Darwin.
+(defn now-us [] (-> i64)
+  (let [ts (primitive/alloc-stack ClockTime)]
+    (when (!= (clock_gettime (os/os-pick (: 1 i32) (: 6 i32) (: 1 i32)) ts) 0)
+      (panic "stogir-cc: clock_gettime(CLOCK_MONOTONIC) failed"))
+    (+ (* (.sec ts) 1000000) (/ (.nsec ts) 1000))))
 
 (defn remove-file [(path String)] (-> void)
   (let [c (str/to-cstr (malloc-allocator) path)]
@@ -400,6 +406,20 @@
   (match (fs/write-file (malloc-allocator) path (cast (slice u8) content))
     (Ok [_] true)
     (Err [_] false)))
+
+;;; The target stogir-cc compiles for when none is given: the machine it runs
+;;; on. A host it has no C target for fails when stogir-cc itself is built.
+(defn host-target-name [] (-> Code)
+  (match (target-os)
+    (Linux [] (match (target-arch)
+                (X86_64 [] `"x86_64-unknown-linux-gnu")
+                (_ (primitive/error "stogir-cc has a C target for Linux on x86-64 alone"))))
+    (Darwin [] (match (target-arch)
+                 (Aarch64 [] `"arm64-apple-darwin")
+                 (_ (primitive/error "stogir-cc has a C target for macOS on AArch64 alone"))))
+    (_ (primitive/error "stogir-cc has C targets for macOS on AArch64 and Linux on x86-64 alone"))))
+
+(defn host-target [] (-> String) (host-target-name))
 
 (defn env-get [(name String)] (-> String)
   (let [c (str/to-cstr (malloc-allocator) name)

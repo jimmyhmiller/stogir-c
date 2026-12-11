@@ -55,7 +55,11 @@ fn default_sys_includes(exe_path: Text, target: Text, sysroot: Text) -> List[Tex
     let cand2 = "/Users/jimmyhmiller/Documents/Code/projects/stogir-c/include";
     if be::file_exists(join_dir(cand2, "stddef.h")) { dirs.push(cand2); }
   }
+  // Debian and Ubuntu put glibc's target-specific headers (<bits/...>, <sys/...>,
+  // <gnu/...>) in a directory named for the target, ahead of usr/include.
+  let multiarch = if spec::target_x64(target) { "usr/include/x86_64-linux-gnu" } else { "" };
   if sysroot != "" {
+    if multiarch != "" and be::file_exists(join_dir(sysroot, multiarch)) { dirs.push(join_dir(sysroot, multiarch)); }
     let sr = join_dir(sysroot, "usr/include");
     if be::file_exists(join_dir(sr, "stdio.h")) { dirs.push(sr); }
   }
@@ -68,8 +72,9 @@ fn default_sys_includes(exe_path: Text, target: Text, sysroot: Text) -> List[Tex
     if be::file_exists(join_dir(clt, "stdio.h")) { dirs.push(clt); }
     let xcode = "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include";
     if be::file_exists(join_dir(xcode, "stdio.h")) { dirs.push(xcode); }
-  } else {
+  } else if sysroot == "" {
     dirs.push("/usr/local/include");
+    if multiarch != "" and be::file_exists(join_dir("/", multiarch)) { dirs.push(join_dir("/", multiarch)); }
     dirs.push("/usr/include");
   }
   dirs
@@ -83,7 +88,7 @@ fn run(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
   }
 
   let exe_path = args[0];
-  var target = "arm64-apple-darwin";
+  var target = be::host_target();
   var sysroot = "";
   var opt = 0;
   var compile_only = false;

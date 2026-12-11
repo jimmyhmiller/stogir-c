@@ -1,3 +1,5 @@
+/* SSIZE_MAX and pthreads are POSIX, not ISO C: ask for them, as portable code does. */
+#define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <stdint.h>
 #include <stddef.h>

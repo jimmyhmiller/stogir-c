@@ -29,11 +29,12 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STOGIR = os.path.join(ROOT, "out", "bin", "stogir-cc")
-CLANG = "/Library/Developer/CommandLineTools/usr/bin/clang"
+CLANG = os.environ.get("CLANG", "clang")
 
 ENV = os.environ.copy()
-ENV["DEVELOPER_DIR"] = "/Library/Developer/CommandLineTools"
-ENV["SDKROOT"] = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"
+if sys.platform == "darwin":
+    ENV.setdefault("DEVELOPER_DIR", "/Library/Developer/CommandLineTools")
+    ENV.setdefault("SDKROOT", "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk")
 
 INT_TYPES = [
     ("int8_t", True, 8),

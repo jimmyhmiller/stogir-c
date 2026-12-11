@@ -26,8 +26,14 @@ Under `include/`:
 
 ## Build & Usage
 
+It builds and runs on macOS (AArch64) and on Linux (x86-64), with
+`../coil-stogir-declarative` checked out beside it. With no `-target`, it
+compiles for the machine it runs on and uses that system's headers and
+linker. On Debian or Ubuntu that includes `/usr/include/x86_64-linux-gnu`.
+
 ```bash
 # Build optimized compiler binary -> out/bin/stogir-cc
+# (on Linux: COIL=/path/to/coil ./tools/build.sh)
 ./tools/build.sh --release
 
 # Compile & link a C program
@@ -36,9 +42,13 @@ Under `include/`:
 # Preprocess only
 ./out/bin/stogir-cc -E hello.c
 
-# Cross-emit an x86-64 Linux ELF64 object file
-./out/bin/stogir-cc -O2 -target x86_64-unknown-linux-gnu -c hello.c -o hello.o
+# Cross-emit an x86-64 Linux ELF64 object file from macOS, with a copy of the
+# target's headers under SYSROOT/usr/include
+./out/bin/stogir-cc -O2 -target x86_64-unknown-linux-gnu -isysroot SYSROOT -c hello.c -o hello.o
 ```
+
+`tools/test.py` and `tools/fuzz.py` compare against `clang` from `PATH`, or
+whatever `CLANG` names. The fuzzer needs a clang with the UBSan runtime.
 
 ## Verification
 
