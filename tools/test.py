@@ -20,18 +20,48 @@ def run_cmd(cmd, timeout=30):
     return subprocess.run(cmd, env=ENV, capture_output=True, text=True, timeout=timeout)
 
 
+def link_flags(c_file):
+    """`-lm`, and on Linux the libraries a `// link-linux:` line names (libatomic,
+    say, which macOS keeps in libSystem)."""
+    flags = ["-lm"]
+    if sys.platform.startswith("linux"):
+        with open(c_file) as f:
+            for line in f:
+                if line.startswith("// link-linux:"):
+                    flags += line.split(":", 1)[1].split()
+    return flags
+
+
+class Expected:
+    """The output a test whose `// clang-wrong:` line says why Clang cannot be its
+    reference must give, from the `.expected` file beside it, with exit status 0."""
+    def __init__(self, path):
+        with open(path) as f:
+            self.stdout = f.read()
+        self.returncode = 0
+
+
+def clang_wrong(c_file):
+    with open(c_file) as f:
+        return any(line.startswith("// clang-wrong:") for line in f)
+
+
 def test_single(c_file, opts=("-O0", "-O2")):
     name = os.path.relpath(c_file, TESTS_DIR)
+    libs = link_flags(c_file)
     with tempfile.TemporaryDirectory() as td:
-        ref_bin = os.path.join(td, "ref")
-        r = run_cmd([CLANG, "-std=c11", "-Wno-everything", c_file, "-lm", "-o", ref_bin])
-        if r.returncode != 0:
-            return False, f"{name}: reference cc failed:\n{r.stderr}"
-        ref_run = run_cmd([ref_bin])
+        if clang_wrong(c_file):
+            ref_run = Expected(os.path.splitext(c_file)[0] + ".expected")
+        else:
+            ref_bin = os.path.join(td, "ref")
+            r = run_cmd([CLANG, "-std=c11", "-Wno-everything", c_file, *libs, "-o", ref_bin])
+            if r.returncode != 0:
+                return False, f"{name}: reference cc failed:\n{r.stderr}"
+            ref_run = run_cmd([ref_bin])
 
         for opt in opts:
             cand_bin = os.path.join(td, f"cand_{opt.lstrip('-')}")
-            c = run_cmd([STOGIR_CC, opt, c_file, "-lm", "-o", cand_bin])
+            c = run_cmd([STOGIR_CC, opt, c_file, *libs, "-o", cand_bin])
             if c.returncode != 0:
                 return False, f"{name} ({opt}): stogir-cc failed (rc={c.returncode}):\n{c.stderr}\n{c.stdout}"
             cand_run = run_cmd([cand_bin])
@@ -107,6 +137,118 @@ def test_x64_elf_cross():
     return True, "PASS x64_elf (valid ELF64 x86-64 relocatable objects at -O0 & -O2)"
 
 
+CMDLINE_MACROS = ["-DNAMED(x)=my_##x", "-DVALUE=21", "-DGONE", "-UGONE", "-DAGAIN=1", "-UAGAIN",
+                  "-DAGAIN=2", "-DPLAIN", "-D", "WORD=\"w\""]
+
+
+def test_cmdline_macros():
+    """-D and -U in command-line order, function-like -D included."""
+    src = os.path.join(TESTS_DIR, "cmdline", "macros.c")
+    with tempfile.TemporaryDirectory() as td:
+        ref_bin = os.path.join(td, "ref")
+        r = run_cmd([CLANG, "-std=c11", *CMDLINE_MACROS, src, "-o", ref_bin])
+        if r.returncode != 0:
+            return False, f"cmdline_macros ref cc failed:\n{r.stderr}"
+        ref_run = run_cmd([ref_bin])
+        cand_bin = os.path.join(td, "cand")
+        c = run_cmd([STOGIR_CC, *CMDLINE_MACROS, src, "-o", cand_bin])
+        if c.returncode != 0:
+            return False, f"cmdline_macros: stogir-cc failed:\n{c.stderr}"
+        rr = run_cmd([cand_bin])
+        if rr.returncode != ref_run.returncode or rr.stdout != ref_run.stdout:
+            return False, f"cmdline_macros MISMATCH:\n  ref  {ref_run.stdout!r}\n  cand {rr.stdout!r}"
+    return True, "PASS cmdline_macros (-D/-U in order, function-like -D)"
+
+
+def test_assembly():
+    """A .S input goes to the system's assembler, preprocessed with -D, and links with C."""
+    adir = os.path.join(TESTS_DIR, "asm")
+    with tempfile.TemporaryDirectory() as td:
+        exe = os.path.join(td, "asm")
+        c = run_cmd([STOGIR_CC, "-DANSWER=42", os.path.join(adir, "answer.S"),
+                     os.path.join(adir, "main.c"), "-o", exe])
+        if c.returncode != 0:
+            return False, f"assembly: stogir-cc failed:\n{c.stderr}"
+        obj = os.path.join(td, "answer.o")
+        c = run_cmd([STOGIR_CC, "-c", "-DANSWER=7", os.path.join(adir, "answer.S"), "-o", obj])
+        if c.returncode != 0 or not os.path.exists(obj):
+            return False, f"assembly -c: stogir-cc failed:\n{c.stderr}"
+        rr = run_cmd([exe])
+        if rr.returncode != 0 or rr.stdout != "42\n":
+            return False, f"assembly: got rc={rr.returncode} out={rr.stdout!r}, want '42\\n'"
+    return True, "PASS assembly (.S through the system assembler, with -D)"
+
+
+def test_link_order():
+    """Linker flags and files reach the linker in the order given, as GCC passes
+    them: an archive between whole-archive flags (force_load on macOS) is linked
+    whole, so its unreferenced member is in the program."""
+    ldir = os.path.join(TESTS_DIR, "link")
+    with tempfile.TemporaryDirectory() as td:
+        obj = os.path.join(td, "marker.o")
+        lib = os.path.join(td, "libmarker.a")
+        c = run_cmd([STOGIR_CC, "-c", os.path.join(ldir, "marker.c"), "-o", obj])
+        if c.returncode != 0:
+            return False, f"link_order: stogir-cc -c failed:\n{c.stderr}"
+        c = run_cmd(["ar", "rcs", lib, obj])
+        if c.returncode != 0:
+            return False, f"link_order: ar failed:\n{c.stderr}"
+        if sys.platform == "darwin":
+            whole = ["-Wl,-force_load", lib]
+        else:
+            whole = ["-Wl,--whole-archive", lib, "-Wl,--no-whole-archive"]
+        for name, libargs, want in (("whole", whole, True), ("plain", [lib], False)):
+            exe = os.path.join(td, name)
+            c = run_cmd([STOGIR_CC, os.path.join(ldir, "main.c"), *libargs, "-o", exe])
+            if c.returncode != 0:
+                return False, f"link_order ({name}): stogir-cc failed:\n{c.stderr}"
+            rr = run_cmd([exe])
+            if rr.returncode != 0 or rr.stdout != "linked\n":
+                return False, f"link_order ({name}): got rc={rr.returncode} out={rr.stdout!r}"
+            has = "whole_archive_marker" in run_cmd(["nm", exe]).stdout
+            if has != want:
+                return False, f"link_order ({name}): marker {'missing' if want else 'present'}"
+    return True, "PASS link_order (-Wl flags and archives in the order given)"
+
+
+def exported_symbols(lib):
+    """The names a shared library exports (defined, global, not hidden)."""
+    if sys.platform == "darwin":
+        out = run_cmd(["nm", "-g", "-U", lib]).stdout
+        return {ln.split()[-1][1:] for ln in out.splitlines() if ln.strip()}
+    out = run_cmd(["nm", "-D", "--defined-only", lib]).stdout
+    return {ln.split()[-1] for ln in out.splitlines() if ln.strip()}
+
+
+# Every symbol tests/visibility/lib.c defines.
+VISIBILITY_NAMES = {"api_func", "api_data", "internal_func", "internal_data", "hidden_func",
+                    "helper_proto", "pushed_func", "pushed_hidden", "after_pop", "file_local",
+                    "uses_all"}
+
+
+def test_visibility():
+    """-fvisibility=hidden, visibility attributes (merged from a prototype into
+    its definition) and #pragma GCC visibility decide what a shared library
+    exports: the same names as Clang's, with and without -fvisibility=hidden."""
+    src = os.path.join(TESTS_DIR, "visibility", "lib.c")
+    with tempfile.TemporaryDirectory() as td:
+        for flags in (["-fvisibility=hidden"], []):
+            got = {}
+            for cc in (CLANG, STOGIR_CC):
+                lib = os.path.join(td, f"lib{len(got)}.so")
+                c = run_cmd([cc, "-shared", "-fPIC", *flags, src, "-o", lib])
+                if c.returncode != 0:
+                    return False, f"visibility {flags}: {cc} failed:\n{c.stderr}"
+                got[cc] = exported_symbols(lib)
+            ours = got[STOGIR_CC] & VISIBILITY_NAMES
+            ref = got[CLANG] & VISIBILITY_NAMES
+            if ours != ref:
+                return False, f"visibility {flags}: exported {sorted(ours)}, Clang {sorted(ref)}"
+            if flags and ("internal_func" in ours or "api_func" not in ours):
+                return False, f"visibility {flags}: reference itself unexpected: {sorted(ref)}"
+    return True, "PASS visibility (-fvisibility=hidden, attributes, #pragma GCC visibility; same exports as Clang)"
+
+
 def test_multi_tu():
     """Compile multiple translation units with shared static symbol names, headers, and externs."""
     mdir = os.path.join(TESTS_DIR, "multi")
@@ -178,7 +320,7 @@ def main():
         else:
             failed += 1
     if len(sys.argv) <= 1:
-        for extra in (test_abi_crosslink, test_multi_tu, test_x64_elf_cross, test_errors):
+        for extra in (test_abi_crosslink, test_multi_tu, test_cmdline_macros, test_assembly, test_link_order, test_visibility, test_x64_elf_cross, test_errors):
             ok, msg = extra()
             print(msg)
             if ok:

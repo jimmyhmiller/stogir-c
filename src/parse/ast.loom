@@ -59,6 +59,9 @@ const BI_ADDO: i64 = 13;
 const BI_SUBO: i64 = 14;
 const BI_MULO: i64 = 15;
 const BI_FRAME_ADDR: i64 = 16;
+// __atomic_is_lock_free(size, ptr) for a size not done in one instruction:
+// the atomic library's answer.
+const BI_IS_LOCK_FREE: i64 = 17;
 
 // Storage class / linkage flags
 const SC_NONE: i64 = 0;
@@ -145,6 +148,8 @@ record LocalVar {
   is_param: bool,
   param_idx: i64,
   is_vla: bool,
+  // The block it is declared in (an index into its FuncDef's blocks).
+  block: i64,
 }
 
 record GlobalVar {
@@ -183,13 +188,28 @@ record FuncDef {
   // For each label, how many variable length array scopes (SVlaScope) enclose it.
   label_vla_depth: Map[Text, i64],
   body: Stmt,
+  // The blocks of the body, each the index of the block it is in (-1 for the
+  // outermost): locals of two blocks neither of which is in the other are
+  // never alive at once (C11 §6.2.4p6), so they may share storage.
+  blocks: List[i64],
 }
+
+// A symbol's visibility, as ELF's STV values; VIS_NONE when nothing says.
+const VIS_NONE: i64 = -1;
+const VIS_DEFAULT: i64 = 0;
+const VIS_INTERNAL: i64 = 1;
+const VIS_HIDDEN: i64 = 2;
+const VIS_PROTECTED: i64 = 3;
 
 record TransUnit {
   env: TypeEnv,
   globals: List[GlobalVar],
   funcs: List[FuncDef],
   errors: List[Text],
+  // Visibility given to a symbol (by attribute or #pragma GCC visibility) on
+  // any of its declarations, by symbol name.
+  visibility: Map[Text, i64],
+  visibility_names: List[Text],
 }
 
 fn expr_ty(e: Expr) -> CType {

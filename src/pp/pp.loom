@@ -33,8 +33,7 @@ record PpConfig {
   target: Text,
   include_dirs: List[Text],     // -I dirs
   sys_include_dirs: List[Text], // builtin include/ + -isystem + SDK /usr/include
-  defines: List[Text],          // "NAME" or "NAME=VAL"
-  undefs: List[Text],
+  cmdline_macros: List[Text],   // -D and -U as "#define ..." and "#undef ..." lines, in order
   force_includes: List[Text],   // -include files
 }
 
@@ -167,22 +166,6 @@ fn pp_init(cfg: PpConfig) -> PpState {
     define_simple(st, pnames[i], pvals[i]);
   }
   define_simple(st, "__VERSION__", "\"stogir-cc 0.1.0\"");
-  for d in cfg.defines {
-    var eq = -1;
-    for i in 0..len(d) {
-      if d[i] == '=' { eq = i; break; }
-    }
-    if eq < 0 {
-      define_simple(st, d, "1");
-    } else {
-      let nm = loom::slice_text(d, 0, eq);
-      let vl = loom::slice_text(d, eq + 1, len(d));
-      define_simple(st, nm, vl);
-    }
-  }
-  for u in cfg.undefs {
-    loom::remove(st.macros, u);
-  }
   st
 }
 
@@ -611,6 +594,7 @@ fn expand_into(st: PpState, input: List[Token], start: i64, end: i64, out: List[
               let ptoks = tokenize(ptxt, t.file);
               let maybe_pack = check_pragma_pack(ptoks, t.file, t.line);
               if let Some(pt) = maybe_pack { out.push(pt); }
+              if let Some(vt) = check_pragma_visibility(ptoks, t.file, t.line) { out.push(vt); }
               continue;
             }
           }
@@ -714,6 +698,29 @@ fn check_pragma_pack(toks: List[Token], file: Text, line: i64) -> Option[Token] 
   }
   let pt = mk_tok(TkPragmaPack, "#pragma_pack", file, line, false, false);
   pt.pragma_arg = loom::finish_text(b);
+  Some(pt)
+}
+
+// `#pragma GCC visibility push(V)` and `pop`: a synthetic token carrying V, or
+// "" for pop. Another GCC visibility pragma is an error, as GCC makes it one.
+fn check_pragma_visibility(toks: List[Token], file: Text, line: i64) -> Option[Token] {
+  // The pragma's tokens, without the end a tokenized _Pragma string has.
+  var n = 0;
+  while n < len(toks) {
+    match toks[n].kind {
+      TkEof => break
+      _ => { n += 1; }
+    }
+  }
+  if n < 3 or toks[0].text != "GCC" or toks[1].text != "visibility" { return None; }
+  let pt = mk_tok(TkPragmaVis, "#pragma_visibility", file, line, false, false);
+  if toks[2].text == "pop" and n == 3 {
+    pt.pragma_arg = "";
+  } else if toks[2].text == "push" and n == 6 and toks[3].text == "(" and toks[5].text == ")" {
+    pt.pragma_arg = toks[4].text;
+  } else {
+    pt.pragma_arg = "?";
+  }
   Some(pt)
 }
 
@@ -1382,6 +1389,12 @@ fn preprocess_tokens(st: PpState, toks: List[Token], file: Text, dir_idx: i64, o
           if let Some(pt) = check_pragma_pack(exp, file, line_num) {
             out.push(pt);
           }
+        } else if dlen >= 2 and toks[dstart + 1].text == "GCC" {
+          let rest = List[Token]();
+          for k in (dstart + 1)..dend { rest.push(toks[k]); }
+          if let Some(vt) = check_pragma_visibility(rest, file, line_num) {
+            out.push(vt);
+          }
         }
         continue;
       }
@@ -1453,6 +1466,15 @@ fn preprocess_file(cfg: PpConfig, path: Text) -> PpResult {
   st.cur_file = path;
   let all = List[Token]();
 
+  // -D and -U, through the directives they stand for, so that a macro with
+  // parameters can be defined there too.
+  if len(cfg.cmdline_macros) > 0 {
+    let b = loom::text_builder();
+    for line in cfg.cmdline_macros { loom::add_text(b, line); loom::add_text(b, "\n"); }
+    let ts = tokenize(loom::finish_text(b), "<command line>");
+    preprocess_tokens(st, ts, "<command line>", -1, all);
+  }
+
   // Process -include force-included headers first
   for inc in cfg.force_includes {
     let found = find_header(st, inc, false, path, -1, false);
@@ -1504,6 +1526,7 @@ fn format_pp_tokens(toks: List[Token]) -> Text {
     match t.kind {
       TkEof => break
       TkPragmaPack => {}
+      TkPragmaVis => {}
       _ => {
         if t.bol and t.line != prev_line {
           loom::add_byte(b, '\n');

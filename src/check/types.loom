@@ -26,6 +26,9 @@ record TagDef {
   pack_max: i64,      // 0 = natural, else #pragma pack(N)
   explicit_align: i64,
   fields: List[FieldInfo],
+  // GNU transparent_union: a parameter of this union type takes an argument of
+  // any member's type, passed as the first member.
+  transparent: bool,
 }
 
 record ParamType {
@@ -95,6 +98,7 @@ fn new_tag(env: TypeEnv, name: Text, is_union: bool, is_enum: bool) -> i64 {
     pack_max: 0,
     explicit_align: 0,
     fields: List[FieldInfo](),
+    transparent: false,
   });
   id
 }
@@ -117,6 +121,18 @@ fn is_atomic_ty(t: CType) -> bool {
   match t {
     TyQual(inner, _, _, _, a) => a or is_atomic_ty(inner)
     _ => false
+  }
+}
+
+// `t` with `_Atomic` taken off and its other qualifiers kept: the type of
+// writes that are not atomic accesses, such as initialization (§7.17.2.2p2).
+fn without_atomic(t: CType) -> CType {
+  match t {
+    TyQual(inner, c, v, r, _) => {
+      let i = without_atomic(inner);
+      if c or v or r { TyQual(i, c, v, r, false) } else { i }
+    }
+    _ => t
   }
 }
 
@@ -187,8 +203,39 @@ fn pointee_of(t: CType) -> CType {
   }
 }
 
+// C11 §6.2.5p27: an atomic type need not have its unqualified type's size and
+// alignment. The platform compiler's choice is the ABI, so it is followed. GCC
+// (x86-64 Linux) aligns an object of 1, 2, 4, 8 or 16 bytes to its size. Clang
+// (AArch64 macOS) rounds a size of at most 16 bytes up to a power of two and
+// aligns the object to that.
+fn is_atomic_object_ty(t: CType) -> bool {
+  is_atomic_ty(t) and not is_array_ty(t) and not is_func_ty(t)
+}
+
+fn pow2_ceil(n: i64) -> i64 {
+  var p = 1;
+  while p < n { p = p * 2; }
+  p
+}
+
+fn atomic_size(env: TypeEnv, inner: CType) -> i64 {
+  let n = type_size(env, inner);
+  if env.is_x64 or n == 0 or n > 16 { n } else { pow2_ceil(n) }
+}
+
+fn atomic_align(env: TypeEnv, inner: CType) -> i64 {
+  let n = type_size(env, inner);
+  let a = type_align(env, inner);
+  if env.is_x64 {
+    if (n == 1 or n == 2 or n == 4 or n == 8 or n == 16) and n > a { n } else { a }
+  } else {
+    if n == 0 or n > 16 { a } else { pow2_ceil(n) }
+  }
+}
+
 // Size and alignment of any C11 type under LP64
 fn type_size(env: TypeEnv, t: CType) -> i64 {
+  if is_atomic_object_ty(t) { return atomic_size(env, unqual(t)); }
   match unqual(t) {
     TyVoid => 1 // GNU extension: sizeof(void) == 1 in ptr arithmetic
     TyBool => 1
@@ -211,6 +258,7 @@ fn type_size(env: TypeEnv, t: CType) -> i64 {
 }
 
 fn type_align(env: TypeEnv, t: CType) -> i64 {
+  if is_atomic_object_ty(t) { return atomic_align(env, unqual(t)); }
   match unqual(t) {
     TyVoid => 1
     TyBool | TyChar | TySChar | TyUChar => 1

@@ -13,6 +13,8 @@
 (import "coil.string" :as str :use [StringBuilder])
 (import "coil.fs" :as fs)
 (import "coil.os" :as os)
+(import "coil.path" :as path)
+(import "coil.fail" :as fail)
 (import "loom.rt" :as loom)
 (import "native.buf" :as buf)
 (import "native.cir" :as cir)
@@ -28,7 +30,10 @@
    (work (ptr nb/Work))
    (func (ptr cir/Func))
    (has-func bool)
-   (sym-map (HashMap String u32))])
+   (sym-map (HashMap String u32))
+   ;; ELF visibility by symbol number (STV: 0 default, 1 internal, 2 hidden,
+   ;; 3 protected); a symbol past the end is default.
+   (vis (ArrayList u8))])
 
 (defn get-unit [(h i64)] (-> (ptr Unit))
   (primitive/cast (ptr Unit) h))
@@ -50,7 +55,8 @@
                       :work work
                       :func dummy-f
                       :has-func false
-                      :sym-map (HashMap::new [String u32] (malloc-allocator))))]
+                      :sym-map (HashMap::new [String u32] (malloc-allocator))
+                      :vis (ArrayList::new [u8] (malloc-allocator))))]
     (primitive/cast i64 u)))
 
 (defn unit-free [(h i64)] (-> void)
@@ -63,6 +69,7 @@
     (asm/asm-free! (.ta u))
     (alloc/destroy [asm/Asm] (malloc-allocator) (.ta u))
     (free! (field u sym-map))
+    (free! (field u vis))
     (alloc/destroy [Unit] (malloc-allocator) u)
     0))
 
@@ -82,6 +89,21 @@
               sid (asm/sym-add-undef! (.ta u) owned eff-bind)]
           (insert! (mut (field u sym-map)) owned sid)
           (cast i64 sid))))))
+
+;; The number of a symbol already named in this unit, or -1.
+(defn sym-lookup [(h i64) (name String)] (-> i64)
+  (match (get (field (get-unit h) sym-map) name)
+    (Some [found] (cast i64 found))
+    (None [] -1)))
+
+;; A symbol's visibility, as ELF's STV values (0 default, 1 internal, 2 hidden,
+;; 3 protected), written into the object (Mach-O keeps internal and hidden).
+(defn sym-set-visibility [(h i64) (sym i64) (v i64)] (-> void)
+  (let [u (get-unit h)]
+    (while (<= (len (field u vis)) sym)
+      (push! (mut (field u vis)) (: 0 u8)))
+    (set! (mut (field u vis)) sym (cast u8 v))
+    0))
 
 ;; Always creates a fresh unique local symbol (for string literals, static locals, etc.)
 (defn sym-fresh-local [(h i64) (name String)] (-> i64)
@@ -347,10 +369,13 @@
 (defn emit-object [(h i64) (path String)] (-> bool)
   (let [u (get-unit h)]
     (if (.x64 u)
-        (obj/emit-elf! (.ta u) path)
-        (obj/emit-macho! (.ta u) path))))
+        (obj/emit-elf! (.ta u) (field u vis) path)
+        (obj/emit-macho! (.ta u) (field u vis) path))))
 
 (defn run-linker [(args (loom/List String))] (-> i64)
+  (obj/run-cmd args))
+
+(defn run-command [(args (loom/List String))] (-> i64)
   (obj/run-cmd args))
 
 (defn write-stderr [(msg String)] (-> void)
@@ -373,6 +398,41 @@
     (when (!= (clock_gettime (os/os-pick (: 1 i32) (: 6 i32) (: 1 i32)) ts) 0)
       (panic "stogir-cc: clock_gettime(CLOCK_MONOTONIC) failed"))
     (+ (* (.sec ts) 1000000) (/ (.nsec ts) 1000))))
+
+;;; A path the operating system gives for the running executable, into BUF of
+;;; 4096 bytes when it needs room; null when it cannot say. Darwin's
+;;; `_NSGetExecutablePath` is found with dlsym, as an `extern` naming it would
+;;; not resolve on Linux.
+(defn raw-exe-path [(buf (ptr i8))] (-> (ptr i8))
+  (os/os-pick
+    c"/proc/self/exe"
+    (let [get (os/dlsym-cached (primitive/alloc-static (ptr i8))
+                               c"_NSGetExecutablePath"
+                               (primitive/cast (ptr i8) -2))
+          (mut size) (: 4096 u32)]
+      (if (= (primitive/cast i64 get) 0)
+          (primitive/cast (ptr i8) 0)
+          (if (= (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr i8) (ptr u32)] i32) get)
+                                     buf (mut size))
+                 (: 0 i32))
+              buf
+              (primitive/cast (ptr i8) 0))))
+    (fail/fail! "raw-exe-path" "a wasm module has no executable path")))
+
+;;; The absolute path of the running stogir-cc with every symlink resolved, so
+;;; files shipped beside it are found however it was started; "" when the
+;;; operating system cannot say.
+(defn self-exe-path [] (-> String)
+  (let [buf (primitive/cast (ptr i8) (primitive/alloc-stack (array u8 4096)))
+        raw (raw-exe-path buf)]
+    (if (= (primitive/cast i64 raw) 0)
+        ""
+        (let [resolved (path/realpath-rooted raw (primitive/cast (ptr i8) 0))]
+          (if (= (primitive/cast i64 resolved) 0)
+              ""
+              (let [s (copy-to-malloc (str/from-cstr resolved))]
+                (primitive/free resolved)
+                s))))))
 
 (defn remove-file [(path String)] (-> void)
   (let [c (str/to-cstr (malloc-allocator) path)]

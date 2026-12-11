@@ -15,6 +15,7 @@ data TokKind {
   TkChar,
   TkPunct,
   TkPragmaPack, // internal synthetic token emitted for `#pragma pack(...)`
+  TkPragmaVis,  // internal synthetic token for `#pragma GCC visibility push(V)` ("V") or `pop` ("")
 }
 
 record Token {

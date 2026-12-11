@@ -7,6 +7,8 @@ struct Pair { long a; long b; };
 struct Big { long a; long b; long c; long d; };
 struct Hfa2 { float x; float y; };
 struct Hfa4 { double a; double b; double c; double d; };
+struct Named { int id; };
+typedef union { struct Named *named; const char *text; long *count; } AnyArg __attribute__((__transparent_union__));
 
 struct Small make_small(int a, short b, char c);
 int sum_small(struct Small s);
@@ -15,6 +17,7 @@ struct Big make_big(long a, long b, long c, long d);
 long sum_big(struct Big x);
 struct Hfa2 add_hfa2(struct Hfa2 u, struct Hfa2 v);
 struct Hfa4 scale_hfa4(struct Hfa4 h, double k);
+long take_any(int which, AnyArg a, double scale);
 long many_args(int a1, short a2, char a3, int a4, long a5, int a6, long a7, int a8,
                int a9, short a10, char a11, long a12);
 
@@ -37,5 +40,10 @@ int main(void) {
 
   long m = many_args(1, -2, 3, -4, 5, -6, 7, -8, 9, -10, 11, -12);
   printf("many=%ld\n", m);
+  struct Named nm = { 21 };
+  long cnt = 50;
+  AnyArg whole = { .count = &cnt };
+  printf("any=%ld,%ld,%ld,%ld\n", take_any(0, &nm, 2.0), take_any(1, "A", 1.0), take_any(2, &cnt, 0.5),
+         take_any(2, whole, 3.0));
   return 0;
 }

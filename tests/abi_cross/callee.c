@@ -6,6 +6,9 @@ struct Pair { long a; long b; };                  // 16B (Pair)
 struct Big { long a; long b; long c; long d; };   // 32B (Indirect / sret)
 struct Hfa2 { float x; float y; };                // HFA 2x float
 struct Hfa4 { double a; double b; double c; double d; }; // HFA 4x double
+struct Named { int id; };
+// GNU transparent union, as glibc's __SOCKADDR_ARG: passed as its first member.
+typedef union { struct Named *named; const char *text; long *count; } AnyArg __attribute__((__transparent_union__));
 
 struct Small make_small(int a, short b, char c) {
   struct Small s = { a, b, c };
@@ -43,4 +46,10 @@ struct Hfa4 scale_hfa4(struct Hfa4 h, double k) {
 long many_args(int a1, short a2, char a3, int a4, long a5, int a6, long a7, int a8,
                int a9, short a10, char a11, long a12) {
   return (long)a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11 + a12;
+}
+
+long take_any(int which, AnyArg a, double scale) {
+  if (which == 0) return (long)(a.named->id * scale);
+  if (which == 1) return (long)(a.text[0] * scale);
+  return (long)(*a.count * scale);
 }

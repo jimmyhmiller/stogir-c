@@ -36,6 +36,7 @@ record DeclSpecs {
   explicit_align: i64,
   returns_twice: bool,
   gnu_inline: bool,
+  visibility: i64,
 }
 
 record DeclResult {
@@ -85,6 +86,10 @@ record Parser {
   errors: List[Text],
   // Active function state
   in_func: bool,
+  // The blocks of the function being parsed: each one's enclosing block, and
+  // the chain of those open now.
+  blk_parent: List[i64],
+  blk_stack: List[i64],
   cur_func_name: Text,
   cur_ret_ty: CType,
   cur_locals: List[LocalVar],
@@ -98,6 +103,11 @@ record Parser {
   // #pragma pack stack
   pack_stack: List[i64],
   cur_pack: i64,
+  // #pragma GCC visibility stack; empty when no push is in force.
+  vis_stack: List[i64],
+  // Explicit visibility by symbol name, from any declaration (the first wins).
+  visibility: Map[Text, i64],
+  visibility_names: List[Text],
   pending_tentative: List[PendingObj],
   // Variable length arrays: statements setting bound locals not yet placed
   // (see vla_bound_var), parameter names visible in the prototypes being
@@ -150,6 +160,9 @@ fn new_parser(toks: List[Token], is_x64: bool, char_signed: bool) -> Parser {
     next_id: 1,
     pack_stack: List[i64](),
     cur_pack: 0,
+    vis_stack: List[i64](),
+    visibility: Map[Text, i64](),
+    visibility_names: List[Text](),
     pending_tentative: List[PendingObj](),
     vla_inits: List[Stmt](),
     proto_stack: List[Map[Text, SymKind]](),
@@ -160,6 +173,8 @@ fn new_parser(toks: List[Token], is_x64: bool, char_signed: bool) -> Parser {
     vm_next: 0,
     cur_label_paths: Map[Text, List[i64]](),
     cur_label_vla_depth: Map[Text, i64](),
+    blk_parent: List[i64](),
+    blk_stack: List[i64](),
     cur_jumps: List[PendingJump](),
     cur_addr_label_toks: Map[Text, Token](),
   };
@@ -204,6 +219,23 @@ fn consume_pragmas(p: Parser) {
         apply_pragma_pack(p, t.pragma_arg);
         p.pos += 1;
       }
+      TkPragmaVis => {
+        if t.pragma_arg == "" {
+          if len(p.vis_stack) == 0 {
+            p_err(p, t, "#pragma GCC visibility pop with no matching push");
+          } else {
+            p.vis_stack.pop();
+          }
+        } else {
+          let v = visibility_named(t.pragma_arg);
+          if v == VIS_NONE {
+            p_err(p, t, "#pragma GCC visibility must be push(default|hidden|internal|protected) or pop");
+          } else {
+            p.vis_stack.push(v);
+          }
+        }
+        p.pos += 1;
+      }
       _ => break
     }
   }
@@ -243,6 +275,7 @@ fn peek_at(p: Parser, delta: i64) -> Token {
   while i < len(p.toks) {
     match p.toks[i].kind {
       TkPragmaPack => { i += 1; }
+      TkPragmaVis => { i += 1; }
       _ => {
         if rem == 0 { return p.toks[i]; }
         rem -= 1;
@@ -280,6 +313,25 @@ fn expect(p: Parser, s: Text) {
 }
 
 fn push_scope(p: Parser) { p.scopes.push(new_scope()); }
+
+// The block locals are being declared in now; -1 outside any.
+fn cur_block(p: Parser) -> i64 {
+  if len(p.blk_stack) > 0 { p.blk_stack[len(p.blk_stack) - 1] } else { -1 }
+}
+
+// A block opens: a new one inside the current, or with `same`, the current one
+// again (a statement expression's, whose value is read after it closes).
+fn open_block(p: Parser, same: bool) {
+  if same {
+    p.blk_stack.push(cur_block(p));
+  } else {
+    let id = len(p.blk_parent);
+    p.blk_parent.push(cur_block(p));
+    p.blk_stack.push(id);
+  }
+}
+
+fn close_block(p: Parser) { p.blk_stack.pop(); }
 fn pop_scope(p: Parser) { if len(p.scopes) > 1 { p.scopes.pop(); } }
 
 fn cur_scope(p: Parser) -> Scope { p.scopes[len(p.scopes) - 1] }
@@ -325,11 +377,44 @@ record AttrInfo {
   noreturn: bool,
   returns_twice: bool,
   gnu_inline: bool,
+  transparent_union: bool,
+  visibility: i64,
   asm_name: Text,
 }
 
 fn empty_attrs() -> AttrInfo {
-  AttrInfo { packed: false, align: 0, noreturn: false, returns_twice: false, gnu_inline: false, asm_name: "" }
+  AttrInfo { packed: false, align: 0, noreturn: false, returns_twice: false, gnu_inline: false, transparent_union: false, visibility: VIS_NONE, asm_name: "" }
+}
+
+fn visibility_named(v: Text) -> i64 {
+  if v == "default" { VIS_DEFAULT }
+  else if v == "hidden" { VIS_HIDDEN }
+  else if v == "internal" { VIS_INTERNAL }
+  else if v == "protected" { VIS_PROTECTED }
+  else { VIS_NONE }
+}
+
+// A declaration's visibility: its attribute, else the #pragma GCC visibility in
+// force. A symbol keeps the first one any of its declarations gives (as Clang
+// does), so a definition takes what its header's prototype said.
+fn note_visibility(p: Parser, sym_nm: Text, attr_vis: i64) {
+  let v = if attr_vis != VIS_NONE { attr_vis }
+          else if len(p.vis_stack) > 0 { p.vis_stack[len(p.vis_stack) - 1] }
+          else { VIS_NONE };
+  if v != VIS_NONE and not p.visibility.has?(sym_nm) {
+    p.visibility.put(sym_nm, v);
+    p.visibility_names.push(sym_nm);
+  }
+}
+
+// GNU transparent_union, on a union type or a typedef of one (glibc's
+// __SOCKADDR_ARG). On another type GCC ignores it with a warning; so does this.
+fn mark_transparent(p: Parser, a: AttrInfo, ty: CType) {
+  if not a.transparent_union { return; }
+  match unqual(ty) {
+    TyUnion(id) => { p.env.tags[id].transparent = true; }
+    _ => {}
+  }
 }
 
 fn skip_balanced_parens(p: Parser) {
@@ -368,6 +453,26 @@ fn parse_gnu_attrs(p: Parser, a: AttrInfo) {
             a.returns_twice = true;
           } else if nm == "gnu_inline" or nm == "__gnu_inline__" {
             a.gnu_inline = true;
+          } else if nm == "transparent_union" or nm == "__transparent_union__" {
+            a.transparent_union = true;
+          } else if nm == "visibility" or nm == "__visibility__" {
+            let vt = peek(p);
+            expect(p, "(");
+            let st = adv(p);
+            let v = match st.kind {
+              TkStr => {
+                let lit = decode_string_parts([st.text]);
+                let sb = loom::text_builder();
+                for k in 0..len(lit.bytes) - 1 { loom::add_byte(sb, lit.bytes[k] as u8); }
+                visibility_named(loom::finish_text(sb))
+              }
+              _ => VIS_NONE
+            };
+            if v == VIS_NONE {
+              p_err(p, vt, "visibility must be \"default\", \"hidden\", \"internal\" or \"protected\"");
+            }
+            a.visibility = v;
+            expect(p, ")");
           } else if is_tok(p, "(") {
             skip_balanced_parens(p);
           }
@@ -631,6 +736,7 @@ fn parse_decl_specs(p: Parser) -> DeclSpecs {
   };
 
   let al = if attrs.align > explicit_align { attrs.align } else { explicit_align };
+  mark_transparent(p, attrs, ty);
   DeclSpecs {
     ty: add_quals(ty, q_const, q_vol, q_rest, q_atom),
     storage: storage,
@@ -641,6 +747,7 @@ fn parse_decl_specs(p: Parser) -> DeclSpecs {
     explicit_align: al,
     returns_twice: attrs.returns_twice,
     gnu_inline: attrs.gnu_inline,
+    visibility: attrs.visibility,
   }
 }
 
@@ -748,7 +855,9 @@ fn parse_struct_or_union(p: Parser) -> CType {
   expect(p, "}");
   parse_gnu_attrs(p, attrs);
   layout_record(p.env, tid, members, attrs.packed, p.cur_pack, attrs.align);
-  if is_union { TyUnion(tid) } else { TyStruct(tid) }
+  let rty = if is_union { TyUnion(tid) } else { TyStruct(tid) };
+  mark_transparent(p, attrs, rty);
+  rty
 }
 
 fn parse_enum(p: Parser) -> CType {
@@ -900,7 +1009,7 @@ fn vla_bound_var(p: Parser, t: Token, e: Expr) -> i64 {
   let vid = len(p.cur_locals);
   p.cur_locals.push(LocalVar {
     id: vid, name: "__vla_bound_{vid}", ty: TyULong, align: 8,
-    is_param: false, param_idx: -1, is_vla: false,
+    is_param: false, param_idx: -1, is_vla: false, block: cur_block(p),
   });
   let item = InitItem {
     offset: 0, ty: TyULong, is_bitfield: false, bit_offset: 0, bit_width: 0,
@@ -1631,6 +1740,30 @@ fn convert_as_if_assigned(p: Parser, t: Token, e: Expr, target: CType) -> Expr {
   implicit_cast(p.env, e, target)
 }
 
+// A prototyped argument converted to its parameter's type (§6.5.2.2p7). For a
+// GNU transparent union the argument may have any member's type: it is
+// converted to the first member it can be assigned to, and passed as the first
+// member, as GCC passes it (every member must have the same representation).
+fn convert_argument(p: Parser, t: Token, e: Expr, param: CType) -> Expr {
+  match unqual(param) {
+    TyUnion(id) if p.env.tags[id].transparent and len(p.env.tags[id].fields) > 0 => {
+      let first = p.env.tags[id].fields[0].ty;
+      if record_tag_id(decay(expr_ty(e))) == id {
+        // The union itself: its first member's bits.
+        return EMember(e, false, 0, false, 0, 0, first, t.line);
+      }
+      for f in p.env.tags[id].fields {
+        if assign_constraint_error(p.env, f.ty, e) == "" {
+          return implicit_cast(p.env, implicit_cast(p.env, e, f.ty), first);
+        }
+      }
+      p_err(p, t, "argument of type '{type_name(p.env, decay(expr_ty(e)))}' matches no member of transparent union '{type_name(p.env, param)}'");
+      e
+    }
+    _ => convert_as_if_assigned(p, t, e, param)
+  }
+}
+
 // §6.3.2.1p1: an object is not modifiable if it, or any member or element of
 // it (recursively), is const-qualified.
 fn has_const_part(env: TypeEnv, t: CType) -> bool {
@@ -2065,7 +2198,7 @@ fn parse_postfix_tail(p: Parser, start: Expr) -> Expr {
           for i in 0..len(args) {
             let a = args[i];
             if not is_old and i < len(params) {
-              conv_args.push(convert_as_if_assigned(p, t, a, params[i].ty));
+              conv_args.push(convert_argument(p, t, a, params[i].ty));
             } else {
               // C11 §6.5.2.2p6: default argument promotions (float -> double, narrow int -> int)
               let at = decay(expr_ty(a));
@@ -2266,6 +2399,7 @@ fn parse_primary_expr(p: Parser) -> Expr {
 fn parse_stmt_expr(p: Parser, line: i64) -> Expr {
   expect(p, "\{");
   push_scope(p);
+  open_block(p, true);
   let vm_mark = len(p.vm_path);
   let stmts = List[Stmt]();
   while not at_eof(p) and not is_tok(p, "}") {
@@ -2274,6 +2408,7 @@ fn parse_stmt_expr(p: Parser, line: i64) -> Expr {
     if p.pos == before { adv(p); }
   }
   close_vm_scopes(p, vm_mark);
+  close_block(p);
   pop_scope(p);
   expect(p, "}");
   expect(p, ")");
@@ -2307,7 +2442,7 @@ fn stmt_expr_with_vla(p: Parser, stmts: List[Stmt], line: i64) -> Expr {
         let vid = len(p.cur_locals);
         p.cur_locals.push(LocalVar {
           id: vid, name: "__stmt_expr_value_{vid}", ty: ty, align: type_align(p.env, ty),
-          is_param: false, param_idx: -1, is_vla: false,
+          is_param: false, param_idx: -1, is_vla: false, block: cur_block(p),
         });
         let item = InitItem {
           offset: 0, ty: ty, is_bitfield: false, bit_offset: 0, bit_width: 0, expr: e,
@@ -2565,6 +2700,25 @@ fn try_parse_builtin(p: Parser) -> Option[Expr] {
     return Some(EBuiltin(op, [a0, a1, a2], TyBool, ln));
   }
   // C11 & GNU atomics
+  // An object of 1, 2, 4 or 8 bytes is always lock-free: one instruction does
+  // each operation on it. Of other sizes, the atomic library that does them
+  // knows.
+  if w == "__atomic_always_lock_free" or w == "__atomic_is_lock_free" {
+    adv(p); expect(p, "(");
+    let size_e = parse_assign_expr(p); expect(p, ",");
+    let ptr_e = parse_assign_expr(p); expect(p, ")");
+    let cv = kconst::eval_const(p.env, size_e);
+    if not cv.ok or cv.is_addr or cv.is_float {
+      p_err(p, t, "{w} needs a size that is an integer constant expression");
+      return Some(EInt(0, TyBool, ln));
+    }
+    let n = cv.iv;
+    let in_one = n == 1 or n == 2 or n == 4 or n == 8;
+    if in_one or w == "__atomic_always_lock_free" {
+      return Some(EInt(if in_one { 1 } else { 0 }, TyBool, ln));
+    }
+    return Some(EBuiltin(BI_IS_LOCK_FREE, [EInt(n, TyULong, ln), ptr_e], TyBool, ln));
+  }
   if w == "__c11_atomic_thread_fence" or w == "__atomic_thread_fence" {
     adv(p); expect(p, "(");
     let ord = parse_assign_expr(p);
@@ -2631,6 +2785,23 @@ fn try_parse_builtin(p: Parser) -> Option[Expr] {
     let val_e = parse_assign_expr(p); expect(p, ",");
     let ord = parse_assign_expr(p); expect(p, ")");
     let ety = unqual(pointee_of(decay(expr_ty(ptr_e))));
+    let arith = op == AT_FETCH_ADD or op == AT_FETCH_SUB;
+    if not is_integer(ety) and not (arith and is_ptr_ty(ety)) {
+      let wants = if arith { "an integer or a pointer" } else { "an integer" };
+      p_err(p, t, "{w} needs a pointer to {wants}, not '{type_name(p.env, decay(expr_ty(ptr_e)))}'");
+      return Some(EAtomic(op, [ptr_e, val_e, ord], ety, ety, ln));
+    }
+    // C11 §7.17.7.5p3: on an atomic pointer the operation is pointer arithmetic.
+    // GCC's __atomic_fetch_add/sub add bytes, as its manual says.
+    if is_ptr_ty(ety) and (w == "__c11_atomic_fetch_add" or w == "__c11_atomic_fetch_sub") {
+      let elem = pointee_of(ety);
+      if is_vm_ty(elem) or not is_complete_ty(p.env, elem) {
+        p_err(p, t, "{w} on a pointer to '{type_name(p.env, elem)}', whose size is not a constant");
+        return Some(EAtomic(op, [ptr_e, val_e, ord], ety, ety, ln));
+      }
+      let n = EBin(BIN_MUL, implicit_cast(p.env, val_e, TyLong), EInt(type_size(p.env, elem), TyLong, ln), TyLong, ln);
+      return Some(EAtomic(op, [ptr_e, implicit_cast(p.env, n, ety), ord], ety, ety, ln));
+    }
     return Some(EAtomic(op, [ptr_e, implicit_cast(p.env, val_e, ety), ord], ety, ety, ln));
   }
   // Legacy GNU __sync_* atomic builtins
@@ -2697,6 +2868,7 @@ fn parse_compound_stmt(p: Parser) -> Stmt {
   let ln = peek(p).line;
   expect(p, "\{");
   push_scope(p);
+  open_block(p, false);
   let vm_mark = len(p.vm_path);
   let stmts = List[Stmt]();
   while not at_eof(p) and not is_tok(p, "}") {
@@ -2705,6 +2877,7 @@ fn parse_compound_stmt(p: Parser) -> Stmt {
     if p.pos == before { adv(p); }
   }
   close_vm_scopes(p, vm_mark);
+  close_block(p);
   pop_scope(p);
   expect(p, "}");
   SBlock(wrap_vla_scopes(p, stmts, 0), ln)
@@ -2872,6 +3045,7 @@ fn parse_local_decl(p: Parser, out: List[Stmt]) {
     let dr = parse_declarator(p, ds.ty, false);
     let attrs = empty_attrs();
     parse_gnu_attrs(p, attrs);
+    if ds.storage == SC_TYPEDEF { mark_transparent(p, attrs, dr.ty); }
     let al = if attrs.align > ds.explicit_align { attrs.align } else { ds.explicit_align };
     // Variable bounds in the specifiers and declarator are evaluated when the
     // declaration is reached, before any initializer (§6.8p3).
@@ -2886,6 +3060,7 @@ fn parse_local_decl(p: Parser, out: List[Stmt]) {
         p_err(p, dt, "variably modified type '{type_name(p.env, dr.ty)}' cannot have 'extern' linkage");
       }
       let sym_nm = if attrs.asm_name != "" { attrs.asm_name } else { dr.name };
+      note_visibility(p, sym_nm, if attrs.visibility != VIS_NONE { attrs.visibility } else { ds.visibility });
       cur_scope(p).syms.put(dr.name, SymVar(-1, sym_nm, true, is_func_ty(dr.ty), ds.is_thread_local, dr.ty));
     } else if ds.storage == SC_STATIC or ds.is_thread_local {
       // Lift block-scope static or _Thread_local variable to file-scope global with unique internal symbol
@@ -2930,7 +3105,7 @@ fn parse_local_decl(p: Parser, out: List[Stmt]) {
       let lv = LocalVar {
         id: vid, name: dr.name, ty: vty,
         align: if al > type_align(p.env, vty) { al } else { type_align(p.env, vty) },
-        is_param: false, param_idx: -1, is_vla: is_vla,
+        is_param: false, param_idx: -1, is_vla: is_vla, block: cur_block(p),
       };
       p.cur_locals.push(lv);
       // C11 §6.2.1p7: declarator is in scope before its initializer
@@ -2996,6 +3171,7 @@ fn parse_stmt(p: Parser) -> Stmt {
     adv(p);
     expect(p, "(");
     push_scope(p);
+    open_block(p, false);
     let vm_mark = len(p.vm_path);
     var init_s: Option[Stmt] = None;
     var init_decls = List[Stmt]();
@@ -3019,6 +3195,7 @@ fn parse_stmt(p: Parser) -> Stmt {
     expect(p, ")");
     let body = parse_stmt(p);
     close_vm_scopes(p, vm_mark);
+    close_block(p);
     pop_scope(p);
     if has_vla_decl(p, init_decls) {
       // The array lives as long as the loop: its scope is the whole statement.
@@ -3176,7 +3353,7 @@ fn register_func_decl(p: Parser, name: Text, sym_name: Text, ty: CType, is_stati
       is_static: is_static, is_inline: is_inline, is_gnu_inline: is_gnu_inline,
       has_ext_decl: ext_decl, is_variadic: is_var,
       has_body: false, returns_twice: returns_twice, addr_labels: List[LabelIdEntry](),
-      label_vla_depth: Map[Text, i64](), body: SEmpty(0),
+      label_vla_depth: Map[Text, i64](), body: SEmpty(0), blocks: List[i64](),
     });
     p.func_idx.put(sym_name, idx);
   } else {
@@ -3343,15 +3520,18 @@ fn parse_func_def(p: Parser, ds: DeclSpecs, dr: DeclResult, sym_name: Text, retu
   p.cur_label_vla_depth = Map[Text, i64]();
   p.cur_jumps = List[PendingJump]();
   p.cur_addr_label_toks = Map[Text, Token]();
+  p.blk_parent = List[i64]();
+  p.blk_stack = List[i64]();
 
   push_scope(p);
+  open_block(p, false);
   for i in 0..len(params_list) {
     let pt = params_list[i];
     let vid = len(p.cur_locals);
     let lv = LocalVar {
       id: vid, name: pt.name, ty: pt.ty,
       align: type_align(p.env, pt.ty),
-      is_param: true, param_idx: i, is_vla: false,
+      is_param: true, param_idx: i, is_vla: false, block: cur_block(p),
     };
     p.cur_locals.push(lv);
     p.cur_params.push(lv);
@@ -3370,6 +3550,7 @@ fn parse_func_def(p: Parser, ds: DeclSpecs, dr: DeclResult, sym_name: Text, retu
     entry.push(parsed_body);
     SBlock(entry, body_line)
   };
+  close_block(p);
   pop_scope(p);
   check_vm_jumps(p);
   p.in_func = false;
@@ -3380,6 +3561,7 @@ fn parse_func_def(p: Parser, ds: DeclSpecs, dr: DeclResult, sym_name: Text, retu
     fd.ret_ty = ret_ty;
     fd.params = p.cur_params;
     fd.locals = p.cur_locals;
+    fd.blocks = p.blk_parent;
     fd.is_static = effective_static;
     fd.is_inline = ds.is_inline;
     fd.is_variadic = is_var;
@@ -3411,8 +3593,12 @@ fn parse_external_decl(p: Parser) {
     let dr = parse_declarator(p, ds.ty, false);
     let attrs = empty_attrs();
     parse_gnu_attrs(p, attrs);
+    if ds.storage == SC_TYPEDEF { mark_transparent(p, attrs, dr.ty); }
     let sym_nm = if attrs.asm_name != "" { attrs.asm_name } else { dr.name };
     let al = if attrs.align > ds.explicit_align { attrs.align } else { ds.explicit_align };
+    if ds.storage != SC_TYPEDEF and dr.name != "" {
+      note_visibility(p, sym_nm, if attrs.visibility != VIS_NONE { attrs.visibility } else { ds.visibility });
+    }
 
     // Function definition?
     if first and is_func_ty(dr.ty) and (is_tok(p, "\{") or (dr.is_kr and is_type_start(p))) {
@@ -3492,5 +3678,7 @@ fn parse_unit(toks: List[Token], is_x64: bool, char_signed: bool) -> TransUnit {
     globals: p.globals,
     funcs: p.funcs,
     errors: p.errors,
+    visibility: p.visibility,
+    visibility_names: p.visibility_names,
   }
 }

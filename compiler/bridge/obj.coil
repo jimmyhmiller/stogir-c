@@ -61,7 +61,11 @@
 ;; Mach-O 64-bit relocatable object (AArch64 macOS)
 ;; ============================================================================
 
-(defn emit-macho! [(a (ptr asm/Asm)) (path String)] (-> bool)
+;; A symbol's visibility (ELF STV value) from the unit's table; default past its end.
+(defn sym-vis [(vis (ArrayList u8)) (i i64)] (-> u8)
+  (if (< i (len vis)) (get vis i) (: 0 u8)))
+
+(defn emit-macho! [(a (ptr asm/Asm)) (vis (ArrayList u8)) (path String)] (-> bool)
   (let [nsyms (cast i64 (asm/sym-count a))
         ;; Decide which sections are active (always include SEC-TEXT as section 1)
         (mut active) (ArrayList::new [i64] (malloc-allocator))
@@ -292,7 +296,11 @@
                         is-local (= (.binding s) (: 0 u8))
                         is-weak (= (.binding s) (: 2 u8))
                         ord (if is-def (get sect-ord (.sect s)) 0)
-                        n-type (if (not is-def) (: 0x01 u8) (if is-local (: 0x0e u8) (: 0x0f u8)))
+                        ;; Hidden and internal: a private external (N_PEXT), which the
+                        ;; linker makes local to the image. Mach-O has no protected.
+                        v (sym-vis vis orig)
+                        pext (if (or (= v (: 1 u8)) (= v (: 2 u8))) (: 0x10 u8) (: 0 u8))
+                        n-type (if (not is-def) (: 0x01 u8) (if is-local (: 0x0e u8) (| (: 0x0f u8) pext)))
                         n-desc (if (and is-def is-weak) (: 0x0080 u16) (: 0 u16))
                         n-val (if is-def (+ (get sec-vmaddr (- ord 1)) (.off s)) 0)]
                     (buf/emit32! op (cast u32 (get str-offs i)))
@@ -340,7 +348,7 @@
         (= s asm/SEC-BSS) (: 3 u64)           ; WRITE | ALLOC
         :else (: 3 u64)))
 
-(defn emit-elf! [(a (ptr asm/Asm)) (path String)] (-> bool)
+(defn emit-elf! [(a (ptr asm/Asm)) (vis (ArrayList u8)) (path String)] (-> bool)
   ;; Fixed 6 data/code sections at indices 1..6, then .rela for any with relocs,
   ;; then .symtab, .strtab, .note.GNU-stack, .shstrtab
   (let [nsyms (cast i64 (asm/sym-count a))
@@ -416,7 +424,7 @@
                   shndx (if is-def (cast u16 (+ (.sect s) 1)) (: 0 u16))]
               (buf/emit32! symp (cast u32 (get str-offs i)))
               (buf/emit8! symp (| (<< bind 4) stype))
-              (buf/emit8! symp (: 0 u8))
+              (buf/emit8! symp (if (= bind (: 0 u8)) (: 0 u8) (sym-vis vis orig))) ; st_other: visibility
               (buf/emit16! symp shndx)
               (buf/emit64! symp (if is-def (cast u64 (.off s)) (: 0 u64)))
               (buf/emit64! symp (if is-def (cast u64 (.size s)) (: 0 u64)))))
