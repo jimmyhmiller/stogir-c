@@ -2006,8 +2006,15 @@ fn parse_primary_expr(p: Parser) -> Expr {
           }
         };
       }
-      // Implicit function declaration tolerance (for undeclared calls)
+      // C99 removed implicit function declarations (§6.5.1p2: an identifier is a
+      // primary expression only if declared). The callee is still typed as an
+      // old-style function so the arguments parse.
       if is_tok(p, "(") {
+        if len(w) >= 9 and loom::slice_text(w, 0, 9) == "__builtin" {
+          p_err(p, t, "builtin '{w}' is not supported");
+        } else {
+          p_err(p, t, "call to undeclared function '{w}'; ISO C99 and later do not support implicit function declarations");
+        }
         let fty = TyFunc(TyInt, List[ParamType](), true, true);
         return EVar(w, -1, true, true, false, fty, t.line);
       }
