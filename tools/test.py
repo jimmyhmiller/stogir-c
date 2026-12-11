@@ -127,6 +127,39 @@ def test_multi_tu():
     return True, "PASS multi_tu (separate TUs, static isolation, #pragma once, -O0 & -O2)"
 
 
+def test_errors():
+    """Each tests/errors/*.c violates a C11 constraint: stogir-cc must reject it with
+    every `// expect-error:` message. Clang must reject it too (proving the test is
+    invalid C), unless the file is marked `// clang-accepts:`."""
+    files = sorted(glob.glob(os.path.join(TESTS_DIR, "errors", "*.c")))
+    problems = []
+    with tempfile.TemporaryDirectory() as td:
+        obj = os.path.join(td, "out.o")
+        for f in files:
+            name = os.path.relpath(f, TESTS_DIR)
+            src = open(f).read()
+            expected = [l.split("expect-error:", 1)[1].strip()
+                        for l in src.splitlines() if "expect-error:" in l]
+            if not expected:
+                problems.append(f"{name}: no `// expect-error:` lines")
+                continue
+            if "clang-accepts:" not in src:
+                r = run_cmd(["cc", "-std=c11", "-c", f, "-o", obj])
+                if r.returncode == 0:
+                    problems.append(f"{name}: clang accepts it, so it is not a constraint violation")
+                    continue
+            c = run_cmd([STOGIR_CC, "-c", f, "-o", obj])
+            if c.returncode == 0:
+                problems.append(f"{name}: stogir-cc accepted invalid code")
+                continue
+            for msg in expected:
+                if msg not in c.stderr:
+                    problems.append(f"{name}: missing error {msg!r}; got:\n{c.stderr}")
+    if problems:
+        return False, "errors: FAIL\n  " + "\n  ".join(problems)
+    return True, f"PASS errors ({len(files)} constraint violations rejected)"
+
+
 def main():
     files = sorted(glob.glob(os.path.join(TESTS_DIR, "*.c")))
     if len(sys.argv) > 1:
@@ -142,7 +175,7 @@ def main():
         else:
             failed += 1
     if len(sys.argv) <= 1:
-        for extra in (test_abi_crosslink, test_multi_tu, test_x64_elf_cross):
+        for extra in (test_abi_crosslink, test_multi_tu, test_x64_elf_cross, test_errors):
             ok, msg = extra()
             print(msg)
             if ok:

@@ -46,6 +46,14 @@ record DeclResult {
   vla_expr: Option[Expr],
 }
 
+// A file-scope tentative definition whose type must be complete by the end of
+// the translation unit (§6.9.2p2).
+record PendingObj {
+  tok: Token,
+  name: Text,
+  sym_name: Text,
+}
+
 record SwitchCtx {
   cases: List[CaseEntry],
   has_default: bool,
@@ -77,6 +85,7 @@ record Parser {
   // #pragma pack stack
   pack_stack: List[i64],
   cur_pack: i64,
+  pending_tentative: List[PendingObj],
 }
 
 fn new_scope() -> Scope {
@@ -109,6 +118,7 @@ fn new_parser(toks: List[Token], is_x64: bool, char_signed: bool) -> Parser {
     next_id: 1,
     pack_stack: List[i64](),
     cur_pack: 0,
+    pending_tentative: List[PendingObj](),
   };
   // Predefine __builtin_va_list and common Darwin/GCC builtin typedefs
   p.scopes[0].syms.put("__builtin_va_list", SymTypedef(TyVaList));
@@ -346,14 +356,23 @@ fn parse_gnu_attrs(p: Parser, a: AttrInfo) {
 // Declaration Specifiers & Type Names
 // ============================================================================
 
+// Offset of the first token after any leading GNU `__extension__` markers.
+// `__extension__` may precede a declaration or an expression, so it decides
+// nothing by itself: the token after it does.
+fn skip_extension_offset(p: Parser) -> i64 {
+  var k = 0;
+  while peek_at(p, k).text == "__extension__" { k += 1; }
+  k
+}
+
 fn is_type_start(p: Parser) -> bool {
-  let t = peek(p);
+  let t = peek_at(p, skip_extension_offset(p));
   match t.kind {
     TkIdent => {
       let r = spec::keyword_role(t.text);
       if r == 1 or r == 2 or r == 3 or r == 4 or r == 6 { return true; }
       if t.text == "_Alignas" or t.text == "typeof" or t.text == "__typeof" or t.text == "__typeof__"
-         or t.text == "__attribute__" or t.text == "__attribute" or t.text == "__extension__"
+         or t.text == "__attribute__" or t.text == "__attribute"
          or t.text == "__signed" or t.text == "__signed__" or t.text == "__auto_type" {
         return true;
       }
@@ -364,14 +383,14 @@ fn is_type_start(p: Parser) -> bool {
 }
 
 fn is_type_name_start(p: Parser) -> bool {
-  let t = peek(p);
+  let t = peek_at(p, skip_extension_offset(p));
   match t.kind {
     TkIdent => {
       let r = spec::keyword_role(t.text);
       if r == 1 or r == 3 or r == 6 { return true; }
       if t.text == "typeof" or t.text == "__typeof" or t.text == "__typeof__"
          or t.text == "__signed" or t.text == "__signed__"
-         or t.text == "__attribute__" or t.text == "__attribute" or t.text == "__extension__" {
+         or t.text == "__attribute__" or t.text == "__attribute" {
         return true;
       }
       is_typedef_name(p, t.text)
@@ -485,7 +504,11 @@ fn parse_decl_specs(p: Parser) -> DeclSpecs {
     if w == "signed" or w == "__signed" or w == "__signed__" { adv(p); c_signed += 1; continue; }
     if w == "unsigned" { adv(p); c_unsigned += 1; continue; }
     if w == "__int128" { adv(p); c_i128 += 1; continue; }
-    if w == "_Complex" { adv(p); continue; }
+    if w == "_Complex" {
+      p_err(p, t, "_Complex types are not supported (__STDC_NO_COMPLEX__ is defined)");
+      adv(p);
+      continue;
+    }
     // struct / union / enum
     if w == "struct" or w == "union" {
       if has_ty or c_void + c_bool + c_char + c_short + c_int + c_long + c_float + c_double + c_signed + c_unsigned + c_i128 > 0 {
@@ -1111,18 +1134,20 @@ fn parse_init_into(p: Parser, ty: CType, base_off: i64, ib: InitBuilder, top_lev
   // Scalar initializer (including braced scalar `{ expr }`)
   if not is_record_ty(ut) and not is_array_ty(ut) {
     if eat(p, "\{") {
+      let et = peek(p);
       let e = if is_tok(p, "}") { EZero(ty, peek(p).line) } else { parse_assign_expr(p) };
       eat(p, ",");
       expect(p, "}");
       push_init_override(ib, InitItem {
         offset: base_off, ty: ty, is_bitfield: false, bit_offset: 0, bit_width: 0,
-        expr: implicit_cast(p.env, e, ty),
+        expr: convert_as_if_assigned(p, et, e, ty),
       });
     } else {
+      let et = peek(p);
       let e = parse_assign_expr(p);
       push_init_override(ib, InitItem {
         offset: base_off, ty: ty, is_bitfield: false, bit_offset: 0, bit_width: 0,
-        expr: implicit_cast(p.env, e, ty),
+        expr: convert_as_if_assigned(p, et, e, ty),
       });
     }
     return ty;
@@ -1132,14 +1157,18 @@ fn parse_init_into(p: Parser, ty: CType, base_off: i64, ib: InitBuilder, top_lev
   if is_record_ty(ut) and not is_tok(p, "\{") {
     let save = p.pos;
     let err_cnt = len(p.errors);
+    let et = peek(p);
     let e = parse_assign_expr(p);
-    if is_record_ty(expr_ty(e)) or top_level {
+    if record_tag_id(expr_ty(e)) == record_tag_id(ut) or top_level {
+      let msg = assign_constraint_error(p.env, ut, e);
+      if msg != "" { p_err(p, et, msg); }
       push_init_override(ib, InitItem {
         offset: base_off, ty: ty, is_bitfield: false, bit_offset: 0, bit_width: 0, expr: e,
       });
       return ty;
     }
-    // Not a record expression: rewind and parse as brace-elided field list!
+    // Not an expression of this record type: rewind and parse as a brace-elided
+    // member list (it may initialize the first member, §6.7.9p13).
     p.pos = save;
     while len(p.errors) > err_cnt { p.errors.pop(); }
   }
@@ -1348,6 +1377,127 @@ fn is_null_ptr_const(env: TypeEnv, e: Expr) -> bool {
   }
 }
 
+fn is_va_list_ty(t: CType) -> bool {
+  match unqual(t) {
+    TyVaList => true
+    _ => false
+  }
+}
+
+fn record_tag_id(t: CType) -> i64 {
+  match unqual(t) {
+    TyStruct(id) | TyUnion(id) => id
+    _ => -1
+  }
+}
+
+// C11 §6.5.16.1p1 simple-assignment constraints. They also govern initialization
+// (§6.7.9p11), arguments to prototyped parameters (§6.5.2.2p7) and return
+// (§6.8.6.4p3). Pointer-to-pointer conversions are not checked here. Returns ""
+// when the conversion is allowed.
+fn assign_constraint_error(env: TypeEnv, target: CType, e: Expr) -> Text {
+  let to = unqual(target);
+  let from = decay(expr_ty(e));
+  if is_void_ty(to) or is_va_list_ty(to) or is_va_list_ty(from) { return ""; }
+  let to_s = type_name(env, to);
+  let from_s = type_name(env, from);
+  if is_void_ty(from) {
+    return "void value used where '{to_s}' is required";
+  }
+  if is_arithmetic(to) {
+    if is_arithmetic(from) { return ""; }
+    if is_ptr_ty(from) {
+      // A pointer converts to _Bool (§6.5.16.1p1, last bullet).
+      if is_bool_target(to) { return ""; }
+      return "incompatible pointer to integer conversion from '{from_s}' to '{to_s}'";
+    }
+    return "incompatible type: cannot convert '{from_s}' to '{to_s}'";
+  }
+  if is_ptr_ty(to) {
+    if is_ptr_ty(from) { return ""; }
+    if is_integer(from) {
+      if is_null_ptr_const(env, e) { return ""; }
+      return "incompatible integer to pointer conversion from '{from_s}' to '{to_s}'";
+    }
+    return "incompatible type: cannot convert '{from_s}' to '{to_s}'";
+  }
+  if is_record_ty(to) {
+    if record_tag_id(to) == record_tag_id(from) { return ""; }
+    return "incompatible type: cannot convert '{from_s}' to '{to_s}'";
+  }
+  ""
+}
+
+fn is_bool_target(t: CType) -> bool {
+  match unqual(t) {
+    TyBool => true
+    _ => false
+  }
+}
+
+// Report a §6.5.16.1 constraint violation, then apply the implicit conversion.
+fn convert_as_if_assigned(p: Parser, t: Token, e: Expr, target: CType) -> Expr {
+  let msg = assign_constraint_error(p.env, target, e);
+  if msg != "" { p_err(p, t, msg); }
+  implicit_cast(p.env, e, target)
+}
+
+// §6.3.2.1p1: an object is not modifiable if it, or any member or element of
+// it (recursively), is const-qualified.
+fn has_const_part(env: TypeEnv, t: CType) -> bool {
+  if is_const_ty(t) { return true; }
+  match unqual(t) {
+    TyArray(el, _, _, _) => has_const_part(env, el)
+    TyStruct(id) | TyUnion(id) => {
+      var found = false;
+      for f in env.tags[id].fields {
+        if has_const_part(env, f.ty) { found = true; }
+      }
+      found
+    }
+    _ => false
+  }
+}
+
+// Constness inherited through `.` and `->`: `cs.x` is const when `cs` is.
+fn lvalue_is_const(env: TypeEnv, e: Expr) -> bool {
+  if is_const_ty(expr_ty(e)) { return true; }
+  match e {
+    EMember(base, is_arrow, _, _, _, _, _, _) => {
+      if is_arrow { is_const_ty(pointee_of(decay(expr_ty(base)))) } else { lvalue_is_const(env, base) }
+    }
+    _ => false
+  }
+}
+
+// Why `e` is not an lvalue, or "" if it is one (§6.3.2.1p1).
+fn not_lvalue_reason(e: Expr) -> Text {
+  match e {
+    EVar(_, _, _, is_func, _, _, _) => if is_func { "a function is not assignable" } else { "" }
+    EDeref(_, _, _) => ""
+    ECompoundLit(_, _, _, _) => ""
+    EMember(base, is_arrow, _, _, _, _, _, _) => if is_arrow { "" } else { not_lvalue_reason(base) }
+    _ => "expression is not assignable"
+  }
+}
+
+// §6.5.16p2, §6.5.2.4p1, §6.5.3.1p1: the operand must be a modifiable lvalue.
+fn check_modifiable_lvalue(p: Parser, t: Token, e: Expr, what: Text) {
+  let why = not_lvalue_reason(e);
+  if why != "" {
+    p_err(p, t, "cannot {what}: {why}");
+    return;
+  }
+  let ty = expr_ty(e);
+  if is_array_ty(ty) {
+    p_err(p, t, "cannot {what}: array type '{type_name(p.env, ty)}' is not assignable");
+  } else if lvalue_is_const(p.env, e) {
+    p_err(p, t, "cannot {what}: read-only location of type '{type_name(p.env, ty)}'");
+  } else if has_const_part(p.env, ty) {
+    p_err(p, t, "cannot {what}: '{type_name(p.env, ty)}' has a const-qualified member");
+  }
+}
+
 // ============================================================================
 // Expressions (C11 §6.5)
 // ============================================================================
@@ -1382,13 +1532,15 @@ fn parse_assign_expr(p: Parser) -> Expr {
   let lhs = parse_cond_expr(p);
   let t = peek(p);
   if eat(p, "=") {
+    check_modifiable_lvalue(p, t, lhs, "assign");
     let rhs = parse_assign_expr(p);
     let lty = unqual(expr_ty(lhs));
-    return EAssign(lhs, implicit_cast(p.env, rhs, lty), lty, t.line);
+    return EAssign(lhs, convert_as_if_assigned(p, t, rhs, lty), lty, t.line);
   }
   let cop = compound_assign_op(t.text);
   if cop != 0 {
     adv(p);
+    check_modifiable_lvalue(p, t, lhs, "assign");
     let rhs = parse_assign_expr(p);
     let lty = unqual(expr_ty(lhs));
     let rty = decay(expr_ty(rhs));
@@ -1509,18 +1661,30 @@ fn parse_cast_expr(p: Parser) -> Expr {
   parse_unary_expr(p)
 }
 
+// §6.5.3.4p1: sizeof needs a complete type. void and function types are
+// accepted with size 1, as the GNU extension.
+fn checked_sizeof(p: Parser, t: Token, ty: CType) -> i64 {
+  if not is_void_ty(ty) and not is_func_ty(ty) and not is_complete_ty(p.env, ty) {
+    p_err(p, t, "invalid application of 'sizeof' to an incomplete type '{type_name(p.env, ty)}'");
+  }
+  type_size(p.env, ty)
+}
+
 fn parse_unary_expr(p: Parser) -> Expr {
   let t = peek(p);
   let w = t.text;
-  if w == "__extension__" { adv(p); return parse_unary_expr(p); }
+  // GNU `__extension__` is a unary operator whose operand is a cast-expression.
+  if w == "__extension__" { adv(p); return parse_cast_expr(p); }
   if w == "++" {
     adv(p);
     let x = parse_unary_expr(p);
+    check_modifiable_lvalue(p, t, x, "increment");
     return EIncDec(x, true, false, unqual(expr_ty(x)), t.line);
   }
   if w == "--" {
     adv(p);
     let x = parse_unary_expr(p);
+    check_modifiable_lvalue(p, t, x, "decrement");
     return EIncDec(x, false, false, unqual(expr_ty(x)), t.line);
   }
   if w == "&&" {
@@ -1587,15 +1751,15 @@ fn parse_unary_expr(p: Parser) -> Expr {
             // sizeof((T){...})
             p.pos = save;
             let e = parse_unary_expr(p);
-            return EInt(type_size(p.env, expr_ty(e)), TyULong, t.line);
+            return EInt(checked_sizeof(p, t, expr_ty(e)), TyULong, t.line);
           }
-          return EInt(type_size(p.env, ty), TyULong, t.line);
+          return EInt(checked_sizeof(p, t, ty), TyULong, t.line);
         }
       }
       p.pos = save;
     }
     let e = parse_unary_expr(p);
-    return EInt(type_size(p.env, expr_ty(e)), TyULong, t.line);
+    return EInt(checked_sizeof(p, t, expr_ty(e)), TyULong, t.line);
   }
   if w == "_Alignof" or w == "__alignof" or w == "__alignof__" {
     adv(p);
@@ -1646,16 +1810,27 @@ fn parse_postfix_tail(p: Parser, start: Expr) -> Expr {
       let fty = match ct {
         TyPtr(TyFunc(r, ps, iv, io)) => TyFunc(r, ps, iv, io)
         TyFunc(r, ps, iv, io) => TyFunc(r, ps, iv, io)
-        _ => TyFunc(TyInt, List[ParamType](), true, true)
+        _ => {
+          p_err(p, t, "called object type '{type_name(p.env, ct)}' is not a function or function pointer");
+          TyFunc(TyInt, List[ParamType](), true, true)
+        }
       };
       match fty {
-        TyFunc(ret, params, _, is_old) => {
+        TyFunc(ret, params, is_var, is_old) => {
+          // §6.5.2.2p2: a prototype fixes the argument count (a minimum, if variadic).
+          if not is_old {
+            if len(args) < len(params) {
+              p_err(p, t, "too few arguments to function call, expected {len(params)}, have {len(args)}");
+            } else if not is_var and len(args) > len(params) {
+              p_err(p, t, "too many arguments to function call, expected {len(params)}, have {len(args)}");
+            }
+          }
           // Apply implicit parameter conversions (and default argument promotions for variadic/K&R)
           let conv_args = List[Expr]();
           for i in 0..len(args) {
             let a = args[i];
             if not is_old and i < len(params) {
-              conv_args.push(implicit_cast(p.env, a, params[i].ty));
+              conv_args.push(convert_as_if_assigned(p, t, a, params[i].ty));
             } else {
               // C11 §6.5.2.2p6: default argument promotions (float -> double, narrow int -> int)
               let at = decay(expr_ty(a));
@@ -1678,7 +1853,10 @@ fn parse_postfix_tail(p: Parser, start: Expr) -> Expr {
       match bt {
         TyStruct(tid) | TyUnion(tid) => {
           let fm = find_member(p.env, tid, mname);
-          if not fm.found {
+          if not p.env.tags[tid].is_complete {
+            p_err(p, t, "member access into incomplete type '{type_name(p.env, bt)}'");
+            e = EInt(0, TyInt, t.line);
+          } else if not fm.found {
             p_err(p, t, "no member named '{mname}'");
             e = EInt(0, TyInt, t.line);
           } else {
@@ -1697,7 +1875,10 @@ fn parse_postfix_tail(p: Parser, start: Expr) -> Expr {
       match rec_ty {
         TyStruct(tid) | TyUnion(tid) => {
           let fm = find_member(p.env, tid, mname);
-          if not fm.found {
+          if not p.env.tags[tid].is_complete {
+            p_err(p, t, "member access into incomplete type '{type_name(p.env, rec_ty)}'");
+            e = EInt(0, TyInt, t.line);
+          } else if not fm.found {
             p_err(p, t, "no member named '{mname}'");
             e = EInt(0, TyInt, t.line);
           } else {
@@ -1710,8 +1891,10 @@ fn parse_postfix_tail(p: Parser, start: Expr) -> Expr {
         }
       }
     } else if eat(p, "++") {
+      check_modifiable_lvalue(p, t, e, "increment");
       e = EIncDec(e, true, true, unqual(expr_ty(e)), t.line);
     } else if eat(p, "--") {
+      check_modifiable_lvalue(p, t, e, "decrement");
       e = EIncDec(e, false, true, unqual(expr_ty(e)), t.line);
     } else {
       break;
@@ -2272,11 +2455,20 @@ fn parse_block_item(p: Parser, out: List[Stmt]) {
   }
 }
 
+// §6.7p7: an object with no linkage must have a complete type by the end of its
+// declarator (or initializer).
+fn check_complete_object(p: Parser, t: Token, name: Text, ty: CType) {
+  if not is_complete_ty(p.env, ty) {
+    p_err(p, t, "variable '{name}' has incomplete type '{type_name(p.env, ty)}'");
+  }
+}
+
 fn parse_local_decl(p: Parser, out: List[Stmt]) {
   let ln = peek(p).line;
   let ds = parse_decl_specs(p);
   if eat(p, ";") { return; }
   loop {
+    let dt = peek(p);
     let dr = parse_declarator(p, ds.ty, false);
     let attrs = empty_attrs();
     parse_gnu_attrs(p, attrs);
@@ -2300,6 +2492,7 @@ fn parse_local_decl(p: Parser, out: List[Stmt]) {
         items = pi.items;
         has_init = true;
       }
+      check_complete_object(p, dt, dr.name, vty);
       cur_scope(p).syms.put(dr.name, SymVar(-1, sym_nm, true, false, ds.is_thread_local, vty));
       let val_al = if al > type_align(p.env, vty) { al } else { type_align(p.env, vty) };
       p.globals.push(GlobalVar {
@@ -2338,6 +2531,7 @@ fn parse_local_decl(p: Parser, out: List[Stmt]) {
         items = pi.items;
         has_init = true;
       }
+      check_complete_object(p, dt, dr.name, vty);
       if has_init or is_vla {
         out.push(SLocalInit(vid, vty, items, has_init, dr.vla_expr, ln));
       }
@@ -2455,9 +2649,15 @@ fn parse_stmt(p: Parser) -> Stmt {
   if w == "return" {
     adv(p);
     if eat(p, ";") { return SReturn(None, ln); }
+    let et = peek(p);
     let e = parse_expr(p);
     expect(p, ";");
-    return SReturn(Some(implicit_cast(p.env, e, p.cur_ret_ty)), ln);
+    // `return void_call();` in a void function is a common GNU-accepted idiom,
+    // so only non-void returns get the as-if-assignment check.
+    if is_void_ty(p.cur_ret_ty) {
+      return SReturn(Some(implicit_cast(p.env, e, p.cur_ret_ty)), ln);
+    }
+    return SReturn(Some(convert_as_if_assigned(p, et, e, p.cur_ret_ty)), ln);
   }
   if w == "goto" {
     adv(p);
@@ -2704,6 +2904,7 @@ fn parse_external_decl(p: Parser) {
 
   var first = true;
   loop {
+    let dt = peek(p);
     let dr = parse_declarator(p, ds.ty, false);
     let attrs = empty_attrs();
     parse_gnu_attrs(p, attrs);
@@ -2736,6 +2937,13 @@ fn parse_external_decl(p: Parser) {
         has_init = true;
       }
       if dr.name != "" {
+        if has_init {
+          check_complete_object(p, dt, dr.name, vty);
+        } else if ds.storage != SC_EXTERN {
+          // Strictly, §6.9.2p3 wants an internal-linkage tentative definition to be
+          // complete at once; like Clang, accept it if completed by end of unit.
+          p.pending_tentative.push(PendingObj { tok: dt, name: dr.name, sym_name: sym_nm });
+        }
         register_global_decl(p, dr.name, sym_nm, vty, al, ds.storage, ds.is_thread_local, has_init, items);
       }
     }
@@ -2744,6 +2952,24 @@ fn parse_external_decl(p: Parser) {
     if not eat(p, ",") { break; }
   }
   expect(p, ";");
+}
+
+// §6.9.2p2: at the end of the unit a tentative definition behaves like one with
+// a zero initializer, so its type must be complete by then. An array of unknown
+// size becomes a one-element array, so only its element type has to be complete.
+fn check_tentative_definitions(p: Parser) {
+  for po in p.pending_tentative {
+    if let Some(idx) = p.global_idx.find(po.sym_name) {
+      let g = p.globals[idx];
+      let obj_ty = match unqual(g.ty) {
+        TyArray(el, _, false, false) => el
+        _ => g.ty
+      };
+      if not g.is_extern and not is_complete_ty(p.env, obj_ty) {
+        p_err(p, po.tok, "tentative definition of variable '{po.name}' has incomplete type '{type_name(p.env, g.ty)}'");
+      }
+    }
+  }
 }
 
 fn parse_unit(toks: List[Token], is_x64: bool, char_signed: bool) -> TransUnit {
@@ -2756,6 +2982,7 @@ fn parse_unit(toks: List[Token], is_x64: bool, char_signed: bool) -> TransUnit {
       p_err(p, t, "unexpected top-level token '{t.text}'");
     }
   }
+  check_tentative_definitions(p);
   TransUnit {
     env: p.env,
     globals: p.globals,

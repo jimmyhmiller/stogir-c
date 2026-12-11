@@ -229,3 +229,69 @@ fn is_complete_ty(env: TypeEnv, t: CType) -> bool {
     _ => true
   }
 }
+
+fn tag_spelling(env: TypeEnv, kw: Text, id: i64) -> Text {
+  let nm = env.tags[id].name;
+  if nm == "" { "{kw} (anonymous)" } else { "{kw} {nm}" }
+}
+
+// C spelling of a type, for diagnostics.
+fn type_name(env: TypeEnv, t: CType) -> Text {
+  match t {
+    TyVoid => "void"
+    TyBool => "_Bool"
+    TyChar => "char"
+    TySChar => "signed char"
+    TyUChar => "unsigned char"
+    TyShort => "short"
+    TyUShort => "unsigned short"
+    TyInt => "int"
+    TyUInt => "unsigned int"
+    TyLong => "long"
+    TyULong => "unsigned long"
+    TyLLong => "long long"
+    TyULLong => "unsigned long long"
+    TyI128 => "__int128"
+    TyU128 => "unsigned __int128"
+    TyFloat => "float"
+    TyDouble => "double"
+    TyLDouble => "long double"
+    TyPtr(to) => "{type_name(env, to)} *"
+    TyArray(elem, count, has_len, _) => if has_len { "{type_name(env, elem)}[{count}]" } else { "{type_name(env, elem)}[]" }
+    TyFunc(ret, params, is_variadic, is_oldstyle) => {
+      let b = loom::text_builder();
+      loom::add_text(b, type_name(env, ret));
+      loom::add_text(b, " (");
+      // Old-style declarations have unspecified parameters: `()`.
+      if not is_oldstyle {
+        if len(params) == 0 and not is_variadic {
+          loom::add_text(b, "void");
+        } else {
+          for i in 0..len(params) {
+            if i > 0 { loom::add_text(b, ", "); }
+            loom::add_text(b, type_name(env, params[i].ty));
+          }
+          if is_variadic {
+            if len(params) > 0 { loom::add_text(b, ", "); }
+            loom::add_text(b, "...");
+          }
+        }
+      }
+      loom::add_text(b, ")");
+      loom::finish_text(b)
+    }
+    TyStruct(id) => tag_spelling(env, "struct", id)
+    TyUnion(id) => tag_spelling(env, "union", id)
+    TyEnum(id) => tag_spelling(env, "enum", id)
+    TyQual(inner, c, v, r, a) => {
+      let b = loom::text_builder();
+      if c { loom::add_text(b, "const "); }
+      if v { loom::add_text(b, "volatile "); }
+      if a { loom::add_text(b, "_Atomic "); }
+      loom::add_text(b, type_name(env, inner));
+      if r { loom::add_text(b, " restrict"); }
+      loom::finish_text(b)
+    }
+    TyVaList => "va_list"
+  }
+}
