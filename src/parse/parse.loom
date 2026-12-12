@@ -435,7 +435,8 @@ fn parse_gnu_attrs(p: Parser, a: AttrInfo) {
       if eat(p, "(") and eat(p, "(") {
         while not at_eof(p) and not is_tok(p, ")") {
           if eat(p, ",") { continue; }
-          let nm = adv(p).text;
+          let ntok = adv(p);
+          let nm = ntok.text;
           if nm == "packed" or nm == "__packed__" {
             a.packed = true;
           } else if nm == "aligned" or nm == "__aligned__" {
@@ -473,8 +474,13 @@ fn parse_gnu_attrs(p: Parser, a: AttrInfo) {
             }
             a.visibility = v;
             expect(p, ")");
-          } else if is_tok(p, "(") {
-            skip_balanced_parens(p);
+          } else {
+            // One that cannot change what the program does is skipped; any other
+            // would be compiled wrong without it.
+            if spec::attribute_role(nm) != 2 {
+              p_err(p, ntok, "attribute '{nm}' is not supported");
+            }
+            if is_tok(p, "(") { skip_balanced_parens(p); }
           }
         }
         eat(p, ")");

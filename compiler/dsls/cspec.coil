@@ -1,6 +1,7 @@
 ;;; `.cspec`: a declarative C11/C17 specification DSL for stogir-c.
 ;;;
-;;; Declares C11/C17 + GNU keywords (by role), binary operator precedence and
+;;; Declares C11/C17 + GNU keywords (by role), GNU attributes (handled or
+;;; ignored), binary operator precedence and
 ;;; codes, and LP64 target models (architecture, OS, sizes, predefined macros)
 ;;; in one readable declarative spec file compiled at build time into Coil.
 (module stogir_c.cspec)
@@ -139,6 +140,11 @@
         (= name "gnu") 8
         :else (fail-tok (mut c) t "unknown keyword role")))
 
+(defn attribute-code [(c (mut Cur)) (t Tok) (name String)] (-> i64)
+  (cond (= name "handled") 1
+        (= name "ignored") 2
+        :else (fail-tok (mut c) t "unknown attribute kind: handled or ignored")))
+
 (defn push-escaped! [(out (mut StringBuilder)) (s String)] (-> void)
   (push-str! (mut out) "\"")
   (for i (range 0 (len s))
@@ -165,6 +171,7 @@
         a (meta/expansion-allocator)
         (mut cur) (Cur :inp inp :toks (lex-cspec inp) :pos 0)
         (mut kws) (ArrayList::new [KwEntry] a)
+        (mut attrs) (ArrayList::new [KwEntry] a)
         (mut ops) (ArrayList::new [OpEntry] a)
         (mut targets) (ArrayList::new [TargetDef] a)]
     (let [hdr (expect-ident (mut cur))]
@@ -183,6 +190,18 @@
                     (while (and (not (peek-punct? (mut cur) ";")) (not (peek-punct? (mut cur) "}")))
                       (let [w (expect-ident (mut cur))]
                         (push! (mut kws) (KwEntry :word w :role role))))
+                    (when (peek-punct? (mut cur) ";") (adv! (mut cur)))))
+                (expect-punct (mut cur) "}"))
+            (= sec "attributes")
+              (do
+                (expect-punct (mut cur) "{")
+                (while (not (peek-punct? (mut cur) "}"))
+                  (let [ktok (adv! (mut cur))
+                        kind (attribute-code (mut cur) ktok (.text ktok))]
+                    (expect-punct (mut cur) ":")
+                    (while (and (not (peek-punct? (mut cur) ";")) (not (peek-punct? (mut cur) "}")))
+                      (let [w (expect-ident (mut cur))]
+                        (push! (mut attrs) (KwEntry :word w :role kind))))
                     (when (peek-punct? (mut cur) ";") (adv! (mut cur)))))
                 (expect-punct (mut cur) "}"))
             (= sec "binops")
@@ -238,6 +257,20 @@
             (push-str! (mut out) "\n")))
         (push-str! (mut out) "    :else 0))\n")
         (push-str! (mut out) "(defn is-keyword [(s String)] (-> bool) (!= (keyword-role s) 0))\n")
+        ;; attribute-role: 1 handled, 2 ignored, 0 unknown; by name or __name__
+        (push-str! (mut out) "(defn attribute-role [(s String)] (-> i64)\n  (cond\n")
+        (for i (range 0 (len attrs))
+          (let [e (get attrs i)]
+            (push-str! (mut out) "    (= s ")
+            (push-escaped! (mut out) (.word e))
+            (push-str! (mut out) ") ")
+            (push-i64! (mut out) (.role e))
+            (push-str! (mut out) "\n    (= s \"__")
+            (push-str! (mut out) (.word e))
+            (push-str! (mut out) "__\") ")
+            (push-i64! (mut out) (.role e))
+            (push-str! (mut out) "\n")))
+        (push-str! (mut out) "    :else 0))\n")
         ;; binop-prec
         (push-str! (mut out) "(defn binop-prec [(s String)] (-> i64)\n  (cond\n")
         (for i (range 0 (len ops))

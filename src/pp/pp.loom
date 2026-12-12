@@ -983,15 +983,10 @@ fn supported_builtin(name: Text) -> bool {
   or name == "__builtin_mul_overflow"
 }
 
+// What __has_attribute says: those stogir-cc does, or ignores knowing they
+// cannot change a correct program (src/spec/c11.cspec, `attributes`).
 fn supported_attribute(name: Text) -> bool {
-  name == "packed" or name == "__packed__" or name == "aligned" or name == "__aligned__"
-  or name == "unused" or name == "__unused__" or name == "noreturn" or name == "__noreturn__"
-  or name == "always_inline" or name == "__always_inline__"
-  or name == "noinline" or name == "__noinline__"
-  or name == "weak" or name == "__weak__"
-  or name == "returns_twice" or name == "__returns_twice__"
-  or name == "deprecated" or name == "__deprecated__"
-  or name == "visibility" or name == "__visibility__"
+  spec::attribute_role(name) != 0
 }
 
 fn parse_header_name_from(toks: List[Token], start: i64) -> FoundHeader {

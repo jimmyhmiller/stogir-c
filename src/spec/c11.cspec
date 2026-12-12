@@ -13,6 +13,43 @@ keywords {
   gnu: __attribute__ __attribute __extension__ typeof __typeof __typeof__ __asm __asm__ asm __signed __signed__ __auto_type __label__;
 }
 
+# GNU attributes, each also spelled __name__. `handled`: stogir-cc does what the
+# attribute says. `ignored`: it cannot change what a correct program does (a
+# diagnostic, an optimization hint, sanitizers, thread-safety analysis, Swift
+# and Objective-C interfaces). Any other attribute is an error, and
+# __has_attribute says 0 for it.
+attributes {
+  handled: packed aligned noreturn returns_twice gnu_inline transparent_union visibility;
+  ignored:
+    unused used deprecated unavailable availability warn_unused_result format format_arg
+    nonnull returns_nonnull sentinel nonstring designated_init warning error diagnose_if
+    warn_unused warn_if_not_aligned counted_by access fallthrough noescape uninitialized
+    enum_extensibility flag_enum null_terminated_string_arg
+    pure const malloc nothrow leaf cold hot noinline always_inline artificial flatten
+    noclone noipa no_icf alloc_size alloc_align assume_aligned optimize target nodebug
+    minsize not_tail_called disable_tail_calls no_instrument_function
+    no_profile_instrument_function no_sanitize no_sanitize_address no_sanitize_thread
+    no_sanitize_undefined no_sanitize_memory no_address_safety_analysis
+    no_stack_protector stack_protect no_split_stack nocf_check zero_call_used_regs
+    externally_visible no_reorder noplt retain may_alias strict_flex_array tls_model
+    common nocommon randomize_layout no_randomize_layout standalone_debug
+    capability lockable scoped_lockable guarded_by pt_guarded_by requires_capability
+    requires_shared_capability acquire_capability acquire_shared_capability
+    release_capability release_shared_capability try_acquire_capability
+    try_acquire_shared_capability assert_capability assert_shared_capability
+    locks_excluded exclusive_locks_required shared_locks_required
+    no_thread_safety_analysis
+    swift_name swift_private swift_attr swift_async swift_async_name swift_error
+    swift_newtype swift_bridged_typedef swift_wrapper swift_objc_members
+    ns_returns_retained ns_returns_not_retained ns_returns_autoreleased ns_consumed
+    ns_consumes_self ns_error_domain cf_returns_retained cf_returns_not_retained
+    cf_consumed cf_audited_transfer cf_unknown_transfer os_returns_retained
+    os_returns_not_retained os_consumed os_consumes_this objc_bridge
+    objc_bridge_mutable objc_ownership objc_returns_inner_pointer objc_requires_super
+    objc_root_class objc_designated_initializer objc_exception objc_method_family
+    objc_subclassing_restricted objc_runtime_name objc_boxable;
+}
+
 # Binary operator table: token, precedence (1=|| .. 10=*/%), op-code
 binops {
   "||"  1  1;
