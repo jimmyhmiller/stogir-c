@@ -113,16 +113,10 @@ fn comparison(e: Expr) -> bool {
   }
 }
 
-// After word_expr, casts preserve the low bit and all reads are pure.
-// In "test & value" a false test clears every bit. For a true equality,
-// a compared word has the low bit of the other operand. Return -1 when
-// we cannot prove which bit survives.
-fn constant_bit(e: Expr) -> i64 {
-  match e {
-    EInt(n, _, _) => n & 1
-    ECast(x, _, _) => constant_bit(x)
-    _ => -1
-  }
+// Simplify only after word_expr has checked the complete tree. All reads
+// are then pure and every result has the same low 32 bits as in C.
+fn literal(e: Expr) -> i64 {
+  match e { EInt(n, _, _) => n & 4294967295, _ => -1 }
 }
 
 fn same_word(p: Plan, a: Expr, b: Expr, taken: List[bool]) -> bool {
@@ -132,17 +126,76 @@ fn same_word(p: Plan, a: Expr, b: Expr, taken: List[bool]) -> bool {
   src >= 0 and src == stream(b, p.index, taken)
 }
 
+// A false test clears every bit in "test & value". A true equality
+// fixes the low bit of either compared word if the other is constant.
 fn masked_bit(p: Plan, test: Expr, value: Expr, taken: List[bool]) -> i64 {
-  let bit = constant_bit(value);
-  if bit >= 0 { return bit; }
-  match test {
-    ECast(x, _, _) => masked_bit(p, x, value, taken)
-    EBin(op, x, y, _, _) if op == BIN_EQ => {
-      if same_word(p, value, x, taken) { constant_bit(y) }
-      else if same_word(p, value, y, taken) { constant_bit(x) }
-      else { -1 }
+  var n = literal(value);
+  if n < 0 {
+    match test {
+      EBin(op, x, y, _, _) if op == BIN_EQ => {
+        if same_word(p, value, x, taken) { n = literal(y); }
+        else if same_word(p, value, y, taken) { n = literal(x); }
+      }
+      _ => {}
     }
-    _ => -1
+  }
+  if n < 0 { -1 } else { n & 1 }
+}
+
+// Odd factors are invertible modulo 2^32, so they cannot affect a
+// zero test. An even factor can wrap a nonzero word to zero.
+fn zero_operand(e: Expr) -> Expr {
+  match e {
+    EBin(op, x, y, _, _) if op == BIN_MUL => {
+      let a = literal(x);
+      let b = literal(y);
+      if a >= 0 and (a & 1) == 1 { zero_operand(y) }
+      else if b >= 0 and (b & 1) == 1 { zero_operand(x) }
+      else { e }
+    }
+    _ => e
+  }
+}
+
+fn fold_word(env: TypeEnv, p: Plan, e: Expr, taken: List[bool]) -> Expr {
+  match e {
+    ECast(x, _, _) => fold_word(env, p, x, taken)
+    EBin(op, a, b, ty, ln) => {
+      let x = fold_word(env, p, a, taken);
+      let y = fold_word(env, p, b, taken);
+      let l = literal(x);
+      let r = literal(y);
+      let cmp = comparison(e);
+      let same = same_word(p, x, y, taken);
+      // Equal operands fix a comparison. A comparison result can only
+      // be 0 or 1, which have the same ordering against any larger word.
+      if (l >= 0 and r >= 0) or (cmp and (same or (l > 1 and comparison(y)) or (r > 1 and comparison(x)))) {
+        let left = k::cv_int(if l < 0 { 0 } else { l });
+        let right = k::cv_int(if r < 0 { 0 } else { r });
+        let v = k::cv_bin(env, op, left, right, TyUInt, TyUInt, TyUInt);
+        if v.ok { return EInt(v.iv, TyUInt, ln); }
+      }
+      if op == BIN_SHR and r > 0 and comparison(x) { return EInt(0, TyUInt, ln); }
+      if same and (op == BIN_SUB or op == BIN_BXOR) { return EInt(0, TyUInt, ln); }
+      if same and (op == BIN_BAND or op == BIN_BOR) { return x; }
+      if (op == BIN_MUL or op == BIN_BAND) and (l == 0 or r == 0) { return EInt(0, TyUInt, ln); }
+      if op == BIN_BAND and (comparison(x) or comparison(y)) {
+        let test = if comparison(x) { x } else { y };
+        let value = if comparison(x) { y } else { x };
+        let bit = masked_bit(p, test, value, taken);
+        if bit == 0 { return EInt(0, TyUInt, ln); }
+        if bit == 1 { return test; }
+      }
+      if cmp and (l == 0 or r == 0) {
+        let v = if l == 0 { y } else { x };
+        if (op == BIN_GT and l == 0) or (op == BIN_LT and r == 0) { return EInt(0, TyUInt, ln); }
+        if (op == BIN_LE and l == 0) or (op == BIN_GE and r == 0) { return EInt(1, TyUInt, ln); }
+        let eq = op == BIN_EQ or op == BIN_LE or op == BIN_GE;
+        return EBin(if eq { BIN_EQ } else { BIN_NE }, zero_operand(v), EInt(0, TyUInt, ln), ty, ln);
+      }
+      EBin(op, x, y, ty, ln)
+    }
+    _ => e
   }
 }
 

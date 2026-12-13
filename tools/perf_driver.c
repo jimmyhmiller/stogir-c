@@ -29,6 +29,20 @@ static uint64_t nanos(void) {
 int main(int argc, char **argv) {
     if (argc != 2) return 1;
     unsigned long reps = strtoul(argv[1], 0, 10);
+    /* A random product often wraps to zero. Check odd factors, equal
+     * streams, individual mismatches, high bits and unaligned starts
+     * before initializing the timed input. */
+    uint64_t hash = 1;
+    for (int test = 0; test < 4; ++test) {
+        for (size_t i = 0; i < 66; ++i) {
+            uint32_t odd = (uint32_t)i * 0x7f4a7c16u + 0x80000001u;
+            x[i] = y[i] = test == 3 ? 1u << (i % 32) : odd;
+        }
+        if (test == 1) y[16] ^= 1;
+        if (test == 2) y[65] ^= 1;
+        uint32_t value = kernel(x + 1, y + 1, 65, 0xe5912143u);
+        hash = checksum(hash ^ value);
+    }
     uint32_t state = 1;
     for (size_t i = 0; i < N; ++i) {
         state = state * 1664525u + 1013904223u;
@@ -37,7 +51,6 @@ int main(int argc, char **argv) {
         y[i] = state;
     }
     /* Exercise short inputs, cleanup iterations and untouched memory. */
-    uint64_t hash = 1;
     for (size_t n = 0; n <= 33; ++n) {
         state = kernel(x, y, n, state);
         hash = checksum(hash ^ state);

@@ -1962,19 +1962,12 @@ fn vector_word(lo: Lowerer, p: vec::Plan, e: Expr, off: i64, disp: i64, mask: bo
       if n == 0 { a } else { be::op1(u, code, T_V128, a, n, 0) }
     }
     EBin(op, x, y, _, _) => {
-      if (op == BIN_BAND or op == BIN_MUL) and (vec::comparison(x) or vec::comparison(y)) {
-        let left = vec::comparison(x);
-        let test = if left { x } else { y };
-        let other = if left { y } else { x };
+      if op == BIN_MUL and (vec::comparison(x) or vec::comparison(y)) {
         // Multiplication by C's zero or one selects zero or the entire word.
-        if op == BIN_MUL {
-          let bits = vector_word(lo, p, test, off, disp, true);
-          let value = vector_word(lo, p, other, off, disp, false);
-          return be::op2(u, OP_VAND, T_V128, bits, value, 0, 0);
-        }
-        let bit = vec::masked_bit(p, test, other, lo.taken);
-        if bit == 0 { return be::vector_zero(u); }
-        if bit == 1 { return vector_word(lo, p, test, off, disp, false); }
+        let left = vec::comparison(x);
+        let bits = vector_word(lo, p, if left { x } else { y }, off, disp, true);
+        let value = vector_word(lo, p, if left { y } else { x }, off, disp, false);
+        return be::op2(u, OP_VAND, T_V128, bits, value, 0, 0);
       }
       let a = vector_word(lo, p, x, off, disp, false);
       let b = vector_word(lo, p, y, off, disp, false);
@@ -2028,6 +2021,7 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
     Some(plan) => plan
     None => return false
   };
+  if p.words { p.expression = vec::fold_word(lo.env, p, p.expression, lo.taken); }
   let u = lo.u;
   if let Some(s) = init { lower_stmt(lo, s); }
   if be::terminated?(u) { return true; }

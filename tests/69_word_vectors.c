@@ -82,6 +82,24 @@ KEEP void other_masks(unsigned *dst, const unsigned *x, const unsigned *y, size_
                | ((13u & (unsigned)(x[i] < y[i])) << 3);
 }
 
+KEEP unsigned nonzero(const unsigned *x, size_t n) {
+    unsigned odd = 0, even = 0, other = 0;
+    for (size_t i = 0; i < n; ++i) odd += 0u < (x[i] * 31u);
+    for (size_t i = 0; i < n; ++i) even += (x[i] * 6u) > 0u;
+    for (size_t i = 0; i < n; ++i) other += (x[i] * 31u) == 31u;
+    return odd + 113u * even + 13001u * other;
+}
+
+KEEP void nested(unsigned *dst, const unsigned *x, const unsigned *y, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        dst[i] = (unsigned)((unsigned)(x[i] < y[i]) < 2u)
+               | ((unsigned)((unsigned)(x[i] == y[i]) < 1u) << 1)
+               | ((unsigned)(1u >= (unsigned)(x[i] < y[i])) << 2)
+               | ((unsigned)(x[i] * 31u <= 0u) << 3)
+               | ((unsigned)(0u >= 6u * x[i]) << 4)
+               | ((unsigned)(x[i] > 0u) << 5);
+}
+
 KEEP unsigned compare(const unsigned *x, const unsigned *y, size_t n, unsigned seed) {
     unsigned a = 0, b = 0, c = 0, d = 0, e = 0, f = 0;
     for (size_t i = 0; i < n; i++) a += (unsigned)(x[i] == seed);
@@ -117,6 +135,9 @@ int main(void) {
     for (int i = 0; i < 128; ++i) {
         x[i] = i % 7 ? i * 0x90210debu : 0x80000001u;
         if (i % 13 == 1) x[i] = 0x80000002u;
+        if (i % 17 == 2) x[i] = 0x80000000u;
+        if (i % 17 == 3) x[i] = 0;
+        if (i % 17 == 4) x[i] = 1;
         y[i] = i % 5 ? ~x[i] : x[i];
         z[i] = 1u + (i ^ x[i]);
         odd[i] = x[i] | 1u;
@@ -192,6 +213,16 @@ int main(void) {
             unsigned want = (v == 0x80000002u ? w & 1u : 2u * (v & 1u)) + 8u * (v < w);
             if (buf[i] != want) return 14;
         }
+        nested(buf, x, y, n);
+        unsigned matches = 0;
+        for (int i = 0; i < n; ++i) {
+            unsigned v = a[i], w = b[i];
+            unsigned any = v != 0, six = v != 0 && v != 0x80000000u;
+            matches += any + 113u * six + 13001u * (v == 1);
+            unsigned want = 5u + 2u * (v != w) + (any ? 32u : 8u) + (six ? 0u : 16u);
+            if (buf[i] != want) return 20;
+        }
+        if (nonzero(x, n) != matches) return 21;
         signed_shift(buf, signed_input, n);
         for (int i = 0; i < n; ++i) if (buf[i] != (unsigned)((i - 63) >> 1)) return 8;
     }
