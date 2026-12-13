@@ -14,8 +14,8 @@ record Plan {
   expression: Expr,
   sources: List[i64],    // read streams to test for loop-carried dependencies
   invert: bool,
-  word_sum: bool,
-  threshold: i64,        // -1 for a plain sum, otherwise count values below it
+  words: bool,
+  combine: i64,          // BIN_ADD or BIN_BXOR for word reductions, zero for stores
 }
 
 fn local(e: Expr, taken: List[bool]) -> i64 {
@@ -37,6 +37,16 @@ fn fp_bytes(t: CType) -> i64 {
   match unqual(t) { TyFloat | TyFloat32 => 4, TyDouble | TyFloat64 | TyFloat32x => 8, _ => 0 }
 }
 
+fn read_stream(p: Plan, e: Expr, taken: List[bool]) -> bool {
+  let id = stream(e, p.index, taken);
+  if id < 0 { return false; }
+  if id != p.dest {
+    for src in p.sources { if src == id { return true; } }
+    p.sources.push(id);
+  }
+  true
+}
+
 fn fp_expr(p: Plan, e: Expr, taken: List[bool]) -> bool {
   if fp_bytes(expr_ty(e)) != p.bytes or is_volatile_ty(expr_ty(e)) { return false; }
   match e {
@@ -44,15 +54,7 @@ fn fp_expr(p: Plan, e: Expr, taken: List[bool]) -> bool {
       fp_expr(p, x, taken) and fp_expr(p, y, taken)
     EFloat(_, _, _, _) => true
     EVar(_, _, _, _, _, _, _) => local(e, taken) >= 0
-    EDeref(_, _, _) => {
-      let id = stream(e, p.index, taken);
-      if id < 0 { return false; }
-      if id != p.dest {
-        for src in p.sources { if src == id { return true; } }
-        p.sources.push(id);
-      }
-      true
-    }
+    EDeref(_, _, _) => read_stream(p, e, taken)
     _ => false
   }
 }
@@ -95,28 +97,69 @@ fn byte_count(p: Plan, lhs: Expr, test: Expr, taken: List[bool], condition: bool
   true
 }
 
-// Addition modulo 2^32 can be regrouped into independent lanes. Require
-// an unaliased local accumulator, a single plain load, and no conversions
-// on the input. The comparison result is always zero or one.
-fn word_reduction(p: Plan, lhs: Expr, rhs: Expr, taken: List[bool]) -> bool {
-  match unqual(expr_ty(lhs)) { TyUInt => {}, _ => return false }
+fn word(t: CType) -> bool {
+  match unqual(t) { TyUInt => true, _ => false }
+}
+
+fn word_op(op: i64) -> bool {
+  op == BIN_ADD or op == BIN_SUB or op == BIN_BAND or op == BIN_BOR or op == BIN_BXOR
+}
+
+fn comparison(e: Expr) -> bool {
+  match e {
+    ECast(x, _, _) => comparison(x)
+    EBin(op, _, _, _, _) => op >= BIN_EQ and op <= BIN_GE
+    _ => false
+  }
+}
+
+// The C parser converts shift counts to int, including unsigned literals.
+fn shift_count(e: Expr) -> i64 {
+  match e {
+    EInt(n, _, _) if n >= 0 and n < 32 => n
+    ECast(x, TyInt, _) | ECast(x, TyUInt, _) => shift_count(x)
+    _ => -1
+  }
+}
+
+// Each operation must have the same result in a 32-bit unsigned lane.
+// Comparisons produce int 0/1. Only their unsigned operands are ordered
+// using the sign-bit transform. Do not admit narrowing or signed shifts.
+fn word_expr(p: Plan, e: Expr, taken: List[bool]) -> bool {
+  let ty = expr_ty(e);
+  if is_volatile_ty(ty) or is_atomic_object_ty(ty) { return false; }
+  match e {
+    EInt(_, _, _) => match unqual(ty) { TyInt | TyUInt => true, _ => false }
+    EVar(_, _, _, _, _, _, _) if word(ty) => {
+      let id = local(e, taken);
+      id >= 0 and id != p.index and id != p.dest
+    }
+    EDeref(_, _, _) if word(ty) => read_stream(p, e, taken)
+    ECast(x, _, _) if word(ty) => word_expr(p, x, taken)
+    EBin(op, x, y, _, _) if op == BIN_SHL or op == BIN_SHR =>
+      word(ty) and word(expr_ty(x)) and shift_count(y) >= 0 and word_expr(p, x, taken)
+    EBin(op, x, y, _, _) => {
+      if comparison(e) {
+        if not word(expr_ty(x)) and not word(expr_ty(y)) { return false; }
+      } else if not word(ty) or not word_op(op) { return false; }
+      word_expr(p, x, taken) and word_expr(p, y, taken)
+    }
+    _ => false
+  }
+}
+
+// Modulo addition and XOR can be regrouped across independent lanes.
+// Exclude any further uses of the accumulator from the expression tree.
+fn word_reduction(p: Plan, op: i64, lhs: Expr, rhs: Expr, taken: List[bool]) -> bool {
+  if (op != BIN_ADD and op != BIN_BXOR) or not word(expr_ty(lhs)) { return false; }
   let dest = local(lhs, taken);
   if dest < 0 or dest == p.index or dest == local(p.bound, taken) { return false; }
-  let mem = match rhs {
-    EBin(op, x, EInt(n, ty, _), _, _) if op == BIN_LT and n >= 0 and n <= 4294967295 => {
-      match unqual(ty) { TyInt | TyUInt => {}, _ => return false }
-      p.threshold = n;
-      x
-    }
-    _ => rhs
-  };
-  match unqual(expr_ty(mem)) { TyUInt => {}, _ => return false }
-  let id = stream(mem, p.index, taken);
-  if id < 0 { return false; }
-  p.sources.push(id);
   p.dest = dest;
+  if not word_expr(p, rhs, taken) or len(p.sources) == 0 { return false; }
+  p.expression = rhs;
   p.bytes = 4;
-  p.word_sum = true;
+  p.words = true;
+  p.combine = op;
   true
 }
 
@@ -155,7 +198,7 @@ fn analyze(env: TypeEnv, idx: i64, unsigned: bool, cond: Expr, body: Stmt, taken
   let p = Plan {
     index: idx, bound: bound, inclusive: match cond { EBin(9, _, _, _, _) => true, _ => false },
     bytes: 0, dest: -1, expression: bound, sources: List[i64](), invert: false,
-    word_sum: false, threshold: -1,
+    words: false, combine: 0,
   };
   match single(body) {
     SIf(c, yes, None, _) if not unsigned => {
@@ -167,22 +210,41 @@ fn analyze(env: TypeEnv, idx: i64, unsigned: bool, cond: Expr, body: Stmt, taken
       if byte_count(p, lhs, c, taken, true) { return Some(p); }
       return None;
     }
-    SExpr(ECompoundAssign(op, lhs, rhs, opty, ty, ln), _) if op >= BIN_ADD and op <= BIN_DIV => {
+    SExpr(ECompoundAssign(op, lhs, rhs, opty, ty, ln), _) if word_op(op) or op == BIN_MUL or op == BIN_DIV
+        or op == BIN_SHL or op == BIN_SHR => {
       if not unsigned and op == BIN_ADD and byte_count(p, lhs, rhs, taken, false) { return Some(p); }
-      if op == BIN_ADD and word_reduction(p, lhs, rhs, taken) { return Some(p); }
+      if word(opty) and word_reduction(p, op, lhs, rhs, taken) { return Some(p); }
       p.dest = stream(lhs, idx, taken);
-      p.bytes = fp_bytes(opty);
-      if fp_bytes(ty) != p.bytes { return None; }
+      p.words = word(opty) and word(ty);
+      p.bytes = if p.words { 4 } else { fp_bytes(opty) };
+      if not p.words and fp_bytes(ty) != p.bytes { return None; }
       p.expression = EBin(op, lhs, rhs, opty, ln);
     }
     SExpr(EAssign(lhs, rhs, ty, _), _) => {
+      let id = local(lhs, taken);
+      if id >= 0 and word(ty) {
+        match rhs {
+          EBin(op, x, y, t, _) if word(t) and local(x, taken) == id => {
+            if word_reduction(p, op, lhs, y, taken) { return Some(p); }
+          }
+          EBin(op, x, y, t, _) if word(t) and local(y, taken) == id => {
+            if word_reduction(p, op, lhs, x, taken) { return Some(p); }
+          }
+          _ => {}
+        }
+        return None;
+      }
       p.dest = stream(lhs, idx, taken);
-      p.bytes = fp_bytes(ty);
+      p.words = word(ty);
+      p.bytes = if p.words { 4 } else { fp_bytes(ty) };
       p.expression = rhs;
     }
     _ => return None
   }
-  if p.dest < 0 or p.bytes == 0 or not fp_expr(p, p.expression, taken) { return None; }
+  if p.dest < 0 or p.bytes == 0 { return None; }
+  if p.words {
+    if not word_expr(p, p.expression, taken) { return None; }
+  } else if not fp_expr(p, p.expression, taken) { return None; }
   Some(p)
 }
 

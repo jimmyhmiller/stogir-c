@@ -115,10 +115,15 @@ def main():
                 for src in (ARM / "simd.c", TESTS / "gnu/apply.c", TESTS / "gnu/literal.c",
                             TESTS / "gnu/vla-bounds.c", TESTS / "gnu/powi.c",
                             TESTS / "gnu/prefetch.c", TESTS / "fortify/dynamic.c",
-                            TESTS / "68_unsigned_streams.c"):
+                            TESTS / "68_unsigned_streams.c", TESTS / "69_word_vectors.c"):
                     run(*cc, opt, src, "-o", src.stem)
                     run(*runner, f"./{src.stem}")
                     print(f"PASS {opt} {src.name}")
+                if opt == "-O2":
+                    shifts = run("aarch64-linux-gnu-objdump", "-d", "--disassemble=mix", "69_word_vectors")
+                    for op in ("shl", "ushr"):
+                        if not re.search(rf"\b{op}\s+v\d+\.4s", shifts):
+                            raise RuntimeError(f"Missing packed {op} in mix")
                 code = run("aarch64-linux-gnu-objdump", "-d", "--disassemble=hints", "prefetch")
                 for kind in ("pld", "pst"):
                     for policy in ("l1strm", "l3keep", "l2keep", "l1keep"):

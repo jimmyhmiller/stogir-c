@@ -945,7 +945,21 @@ def test_unsigned_streams():
             dis = run_cmd(["objdump", f"--disassemble={name}", obj])
             if dis.returncode or opcode not in dis.stdout.split():
                 return False, f"FAIL unsigned streams, expected {opcode} in {name}\n{dis.stderr}"
-    return True, "PASS packed floating-point streams and unsigned reductions"
+        src = os.path.join(TESTS_DIR, "69_word_vectors.c")
+        r = run_cmd([STOGIR_CC, "-O2", "-c", src, "-o", obj])
+        if r.returncode:
+            return False, f"FAIL word vectors\n{r.stderr}"
+        for name, expected in (("mix", {"pslld", "psrld", "pxor"}), ("accumulate", {"pslld", "paddd"}),
+                               ("compare", {"pcmpeqd", "pcmpgtd"}), ("parity", {"pxor"})):
+            dis = run_cmd(["objdump", f"--disassemble={name}", obj])
+            missing = expected.difference(dis.stdout.split())
+            if dis.returncode or missing:
+                return False, f"FAIL word vectors, expected {sorted(missing)} in {name}\n{dis.stderr}"
+        r = run_cmd([STOGIR_CC, "-O2", "-mno-sse", "-mno-sse2", "-c", src, "-o", obj])
+        dis = run_cmd(["objdump", "-d", obj])
+        if r.returncode or dis.returncode or "%xmm" in dis.stdout:
+            return False, f"FAIL word vectors with SSE disabled\n{r.stderr}{dis.stderr}"
+    return True, "PASS packed floating-point streams, word operations and reductions"
 
 
 def test_kernel_branches():

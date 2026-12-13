@@ -1,0 +1,109 @@
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#define KEEP __attribute__((noinline))
+
+KEEP size_t mix(unsigned *dst, const unsigned *src, size_t first, size_t end) {
+    size_t i;
+    for (i = first; i < end; ++i)
+        dst[i] = (dst[i] << 5) ^ (dst[i] >> 3u) ^ src[i];
+    return i;
+}
+
+KEEP void masks(unsigned *dst, const unsigned *x, const unsigned *y,
+                const unsigned *z, unsigned seed, int n) {
+    for (int i = 0; i < n; i++)
+        dst[i] = ((x[i] + seed) | y[i]) & ((z[i] - 1u) ^ (unsigned)(x[i] == y[i]));
+    for (int i = 0; i < n; i++)
+        dst[i] <<= 31u;
+    for (int i = 0; i < n; i++)
+        dst[i] >>= 31;
+}
+
+KEEP unsigned accumulate(const unsigned *x, size_t n, unsigned total) {
+    for (size_t i = 0; i < n; ++i)
+        total += x[i] << 13u;
+    return total;
+}
+
+KEEP unsigned parity(const unsigned *x, const unsigned *y, int n, unsigned seed) {
+    for (int i = 0; i < n; ++i)
+        seed = seed ^ (x[i] + y[i]);
+    return seed;
+}
+
+KEEP unsigned compare(const unsigned *x, const unsigned *y, size_t n, unsigned seed) {
+    unsigned a = 0, b = 0, c = 0, d = 0, e = 0, f = 0;
+    for (size_t i = 0; i < n; i++) a += (unsigned)(x[i] == seed);
+    for (size_t i = 0; i < n; i++) b += x[i] != y[i];
+    for (size_t i = 0; i < n; i++) c += x[i] < y[i];
+    for (size_t i = 0; i < n; i++) d += x[i] <= seed;
+    for (size_t i = 0; i < n; i++) e += x[i] > seed;
+    for (size_t i = 0; i < n; i++) f += x[i] >= 0x80000000u;
+    return a + 3*b + 11*c + 23*d + 47*e + 97*f;
+}
+
+/* Reading the running accumulator or a volatile object rules out regrouping.
+ * A shift of a signed value must keep its implementation-defined sign fill. */
+KEEP unsigned recurrence(const unsigned *x, int n, unsigned s) {
+    for (int i = 0; i < n; ++i)
+        s += s ^ x[i];
+    return s;
+}
+KEEP void signed_shift(unsigned *dst, const int *x, size_t n) {
+    for (size_t i = 0; i < n; ++i) dst[i] = (unsigned)(x[i] >> 1);
+}
+KEEP unsigned observed(const volatile unsigned *x, size_t n) {
+    unsigned total = 0;
+    for (size_t i = 0; i < n; ++i) total += x[i] << 1;
+    return total;
+}
+
+int main(void) {
+    unsigned buf[128], x[128], y[128], z[128];
+    int signed_input[128];
+    volatile unsigned ref[128];
+    if (mix(NULL, NULL, SIZE_MAX, 15) != SIZE_MAX) return 1;
+    for (int i = 0; i < 128; ++i) {
+        x[i] = i % 7 ? i * 0x90210debu : 0x80000001u;
+        y[i] = i % 5 ? ~x[i] : x[i];
+        z[i] = 1u + (i ^ x[i]);
+        signed_input[i] = i - 63;
+    }
+    for (int delta = -19; delta <= 19; ++delta) {
+        for (size_t n = 0; n <= 71; ++n) {
+            for (int j = 0; j < 128; ++j) buf[j] = ref[j] = x[j];
+            int start = 20 + delta;
+            size_t i;
+            for (i = n % 7; i < n; ++i)
+                ref[start+i] = (ref[start+i] << 5) ^ (ref[start+i] >> 3) ^ ref[20+i];
+            if (mix(buf + start, buf + 20, n % 7, n) != i) return 2;
+            for (int j = 0; j < 128; ++j) if (buf[j] != ref[j]) return 3;
+        }
+    }
+    for (int n = 0; n <= 110; ++n) {
+        const volatile unsigned *a = x, *b = y, *c = z;
+        unsigned seed = n % 2 ? 0x80000001u : x[n];
+        unsigned sum = seed, xr = seed, cmp = 0, fold = seed, twice = 0;
+        masks(buf, x, y, z, seed, n);
+        for (int i = 0; i < n; ++i) {
+            unsigned v = a[i], w = b[i];
+            unsigned m = ((v + seed) | w) & ((c[i] - 1u) ^ (unsigned)(v == w));
+            if (buf[i] != (m & 1)) return 4;
+            sum += v << 13;
+            xr ^= v + w;
+            fold += fold ^ v;
+            twice += v << 1;
+            cmp += (v == seed) + 3*(v != w) + 11*(v < w) + 23*(v <= seed)
+                   + 47*(v > seed) + 97*(v >= 0x80000000u);
+        }
+        if (accumulate(x, n, seed) != sum || parity(x, y, n, seed) != xr) return 5;
+        if (compare(x, y, n, seed) != cmp) return 6;
+        if (recurrence(x, n, seed) != fold || observed(x, n) != twice) return 7;
+        signed_shift(buf, signed_input, n);
+        for (int i = 0; i < n; ++i) if (buf[i] != (unsigned)((i - 63) >> 1)) return 8;
+    }
+    puts("word vectors passed");
+    return 0;
+}

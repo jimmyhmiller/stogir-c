@@ -58,6 +58,8 @@ const OP_XDIV: i64 = 159;
 const OP_HFEXT: i64 = 160;
 const OP_HFTRUNC: i64 = 161;
 const OP_PREFETCH: i64 = 162;
+const OP_VSHL32: i64 = 163;
+const OP_VLSHR32: i64 = 164;
 const OP_VADD16: i64 = 141;
 const OP_VADD32: i64 = 142;
 const OP_VSUB8: i64 = 143;
@@ -1940,6 +1942,58 @@ fn word_vector(lo: Lowerer, word: i64) -> i64 {
   be::load_mem(lo.u, T_V128, be::sym_addr(lo.u, sym, 0), 0, 16, false, false)
 }
 
+// A comparison used directly by a sum can keep its all-ones mask:
+// subtracting that mask adds one. Everywhere else use C's zero or one.
+fn vector_word(lo: Lowerer, p: vec::Plan, e: Expr, off: i64, disp: i64, mask: bool) -> i64 {
+  let u = lo.u;
+  match e {
+    ECast(x, _, _) => vector_word(lo, p, x, off, disp, mask)
+    EDeref(_, _, _) => {
+      let base = vector_pointer(lo, vec::stream(e, p.index, lo.taken));
+      let addr = be::op2(u, OP_ADD, T_I64, base, off, 0, 0);
+      be::load_mem(u, T_V128, addr, disp, 16, false, false)
+    }
+    EInt(n, _, _) => word_vector(lo, n)
+    EBin(op, x, y, _, _) if op == BIN_SHL or op == BIN_SHR => {
+      let n = vec::shift_count(y);
+      let a = vector_word(lo, p, x, off, disp, false);
+      let code = if op == BIN_SHL { OP_VSHL32 } else { OP_VLSHR32 };
+      if n == 0 { a } else { be::op1(u, code, T_V128, a, n, 0) }
+    }
+    EBin(op, x, y, _, _) => {
+      let a = vector_word(lo, p, x, off, disp, false);
+      let b = vector_word(lo, p, y, off, disp, false);
+      if vec::comparison(e) {
+        let test = if op == BIN_EQ or op == BIN_NE {
+          be::op2(u, OP_VCEQ32, T_V128, a, b, 0, 0)
+        } else {
+          // Flipping both sign bits preserves unsigned order when the
+          // machine compares signed 32-bit lanes.
+          let bias = word_vector(lo, 2147483648);
+          let left = be::op2(u, OP_VXOR, T_V128, a, bias, 0, 0);
+          let right = be::op2(u, OP_VXOR, T_V128, b, bias, 0, 0);
+          if op == BIN_LT or op == BIN_GE {
+            be::op2(u, OP_VCGT32, T_V128, right, left, 0, 0)
+          } else {
+            be::op2(u, OP_VCGT32, T_V128, left, right, 0, 0)
+          }
+        };
+        let bits = if op == BIN_NE or op == BIN_LE or op == BIN_GE {
+          be::op2(u, OP_VXOR, T_V128, test, word_vector(lo, -1), 0, 0)
+        } else { test };
+        if mask { bits } else { be::op2(u, OP_VAND, T_V128, bits, word_vector(lo, 1), 0, 0) }
+      } else {
+        let code = match op { 14 => OP_VADD32, 15 => OP_VSUB32, 5 => OP_VAND, 3 => OP_VOR, _ => OP_VXOR };
+        be::op2(u, code, T_V128, a, b, 0, 0)
+      }
+    }
+    _ => {
+      let bits = be::op1(u, OP_BITCAST, T_F32, lower_expr(lo, e), 0, 0);
+      be::op1(u, OP_VSPLAT32, T_V128, bits, 0, 0)
+    }
+  }
+}
+
 // Consume a multiple of a whole vector group. The ordinary scalar loop
 // below handles short inputs, unsafe overlaps, and any remaining elements.
 fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Option[Expr], body: Stmt) -> bool {
@@ -1963,7 +2017,7 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
   if let Some(s) = init { lower_stmt(lo, s); }
   if be::terminated?(u) { return true; }
 
-  let reduction = p.bytes == 1 or p.word_sum;
+  let reduction = p.bytes == 1 or p.combine != 0;
   // Four vectors amortize the loop branch without spilling on common
   // two-stream loops. Use fewer when many streams compete for registers.
   let group = if len(p.sources) <= 2 { 64 } else { 32 };
@@ -1999,11 +2053,9 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
   let iter = be::new_var(u, T_I64);
   let sums = List[i64]();
   let zero = if reduction { be::vector_zero(u) } else { -1 };
-  let add_op = if p.word_sum { OP_VADD32 } else { OP_VADD64 };
-  // Flip the high bit of both operands to use signed packed comparisons
-  // for unsigned words. A true comparison produces a lane of all ones.
-  let bias = if p.word_sum and p.threshold >= 0 { word_vector(lo, 2147483648) } else { -1 };
-  let cutoff = if bias >= 0 { word_vector(lo, p.threshold ^ 2147483648) } else { -1 };
+  let combine = if p.combine == BIN_BXOR { OP_VXOR } else if p.words { OP_VADD32 } else { OP_VADD64 };
+  let scalar = if p.combine == BIN_BXOR { OP_XOR } else { OP_ADD };
+  let count = p.combine == BIN_ADD and vec::comparison(p.expression);
   if reduction {
     for i in 0..2 {
       sums.push(be::new_var(u, T_V128));
@@ -2017,29 +2069,27 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
   be::set_block(u, head);
   let cur = be::use_var(u, iter);
   let next = be::addi(u, cur, lanes);
+  let off = if p.bytes == 1 { cur } else { be::op2(u, OP_MUL, T_I64, cur, be::iconst(u, p.bytes), 0, 0) };
   if reduction {
-    let src = vector_pointer(lo, p.sources[0]);
-    let off = if p.word_sum { be::op2(u, OP_MUL, T_I64, cur, be::iconst(u, 4), 0, 0) } else { cur };
-    let at = be::op2(u, OP_ADD, T_I64, src, off, 0, 0);
-    for k in 0..4 {
-      let x = be::load_mem(u, T_V128, at, k * 16, 16, false, false);
-      let partial = if not p.word_sum {
+    let at = if p.words { -1 } else { be::op2(u, OP_ADD, T_I64, vector_pointer(lo, p.sources[0]), off, 0, 0) };
+    for k in 0..(group / 16) {
+      let partial = if p.words {
+        vector_word(lo, p, p.expression, off, k * 16, count)
+      } else {
+        let x = be::load_mem(u, T_V128, at, k * 16, 16, false, false);
         let mask = be::op2(u, OP_VCEQ8, T_V128, x, zero, 0, 0);
         be::op2(u, OP_VSAD8, T_V128, mask, zero, 0, 0)
-      } else if bias >= 0 {
-        let signed = be::op2(u, OP_VXOR, T_V128, x, bias, 0, 0);
-        be::op2(u, OP_VCGT32, T_V128, cutoff, signed, 0, 0)
-      } else { x };
+      };
       let s = sums[k & 1];
-      let op = if bias >= 0 { OP_VSUB32 } else { add_op };
+      let op = if count { OP_VSUB32 } else { combine };
       be::def_var(u, s, be::op2(u, op, T_V128, be::use_var(u, s), partial, 0, 0));
     }
   } else {
-    let off = be::op2(u, OP_MUL, T_I64, cur, be::iconst(u, p.bytes), 0, 0);
     let at = be::op2(u, OP_ADD, T_I64, vector_pointer(lo, p.dest), off, 0, 0);
     let parts = List[i64]();
     for k in 0..(group / 16) {
-      parts.push(vector_fp(lo, p, p.expression, off, k * 16));
+      parts.push(if p.words { vector_word(lo, p, p.expression, off, k * 16, false) }
+                 else { vector_fp(lo, p, p.expression, off, k * 16) });
     }
     for k in 0..len(parts) {
       be::store_mem(u, at, parts[k], k * 16, 16, false);
@@ -2050,23 +2100,23 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
   be::condbr(u, more, head, done);
   be::set_block(u, done);
   if reduction {
-    let sum = be::op2(u, add_op, T_V128, be::use_var(u, sums[0]), be::use_var(u, sums[1]), 0, 0);
+    let sum = be::op2(u, combine, T_V128, be::use_var(u, sums[0]), be::use_var(u, sums[1]), 0, 0);
     let low = be::op1(u, OP_VLOW64, T_I64, sum, 0, 0);
     let high = be::op1(u, OP_VHIGH64, T_I64, sum, 0, 0);
-    let total = be::op2(u, OP_ADD, T_I64, low, high, 0, 0);
-    let add = if p.word_sum {
+    let total = be::op2(u, scalar, T_I64, low, high, 0, 0);
+    let add = if p.words {
       // Extract the two upper words before adding, so that carries
       // between the low words cannot change the answer modulo 2^32.
       let a = be::op2(u, OP_LSHR, T_I64, low, be::iconst(u, 32), 0, 0);
       let b = be::op2(u, OP_LSHR, T_I64, high, be::iconst(u, 32), 0, 0);
-      be::op2(u, OP_ADD, T_I64, total, be::op2(u, OP_ADD, T_I64, a, b, 0, 0), 0, 0)
+      be::op2(u, scalar, T_I64, total, be::op2(u, scalar, T_I64, a, b, 0, 0), 0, 0)
     } else {
       // Each matching byte contributed 255. With a signed int index
       // this cannot exceed 255 * (2^32 - 1).
       let eq = be::op2(u, OP_UDIV, T_I64, total, be::iconst(u, 255), 0, 0);
       if p.invert { be::op2(u, OP_SUB, T_I64, size, eq, 0, 0) } else { eq }
     };
-    let updated = be::op2(u, OP_ADD, T_I64, vector_pointer(lo, p.dest), add, 0, 0);
+    let updated = be::op2(u, scalar, T_I64, vector_pointer(lo, p.dest), add, 0, 0);
     let result = extend_int_val(lo, updated, lo.cur_fn.locals[p.dest].ty);
     be::store_mem(u, lo.local_slots[p.dest], result, 0, 8, false);
   }
