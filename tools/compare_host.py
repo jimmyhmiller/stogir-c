@@ -44,15 +44,7 @@ def module(name):
 
 
 def compiler_profile(trace, exe, focus):
-    # Native ELF local text symbols can lack sizes. Callgrind then records
-    # their entry addresses instead of names. Use only exact matches.
-    _, listing, _ = run(["nm", "-n", exe])
-    names = {}
-    for line in listing.splitlines():
-        fields = line.split(maxsplit=2)
-        if len(fields) == 3 and fields[1] in ("t", "T"):
-            names[int(fields[0], 16)] = fields[2]
-    result = profile(trace, exe, focus, symbols=names)
+    result = profile(trace, exe, focus)
     totals = Counter()
     for name, hits in result["exclusive"].items():
         totals[module(name)] += hits

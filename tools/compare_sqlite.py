@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compare two builds of the SQLite amalgamation with one speedtest1 driver."""
 import argparse
+from bisect import bisect_right
 from collections import Counter
 import hashlib
 import json
@@ -60,7 +61,8 @@ def instruction_class(op, operands):
     if op.startswith("j") and op != "jmp":
         return "conditional jump"
     if "[" in operands:
-        base = "rsp" if re.search(r"\[rsp\b", operands) else "other memory"
+        match = re.search(r"\[(rsp|rbp)\b", operands)
+        base = match[1] if match else "other memory"
         if op.startswith("mov"):
             return base + (" store" if "[" in operands.split(",")[0] else " load")
         if op in ("test", "cmp"):
@@ -73,43 +75,82 @@ def instruction_class(op, operands):
     return op
 
 
+def text_symbols(exe):
+    """Return function starts with a stop marker at the end of .text.
+
+    The native compiler can emit zero-size local function symbols. A tail
+    jump to one of them can remain under its caller's Callgrind fn= row.
+    Only infer ranges in .text of these unstripped test executables.
+    """
+    _, listing, _ = run(["objdump", "-h", "-t", exe])
+    starts = {}
+    sizes = {}
+    for line in listing.splitlines():
+        fields = line.split()
+        if fields[1:2] == [".text"]:
+            starts[int(fields[3], 16) + int(fields[2], 16)] = None
+        elif fields[-4:-2] == ["F", ".text"]:
+            pc, size = int(fields[0], 16), int(fields[-2], 16)
+            # A local zero-sized alias can share an entry with a sized
+            # function, e.g. SQLite's interpreter has a computed goto.
+            if size > sizes.get(pc, -1):
+                sizes[pc] = size
+                starts[pc] = fields[-1]
+    return starts
+
+
 def callgrind_counts(path, exe, symbols=None):
     """Read uncompressed Callgrind Ir counts, excluding shared objects and callees."""
-    def resolve(value):
-        name = value.strip().split("'")[0]
-        if symbols and name.startswith("0x"):
-            return symbols.get(int(name, 16), name)
-        return name
+    starts = sorted(symbols or {})
+
+    def owner(pc, fallback):
+        pos = bisect_right(starts, pc)
+        return (symbols[starts[pos - 1]] if pos else None) or fallback
 
     counts, functions, calls = Counter(), Counter(), Counter()
     owners = {}
-    active = inclusive = False
+    active = external = False
+    pending = None
     name = dest = None
     with path.open() as f:
         for line in f:
             if line.startswith("ob="):
                 active = line[3:].strip() == str(exe)
-                inclusive = False
+                external = False
+                pending = None
             if not active:
                 continue
             if line.startswith("fn="):
-                name = resolve(line[3:])
+                name = line[3:].strip().split("'")[0]
+            elif line.startswith("cob="):
+                external = line[4:].strip() != str(exe)
             elif line.startswith("cfn="):
-                dest = resolve(line[4:])
+                dest = line[4:].strip().split("'")[0]
             elif line.startswith("calls="):
-                calls[f"{name} -> {dest}"] += int(line.split()[0][6:])
-                inclusive = True
+                fields = line.split()
+                target = dest
+                if not external and starts:
+                    if len(fields) > 1 and fields[1].startswith("0x"):
+                        target = owner(int(fields[1], 16), dest)
+                    elif dest.startswith("0x"):
+                        target = owner(int(dest, 16), dest)
+                pending = (target, int(fields[0][6:]))
+                external = False
             elif line.startswith("0x"):
                 fields = line.split()
+                addr = int(fields[0], 16)
+                caller = owner(addr, name)
                 # The row following calls= gives the cost inside the callee.
                 # A jump target row has no Ir column.
-                if not inclusive and len(fields) == 3:
-                    address, _, hits = fields
-                    addr = int(address, 16)
-                    counts[addr] += int(hits)
-                    owners[addr] = name
-                    functions[name] += int(hits)
-                inclusive = False
+                if pending is not None:
+                    target, count = pending
+                    calls[f"{caller} -> {target}"] += count
+                    pending = None
+                elif len(fields) == 3:
+                    hits = int(fields[2])
+                    counts[addr] += hits
+                    owners[addr] = caller
+                    functions[caller] += hits
     if not counts:
         raise SystemExit(f"No instruction counts for {exe} in {path}")
     return counts, owners, functions, calls
@@ -139,6 +180,8 @@ def executed_asm(exe, counts):
 
 
 def profile(path, exe, focus=(), *, symbols=None):
+    if symbols is None:
+        symbols = text_symbols(exe)
     counts, owners, functions, calls = callgrind_counts(path, exe, symbols)
     classes = Counter()
     by_function = {name: Counter() for name in functions}

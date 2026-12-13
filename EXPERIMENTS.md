@@ -25,6 +25,13 @@ executed instruction classes per function and, for each `--focus` name,
 rows containing the execution count, address, mnemonic and operands.
 The disassembler restarts at any executed PC missed by a linear scan
 through inline data. Check `classes.unmatched` before interpreting a profile.
+For these unstripped executables, the profiler assigns each PC in
+`.text` to its enclosing function using the sorted ELF entry addresses.
+This matters when a tail jump into a function with a zero-size symbol
+leaves the trace under its caller. When two entries coincide the larger
+symbol takes precedence. Data accesses using `rbp` and `rsp` as bases
+are counted separately. Either count can include more than spills, and
+`rbp` can also hold an ordinary pointer.
 
 On revision `c17caab`, median compile CPU time over three builds was
 0.971 s for Stogir and 12.134 s for Clang, a **12.5× compile speedup**.
@@ -313,3 +320,11 @@ producing identical objects, median SQLite compile cycles fell from
 leaves a 21.8% gap. On CPython's `ceval.c` the native build saved 3.5%,
 and on Linux x86-64 `mm/filemap.c` it saved 2.0%. SQLite at `-O0` and
 the i386 compiler path showed little change.
+
+With C `c170954` and backend `8dd11a1`, 13 further pairs produced the
+same SQLite object throughout. Median CPU times were 1042.07 and 863.24 ms
+(20.7% extra) and cycles were 4.83 B and 3.96 B. The native and LLVM
+profiles counted 10.10 B and 7.36 B instructions in the executables.
+The memory operations based on `rsp` alone differed by 748 M. Including
+`rbp` reduced the difference to 472 M. Measuring the cycle cost of those
+operations requires a separate change to the generated code.

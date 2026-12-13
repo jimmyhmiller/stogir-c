@@ -295,6 +295,33 @@ class Compiled(unittest.TestCase):
         self.assertEqual(result["classes"]["unmatched"], 0)
         self.assertEqual([row[2] for row in result["weighted_asm"]["f"]], ["jmp", "xor", "ret"])
 
+    def test_tail_jump_to_unsized_function(self):
+        obj = self.work / "tail.o"
+        run(["as", "--64", "-o", obj], stdin=b"""
+          .text
+          .type first, @function
+          first: jmp second
+          .size first, .-first
+          .type alias, @function
+          .set alias,first
+          .size alias,0
+          .type second, @function
+          second: mov 8(%rbp),%rax
+                  call *%rax
+                  ret
+        """)
+        path = self.work / "tail.cg"
+        # The trace stays under first after a tail jump to second.
+        # The external call uses a shared object's offset within our text range.
+        path.write_text(f"ob={obj}\nfn=first\n0x0 0 8\n0x2 0 8\n0x6 0 8\n"
+                        "cob=/other\ncfn=outside\ncalls=5 0x2 0\n0x6 0 700\n"
+                        "cfn=0x0000\ncalls=3 0x0 0\n0x6 0 300\n0x8 0 8\n")
+        result = profile(path, obj, ["second"])
+        self.assertEqual(result["exclusive"], {"first": 8, "second": 24})
+        self.assertEqual(result["call_edges"], {"second -> outside": 5, "second -> first": 3})
+        self.assertEqual(result["function_classes"]["second"]["rbp load"], 8)
+        self.assertEqual([row[2] for row in result["weighted_asm"]["second"]], ["mov", "call", "ret"])
+
 
 if __name__ == "__main__":
     unittest.main()
