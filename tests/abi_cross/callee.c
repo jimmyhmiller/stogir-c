@@ -53,3 +53,45 @@ long take_any(int which, AnyArg a, double scale) {
   if (which == 1) return (long)(a.text[0] * scale);
   return (long)(*a.count * scale);
 }
+
+#if defined(__linux__) && defined(__x86_64__)
+#include "aligned.h"
+#include <stdarg.h>
+
+long take_aligned(struct A32 a, struct A64 b, long end) {
+  volatile uintptr_t addr = (uintptr_t)&a | ((uintptr_t)&b >> 1);
+  return (addr & 31) ? -1 : a.data[3] + b.data[7] + end;
+}
+
+long take_variadic(int count, ...) {
+  va_list args;
+  va_start(args, count);
+  long sum = 0;
+  while (count--) sum += va_arg(args, int);
+  struct A32 a = va_arg(args, struct A32);
+  struct A64 b = va_arg(args, struct A64);
+  sum += va_arg(args, long);
+  va_end(args);
+  return sum + a.data[1] + b.data[2] + b.data[7];
+}
+
+// Start one slot into the XMM bank and continue onto the stack.
+int take_wide(double start, int count, ...) {
+  va_list args;
+  va_start(args, count);
+  int ok = start == 2.5;
+  for (int i = 0; i < count; ++i) {
+    __float128 q = va_arg(args, __float128);
+    quad_int v = va_arg(args, quad_int);
+    if (q != 1.0Q + 0x1p-112Q || v[0] != 3 || v[1] != 5 ||
+        v[2] != 7 || v[3] != 11) ok = 0;
+  }
+  va_end(args);
+  return ok;
+}
+
+__float128 mix128(double x, __float128 y, long z, __float128 w)
+{
+    return x * y - w + z;
+}
+#endif

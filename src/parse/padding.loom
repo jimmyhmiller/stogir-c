@@ -1,0 +1,136 @@
+// __builtin_clear_padding operates on object representations. Offsets
+// below are in bits, so adjacent unnamed fields and byte gaps can share
+// a single range. Union alternatives contribute only their common gaps.
+use c.types *;
+use c.ast *;
+use stogir_c.backend as be;
+
+record Gap { first: i64, past: i64 }
+
+fn add(out: List[Gap], first: i64, past: i64) {
+  if first >= past { return; }
+  if len(out) > 0 and out[len(out) - 1].past == first {
+    out[len(out) - 1].past = past;
+  } else {
+    out.push(Gap { first: first, past: past });
+  }
+}
+
+// A reverse-order bit-field allocates from the high bit of each
+// byte. Mirror only the partial boundary bytes. Two gaps in the same
+// byte can arrive in descending order, while intersect needs them sorted.
+fn ordered_gap(out: List[Gap], first: i64, past: i64, reverse: bool) {
+  if not reverse { add(out, first, past); return; }
+  var i = first;
+  while i < past {
+    if i % 8 == 0 and i + 8 <= past {
+      add(out, i, past - past % 8);
+      i = past - past % 8;
+    } else {
+      let byte = i - i % 8;
+      let end = if past < byte + 8 { past } else { byte + 8 };
+      let gap = Gap { first: byte + 8 - (end - byte), past: byte + 8 - (i - byte) };
+      var at = len(out);
+      out.push(gap);
+      while at > 0 and gap.first < out[at - 1].first {
+        out[at] = out[at - 1];
+        at -= 1;
+      }
+      out[at] = gap;
+      i = end;
+    }
+  }
+}
+
+fn intersect(left: List[Gap], right: List[Gap]) -> List[Gap] {
+  let out = List[Gap]();
+  var a = 0;
+  var b = 0;
+  while a < len(left) and b < len(right) {
+    let x = left[a];
+    let y = right[b];
+    add(out, if x.first > y.first { x.first } else { y.first },
+             if x.past < y.past { x.past } else { y.past });
+    if x.past < y.past { a += 1; } else { b += 1; }
+  }
+  out
+}
+
+// Only array members of a union need to enumerate their repeated gaps.
+// Other arrays use a loop, independent of the number of elements.
+fn ranges(env: TypeEnv, t: CType) -> List[Gap] {
+  let bits = 8 * type_size(env, t);
+  var out = List[Gap]();
+  if bits <= 0 { return out; }
+  match unqual(t) {
+    TyStruct(tag) | TyUnion(tag) => {
+      let d = env.tags[tag];
+      var pos = 0;
+      if d.is_union { add(out, 0, bits); }
+      for f in d.fields {
+        if f.is_bitfield and f.name == "" { continue; }
+        let first = 8 * f.offset + (if f.is_bitfield { f.bit_offset } else { 0 });
+        let past = first + (if f.is_bitfield { f.bit_width } else { 8 * type_size(env, f.ty) });
+        let part = if d.is_union { List[Gap]() } else { out };
+        ordered_gap(part, pos, first, d.reverse);
+        if not f.is_bitfield {
+          for g in ranges(env, f.ty) { add(part, first + g.first, first + g.past); }
+        }
+        if d.is_union {
+          ordered_gap(part, past, bits, d.reverse);
+          out = intersect(out, part);
+          if len(out) == 0 { return out; }
+        } else { pos = past; }
+      }
+      if not d.is_union { ordered_gap(out, pos, bits, d.reverse); }
+    }
+    TyArray(el, count, true, false, _) => {
+      let stride = 8 * type_size(env, el);
+      let inner = ranges(env, el);
+      if len(inner) == 0 { return out; }
+      for i in 0..count {
+        for g in inner { add(out, i * stride + g.first, i * stride + g.past); }
+      }
+    }
+    TyLDouble | TyFloat64x if is_x87_ty(env, t) => add(out, 80, bits)
+    TyComplex(el) if is_x87_ty(env, el) => {
+      add(out, 80, bits / 2);
+      add(out, bits / 2 + 80, bits);
+    }
+    _ => {}
+  }
+  out
+}
+
+fn at(env: TypeEnv, base: Expr, index: i64, ln: i64) -> Expr {
+  if index == 0 { return base; }
+  EBin(BIN_ADD, base, EInt(index, size_type(env), ln), TyPtr(TyUChar), ln)
+}
+
+fn clear(env: TypeEnv, out: List[Stmt], base: Expr, first: i64, past: i64, ln: i64) {
+  var pos = first;
+  while pos < past {
+    let addr = at(env, base, pos / 8, ln);
+    if pos % 8 == 0 and pos + 8 <= past {
+      let n = (past - pos) / 8;
+      let args = [addr, EInt(0, TyInt, ln), EInt(n, size_type(env), ln)];
+      out.push(SExpr(EBuiltin(BI_MEMSET, args, TyVoid, ln), ln));
+      pos += n * 8;
+    } else {
+      let stop = (pos / 8 + 1) * 8;
+      let end = if past < stop { past } else { stop };
+      let mask = 255 - be::bit_shl(be::bit_shl(1, end - pos) - 1, pos % 8);
+      let cell = EDeref(addr, TyUChar, ln);
+      out.push(SExpr(ECompoundAssign(BIN_BAND, cell, EInt(mask, TyInt, ln), TyInt, TyUChar, ln), ln));
+      pos = end;
+    }
+  }
+}
+
+fn clear_gap(env: TypeEnv, out: List[Stmt], base: Expr, first: i64, past: i64, reverse: bool, ln: i64) {
+  if first >= past { return; }
+  if not reverse { clear(env, out, base, first, past, ln); return; }
+  let ranges = List[Gap]();
+  ordered_gap(ranges, first, past, true);
+  for g in ranges { clear(env, out, base, g.first, g.past, ln); }
+}

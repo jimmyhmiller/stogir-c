@@ -3,7 +3,7 @@
 
 #define FLT_RADIX 2
 #define FLT_ROUNDS 1
-#define FLT_EVAL_METHOD 0
+#define FLT_EVAL_METHOD __FLT_EVAL_METHOD__
 
 #define FLT_MANT_DIG 24
 #define FLT_DIG 6
@@ -46,5 +46,115 @@
 #define LDBL_HAS_SUBNORM 1
 
 #define DECIMAL_DIG __DECIMAL_DIG__
+
+#if __STDC_VERSION__ > 201710L || defined(__STDC_WANT_IEC_60559_BFP_EXT__)
+#define FLT_NORM_MAX FLT_MAX
+#define DBL_NORM_MAX DBL_MAX
+#define LDBL_NORM_MAX LDBL_MAX
+#ifndef INFINITY
+#define INFINITY __builtin_inff()
+#endif
+#ifndef NAN
+#define NAN __builtin_nanf("")
+#endif
+#define FLT_SNAN __builtin_nansf("")
+#define DBL_SNAN __builtin_nans("")
+#define LDBL_SNAN __builtin_nansl("")
+#endif
+
+
+/* IEC 60559 interchange and extended types. Use typed literals so
+   generic selection and constant evaluation retain the requested type. */
+#if defined(__STDC_WANT_IEC_60559_TYPES_EXT__)
+#ifdef __FLT16_MANT_DIG__
+#define FLT16_MANT_DIG __FLT16_MANT_DIG__
+#define FLT16_DIG __FLT16_DIG__
+#define FLT16_DECIMAL_DIG __FLT16_DECIMAL_DIG__
+#define FLT16_MIN_EXP __FLT16_MIN_EXP__
+#define FLT16_MIN_10_EXP __FLT16_MIN_10_EXP__
+#define FLT16_MAX_EXP __FLT16_MAX_EXP__
+#define FLT16_MAX_10_EXP __FLT16_MAX_10_EXP__
+#define FLT16_MAX __FLT16_MAX__
+#define FLT16_NORM_MAX __FLT16_NORM_MAX__
+#define FLT16_EPSILON __FLT16_EPSILON__
+#define FLT16_MIN __FLT16_MIN__
+#define FLT16_TRUE_MIN __FLT16_DENORM_MIN__
+#define FLT16_HAS_SUBNORM __FLT16_HAS_DENORM__
+#define FLT16_SNAN __builtin_nansf16("")
+#endif
+#define FLT32_MANT_DIG FLT_MANT_DIG
+#define FLT32_DIG FLT_DIG
+#define FLT32_DECIMAL_DIG FLT_DECIMAL_DIG
+#define FLT32_MIN_EXP FLT_MIN_EXP
+#define FLT32_MIN_10_EXP FLT_MIN_10_EXP
+#define FLT32_MAX_EXP FLT_MAX_EXP
+#define FLT32_MAX_10_EXP FLT_MAX_10_EXP
+#define FLT32_MAX 0x1.fffffep127f32
+#define FLT32_NORM_MAX FLT32_MAX
+#define FLT32_EPSILON 0x1p-23f32
+#define FLT32_MIN 0x1p-126f32
+#define FLT32_TRUE_MIN 0x1p-149f32
+#define FLT32_SNAN __builtin_nansf32("")
+
+#define FLT64_MANT_DIG DBL_MANT_DIG
+#define FLT64_DIG DBL_DIG
+#define FLT64_DECIMAL_DIG DBL_DECIMAL_DIG
+#define FLT64_MIN_EXP DBL_MIN_EXP
+#define FLT64_MIN_10_EXP DBL_MIN_10_EXP
+#define FLT64_MAX_EXP DBL_MAX_EXP
+#define FLT64_MAX_10_EXP DBL_MAX_10_EXP
+#define FLT64_MAX 0x1.fffffffffffffp1023f64
+#define FLT64_NORM_MAX FLT64_MAX
+#define FLT64_EPSILON 0x1p-52f64
+#define FLT64_MIN 0x1p-1022f64
+#define FLT64_TRUE_MIN 0x1p-1074f64
+#define FLT64_SNAN __builtin_nansf64("")
+
+#define FLT32X_MANT_DIG DBL_MANT_DIG
+#define FLT32X_DIG DBL_DIG
+#define FLT32X_DECIMAL_DIG DBL_DECIMAL_DIG
+#define FLT32X_MIN_EXP DBL_MIN_EXP
+#define FLT32X_MIN_10_EXP DBL_MIN_10_EXP
+#define FLT32X_MAX_EXP DBL_MAX_EXP
+#define FLT32X_MAX_10_EXP DBL_MAX_10_EXP
+#define FLT32X_MAX 0x1.fffffffffffffp1023f32x
+#define FLT32X_NORM_MAX FLT32X_MAX
+#define FLT32X_EPSILON 0x1p-52f32x
+#define FLT32X_MIN 0x1p-1022f32x
+#define FLT32X_TRUE_MIN 0x1p-1074f32x
+#define FLT32X_SNAN __builtin_nansf32x("")
+
+#if __LDBL_MANT_DIG__ == 64
+#define FLT64X_MANT_DIG LDBL_MANT_DIG
+#define FLT64X_DIG LDBL_DIG
+#define FLT64X_DECIMAL_DIG LDBL_DECIMAL_DIG
+#define FLT64X_MIN_EXP LDBL_MIN_EXP
+#define FLT64X_MIN_10_EXP LDBL_MIN_10_EXP
+#define FLT64X_MAX_EXP LDBL_MAX_EXP
+#define FLT64X_MAX_10_EXP LDBL_MAX_10_EXP
+#define FLT64X_MAX 0x1.fffffffffffffffep16383f64x
+#define FLT64X_NORM_MAX FLT64X_MAX
+#define FLT64X_EPSILON 0x1p-63f64x
+#define FLT64X_MIN 0x1p-16382f64x
+#define FLT64X_TRUE_MIN 0x1p-16445f64x
+#define FLT64X_SNAN __builtin_nansf64x("")
+#endif
+
+#if defined(__x86_64__) || defined(__i386__)
+#define FLT128_MANT_DIG 113
+#define FLT128_DIG 33
+#define FLT128_DECIMAL_DIG 36
+#define FLT128_MIN_EXP (-16381)
+#define FLT128_MIN_10_EXP (-4931)
+#define FLT128_MAX_EXP 16384
+#define FLT128_MAX_10_EXP 4932
+#define FLT128_MAX 0x1.ffffffffffffffffffffffffffffp16383f128
+#define FLT128_NORM_MAX FLT128_MAX
+#define FLT128_EPSILON 0x1p-112f128
+#define FLT128_MIN 0x1p-16382f128
+#define FLT128_TRUE_MIN 0x1p-16494f128
+#define FLT128_SNAN __builtin_nansf128("")
+#endif
+#endif
 
 #endif

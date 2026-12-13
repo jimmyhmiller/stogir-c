@@ -3,7 +3,7 @@
 ;;;
 ;;; Zero C language logic lives here: only handle-based construction of CIR
 ;;; functions, global data sections/relocations, native-backend compilation
-;;; (-O0..-O3, AArch64 macOS & x86-64 Linux), object emission, and linking.
+;;; (-O0..-O3, AArch64 macOS, AArch64 and x86-64 Linux), object emission, and linking.
 (module stogir_c.backend)
 (import "coil.alloc" :as alloc :use [malloc-allocator box!])
 (import "coil.arraylist" :use [ArrayList])
@@ -12,6 +12,7 @@
 (import "coil.cc" :as cc)
 (import "coil.string" :as str :use [StringBuilder])
 (import "coil.fs" :as fs)
+(import "coil.io" :as io)
 (import "coil.os" :as os)
 (import "coil.path" :as path)
 (import "coil.fail" :as fail)
@@ -25,6 +26,7 @@
 
 (defstruct Unit
   [(x64 bool)
+   (arm-linux bool)
    (opt i32)
    (ta (ptr asm/Asm))
    (work (ptr nb/Work))
@@ -33,7 +35,10 @@
    (sym-map (HashMap String u32))
    ;; ELF visibility by symbol number (STV: 0 default, 1 internal, 2 hidden,
    ;; 3 protected); a symbol past the end is default.
-   (vis (ArrayList u8))])
+   (vis (ArrayList u8))
+   ;; Per-function source rows and frame locations. Empty without -g.
+   (rows (ArrayList u64))
+   (offsets (ArrayList i64))])
 
 (defn get-unit [(h i64)] (-> (ptr Unit))
   (primitive/cast (ptr Unit) h))
@@ -43,20 +48,23 @@
     (push-str! (mut sb) s)
     (finish! (mut sb))))
 
-;; Create a compilation unit for a target (x64=false -> arm64 macOS Mach-O, x64=true -> x86-64 Linux ELF)
-(defn unit-new [(x64 bool) (opt i64)] (-> i64)
+;; The instruction set and object format are independent for AArch64.
+(defn unit-new [(x64 bool) (arm-linux bool) (opt i64)] (-> i64)
   (let [ta (box! (malloc-allocator) asm/Asm (asm/Asm::new))
         work (nb/work-create x64)
         dummy-f (primitive/cast (ptr cir/Func) 0)
         u (box! (malloc-allocator) Unit
-                (Unit :x64 x64
+                (Unit :x64 x64 :arm-linux arm-linux
                       :opt (cast i32 opt)
                       :ta ta
                       :work work
                       :func dummy-f
                       :has-func false
                       :sym-map (HashMap::new [String u32] (malloc-allocator))
+                      :rows (ArrayList::new [u64] (malloc-allocator))
+                      :offsets (ArrayList::new [i64] (malloc-allocator))
                       :vis (ArrayList::new [u8] (malloc-allocator))))]
+    (set! (.aapcs64 ta) arm-linux)
     (primitive/cast i64 u)))
 
 (defn unit-free [(h i64)] (-> void)
@@ -70,6 +78,8 @@
     (alloc/destroy [asm/Asm] (malloc-allocator) (.ta u))
     (free! (field u sym-map))
     (free! (field u vis))
+    (free! (field u rows))
+    (free! (field u offsets))
     (alloc/destroy [Unit] (malloc-allocator) u)
     0))
 
@@ -78,15 +88,18 @@
   (let [u (get-unit h)]
     (match (get (field u sym-map) name)
       (Some [found]
-        (when (> binding 0)
+        (when (>= binding 0)
           (let [sp (asm/sym-at (.ta u) found)]
             (when (< (.sect sp) 0)
+              (when (and (.arm-linux u) (= binding 0)) (set! (.local-address sp) true))
               (set! (.binding sp) (cast u8 binding)))))
         (cast i64 found))
       (None []
         (let [owned (copy-to-malloc name)
               eff-bind (if (< binding 0) (: 1 u8) (cast u8 binding))
               sid (asm/sym-add-undef! (.ta u) owned eff-bind)]
+          (when (and (.arm-linux u) (= binding 0))
+            (set! (.local-address (asm/sym-at (.ta u) sid)) true))
           (insert! (mut (field u sym-map)) owned sid)
           (cast i64 sid))))))
 
@@ -103,6 +116,8 @@
     (while (<= (len (field u vis)) sym)
       (push! (mut (field u vis)) (: 0 u8)))
     (set! (mut (field u vis)) sym (cast u8 v))
+    (when (.arm-linux u)
+      (set! (.local-address (asm/sym-at (.ta u) (cast u32 sym))) (or (= v 1) (= v 2))))
     0))
 
 ;; Always creates a fresh unique local symbol (for string literals, static locals, etc.)
@@ -129,6 +144,13 @@
             (buf/buf-free! tp)
             (asm/sym-def! (.ta u) (cast u32 sym) sect off n)
             off)))))
+
+(defn unique-object [(h i64) (sym i64) (size i64)] (-> void)
+  (nb/unique-object! (.work (get-unit h)) (cast u32 sym) size))
+
+(defn immutable-data [(h i64) (sym i64) (bytes (loom/List i64))] (-> void)
+  (let [data (nb/immutable-data! (.work (get-unit h)) (cast u32 sym) (len bytes))]
+    (for i (range 0 (len bytes)) (push! data (cast u8 (get bytes i))))))
 
 (defn define-bss [(h i64) (sym i64) (size i64) (align i64)] (-> i64)
   (let [u (get-unit h)
@@ -190,18 +212,80 @@
     (set! (.has-func u) false)
     0))
 
+(defn set-location [(h i64) (line i64)] (-> void)
+  (cir/set-loc! (.func (get-unit h)) (cast u64 line)))
+
+;; The backend numbers frame locations by alloca ordinal. Keep them indexed
+;; by the original CIR value number so the front end can look up locals.
+(defn func-debug-compile [(h i64) (sym i64)] (-> void)
+  (let [u (get-unit h)
+        f (.func u)
+        a (malloc-allocator)
+        (mut marks) (ArrayList::new [u64] a)
+        (mut objects) (ArrayList::new [i64] a)
+        (mut locs) (ArrayList::new [u64] a)
+        (mut track) (ArrayList::new [u32] a)]
+    (cir/finish! f)
+    (clear! (mut (field u rows)))
+    (clear! (mut (field u offsets)))
+    (set! (.optimize-debug (.ta u)) true)
+    (nb/compile-debug! f (.ta u) (cast u32 sym) (.opt u)
+                       (mut (field u rows)) (mut marks) (mut objects) track (mut locs) (.work u))
+    (for i (range 0 (cast i64 (cir/value-count f)))
+      (push! (mut (field u offsets)) 0))
+    (for i (range 0 (len (.allocas f)))
+      (when (< i (len objects))
+        (set! (mut (field u offsets)) (cast i64 (get (.allocas f) i)) (get objects i))))
+    (free! (mut marks))
+    (free! (mut objects))
+    (free! (mut locs))
+    (free! (mut track))
+    (cir/func-free! f)
+    (alloc/destroy [cir/Func] a f)
+    (set! (.has-func u) false)
+    0))
+
+(defn debug-row-count [(h i64)] (-> i64)
+  (/ (len (.rows (get-unit h))) 2))
+
+(defn debug-row [(h i64) (i i64)] (-> i64)
+  (cast i64 (get (.rows (get-unit h)) i)))
+
+(defn debug-offset [(h i64) (id i64)] (-> i64)
+  (let [u (get-unit h)]
+    (if (or (< id 0) (>= id (len (.offsets u)))) 0 (get (.offsets u) id))))
+
 (defn new-block [(h i64)] (-> i64)
   (cast i64 (cir/new-block! (.func (get-unit h)))))
 
-(defn set-block [(h i64) (b i64)] (-> void)
-  (cir/set-block! (.func (get-unit h)) (cast u32 b))
+;; The optimizing backend inserts calls at the heads of the surviving
+;; blocks. The direct backend emits the blocks exactly as built here.
+(defn trace-blocks [(h i64) (symbol i64)] (-> void)
+  (set! (.trace-pc (.func (get-unit h))) (+ symbol 1))
   0)
+
+(defn set-block [(h i64) (b i64)] (-> void)
+  (let [u (get-unit h)
+        f (.func u)]
+    (cir/set-block! f (cast u32 b))
+    (when (and (!= (.trace-pc f) 0) (< (cast i64 (.opt u)) 2))
+      (let [empty (loom/new-list [i64])]
+        (stogir_c.backend.call h (- (.trace-pc f) 1) -1 empty empty empty false)))
+    0))
 
 (defn cur-block [(h i64)] (-> i64)
   (cast i64 (cir/cur-block (.func (get-unit h)))))
 
 (defn terminated? [(h i64)] (-> bool)
   (cir/terminated? (.func (get-unit h))))
+
+(defn close-unused-target [(h i64) (b i64)] (-> void)
+  (let [f (.func (get-unit h))
+        block (cast u32 b)]
+    (when (= (.term (cir/blk f block)) (cir/none))
+      (cir/set-block! f block)
+      (cir/unreachable! f))
+    0))
 
 (defn seal-block [(h i64) (b i64)] (-> void)
   (cir/seal-block! (.func (get-unit h)) (cast u32 b))
@@ -223,13 +307,27 @@
         al (if (< align 1) 1 align)]
     (cast i64 (cir/alloca! (.func (get-unit h)) sz al))))
 
+(defn grow-alloca [(h i64) (slot i64) (size i64)] (-> void)
+  (let [f (.func (get-unit h))
+        v (cast u32 slot)]
+    (when (< (.imm (cir/val f v)) size)
+      (cir/resize-alloca! f v size)))
+  0)
+
 (defn dyn-alloca [(h i64) (bytes-val i64) (align i64)] (-> i64)
   (let [al (if (< align 16) 16 align)]
     (cast i64 (cir/op1! (.func (get-unit h)) cop/OP-DYNALLOCA cop/T-I64 (cast u32 bytes-val) al 0))))
 
 ;; Constants & symbols
+(defn nonzero-constant? [(h i64) (v i64)] (-> bool)
+  (let [x (cir/val (.func (get-unit h)) (cast u32 v))]
+    (and (= (cast i64 (.op x)) cop/OP-CONST) (!= (.imm x) 0))))
+
 (defn iconst [(h i64) (v i64)] (-> i64)
   (cast i64 (cir/const! (.func (get-unit h)) cop/T-I64 (cast u64 v) (: 0 u64))))
+
+(defn vector-zero [(h i64)] (-> i64)
+  (cast i64 (cir/const! (.func (get-unit h)) cop/T-V128 (: 0 u64) (: 0 u64))))
 
 (defn i128const [(h i64) (lo i64) (hi i64)] (-> i64)
   (cast i64 (cir/const! (.func (get-unit h)) cop/T-I128 (cast u64 lo) (cast u64 hi))))
@@ -237,6 +335,8 @@
 (defn f32-bits-u32 [(v f64)] (-> u32)
   (let [(mut f) (cast f32 v)]
     (load (primitive/cast (ptr u32) (mut f)))))
+
+(defn round-f32 [(v f64)] (-> f64) (cast f64 (cast f32 v)))
 
 (defn f64-bits-u64 [(v f64)] (-> u64)
   (let [(mut d) v]
@@ -368,8 +468,8 @@
 ;; Object emission & linking
 (defn emit-object [(h i64) (path String)] (-> bool)
   (let [u (get-unit h)]
-    (if (.x64 u)
-        (obj/emit-elf! (.ta u) (field u vis) path)
+    (if (or (.x64 u) (.arm-linux u))
+        (obj/emit-elf! (.ta u) (field u vis) path (.arm-linux u))
         (obj/emit-macho! (.ta u) (field u vis) path))))
 
 (defn run-linker [(args (loom/List String))] (-> i64)
@@ -384,12 +484,41 @@
 
 (extern exit :cc (cc/C) [i32] (-> never))
 (extern strtod :cc (cc/C) [(ptr i8) (ptr (ptr i8))] (-> f64))
+(extern strtof :cc (cc/C) [(ptr i8) (ptr (ptr i8))] (-> f32))
 (extern access :cc (cc/C) [(ptr i8) i32] (-> i32))
 (extern getenv :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
 (extern getpid :cc (cc/C) [] (-> i32))
 (extern unlink :cc (cc/C) [(ptr i8)] (-> i32))
 (defstruct ClockTime [(sec i64) (nsec i64)])
 (extern clock_gettime :cc (cc/C) [i32 (ptr ClockTime)] (-> i32))
+
+;; On both supported hosts RLIMIT_STACK is 3 and rlim_t is 64 bits.
+;; Deeply nested C types and expressions use the compiler's own call
+;; stack. Allow it to grow on demand, respecting the user's hard limit.
+;; Restore the original limit before launching any linker or assembler.
+(defstruct StackLimit [(soft u64) (hard u64)])
+(extern getrlimit :cc (cc/C) [i32 (ptr StackLimit)] (-> i32))
+(extern setrlimit :cc (cc/C) [i32 (ptr StackLimit)] (-> i32))
+
+(defn compiler-stack [] (-> i64)
+  (let [limits (primitive/alloc-stack StackLimit)]
+    (if (!= (getrlimit 3 limits) 0)
+        -1
+        (let [old (.soft limits)
+              target (if (< (.hard limits) 268435456) (.hard limits) (: 268435456 u64))]
+          (if (>= old target)
+              -1
+              (do
+                (set! (.soft limits) target)
+                (if (= (setrlimit 3 limits) 0) (cast i64 old) -1)))))))
+
+(defn restore-stack [(old i64)] (-> void)
+  (when (>= old 0)
+    (let [limits (primitive/alloc-stack StackLimit)]
+      (when (= (getrlimit 3 limits) 0)
+        (set! (.soft limits) (cast u64 old))
+        (setrlimit 3 limits))))
+  0)
 
 (defn get-pid [] (-> i64) (cast i64 (getpid)))
 ;; CLOCK_MONOTONIC is 1 on Linux and 6 on Darwin.
@@ -398,6 +527,26 @@
     (when (!= (clock_gettime (os/os-pick (: 1 i32) (: 6 i32) (: 1 i32)) ts) 0)
       (panic "stogir-cc: clock_gettime(CLOCK_MONOTONIC) failed"))
     (+ (* (.sec ts) 1000000) (/ (.nsec ts) 1000))))
+
+(extern localtime_r :cc (cc/C) [(ptr i64) (ptr i8)] (-> (ptr i8)))
+(extern gmtime_r :cc (cc/C) [(ptr i64) (ptr i8)] (-> (ptr i8)))
+(extern strftime :cc (cc/C) [(ptr i8) u64 (ptr i8) (ptr i8)] (-> u64))
+
+;;; The local wall clock or, given an epoch, that instant in UTC.
+;;; Keep struct tm opaque to the bridge, with space and alignment for
+;;; the libc variants on Linux and Darwin.
+(defn calendar-time [(epoch i64)] (-> String)
+  (let [ts (primitive/alloc-stack ClockTime)
+        tm (primitive/cast (ptr i8) (primitive/alloc-stack (array i64 16)))
+        buf (primitive/cast (ptr i8) (primitive/alloc-stack (array u8 32)))
+        value (if (< epoch 0)
+                  (if (= (clock_gettime 0 ts) 0)
+                      (localtime_r (field ts sec) tm)
+                      (primitive/cast (ptr i8) 0))
+                  (do (store! (field ts sec) epoch) (gmtime_r (field ts sec) tm)))]
+    (if (or (= (primitive/cast i64 value) 0) (!= (strftime buf 32 c"%b %e %Y %H:%M:%S" value) 20))
+        ""
+        (copy-to-malloc (str/from-cstr buf)))))
 
 ;;; A path the operating system gives for the running executable, into BUF of
 ;;; 4096 bytes when it needs room; null when it cannot say. Darwin's
@@ -457,6 +606,16 @@
     (primitive/free (primitive/cast (ptr i8) c))
     (= r (: 0 i32))))
 
+(defn read-stdin [] (-> String)
+  (match (io/read-to-string (malloc-allocator) (io/stdin))
+    (Ok [s] s)
+    (Err [_] (do (eprintln "stogir-cc: cannot read stdin") (exit (: 1 i32))))))
+
+(defn sym-weak [(h i64) (id i64)] (-> void)
+  (let [s (asm/sym-at (.ta (get-unit h)) (cast u32 id))]
+    (set! (.binding s) (: 2 u8))
+    0))
+
 (defn read-file [(path String)] (-> String)
   (match (fs/read-file (malloc-allocator) path)
     (Ok [bytes] (cast String bytes))
@@ -481,11 +640,23 @@
 
 (defn host-target [] (-> String) (host-target-name))
 
+(defn working-directory [] (-> String)
+  (match (os/current-dir (malloc-allocator))
+    (Ok [s] s)
+    (Err [_] "")))
+
 (defn env-get [(name String)] (-> String)
   (let [c (str/to-cstr (malloc-allocator) name)
         p (getenv c)]
     (primitive/free (primitive/cast (ptr i8) c))
     (if (= (primitive/cast i64 p) 0) "" (copy-to-malloc (str/from-cstr p)))))
+
+(defn parse-f32 [(s String)] (-> f64)
+  (let [c (str/to-cstr (malloc-allocator) s)
+        (mut end) (primitive/cast (ptr i8) 0)
+        v (strtof c (mut end))]
+    (primitive/free (primitive/cast (ptr i8) c))
+    (cast f64 v)))
 
 (defn parse-f64 [(s String)] (-> f64)
   (let [c (str/to-cstr (malloc-allocator) s)
@@ -502,3 +673,92 @@
 (defn urem64 [(a i64) (b i64)] (-> i64) (if (= b 0) 0 (cast i64 (% (cast u64 a) (cast u64 b)))))
 (defn ult64 [(a i64) (b i64)] (-> bool) (< (cast u64 a) (cast u64 b)))
 (defn ule64 [(a i64) (b i64)] (-> bool) (<= (cast u64 a) (cast u64 b)))
+
+;; Views of the native assembler for the GNU assembly output path. The
+;; underlying buffers live until unit-free. Only x86 has rel32 branches.
+(defn direct-symbols [(h i64) (absolute bool)] (-> void)
+  (set! (.absolute-symbols (.ta (get-unit h))) absolute)
+  (set! (.direct-symbols (.ta (get-unit h))) true)
+  0)
+
+(defn omit-frame-pointer [(h i64)] (-> void)
+  (set! (.omit-frame-pointer (.ta (get-unit h))) true)
+  0)
+
+(defn fixed-registers [(h i64) (mask i64)] (-> void)
+  (set! (.fixed-registers (.ta (get-unit h))) mask)
+  0)
+
+(defn return-signing [(h i64) (mode i64)] (-> void)
+  (set! (.return-signing (.ta (get-unit h))) mode)
+  0)
+
+(defn no-implicit-simd [(h i64)] (-> void)
+  (set! (.no-implicit-simd (.ta (get-unit h))) true)
+  0)
+
+(defn no-jump-tables [(h i64)] (-> void)
+  (set! (.no-jump-tables (.ta (get-unit h))) true)
+  0)
+
+(defn pointer-tables [(h i64)] (-> void)
+  (set! (.pointer-tables (.ta (get-unit h))) true)
+  0)
+
+(defn code-anchor? [(h i64) (id i64)] (-> bool)
+  (let [s (asm/sym-at (.ta (get-unit h)) (cast u32 id))]
+    (and (= (.sect s) asm/SEC-TEXT) (= (.size s) 0) (= (len (.name s)) 0))))
+
+(defn keep-branches [(h i64)] (-> void)
+  (when (.arm-linux (get-unit h)) (no-jump-tables h))
+  (set! (.keep-local-rel32 (.ta (get-unit h))) true)
+  0)
+
+(defn keep-control [(h i64)] (-> void)
+  (keep-branches h)
+  (set! (.control-relocs (.ta (get-unit h))) true)
+  0)
+
+(defn symbol-count [(h i64)] (-> i64)
+  (cast i64 (asm/sym-count (.ta (get-unit h)))))
+
+(defn symbol-name [(h i64) (id i64)] (-> String)
+  (obj/sym-display-name (.ta (get-unit h)) id ""))
+
+(defn symbol-section [(h i64) (id i64)] (-> i64)
+  (.sect (asm/sym-at (.ta (get-unit h)) (cast u32 id))))
+
+(defn symbol-binding [(h i64) (id i64)] (-> i64)
+  (cast i64 (.binding (asm/sym-at (.ta (get-unit h)) (cast u32 id)))))
+
+(defn symbol-visibility [(h i64) (id i64)] (-> i64)
+  (let [u (get-unit h)]
+    (if (< id (len (.vis u))) (cast i64 (get (.vis u) id)) 0)))
+
+(defn symbol-offset [(h i64) (id i64)] (-> i64)
+  (.off (asm/sym-at (.ta (get-unit h)) (cast u32 id))))
+
+(defn symbol-size [(h i64) (id i64)] (-> i64)
+  (.size (asm/sym-at (.ta (get-unit h)) (cast u32 id))))
+
+(defn section-byte [(h i64) (sect i64) (at i64)] (-> i64)
+  (let [sec (asm/sect-at (.ta (get-unit h)) sect)]
+    (cast i64 (load (index (.data (.data sec)) at)))))
+
+(defn reloc-count [(h i64)] (-> i64)
+  (len (.relocs (.ta (get-unit h)))))
+
+(defn reloc-info [(h i64) (id i64) (which i64)] (-> i64)
+  (let [r (get (.relocs (.ta (get-unit h))) id)]
+    (cond (= which 0) (.sect r)
+          (= which 1) (.off r)
+          (= which 2) (cast i64 (.sym r))
+          (= which 3) (cast i64 (.kind r))
+          :else (.addend r))))
+
+(extern mkstemp :cc (cc/C) [(ptr i8)] (-> i32))
+(extern close :cc (cc/C) [i32] (-> i32))
+(defn temporary-file [] (-> String)
+  (let [path (str/to-cstr (malloc-allocator) "/tmp/stogir-XXXXXX")
+        fd (mkstemp path)]
+    (if (< fd 0) "" (do (close fd) (str/from-cstr path)))))

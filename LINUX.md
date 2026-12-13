@@ -1,0 +1,454 @@
+# Building and testing Linux on x86 and arm64
+
+Use a clean kernel source tree, a separate output directory for each
+configuration, and absolute paths. A release build of the compiler makes
+a substantial difference on large translation units.
+
+```sh
+export COIL=/path/to/coil
+./tools/build.sh --release
+export KERNEL=/path/to/linux-7.3
+export CC_STOGIR="$PWD/out/bin/stogir-cc"
+export BUILD="$PWD/out/linux64"
+python3 tools/kernel.py --kernel "$KERNEL" --build "$BUILD" \
+  --config defconfig -j8 --boot --accel kvm --cpus 4 --module-test
+```
+
+The release command uses LLVM to build the compiler executable. Stogir
+compiles target C, including the compressed kernel, vDSO, real-mode boot
+code and modules. Pass `--stogir-hostcc` to use the same Stogir
+executable for native host C tools, including Kconfig, objtool and
+modpost. This leaves the host ABI unchanged when targeting i386 or arm64.
+Without that flag Kbuild chooses its usual compiler for host programs.
+Stogir preprocesses .S inputs and invokes GNU as on Linux. The
+driver also uses the assembler for C output that requires GNU assembly.
+Kbuild still runs binutils, objtool, modpost
+and its normal linking and signing steps. No kernel source patches are
+required.
+
+Use a recent Coil with the sibling backend checkout (tested with Coil
+d77d62), a host C toolchain, Python 3, and the normal kernel build
+prerequisites. These include make, flex, bison, bc, perl, OpenSSL, libelf
+and compression tools. Large configs may also require development libraries
+for host tools. Allow tens of GiB of space per large build and sufficient
+RAM for parallel jobs. In particular, objtool on an allyesconfig vmlinux
+can exceed a 12 GiB virtual memory limit. Boot tests use qemu-system-x86_64,
+and IMA appraisal of signed modules requires evmctl. Omit `--accel kvm`
+for software emulation and increase `--timeout` if needed.
+
+## Building all configured targets
+
+```sh
+for arch in x86_64 i386
+do
+  python3 tools/kernel.py --kernel "$KERNEL" --build "$PWD/out/mod-$arch" \
+    --arch "$arch" --config allmodconfig -j8 || exit 1
+done
+python3 tools/kernel.py --kernel "$KERNEL" --build "$PWD/out/yes64" \
+  --config allyesconfig -j8
+```
+
+These commands run Kbuild's configuration target, then build bzImage
+and all configured modules. Use `--resume` for an existing .config.
+When changing the compiler binary in place use a fresh build directory
+so Kbuild cannot reuse objects from an earlier compiler. The equivalent
+manual commands for 64-bit allmodconfig are
+
+```sh
+out="$PWD/out/manual"
+version=$(ARCH=x86_64 "$KERNEL/scripts/min-tool-version.sh" gcc)
+make -C "$KERNEL" O="$out" ARCH=x86_64 CC="$CC_STOGIR -fgnuc-version=$version" allmodconfig
+make -C "$KERNEL" O="$out" ARCH=x86_64 CC="$CC_STOGIR -fgnuc-version=$version" -j8 bzImage modules
+```
+
+For i386 set ARCH=i386 and add `-m32` to CC. The GNU compatibility
+version selects the kernel headers' GNU C paths. Kbuild determines
+feature availability through its compiler probes. Check the generated
+.config when comparing compilers. allmodconfig and allyesconfig select
+different subsets of the kernel and cannot cover mutually exclusive
+architectures, drivers or compiler-dependent instrumentation.
+
+## Cross-compiling for Linux arm64
+
+On an x86-64 Linux host, put the GNU `aarch64-linux-gnu-` binutils on
+PATH. Boot tests use qemu-system-aarch64 with a virtual Arm machine and
+software emulation. The following commands use the same Stogir binary for
+host and target C. The second command checks the CRC64 implementation
+and four RAID6 NEON variants against scalar results in a temporary module
+linked to the actual objects in the first build. It expects the Linux 7.3
+arm64 defconfig object paths and kernel SIMD API.
+
+```sh
+arm="$PWD/out/arm64"
+python3 tools/kernel.py --kernel "$KERNEL" --build "$arm" --arch arm64 \
+  --config defconfig --gnuc-version 13.3.0 --stogir-hostcc -j10 \
+  --boot --cpus 4 --module-test
+cp "$arm/arch/arm64/boot/stogir-boot.log" "$arm/defconfig.log"
+python3 tools/kernel.py --kernel "$KERNEL" --build "$arm" --arch arm64 \
+  --gnuc-version 13.3.0 --stogir-hostcc --boot-only --cpus 4 --neon-test
+```
+
+The separate ABI tests use aarch64-linux-gnu-gcc, the target libc and
+qemu-aarch64. Add `--sysroot /path/to/root` if the cross toolchain and
+target files are installed under a separate root. These tests mix callers
+and callees built by both compilers, exercise TLS in shared objects, run
+packed arithmetic and inspect signed returns and patchable entries.
+
+```sh
+python3 tools/test_arm64.py
+python3 tools/gcc_torture.py /path/to/gcc/testsuite/gcc.c-torture --arch arm64 -O2
+```
+
+## Verified builds
+
+These are completed builds during development on x86-64 Linux.
+Counts are linked .ko files, including the ones Kbuild produces in an
+allyesconfig build. A successful build requires completion of the final
+link and modpost. Booting tests a smaller subset of that code.
+
+| Linux | Architecture | Configuration | Modules |
+| --- | --- | --- | ---: |
+| 7.3 | arm64 | defconfig | 1,701 |
+| 7.3 | arm64 | allmodconfig | 10,731 |
+| 7.3 | arm64 | allyesconfig | 66 |
+| 7.3 | x86_64 | defconfig | 12 |
+| 7.3 | x86_64 | allmodconfig | 11,171 |
+| 7.3 | x86_64 | allyesconfig | 66 |
+| 7.3 | i386 | defconfig with extra self-tests | 12 |
+| 7.3 | i386 | allmodconfig | 11,047 |
+| 7.3 | i386 | allyesconfig | 57 |
+| 6.18 | x86_64 | allmodconfig | 10,642 |
+| 6.18 | i386 | allmodconfig | 10,531 |
+| 6.12 | x86_64 | allmodconfig | 10,046 |
+| 6.12 | x86_64 | allyesconfig | 71 |
+
+The x86-64 defconfig build was also repeated with Stogir as both
+`CC` and `HOSTCC`, including the host object tools and generated C
+sources. A further 7.3 run with `--gnuc-version 13.3.0` enabled
+`CONFIG_X86_KERNEL_IBT=y`, `CONFIG_CALL_PADDING=y`,
+`CONFIG_STACKPROTECTOR_STRONG=y` and `CONFIG_INIT_STACK_ALL_ZERO=y`.
+This build passed objtool, linked the image and modules, and booted
+with four virtual CPUs. Reproduce it with
+
+```sh
+python3 tools/kernel.py --kernel "$KERNEL" --build "$PWD/out/host64" \
+  --arch x86_64 --config defconfig --stogir-hostcc --gnuc-version 13.3.0 \
+  --boot --accel kvm --cpus 4 --module-test -j8
+```
+
+We also rebuilt 7.3 x86-64 defconfig with DWARF 4 using the compiler
+after the unsigned loop changes. Kbuild emitted no warnings. All 2,911
+units in `vmlinux` passed verification. The four-vCPU KVM guest ran PID 1,
+forked, waited, executed a 32-bit binary, read the vDSO clock, loaded and
+unloaded `xt_mark` and rebooted. To repeat in a fresh output tree, run
+
+```sh
+debug="$PWD/out/linux-dwarf4"
+mkdir -p "$debug"
+cc="$CC_STOGIR -fgnuc-version=13.3.0"
+make -C "$KERNEL" O="$debug" ARCH=x86_64 CC="$cc" HOSTCC="$CC_STOGIR" defconfig
+"$KERNEL/scripts/config" --file "$debug/.config" -d DEBUG_INFO_NONE \
+  -d DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT -d DEBUG_INFO_DWARF5 \
+  -e DEBUG_INFO_DWARF4 -d DEBUG_INFO_BTF
+make -C "$KERNEL" O="$debug" ARCH=x86_64 CC="$cc" HOSTCC="$CC_STOGIR" olddefconfig
+grep '^CONFIG_DEBUG_INFO_DWARF4=y' "$debug/.config"
+python3 tools/kernel.py --kernel "$KERNEL" --build "$debug" --arch x86_64 \
+  --config defconfig --resume --stogir-hostcc --gnuc-version 13.3.0 \
+  --boot --accel kvm --cpus 4 --module-test -j7
+llvm-dwarfdump-21 --verify "$debug/vmlinux"
+```
+
+The x86-64 allmodconfig rebuild with the same GNU compatibility version
+used Stogir for both host and target C, including the generated module
+metadata. The build took 25 minutes 36 seconds with 11 jobs on a Ryzen AI
+Max+ 395 under concurrent load. Kbuild reported 38,050 CC and 64 HOSTCC
+steps with no warnings or errors. The configuration included kernel IBT,
+call depth tracking, strong stack protection, stack pattern initialization
+and the KCOV self-test. All 70 device trees and overlays matched the
+reference tree byte for byte. A separate replay of 190 assembly commands
+produced identical objects using Stogir or GCC preprocessing with GNU as.
+
+```sh
+python3 tools/kernel.py --kernel "$KERNEL" --build "$PWD/out/host-mod64" \
+  --arch x86_64 --config allmodconfig --stogir-hostcc --gnuc-version 13.3.0 -j11
+```
+
+The Linux 7.3 i386 allmodconfig build with Stogir as CC and HOSTCC and
+`--gnuc-version 13.3.0` completed 36,988 CC and 65 HOSTCC steps without
+warnings or errors. It linked 11,047 modules in 18 minutes 37 seconds
+with 12 jobs. The default four-CPU boot loaded the signed bitmap module,
+passed 208,664 tests and rebooted. The strict comparison reported three
+KGDB warnings with different inlined function names and one refcount
+warning in a different task from the GCC log. The KGDB-disabled run below
+matched all 39 diagnostics.
+
+The Linux 7.3 arm64 defconfig build with the same compiler roles and
+compatibility version completed 10,789 CC, 49 HOSTCC and 78 AS steps.
+It had strong per-task stack protection and kernel return address signing
+enabled. Both the x_tables load and unload test and the separate NEON
+test passed on four virtual CPUs.
+
+Two clean Linux 7.3 arm64 builds also used Stogir for both target and
+host C with `--gnuc-version 13.3.0`. The allmodconfig build took 33 minutes
+10 seconds with 11 jobs and completed 36,127 CC steps, including the
+generated module objects. The allyesconfig build took 34 minutes
+9 seconds with 9 jobs and completed 25,614 CC steps. Each ran 60 HOSTCC
+steps and linked the final Image and all modules without diagnostics.
+Both enabled strong per-task stack protection and kernel pointer
+authentication. These times include other work on the machine.
+
+The arm64 allmodconfig boot needs a built-in console. That configuration
+builds the virtual machine's PL011 driver as a module. Use the semihosting
+console only for trusted guest images. The following run uses QEMU's
+implementation-defined pointer authentication algorithm, skips the KGDB
+and KCOV startup tests and avoids ISA probing.
+
+```sh
+armmod="$PWD/out/arm64-mod"
+python3 tools/kernel.py --kernel "$KERNEL" --build "$armmod" --arch arm64 \
+  --config allmodconfig --gnuc-version 13.3.0 --stogir-hostcc -j11
+python3 tools/kernel.py --kernel "$KERNEL" --build "$armmod" --arch arm64 \
+  --config allmodconfig --boot-only --cpus 4 --cpu-model max,pauth-impdef=on \
+  --semihosting --module-test --timeout 13800 \
+  --append 'ftrace=nop initcall_blacklist=init_kgdbts,kcov_init preempt=full noisapnp'
+```
+
+The arm64 allmodconfig kernel loaded and unloaded the signed bitmap
+module, passed all 391,544 bitmap checks, ran the userspace process tests
+and rebooted. The CPU feature log confirmed address and generic
+authentication. A comparison with GCC 13.3 using the same boot parameters
+matched all 33 diagnostics, including six device tree test failures.
+The pair also matched with `--cpu-model max,pauth=off`. Enabling the KCOV
+self-test reproduced a kernel stack overflow in both builds. The stack
+repeats coverage tracing, interrupt tracing and the instrumented
+`return_address` helper. The checker reports the individual boot
+diagnostics until given a reference log as described below.
+
+The additional i386 defconfig checks included the atomic64 and
+memory initialization tests. The four-CPU run passed both, including
+all 131 memory initialization checks.
+
+## Checking the resulting image
+
+The harness builds a freestanding initramfs, boots the actual image,
+checks PID 1, fork and wait4, checks processor bring-up and requests
+a reboot. With IA32 emulation it also runs a separate i386 executable
+and calls the 32-bit vDSO clock function. The module test loads and
+unloads a configured module (test_bitmap, xt_mark, x_tables or test_module).
+Signing and appraisal operate on a temporary copy. The serial log goes
+beside the image in arch/x86/boot/stogir-boot.log or
+arch/arm64/boot/stogir-boot.log. Save a copy before
+rebooting the same tree.
+
+On 7.3 defconfig the four-CPU KVM test passed. The stress and self-test
+configurations are more complicated. Unrestricted runs have stalled in
+tracing tests or stopped in KCOV initialization, including in GCC builds.
+The following four-CPU KVM runs reached PID 1 and rebooted on 7.3.
+The first used full preemption, completed the KCOV self-test, loaded a
+signed module and passed all 391,544 bitmap tests. Its 46 diagnostics
+were also seen in the GCC run. The second
+ran 208,664 bitmap tests and skipped KGDB startup tests. An i386 run
+also reached userspace with the default test settings.
+
+```sh
+python3 tools/kernel.py --kernel "$KERNEL" --build "$PWD/out/host-mod64" \
+  --config allmodconfig --boot-only --module-test --compat --cpus 4 --accel kvm \
+  --append 'highres=off nohz=off ftrace=nop kgdbts=V1 preempt=full'
+python3 tools/kernel.py --kernel "$KERNEL" --build "$PWD/out/mod-i386" \
+  --arch i386 --config allmodconfig --boot-only --module-test --cpus 4 --accel kvm \
+  --append 'kfence.sample_interval=0 ftrace=nop initcall_blacklist=init_kgdbts'
+```
+
+The checker rejects fatal errors, missed milestones, test failures
+and unexpected warnings. Some self-tests deliberately emit warnings.
+For comparison, build a second tree with GCC and boot it with the same
+parameters, machine and test options. Even a run that reports warnings
+saves its log. Compare two saved runs with
+
+```sh
+python3 tools/kernel.py --kernel "$KERNEL" --build "$PWD/out/mod-x86_64" \
+  --config allmodconfig --module-test --cpus 4 --compat \
+  --check-log "$PWD/out/mod-x86_64/arch/x86/boot/stogir-boot.log" \
+  --reference-log "$PWD/out/gcc/arch/x86/boot/stogir-boot.log"
+```
+
+The reference must itself reach userspace without a fatal error. The
+checker accounts for source paths and changing addresses and retains
+diagnostic identity and occurrence counts. The paired runs above
+matched 46 and 39 diagnostics respectively. Other attempts have shown
+timing-sensitive failures and differences in task names. Keep the logs
+when investigating those. For 7.3 allyesconfig, a restricted boot reached
+PID 1 with KUnit and selected initcalls disabled. The reference comparison
+still reported differences. Unrestricted boot of every stress configuration
+remains unverified.
+
+### Investigating arm64 allyesconfig on 7.3
+
+This is a restricted diagnostic run. The unmodified allyesconfig builds
+for both Stogir and GCC faulted in `f7188x_gpio_init` during early ISA
+port access. Enabling more startup tests also exposed failures in both
+builds during driver removal and in the SM4 GCM self-test. The latter
+reached `skcipher_walk_done` from `gcm_crypt` and faulted in page freeing.
+The following boot skips the four callbacks named
+`cpu_feature_match_SM4_init` and leaves the other crypto tests enabled.
+It also skips long-running stress tests and selected device probes.
+The test requires plenty of host RAM and space for the serial output.
+
+```sh
+armyes="$PWD/out/arm64-yes"
+python3 tools/kernel.py --kernel "$KERNEL" --build "$armyes" --arch arm64 \
+    --config allyesconfig --gnuc-version 13.3.0 --stogir-hostcc -j9
+skip=kcov_init,init_kgdbts,scf_torture_init,lock_torture_init,test_rslib_init
+skip=$skip,rcu_torture_init,rcu_scale_init,test_init,ref_scale_init,f7188x_gpio_init
+skip=$skip,it87_gpio_init,sch311x_gpio_init,winbond_gpio_idriver_init,dmapool_checks
+skip=$skip,xarray_checks,test_ww_mutex_init,vmalloc_test_init,physmap_init,init_btrfs_fs
+skip=$skip,cpu_feature_match_SM4_init,m_in,test_rht_init,maple_tree_seed,test_parman_init
+opts='slub_debug=- kfence.sample_interval=0 region_alloc_benchmark.capacities=10000,1000,100,10'
+opts="$opts kunit.enable=0 ftrace=nop test_vmalloc.test_loop_count=5000 highres=off nohz=off"
+opts="$opts loglevel=8 initcall_debug log_buf_len=64M noisapnp scsi_debug.add_host=0"
+python3 tools/kernel.py --kernel "$KERNEL" --build "$armyes" --arch arm64 \
+    --config allyesconfig --boot-only --cpus 4 --memory 4096 --cpu-model max,pauth=off \
+    --module-test --timeout 18000 --append "initcall_blacklist=$skip $opts"
+```
+
+Both builds passed 391,544 bitmap tests, 131 memory initialization checks
+and 2,429 RAID6 tests, loaded and unloaded the signed test module, ran
+PID 1 and rebooted. The **strict check still failed**. In one paired run,
+278 diagnostics matched and four had the same source lines but different
+function or task names. Counts vary with scheduling. The checker prints
+the matching reference locations and retains the failure status.
+
+* The ftrace sample returned `-22` in both builds. The gap between
+  `ftrace_caller` and `tracee_relevant` in System.map was 300.65 MiB for
+  Stogir and 199.36 MiB for GCC. Both exceed the arm64 direct branch
+  range of 128 MiB. The fallback in `arch/arm64/kernel/ftrace.c`
+  requires a module. This sample is built in. GCC used an `.isra.0`
+  clone of `ftrace_find_callable_addr`, and Stogir inlined
+  `ops_alloc_init` and `ops_destroy` into `ftrace_ops_sample_init`.
+  These account for the three different function names.
+* The fourth warning was a null timer function at `kernel/time/timer.c`
+  line 1786. It interrupted different tasks. With
+  `CONFIG_DEBUG_TEST_DRIVER_REMOVE` the kernel immediately reprobes the
+  dummy USB device. With `CONFIG_DEBUG_KOBJECT_RELEASE` cleanup is
+  deferred. In both logs the same `gadget.0` object was registered again
+  within 8 ms of scheduling its release. `dummy_udc_probe` clears the
+  embedded gadget, including the pending timer. At 250 Hz the logged
+  500-tick delay predicts two seconds. The warnings followed after
+  2.016 and 2.009 seconds. Adding `vhci_hcd_init` to the skip list kept
+  the warning in both builds. Adding `dummy_hcd_init` instead removed it
+  in both, with the virtual host controller still enabled.
+
+For an independent check of the branch distances and object reuse, keep
+each build's System.map and serial log and inspect both.
+
+```sh
+grep -E ' (ftrace_caller|tracee_relevant)$' "$armyes/System.map"
+grep -E "gadget\\.0'.*(kobject_add_internal|kobject_release)|WARNING: kernel/time/timer.c|initcall ftrace_ops_sample_init" \
+    "$armyes/arch/arm64/boot/stogir-boot.log"
+```
+
+Two further matched pairs traced the duplicate module requests by adding
+`dummy_hcd_init` to the blacklist and `dyndbg="file kernel/module/dups.c +p"`
+to the command line. Both builds requested the same 318 distinct names.
+With four vCPUs, Stogir logged 99 duplicates and GCC logged 104. With one
+vCPU, the counts were 105 and 100. The one-vCPU comparison reported seven
+extra warnings in the crypto test task and two fewer in the boot task.
+
+The kernel retains completed requests for a minute. See
+`kernel/module/dups.c` lines 167 and 231 in 7.3. One task requested
+`crypto-rfc4106(gcm_base(ctr(aes-lib),ghash-lib))` twice in each build.
+The second request came 54.81 seconds later with GCC and was a duplicate.
+With Stogir it came 75.76 seconds later and was a new request. Workqueue
+scheduling affects the exact deletion time. This explains a specific
+warning difference, without accounting for every difference in the logs.
+
+In a separate one-vCPU run, the Stogir guest reported `-110` while
+allocating the generic GCM implementation at 656.094 seconds. Its test
+reported success 30.80 seconds later, after the waiter was gone. See
+`crypto/api.c` for the 60-second wait and `crypto/algapi.c` for late
+results. This run failed the strict check. The traced runs did not repeat
+that timeout. QEMU time includes emulation and contention on the host.
+These tests cannot establish performance on physical arm64 hardware.
+
+## Measuring performance
+
+See the [performance evaluation](EVALUATION.md) for the compiler
+comparisons, loop controls and measured limits of the speedup.
+
+Use a release compiler, a fixed set of logical CPUs, and an executable
+temporary directory with enough space. Compare the same source revision.
+For the Clang reference, start from Stogir's configuration. Running
+olddefconfig with Clang re-evaluates feature probes. Review the reported
+.config differences before interpreting results.
+
+```sh
+native="$PWD/out/mod-x86_64"
+ref="$PWD/out/clang-x86_64"
+mkdir -p "$ref"
+cp "$native/.config" "$ref/.config"
+make -C "$KERNEL" O="$ref" ARCH=x86_64 CC=clang-20 olddefconfig
+diff -U0 "$native/.config" "$ref/.config"
+make -C "$KERNEL" O="$ref" ARCH=x86_64 CC=clang-20 -j8 bzImage modules
+taskset -c 3 python3 tools/compare_kernel.py "$native" "$ref" \
+    --clang clang-20 --sample 64 --repeat 3 --json out/sample.json
+taskset -c 5-14 python3 tools/compare_kernel.py "$native" "$ref" \
+    --clang clang-20 --all -j10 --pin --repeat 2 --json out/kernel.json
+```
+
+The comparison replays the C compile portion of each tree's saved
+Kbuild commands into temporary files. The two objects must have matching
+ELF class and machine. The script excludes host tools, generated module
+metadata and non-C commands from automatic sampling. It alternates order
+after warmup and reports CPU time by default, including child processes.
+A sample is chosen by hashing paths before timing. The complete comparison
+takes hours. Use the JSON to inspect every measurement and command.
+Differences in configuration, compiler options, assembly and generated
+headers still affect the results. The benchmark excludes Kbuild
+postprocessing, module linking and the final link.
+
+One x86-64 Linux 7.3 allmodconfig comparison covered all 26,013 common
+target C files. The sums of the per-file CPU medians were 9,986 seconds
+for Stogir and 23,724 for Clang 20.1.8. Stogir was faster in every pair
+in that run. The ratio of totals was 2.38×, the geometric mean was 2.33×,
+and individual ratios ranged from 1.17× to 8.41×. This used two timed
+repetitions after warmup on ten pinned workers. These were development
+snapshots with separate Kbuild feature probes. They do not establish a
+speedup for every source, optimization setting or later revision.
+
+For smaller C programs and CPython, use
+
+```sh
+taskset -c 3 python3 tools/compare.py --clang clang-20 --repeat 15
+taskset -c 3 python3 tools/bench_cpython.py --stogir /path/to/stogir/python \
+    --clang /path/to/clang/python --repeat 7 --rounds 4
+```
+
+Build CPython 3.12.8 in two empty directories. In each, configure with
+`/path/to/Python-3.12.8/configure CC=/absolute/path/to/compiler CFLAGS="-O2 -g0" --without-ensurepip`,
+then run `make -j8` and `./python -m test -j4 --timeout=360`.
+Use the same dependencies and disable PGO and LTO for both compilers.
+The C comparison checks output on every run. Timing ratios below one
+favor Stogir at runtime. Compile speedup uses the inverse ratio.
+
+For the direct comparison of the backend with LLVM on the Coil
+compiler itself, see [the backend tools](../coil-stogir-declarative/tools/README.md).
+
+## Other regression checks
+
+```sh
+DECLARATIVE_CHECK=1 python3 tools/test.py
+python3 -m unittest discover -s tools/kernel -p 'test_*.py'
+python3 tools/gcc_torture.py /path/to/gcc/testsuite/gcc.c-torture --bits 64 -O2 --json out/torture64.json
+python3 tools/gcc_torture.py /path/to/gcc/testsuite/gcc.c-torture --bits 32 -O2 --json out/torture32.json
+```
+
+The i386 hosted checks require multilib. The torture runner uses a
+GCC reference build and separates reference failures from Stogir
+failures. It implements a subset of the GCC testsuite directives.
+The counts measure portability and depend on the host toolchain.
+
+Current limitations include incomplete support for target-specific
+builtins, x86 SIMD beyond the 128-bit intrinsic headers, debug information
+and instrumentation flags. The GNU dialect and i386 implementation have
+known gaps. Capturing nested functions passed as callbacks require a
+libgcc with the heap trampoline helpers.

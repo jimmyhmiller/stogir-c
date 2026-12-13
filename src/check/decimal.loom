@@ -1,0 +1,240 @@
+// GNU decimal32 and decimal64 on x86 use the IEEE 754 binary integer
+// decimal encoding (BID). Keep the quantum as well as the value. For
+// example 1.0DD and 1.00DD compare equal but have different object bytes.
+use c.x80 *;
+use c.types *;
+use c.conv *;
+use stogir_c.backend as be;
+
+record Number {
+  negative: bool,
+  coefficient: i64,
+  exponent: i64,
+}
+
+const INF: i64 = 10000;
+const NAN: i64 = 10001;
+
+fn single(n: i64) -> bool { n == 4 }
+fn bias(n: i64) -> i64 { if single(n) { 101 } else { 398 } }
+fn max_exp(n: i64) -> i64 { if single(n) { 90 } else { 369 } }
+fn precision(n: i64) -> i64 { if single(n) { 7 } else { 16 } }
+fn limit(n: i64) -> i64 { if single(n) { 10000000 } else { 10000000000000000 } }
+fn sign(n: i64) -> i64 { be::bit_shl(1, 8 * n - 1) }
+fn number(neg: bool, c: i64, q: i64) -> Number {
+  Number { negative: neg, coefficient: c, exponent: q }
+}
+
+fn pack(a: Number, n: i64) -> i64 {
+  let s = if a.negative { sign(n) } else { 0 };
+  let shift = if single(n) { 23 } else { 53 };
+  if a.exponent >= INF { return s | be::bit_shl(if a.exponent == INF { 30 } else { 31 }, 8 * n - 6); }
+  let q = a.exponent + bias(n);
+  let head = be::bit_shl(1, shift);
+  if a.coefficient < head { return s | be::bit_shl(q, shift) | a.coefficient; }
+  s | be::bit_shl(3, 8 * n - 3) | be::bit_shl(q, shift - 2) | (a.coefficient - head)
+}
+
+fn unpack(x: i64, n: i64) -> Number {
+  let neg = (x & sign(n)) != 0;
+  let code = be::bit_shr(x, 8 * n - 6) & 31;
+  if code >= 30 { return number(neg, 0, if code == 30 { INF } else { NAN }); }
+  let shift = (if single(n) { 23 } else { 53 }) - (if code >= 24 { 2 } else { 0 });
+  var c = x & (be::bit_shl(1, shift) - 1);
+  if code >= 24 { c += be::bit_shl(1, shift + 2); }
+  let e = be::bit_shr(x, shift) & (if single(n) { 255 } else { 1023 });
+  number(neg, if c < limit(n) { c } else { 0 }, e - bias(n))
+}
+
+fn times10(x: List[i64], e: i64) -> List[i64] {
+  if e <= 0 or len(x) == 0 { x } else { big_mul(x, big_pow10(e)) }
+}
+
+fn zero(neg: bool, q: i64, n: i64) -> Number {
+  number(neg, 0, if q < 0 - bias(n) { 0 - bias(n) } else if q > max_exp(n) { max_exp(n) } else { q })
+}
+
+// Round the exact rational a / b * 10^e once, including at the
+// subnormal boundary. The bit below the rounded coefficient and the
+// remainder distinguish an exact halfway case from a value above it.
+fn ratio(neg: bool, a: List[i64], b: List[i64], e: i64, n: i64) -> Number {
+  if len(a) == 0 { return zero(neg, e, n); }
+  let p = precision(n);
+  let lo = 0 - bias(n);
+  let hi = max_exp(n);
+  var d = ((big_bitlen(a) - big_bitlen(b)) * 30103) / 100000;
+  if d + e > hi + p + 1 { return number(neg, 0, INF); }
+  if d + e < lo - 3 { return zero(neg, lo, n); }
+  while big_cmp(times10(a, 0 - d), times10(b, d)) < 0 { d -= 1; }
+  while big_cmp(times10(a, 0 - d - 1), times10(b, d + 1)) >= 0 { d += 1; }
+  var q = d + e - p + 1;
+  if q > hi { return number(neg, 0, INF); }
+  if q < lo { q = lo; }
+  let div = big_divmod(big_shl(times10(a, e - q), 1), times10(b, q - e));
+  let bits = big_low_u64(div.q);
+  var c = bits / 2;
+  if (bits & 1) != 0 and (div.rem_nonzero or (c & 1) != 0) { c += 1; }
+  if c >= limit(n) {
+    c = c / 10; q += 1;
+    if q > hi { return number(neg, 0, INF); }
+  }
+  if not div.rem_nonzero and (bits & 1) == 0 {
+    while q < e and q < hi and c % 10 == 0 { c = c / 10; q += 1; }
+  }
+  number(neg, c, q)
+}
+
+fn literal(s: Text, n: i64) -> i64 {
+  var a = List[i64]();
+  var i = 0;
+  var dot = false;
+  var e = 0;
+  while i < len(s) {
+    let ch = s[i];
+    if ch == '.' { dot = true; }
+    else if ch >= '0' and ch <= '9' {
+      big_digit(a, 10, (ch as i64) - 48);
+      if dot { e -= 1; }
+    } else { break; }
+    i += 1;
+  }
+  if i < len(s) and (s[i] == 'e' or s[i] == 'E') {
+    i += 1;
+    let neg = i < len(s) and s[i] == '-';
+    if neg or (i < len(s) and s[i] == '+') { i += 1; }
+    var x = 0;
+    while i < len(s) and s[i] >= '0' and s[i] <= '9' {
+      if x < 1000000 { x = x * 10 + (s[i] as i64) - 48; }
+      i += 1;
+    }
+    e = e + if neg { 0 - x } else { x };
+  }
+  pack(ratio(false, a, big_from_u64(1), e, n), n)
+}
+
+fn scaled(a: Number, base: i64) -> List[i64] {
+  times10(big_from_u64(a.coefficient), a.exponent - base)
+}
+
+fn add(a: Number, b: Number, n: i64) -> Number {
+  if a.exponent == NAN or b.exponent == NAN { return number(false, 0, NAN); }
+  if a.exponent == INF {
+    if b.exponent == INF and a.negative != b.negative { return number(false, 0, NAN); }
+    return a;
+  }
+  if b.exponent == INF { return b; }
+  let q = if a.exponent < b.exponent { a.exponent } else { b.exponent };
+  let x = scaled(a, q);
+  let y = scaled(b, q);
+  let one = big_from_u64(1);
+  if a.negative == b.negative { return ratio(a.negative, big_add(x, y), one, q, n); }
+  let order = big_cmp(x, y);
+  if order == 0 { return zero(false, q, n); }
+  if order > 0 { ratio(a.negative, big_sub(x, y), one, q, n) }
+  else { ratio(b.negative, big_sub(y, x), one, q, n) }
+}
+
+fn product(a: Number, b: Number, divide: bool, n: i64) -> Number {
+  let neg = a.negative != b.negative;
+  let nan = number(false, 0, NAN);
+  let inf = number(neg, 0, INF);
+  if a.exponent == NAN or b.exponent == NAN { return nan; }
+  if divide {
+    if a.exponent == INF { return if b.exponent == INF { nan } else { inf }; }
+    if b.exponent == INF { return zero(neg, 0 - bias(n), n); }
+    if b.coefficient == 0 { return if a.coefficient == 0 { nan } else { inf }; }
+    return ratio(neg, big_from_u64(a.coefficient), big_from_u64(b.coefficient), a.exponent - b.exponent, n);
+  }
+  if a.exponent == INF or b.exponent == INF {
+    if (a.exponent != INF and a.coefficient == 0) or (b.exponent != INF and b.coefficient == 0) { return nan; }
+    return inf;
+  }
+  let c = big_mul(big_from_u64(a.coefficient), big_from_u64(b.coefficient));
+  ratio(neg, c, big_from_u64(1), a.exponent + b.exponent, n)
+}
+
+fn compare(a: Number, b: Number) -> i64 {
+  if a.exponent == NAN or b.exponent == NAN { return 2; }
+  if a.exponent != INF and b.exponent != INF and a.coefficient == 0 and b.coefficient == 0 { return 0; }
+  let dir = if a.negative { -1 } else { 1 };
+  if a.negative != b.negative { return dir; }
+  if a.exponent == INF { return if b.exponent == INF { 0 } else { dir }; }
+  if b.exponent == INF { return 0 - dir; }
+  let q = if a.exponent < b.exponent { a.exponent } else { b.exponent };
+  dir * big_cmp(scaled(a, q), scaled(b, q))
+}
+
+fn convert(a: Number, n: i64) -> Number {
+  if a.exponent >= INF { return a; }
+  ratio(a.negative, big_from_u64(a.coefficient), big_from_u64(1), a.exponent, n)
+}
+
+fn from_binary(a: X80, n: i64) -> Number {
+  if x80_is_nan(a) { return number(a.neg, 0, NAN); }
+  if x80_is_inf(a) { return number(a.neg, 0, INF); }
+  if x80_is_zero(a) { return zero(a.neg, 0, n); }
+  let p = x80_parts(a);
+  let one = big_from_u64(1);
+  if p.e < 0 { ratio(a.neg, p.m, big_shl(one, 0 - p.e), 0, n) }
+  else { ratio(a.neg, big_shl(p.m, p.e), one, 0, n) }
+}
+
+fn to_binary(a: Number, quad: bool) -> X80 {
+  if a.exponent == NAN { return x80_nan(); }
+  if a.exponent == INF { return x80_inf(a.negative); }
+  if a.coefficient == 0 { return x80_zero(a.negative); }
+  wide_from_ratio(a.negative, scaled(a, 0), times10(big_from_u64(1), 0 - a.exponent), 0, quad)
+}
+
+fn to_double(a: Number, narrow: bool) -> f64 {
+  if a.exponent >= INF or a.coefficient == 0 { return x80_to_f64(to_binary(a, false), narrow); }
+  let m = scaled(a, 0);
+  let d = times10(big_from_u64(1), 0 - a.exponent);
+  let bits = if narrow { double_bits_from_ratio(a.negative, m, d, 0, 24, -126, 127) }
+             else { double_bits_from_ratio(a.negative, m, d, 0, 53, -1022, 1023) };
+  be::f64_from_bits(bits)
+}
+
+// The two x86 ABIs use the same libgcc BID entry points. The argument
+// locations differ (SSE registers on x86-64, stack words on i386).
+fn mode(env: TypeEnv, t: CType) -> Text {
+  match unqual(t) {
+    TyDecimal(4) => "sd"
+    TyDecimal(8) => "dd"
+    TyFloat | TyFloat32 => "sf"
+    TyDouble | TyFloat64 | TyFloat32x => "df"
+    TyLDouble | TyFloat64x => "xf"
+    TyFloat128 => "tf"
+    TyI128 | TyU128 => "ti"
+    _ => if type_size(env, t) == 8 { "di" } else { "si" }
+  }
+}
+
+fn cast_name(env: TypeEnv, from: CType, to: CType) -> Text {
+  let a = mode(env, from);
+  let b = mode(env, to);
+  if is_integer(from) {
+    if is_unsigned_int(integer_storage(env, from)) { return "__bid_floatuns{a}{b}"; }
+    return "__bid_float{a}{b}";
+  }
+  if is_integer(to) {
+    if is_unsigned_int(integer_storage(env, to)) { return "__bid_fixuns{a}{b}"; }
+    return "__bid_fix{a}{b}";
+  }
+  let s = type_size(env, from);
+  let d = type_size(env, to);
+  if is_decimal(from) and is_decimal(to) {
+    if d > s { return "__bid_extend{a}{b}2"; }
+    return "__bid_trunc{a}{b}2";
+  }
+  if d > s or (d == s and is_decimal(to)) { "__bid_extend{a}{b}" } else { "__bid_trunc{a}{b}" }
+}
+
+fn op_name(env: TypeEnv, op: i64, ty: CType) -> Text {
+  let mode_name = mode(env, ty);
+  let stem = match op {
+    6 => "eq", 7 => "ne", 8 => "lt", 9 => "le", 10 => "gt", 11 => "ge",
+    14 => "add", 15 => "sub", 16 => "mul", _ => "div"
+  };
+  if op < 14 { "__bid_{stem}{mode_name}2" } else { "__bid_{stem}{mode_name}3" }
+}

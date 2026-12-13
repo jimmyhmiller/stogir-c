@@ -1,0 +1,118 @@
+;;; Optional host MPFR for folding the real math builtins. No target library,
+;;; assembler or compiler is involved. Inputs and results are exact binary
+;;; strings so that host long double and the host FP environment do not leak
+;;; into cross compilation. A missing library/symbol leaves the call unfolded.
+(module stogir_c.mpfr)
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.atomic" :as atomic)
+(import "coil.os" :as os)
+(import "coil.cc" :as cc)
+(import "coil.string" :as str)
+(import "coil.libc" :as libc)
+(import "loom.rt" :as loom)
+
+(extern dlopen :cc (cc/C) [(ptr i8) i32] (-> (ptr i8)))
+(extern dlclose :cc (cc/C) [(ptr i8)] (-> i32))
+
+(defn library [] (-> i64)
+  (let [slot (primitive/alloc-static i64)
+        cached (atomic/read slot)]
+    (if (!= cached 0) cached
+      (let [lib (dlopen (os/os-pick c"libmpfr.so.6" c"libmpfr.6.dylib" c"libmpfr.so.6") (: 1 i32))
+            handle (primitive/cast i64 lib)
+            value (if (= handle 0) -1 handle)
+            old (atomic/cas slot 0 value)]
+        (when (and (!= old 0) (!= handle 0)) (dlclose lib) 0)
+        (if (= old 0) value old)))))
+
+;;; Opaque storage for a host mpfr_t. MPFR initializes and owns the limbs.
+(defstruct Number [(storage (array i64 4))])
+
+(defn missing [(p (ptr i8))] (-> bool) (= (primitive/cast i64 p) 0))
+
+(defn init [(fn (ptr i8)) (x (ptr Number)) (bits i64)] (-> void)
+  (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr Number) i64] void) fn) x bits))
+
+(defn clear [(fn (ptr i8)) (x (ptr Number))] (-> void)
+  (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr Number)] void) fn) x))
+
+(defn read-number [(fn (ptr i8)) (x (ptr Number)) (value String)] (-> bool)
+  (let [s (str/to-cstr (malloc-allocator) value)
+        status (primitive/call-ptr
+                 (primitive/cast (fnptr (cc/C) [(ptr Number) (ptr i8) i32 i32] i32) fn)
+                 x s (: 2 i32) (: 0 i32))]
+    (primitive/free (primitive/cast (ptr i8) s))
+    (= status (: 0 i32))))
+
+;;; Compute toward zero with two extra bits and preserve the sticky bit.
+;;; This lets the target do one ties-to-even rounding even for subnormals.
+(defn apply-op [(fn (ptr i8)) (kind i64) (dst (ptr Number))
+                (a (ptr Number)) (b (ptr Number)) (c (ptr Number)) (scale i64)] (-> i32)
+  (let [rnd (: 1 i32)]
+    (cond
+      (= kind 0) (primitive/call-ptr
+                   (primitive/cast (fnptr (cc/C) [(ptr Number) (ptr Number)] i32) fn) dst a)
+      (= kind 1) (primitive/call-ptr
+                   (primitive/cast (fnptr (cc/C) [(ptr Number) (ptr Number) i32] i32) fn) dst a rnd)
+      (= kind 2) (primitive/call-ptr
+                   (primitive/cast (fnptr (cc/C) [(ptr Number) (ptr Number) (ptr Number) i32] i32) fn)
+                   dst a b rnd)
+      (= kind 3) (primitive/call-ptr
+                   (primitive/cast (fnptr (cc/C) [(ptr Number) (ptr Number) (ptr Number) (ptr Number) i32] i32) fn)
+                   dst a b c rnd)
+      :else (primitive/call-ptr
+              (primitive/cast (fnptr (cc/C) [(ptr Number) (ptr Number) i64 i32] i32) fn)
+              dst a scale rnd))))
+
+(defn binary-result [(get (ptr i8)) (release (ptr i8)) (x (ptr Number)) (inexact bool)] (-> String)
+  (let [(mut exponent) (: 0 i64)
+        digits (primitive/call-ptr
+                 (primitive/cast (fnptr (cc/C) [(ptr i8) (ptr i64) i32 i64 (ptr Number) i32] (ptr i8)) get)
+                 (primitive/cast (ptr i8) 0) (mut exponent) (: 2 i32) 0 x (: 0 i32))]
+    (if (missing digits) ""
+      (let [result (loom/text-builder)]
+        (loom/add-text result (str/from-cstr digits))
+        (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr i8)] void) release) digits)
+        (when inexact (loom/add-text result "1"))
+        (loom/add-text result "@")
+        (loom/add-int result (load exponent))
+        (loom/finish-text result)))))
+
+(defn evaluate [(symbol String) (kind i64) (bits i64) (a String) (b String) (c String) (scale i64)] (-> String)
+  (let [handle (library)]
+    (if (= handle -1) ""
+      (let [h (primitive/cast (ptr i8) handle)
+            make (libc/dlsym h c"mpfr_init2")
+            dispose (libc/dlsym h c"mpfr_clear")
+            parse (libc/dlsym h c"mpfr_set_str")
+            print (libc/dlsym h c"mpfr_get_str")
+            release (libc/dlsym h c"mpfr_free_str")
+            finite (libc/dlsym h c"mpfr_number_p")
+            name (str/to-cstr (malloc-allocator) symbol)
+            operation (libc/dlsym h name)]
+        (primitive/free (primitive/cast (ptr i8) name))
+        (if (or (missing operation) (missing make) (missing dispose) (missing parse)
+                (missing print) (missing release) (missing finite)) ""
+          (let [x (primitive/alloc-stack Number)
+                y (primitive/alloc-stack Number)
+                z (primitive/alloc-stack Number)
+                dst (primitive/alloc-stack Number)]
+            (init make x 113)
+            (init make y 113)
+            (init make z 113)
+            (init make dst (+ bits 2))
+            (let [result
+                  (if (and (read-number parse x a)
+                           (or (and (!= kind 2) (!= kind 3)) (read-number parse y b))
+                           (or (!= kind 3) (read-number parse z c)))
+                    (let [status (apply-op operation kind dst x y z scale)]
+                      (if (= (: 0 i32) (primitive/call-ptr
+                              (primitive/cast (fnptr (cc/C) [(ptr Number)] i32) finite) dst)) ""
+                        (binary-result print release dst (!= status (: 0 i32)))))
+                    "")]
+              (clear dispose x)
+              (clear dispose y)
+              (clear dispose z)
+              (clear dispose dst)
+              result)))))))

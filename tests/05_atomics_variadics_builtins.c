@@ -59,6 +59,10 @@ int main(void) {
   atomic_flag_clear(&fl);
   if (atomic_flag_test_and_set(&fl)) return 14;
   atomic_thread_fence(memory_order_seq_cst);
+  int order = memory_order_relaxed;
+  atomic_signal_fence(order++);
+  atomic_thread_fence(order++);
+  if (order != memory_order_relaxed + 2) return 61;
 
   // Builtins
   if (__builtin_clz(1U) != 31) return 15;

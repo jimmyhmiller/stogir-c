@@ -1,0 +1,535 @@
+// GNU extended asm for SysV x86-64. Use a call as the register allocator's
+// clobber boundary. At serialization the template replaces that call in situ.
+// One pointer in %rdi addresses the input, output and saved-register slots.
+use c.ast *;
+use c.types *;
+use c.conv *;
+use c.const as kconst;
+use c.gas as gas;
+use stogir_c.backend as be;
+
+record Operand {
+  reg: i64,
+  width: i64,
+  offset: i64,
+  memory: bool,
+  imm: Text,
+  tied: i64,
+  cc: Text,
+  read: bool,
+  write: bool,
+}
+
+record Plan {
+  arm: bool,
+  i386: bool,
+  id: i64,
+  ops: List[Operand],
+  busy: List[bool],
+  base: i64,
+  saved_at: i64,
+  x87: bool,
+  size: i64,
+  invalid: bool,
+  diagnostic: Text,
+  asm: InlineAsm,
+}
+
+fn error(p: Plan, msg: Text) {
+  if not p.invalid { p.diagnostic = "{p.asm.file}:{p.asm.line}: error: asm: {msg}"; }
+  p.invalid = true;
+}
+
+fn contains(s: Text, c: u8) -> bool {
+  for i in 0..len(s) { if s[i] == c { return true; } }
+  false
+}
+
+// Prefer call-clobbered registers. rdi is copied to the scratch register
+// before being assigned to an operand. Neither rsp nor rbp is allocatable.
+fn reg_name(r: i64, width: i64) -> Text {
+  if r >= 32 { return if r == 32 { "st" } else { "st({r - 32})" }; }
+  if r >= 16 { return "xmm{r - 16}"; }
+  if r == 14 { return if width == 4 { "esp" } else { "rsp" }; }
+  if r < 0 or r >= 14 { return ""; }
+  if width == 1 { return match r { 0 => "al" 1 => "cl" 2 => "dl" 3 => "sil" 4 => "dil" 5 => "r8b" 6 => "r9b" 7 => "r10b" 8 => "r11b" 9 => "bl" 10 => "r12b" 11 => "r13b" 12 => "r14b" 13 => "r15b" _ => "" }; }
+  if width == 2 { return match r { 0 => "ax" 1 => "cx" 2 => "dx" 3 => "si" 4 => "di" 5 => "r8w" 6 => "r9w" 7 => "r10w" 8 => "r11w" 9 => "bx" 10 => "r12w" 11 => "r13w" 12 => "r14w" 13 => "r15w" _ => "" }; }
+  if width == 4 { return match r { 0 => "eax" 1 => "ecx" 2 => "edx" 3 => "esi" 4 => "edi" 5 => "r8d" 6 => "r9d" 7 => "r10d" 8 => "r11d" 9 => "ebx" 10 => "r12d" 11 => "r13d" 12 => "r14d" 13 => "r15d" _ => "" }; }
+  match r { 0 => "rax" 1 => "rcx" 2 => "rdx" 3 => "rsi" 4 => "rdi" 5 => "r8" 6 => "r9" 7 => "r10" 8 => "r11" 9 => "rbx" 10 => "r12" 11 => "r13" 12 => "r14" 13 => "r15" _ => "" }
+}
+
+fn fixed(c: Text) -> i64 {
+  if contains(c, 'a') { 0 } else if contains(c, 'c') { 1 } else if contains(c, 'd') { 2 }
+  else if contains(c, 'S') { 3 } else if contains(c, 'D') { 4 } else if contains(c, 'b') { 9 } else { -1 }
+}
+
+fn allocate(p: Plan) -> i64 {
+  for r in 0..14 {
+    if not p.busy[r] { p.busy[r] = true; return r; }
+  }
+  error(p, "ran out of registers");
+  0
+}
+
+// GNU multiword operands occupy consecutive hard registers. Their
+// order differs from the order used to prefer scratch registers above.
+fn adjacent(reg: i64, index: i64) -> i64 {
+  var r = reg;
+  for _ in 0..index {
+    r = match r {
+      0 => 2, 2 => 1, 1 => 9, 9 => 3, 3 => 4,
+      5 => 6, 6 => 7, 7 => 8,
+      10 => 11, 11 => 12, 12 => 13, _ => -1
+    };
+  }
+  r
+}
+
+// A tied input may be wider than the result. Reserve the whole input
+// group, then write back only the low part requested by the output.
+fn group_width(p: Plan, i: i64) -> i64 {
+  var w = p.ops[i].width;
+  if i < p.asm.outputs {
+    for j in p.asm.outputs..len(p.ops) {
+      let x = p.ops[j];
+      if x.tied == i and x.width > w { w = x.width; }
+    }
+  }
+  w
+}
+
+fn assign_group(p: Plan, o: Operand, words: i64) -> bool {
+  let first = if p.i386 { [0, 2, 1, 9, 3] } else { [0, 1, 3, 5, 7, 10, 12, 2, 9, 6, 11] };
+  for r in first {
+    if o.reg >= 0 and o.reg != r { continue; }
+    if o.reg < 0 and p.busy[r] { continue; }
+    var free = true;
+    for i in 1..words {
+      let next = adjacent(r, i);
+      if next < 0 or p.busy[next] { free = false; break; }
+    }
+    if free {
+      o.reg = r;
+      for i in 0..words { p.busy[adjacent(r, i)] = true; }
+      return true;
+    }
+  }
+  false
+}
+
+// The first 16 register numbers are reserved for GPRs. The extended
+// classes are only used by templates that request them.
+fn fp_register(p: Plan, o: Operand, c: Text) {
+  if contains(c, 'x') or contains(c, 'v') or contains(c, 'Y') {
+    if o.width != 4 and o.width != 8 and o.width != 16 { error(p, "unsupported SIMD operand size"); return; }
+    let limit = if p.i386 { 24 } else { 32 };
+    for r in 16..limit {
+      var used = false;
+      for cl in p.asm.clobbers { if cl == reg_name(r, 16) { used = true; } }
+      for prev in p.ops { if prev.reg == r { used = true; } }
+      if not used {
+        o.reg = r;
+        return;
+      }
+      if contains(c, 'Y') { break; }
+    }
+  } else {
+    p.x87 = true;
+    if contains(c, 't') { o.reg = 32; return; }
+    if contains(c, 'u') { o.reg = 33; return; }
+    for r in 32..40 {
+      var used = false;
+      for prev in p.ops { if prev.reg == r and prev.read { used = true; } }
+      if not used { o.reg = r; return; }
+    }
+  }
+  error(p, "ran out of floating-point registers");
+}
+
+fn plan(env: TypeEnv, a: InlineAsm, id: i64, constants: List[kconst::ConstVal], direct: bool) -> Plan {
+  let p = Plan { arm: false, i386: env.code_bits < 64, id: id, ops: List[Operand](), busy: List[bool](), base: -1, size: 0, saved_at: 0, x87: false, invalid: false, diagnostic: "", asm: a };
+  for r in 0..14 {
+    var used = false;
+    for cl in a.clobbers {
+      if cl == reg_name(r, 8) or cl == reg_name(r, 4) or cl == reg_name(r, 2) or cl == reg_name(r, 1) { used = true; }
+    }
+    p.busy.push(used);
+  }
+  var need = false;
+  for i in 0..len(a.args) {
+    let e = a.args[i];
+    // A leading % permits swapping two commutative inputs. Keeping
+    // the original order still permits matching the first to an output.
+    let raw = a.constraints[i];
+    let c = if len(raw) > 0 and raw[0] == '%' { loom::slice_text(raw, 1, len(raw)) } else { raw };
+    // A register input takes the address value of an array or function.
+    // A memory operand still names the complete object.
+    let w = type_size(env, if i >= a.outputs { decay(expr_ty(e)) } else { expr_ty(e) });
+    let o = Operand { reg: -1, width: w, offset: 0, memory: false, imm: "", tied: -1, cc: "",
+      read: i >= a.outputs or contains(c, '+'), write: i < a.outputs };
+    p.ops.push(o);
+    let cv = constants[i];
+    if len(c) >= 5 and loom::slice_text(c, 0, 4) == "=@cc" {
+      o.cc = loom::slice_text(c, 4, len(c));
+      need = true;
+      continue;
+    }
+    // Parse ties before looking for individual constraint letters. A name
+    // such as [sum] has no bearing on the operand's register class.
+    if len(c) > 0 and (c[0] == '[' or (c[0] >= '0' and c[0] <= '9')) {
+      if c[0] == '[' {
+        if len(c) >= 3 and c[len(c) - 1] == ']' {
+          let name = loom::slice_text(c, 1, len(c) - 1);
+          for j in 0..a.outputs { if a.names[j] == name { o.tied = j; } }
+        }
+      } else {
+        o.tied = 0;
+        for ch in 0..len(c) {
+          if c[ch] < '0' or c[ch] > '9' or o.tied >= a.outputs { break; }
+          o.tied = o.tied * 10 + (c[ch] as i64) - 48;
+        }
+      }
+      if o.tied < 0 or o.tied >= a.outputs or o.tied >= i { error(p, "bad matching constraint '{c}'"); }
+      continue;
+    }
+    let immediate = contains(c, 'i') or contains(c, 'g') or (contains(c, 's') and cv.is_addr) or (contains(c, 'n') and not cv.is_addr)
+        or (contains(c, 'e') and (cv.is_addr or (cv.iv >= -2147483648 and cv.iv <= 2147483647)))
+        or (contains(c, 'I') and cv.iv >= 0 and cv.iv <= 31)
+        or (contains(c, 'J') and cv.iv >= 0 and cv.iv <= 63)
+        or (contains(c, 'K') and cv.iv >= -128 and cv.iv <= 127)
+        or (contains(c, 'N') and cv.iv >= 0 and cv.iv <= 255)
+        or (contains(c, 'Z') and cv.iv >= 0 and cv.iv <= 4294967295);
+    let reg = contains(c, 'X') or contains(c, 'r') or contains(c, 'q') or contains(c, 'g') or contains(c, 'Q') or contains(c, 'R');
+    if immediate and not o.write and cv.ok and not cv.is_float and not cv.is_str {
+      if cv.is_addr { o.imm = "{cv.sym}{gas::plus_offset(cv.addend)}"; }
+      else { o.imm = "{cv.iv}"; }
+      continue;
+    }
+    if not reg and (contains(c, 'x') or contains(c, 'v') or contains(c, 'Y') or contains(c, 't') or contains(c, 'u') or contains(c, 'f')) {
+      if (contains(c, 't') or contains(c, 'u') or contains(c, 'f')) and (not is_floating(expr_ty(e)) or is_quad_ty(expr_ty(e))) {
+        error(p, "x87 constraint requires a real floating-point value");
+      }
+      fp_register(p, o, c);
+      need = true;
+      continue;
+    }
+    if w == (if p.i386 { 8 } else { 16 }) and contains(c, 'A') {
+      // An A input may be split into independent write-only a/d
+      // outputs, or the reverse, as in the i386 do_div macro.
+      for r in [0, 2] {
+        if not p.busy[r] { continue; }
+        var shares = false;
+        for j in 0..i {
+          let prev = p.ops[j];
+          if prev.reg == r or (prev.reg == 0 and prev.width == w) {
+            shares = not o.write and prev.write and not prev.read and not contains(a.constraints[j], '&');
+          }
+        }
+        if not shares { error(p, "conflicting register pair"); }
+      }
+      o.reg = 0;
+      need = true;
+      p.busy[0] = true;
+      p.busy[2] = true;
+      continue;
+    }
+    o.reg = fixed(c);
+    // A single-word A operand occupies one accumulator register. A
+    // separate d input is still permitted next to a narrow =A output.
+    if contains(c, 'A') and w <= type_size(env, TyLong) {
+      o.reg = if p.busy[0] and not p.busy[2] { 2 } else { 0 };
+    }
+    match e {
+      EVar(name, _, _, _, _, _, _) if len(name) > 1 and name[0] == '%' => {
+        if name == "%rsp" or name == "%esp" { o.reg = 14; continue; }
+        let regname = loom::slice_text(name, 1, len(name));
+        for k in 0..14 {
+          if regname == reg_name(k, 8) or regname == reg_name(k, 4) { o.reg = k; }
+        }
+        if o.reg < 0 { error(p, "unsupported register '{name}'"); }
+      }
+      _ => {}
+    }
+    if o.reg >= 0 {
+      if p.busy[o.reg] {
+        var shares = false;
+        for j in 0..i {
+          let prev = p.ops[j];
+          if o.reg == prev.reg or (o.reg == 2 and prev.reg == 0 and prev.width == (if p.i386 { 8 } else { 16 })) {
+            // A fixed register variable can appear both as an in/out
+            // operand and a separately named input.
+            shares = not o.write and not contains(a.constraints[j], '&') and
+              ((prev.write and not prev.read) or same_var(e, a.args[j]));
+          }
+        }
+        if not shares { error(p, "conflicting register constraint '{c}'"); }
+      }
+      p.busy[o.reg] = true;
+    } else if (contains(c, 'm') or contains(c, 'o')) and (not reg or w > 8 or (p.i386 and w > 4)) {
+      o.memory = true;
+      o.width = type_size(env, expr_ty(e));
+      // A directly addressable object needs no address register. This also
+      // gives patchable indirect calls their architectural RIP-relative form.
+      if direct {
+        let addr = kconst::eval_addr_of(env, e);
+        if addr.ok and addr.is_addr and not addr.is_str and len(addr.sym) > 0
+          and addr.sym[0] != '%' and addr.addend >= -2147483648 and addr.addend <= 2147483647 {
+          o.imm = "{addr.sym}{gas::plus_offset(addr.addend)}";
+          continue;
+        }
+      }
+    } else if not reg {
+      error(p, "cannot satisfy constraint '{c}'");
+    }
+    if not o.memory and w != 1 and w != 2 and w != 4 and w != 8 and w != 16 { error(p, "unsupported register width {w}"); }
+    need = true;
+  }
+  if p.i386 { return p; }
+  for i in 0..len(p.ops) {
+    let o = p.ops[i];
+    if o.reg < 14 and not o.memory and o.imm == "" and o.cc == "" and o.tied < 0 and group_width(p, i) == 16
+        and not (o.width == 16 and contains(a.constraints[i], 'A')) and not assign_group(p, o, 2) {
+      error(p, "no free register pair");
+    }
+  }
+  for r in 9..14 { if p.busy[r] { need = true; } }
+  if need {
+    var r = 8;
+    while r >= 0 and p.busy[r] { r -= 1; }
+    if r < 0 {
+      // Inline calls commonly clobber every caller-saved register.
+      for k in 9..14 { if not p.busy[k] { r = k; } }
+    }
+    if r < 0 { error(p, "no free scratch register"); return p; }
+    p.busy[r] = true;
+    p.base = r;
+    for o in p.ops {
+      if o.imm != "" or o.cc != "" { continue; }
+      if o.tied >= 0 and not p.invalid { o.reg = p.ops[o.tied].reg; }
+      else if o.reg < 0 { o.reg = allocate(p); }
+    }
+    for o in p.ops {
+      o.offset = p.size;
+      p.size += if not o.memory and o.width == 16 { 16 } else { 8 };
+    }
+    p.saved_at = p.size;
+    for k in 9..14 { if p.busy[k] { p.size += 8; } }
+  }
+  p
+}
+
+fn same_var(a: Expr, b: Expr) -> bool {
+  match a {
+    EVar(n, id, _, _, _, _, _) => match b {
+      EVar(m, j, _, _, _, _, _) => n == m and id == j
+      _ => false
+    }
+    _ => false
+  }
+}
+
+fn operand_text(p: Plan, i: i64, mod: u8) -> Text {
+  if mod == 'l' or i >= len(p.ops) {
+    var j = i - len(p.ops);
+    for k in 0..p.asm.outputs { if contains(p.asm.constraints[k], '+') { j -= 1; } }
+    if j >= 0 and j < len(p.asm.labels) { return ".Lstogir_taken{p.id}_{j}"; }
+  }
+  if i < 0 or i >= len(p.ops) { error(p, "bad operand number {i}"); return ""; }
+  let o = p.ops[i];
+  if p.arm {
+    if o.imm != "" {
+      if mod == 'n' { return "-({o.imm})"; }
+      if mod == 'w' and o.imm == "0" { return "wzr"; }
+      if mod == 'x' and o.imm == "0" { return "xzr"; }
+      return o.imm;
+    }
+    if o.memory or mod == 'a' { return "[x{o.reg}]"; }
+    if o.reg >= 32 {
+      let k = o.reg - 32;
+      if mod == 'q' { return "q{k}"; }
+      if mod == 'd' { return "d{k}"; }
+      if mod == 's' { return "s{k}"; }
+      if mod == 'h' { return "h{k}"; }
+      if mod == 'b' { return "b{k}"; }
+      return "v{k}";
+    }
+    if mod == 'w' { return "w{o.reg}"; }
+    return "x{o.reg}";
+  }
+  // GNU %z prints the operand's integer mode, independent of its location.
+  if mod == 'z' {
+    if o.width == 1 { return "b"; }
+    if o.width == 2 { return "w"; }
+    if o.width == 4 { return "l"; }
+    if o.width == 8 { return "q"; }
+    error(p, "invalid width {o.width} for %z");
+    return "";
+  }
+  if o.imm != "" {
+    if o.memory or mod == 'a' {
+      if p.i386 or mod == 'P' or mod == 'p' { return o.imm; }
+      return "{o.imm}(%rip)";
+    }
+    if mod == 'c' or mod == 'P' or mod == 'p' { return o.imm; }
+    if mod == 'n' { return "-({o.imm})"; }
+    return "${o.imm}";
+  }
+  if o.memory or mod == 'a' {
+    let w = if p.i386 { 4 } else { 8 };
+    return "(%{reg_name(o.reg, w)})";
+  }
+  if p.i386 and o.reg == 14 { return "%esp"; }
+  if mod == 'V' { return reg_name(o.reg, if p.i386 { 4 } else { 8 }); }
+  if mod == 'h' {
+    if o.reg == 0 { return "%ah"; }
+    if o.reg == 1 { return "%ch"; }
+    if o.reg == 2 { return "%dh"; }
+    if o.reg == 9 { return "%bh"; }
+    error(p, "no high byte for selected register");
+  }
+  let width = if mod == 'b' { 1 } else if mod == 'w' { 2 } else if mod == 'k' { 4 }
+    else if mod == 'q' { 8 } else if p.i386 and o.width >= 8 { 4 } else { o.width };
+  "%{reg_name(o.reg, width)}"
+}
+
+fn expand(p: Plan) -> Text {
+  let s = p.asm.template;
+  if p.asm.basic { return s; }
+  let b = loom::text_builder();
+  var i = 0;
+  while i < len(s) {
+    let c = s[i];
+    i += 1;
+    if c != '%' { loom::add_byte(b, c); continue; }
+    if i == len(s) { error(p, "trailing '%'"); break; }
+    if s[i] == '%' or s[i] == '{' or s[i] == '}' or s[i] == '|' { loom::add_byte(b, s[i]); i += 1; continue; }
+    if s[i] == '=' { loom::add_int(b, p.id); i += 1; continue; }
+    var mod = 0 as u8;
+    if (s[i] >= 'a' and s[i] <= 'z') or (s[i] >= 'A' and s[i] <= 'Z') { mod = s[i]; i += 1; }
+    var n = -1;
+    if i < len(s) and s[i] == '[' {
+      i += 1;
+      let start = i;
+      while i < len(s) and s[i] != ']' { i += 1; }
+      let name = loom::slice_text(s, start, i);
+      i += 1;
+      if mod == 'l' {
+        for k in 0..len(p.asm.labels) {
+          if name == p.asm.label_names[k] { loom::add_text(b, ".Lstogir_taken{p.id}_{k}"); n = k; }
+        }
+        if n < 0 { error(p, "unknown label '{name}'"); }
+        continue;
+      }
+      for k in 0..len(p.asm.names) { if name == p.asm.names[k] { n = k; } }
+    } else if i < len(s) and s[i] >= '0' and s[i] <= '9' {
+      n = 0;
+      while i < len(s) and s[i] >= '0' and s[i] <= '9' { n = n * 10 + (s[i] as i64) - 48; i += 1; }
+    }
+    loom::add_text(b, operand_text(p, n, mod));
+  }
+  loom::finish_text(b)
+}
+
+fn xmm_move(width: i64) -> Text {
+  if width == 16 { "movdqu" } else if width == 8 { "movq" } else { "movd" }
+}
+
+fn x87_suffix(width: i64) -> Text {
+  if width == 16 or width == 12 { "t" } else if width == 8 { "l" } else { "s" }
+}
+
+// Load the deepest x87 input first so that t denotes st(0), u st(1).
+// Outputs come off in order. An input neither tied to an output nor
+// clobbered by the template is still on the stack and must be popped.
+fn fp_stack(p: Plan, base: Text, load: bool) -> Text {
+  if not p.x87 { return ""; }
+  let b = loom::text_builder();
+  var cleanup = 0;
+  for k in 0..8 {
+    let r = if load { 39 - k } else { 32 + k };
+    for o in p.ops {
+      if o.reg != r { continue; }
+      if load and o.read { loom::add_text(b, "fld{x87_suffix(o.width)} {o.offset}(%{base})\n"); }
+      if not load {
+        if o.write { loom::add_text(b, "fstp{x87_suffix(o.width)} {o.offset}(%{base})\n"); }
+        if o.read and not o.write and o.tied < 0 {
+          var popped = false;
+          for cl in p.asm.clobbers {
+            if cl == reg_name(r, 0) or (r == 32 and cl == "st(0)") { popped = true; }
+          }
+          if not popped { cleanup += 1; }
+        }
+      }
+    }
+  }
+  for k in 0..cleanup { loom::add_text(b, "fstp %st(0)\n"); }
+  loom::finish_text(b)
+}
+
+fn fragment(p: Plan, fallthrough: Text) -> Text {
+  let b = loom::text_builder();
+  let base = reg_name(p.base, 8);
+  if p.base >= 0 {
+    if p.base >= 9 { loom::add_text(b, "movq %{base}, {p.size - 8}(%rdi)\n"); }
+    if p.base != 4 { loom::add_text(b, "movq %rdi, %{base}\n"); }
+    var save = p.saved_at;
+    for k in 9..14 {
+      if p.busy[k] and k != p.base { loom::add_text(b, "movq %{reg_name(k, 8)}, {save}(%{base})\n"); save += 8; }
+    }
+    for i in 0..len(p.ops) {
+      let o = p.ops[i];
+      if o.reg == 14 or o.reg >= 32 { continue; }
+      if o.reg >= 16 {
+        if o.read { loom::add_text(b, "{xmm_move(o.width)} {o.offset}(%{base}), %{reg_name(o.reg, 16)}\n"); }
+        continue;
+      }
+      if o.imm == "" and (o.memory or (o.read and o.reg >= 0)) {
+        loom::add_text(b, "movq {o.offset}(%{base}), %{reg_name(o.reg, 8)}\n");
+        if not o.memory and o.width == 16 {
+          loom::add_text(b, "movq {o.offset+8}(%{base}), %{reg_name(adjacent(o.reg, 1), 8)}\n");
+        }
+      }
+    }
+  }
+  loom::add_text(b, fp_stack(p, base, true));
+  loom::add_text(b, "{expand(p)}\n");
+  // All edges, including jumps from asm goto, have output values. Save
+  // them before using eax to report which edge was taken.
+  let out = loom::text_builder();
+  for i in 0..p.asm.outputs {
+    let o = p.ops[i];
+    if o.reg == 14 or o.reg >= 32 { continue; }
+    if o.reg >= 16 {
+      loom::add_text(out, "{xmm_move(o.width)} %{reg_name(o.reg, 16)}, {o.offset}(%{base})\n");
+    } else if o.cc != "" {
+      loom::add_text(out, "movq $0, {o.offset}(%{base})\nset{o.cc} {o.offset}(%{base})\n");
+    } else if not o.memory {
+      loom::add_text(out, "movq %{reg_name(o.reg, 8)}, {o.offset}(%{base})\n");
+      if o.width == 16 {
+        loom::add_text(out, "movq %{reg_name(adjacent(o.reg, 1), 8)}, {o.offset+8}(%{base})\n");
+      }
+    }
+  }
+  loom::add_text(out, fp_stack(p, base, false));
+  let outputs = loom::finish_text(out);
+  // When a target is the statement immediately after the asm, give it
+  // the fallthrough address too. No separate dispatch stub is needed.
+  for j in 0..len(p.asm.labels) {
+    if p.asm.labels[j] == fallthrough { loom::add_text(b, ".Lstogir_taken{p.id}_{j}:\n"); }
+  }
+  loom::add_text(b, outputs);
+  if len(p.asm.labels) > 0 {
+    loom::add_text(b, "movl $0, %eax\n");
+    for j in 0..len(p.asm.labels) {
+      if p.asm.labels[j] == fallthrough { continue; }
+      loom::add_text(b, "jmp .Lstogir_join{p.id}\n.Lstogir_taken{p.id}_{j}:\n{outputs}movl ${j + 1}, %eax\n");
+    }
+    loom::add_text(b, ".Lstogir_join{p.id}:\n");
+  }
+  var save = p.saved_at;
+  for k in 9..14 {
+    if p.busy[k] and k != p.base { loom::add_text(b, "movq {save}(%{base}), %{reg_name(k, 8)}\n"); save += 8; }
+  }
+  if p.base >= 9 { loom::add_text(b, "movq {p.size - 8}(%{base}), %{base}\n"); }
+  loom::finish_text(b)
+}

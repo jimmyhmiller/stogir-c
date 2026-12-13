@@ -1,6 +1,12 @@
 #ifndef _STOGIR_STDINT_H
 #define _STOGIR_STDINT_H
 
+// On a hosted Linux target the libc header also supplies its feature
+// declarations, which directly including e.g. <sys/eventfd.h> requires.
+#if __STDC_HOSTED__ && defined(__linux__) && __has_include_next(<stdint.h>)
+#include_next <stdint.h>
+#else
+
 // C11 §7.20. The types are the target's, as the compiler predefines them: they
 // are its C library's and its platform compiler's (int64_t is long on x86-64
 // Linux, long long on macOS; the fast types are long on x86-64 Linux).
@@ -91,6 +97,13 @@ typedef __UINTMAX_TYPE__ uintmax_t;
 #define INT_FAST32_MIN (-9223372036854775807L - 1)
 #define INT_FAST32_MAX 9223372036854775807L
 #define UINT_FAST32_MAX 18446744073709551615UL
+#elif defined(__i386__)
+#define INT_FAST16_MIN INT32_MIN
+#define INT_FAST16_MAX INT32_MAX
+#define UINT_FAST16_MAX UINT32_MAX
+#define INT_FAST32_MIN INT32_MIN
+#define INT_FAST32_MAX INT32_MAX
+#define UINT_FAST32_MAX UINT32_MAX
 #else
 #define INT_FAST16_MIN INT16_MIN
 #define INT_FAST16_MAX INT16_MAX
@@ -110,9 +123,15 @@ typedef __UINTMAX_TYPE__ uintmax_t;
 #define PTRDIFF_MIN (-__PTRDIFF_MAX__ - 1)
 #define PTRDIFF_MAX __PTRDIFF_MAX__
 #define SIZE_MAX __SIZE_MAX__
+#ifdef __WCHAR_MIN__
+#define WCHAR_MIN __WCHAR_MIN__
+#elif defined(__WCHAR_UNSIGNED__)
+#define WCHAR_MIN 0
+#else
 #define WCHAR_MIN (-__WCHAR_MAX__ - 1)
+#endif
 #define WCHAR_MAX __WCHAR_MAX__
-#ifdef __x86_64__
+#if defined(__x86_64__) || defined(__i386__)
 // glibc's wint_t is unsigned int; Darwin's is int.
 #define WINT_MIN 0u
 #else
@@ -122,4 +141,41 @@ typedef __UINTMAX_TYPE__ uintmax_t;
 #define SIG_ATOMIC_MIN INT32_MIN
 #define SIG_ATOMIC_MAX INT32_MAX
 
+#endif
+
+#if __STDC_VERSION__ > 201710L && !defined(INT8_WIDTH)
+#define INT8_WIDTH __INT_LEAST8_WIDTH__
+#define UINT8_WIDTH INT8_WIDTH
+#define INT16_WIDTH __INT_LEAST16_WIDTH__
+#define UINT16_WIDTH INT16_WIDTH
+#define INT32_WIDTH __INT_LEAST32_WIDTH__
+#define UINT32_WIDTH INT32_WIDTH
+#define INT64_WIDTH __INT_LEAST64_WIDTH__
+#define UINT64_WIDTH INT64_WIDTH
+#define INT_LEAST8_WIDTH __INT_LEAST8_WIDTH__
+#define UINT_LEAST8_WIDTH INT_LEAST8_WIDTH
+#define INT_LEAST16_WIDTH __INT_LEAST16_WIDTH__
+#define UINT_LEAST16_WIDTH INT_LEAST16_WIDTH
+#define INT_LEAST32_WIDTH __INT_LEAST32_WIDTH__
+#define UINT_LEAST32_WIDTH INT_LEAST32_WIDTH
+#define INT_LEAST64_WIDTH __INT_LEAST64_WIDTH__
+#define UINT_LEAST64_WIDTH INT_LEAST64_WIDTH
+#define INT_FAST8_WIDTH __INT_FAST8_WIDTH__
+#define UINT_FAST8_WIDTH INT_FAST8_WIDTH
+#define INT_FAST16_WIDTH __INT_FAST16_WIDTH__
+#define UINT_FAST16_WIDTH INT_FAST16_WIDTH
+#define INT_FAST32_WIDTH __INT_FAST32_WIDTH__
+#define UINT_FAST32_WIDTH INT_FAST32_WIDTH
+#define INT_FAST64_WIDTH __INT_FAST64_WIDTH__
+#define UINT_FAST64_WIDTH INT_FAST64_WIDTH
+#define INTPTR_WIDTH __INTPTR_WIDTH__
+#define UINTPTR_WIDTH INTPTR_WIDTH
+#define INTMAX_WIDTH __INTMAX_WIDTH__
+#define UINTMAX_WIDTH INTMAX_WIDTH
+#define PTRDIFF_WIDTH __PTRDIFF_WIDTH__
+#define SIZE_WIDTH __SIZE_WIDTH__
+#define SIG_ATOMIC_WIDTH __SIG_ATOMIC_WIDTH__
+#define WCHAR_WIDTH __WCHAR_WIDTH__
+#define WINT_WIDTH __WINT_WIDTH__
+#endif
 #endif

@@ -1,0 +1,736 @@
+// Local integer facts used before i386 instruction selection. A bit
+// outside mask[id] is zero at every defined read of that local. A
+// constant binding additionally requires identical values at every write.
+use c.ast *;
+use c.types *;
+use c.conv *;
+use c.analysis *;
+use c.const as k;
+use c.x80 as x80;
+use stogir_c.backend as be;
+
+record LocalWrite {
+  id: i64,
+  value: Option[Expr],
+}
+
+record LocalBits {
+  fp_sign: List[i64],
+  assignments: List[LocalWrite],
+  env: TypeEnv,
+  collecting: bool,
+  body: Stmt,
+  locals: List[LocalVar],
+  mask: List[i64],
+  ones: List[i64],
+  ceiling: List[i64],
+  callbacks: Map[i64, Text],
+  exact: List[bool],
+  seen: List[bool],
+  taken: List[bool],
+  unknown: List[bool],
+  unordered: List[bool],
+  fields: Map[i64, List[InitItem]],
+}
+
+fn has_label(s: Stmt) -> bool {
+  match s {
+    SLabel(_, _, _) | SCase(_, _, _) | SDefault(_, _, _) => true
+    SBlock(stmts, _) | SVlaScope(stmts, _) | SCleanup(_, stmts, _) => {
+      for item in stmts { if has_label(item) { return true; } }
+      false
+    }
+    SWhile(_, b, _) | SDoWhile(b, _, _) | SFor(_, _, _, b, _) | SSwitch(_, b, _, _, _, _) => has_label(b)
+    SIf(_, y, n, _) => {
+      if let Some(other) = n { if has_label(other) { return true; } }
+      has_label(y)
+    }
+    _ => false
+  }
+}
+
+// Fold direct tests of the immediately preceding scalar assignment.
+// Rebuild only statement lists that change. Labels may introduce an
+// independent entry, so a guarded arm containing any label is retained.
+fn sequence(env: TypeEnv, body: Stmt, written: List[bool]) -> Stmt {
+  let xs = match body { SBlock(items, _) => items, _ => return body };
+  let ys = List[Stmt]();
+  var changed = false;
+  let init = Map[i64, Expr]();
+  var last = -1;
+  var value = 0;
+  for item in xs {
+    var s = item;
+    match s {
+      SIf(c, yes, no, line) => {
+        var v = k::eval_const(env, substitute(env, init, false, c));
+        if not v.ok and last >= 0 {
+          match c {
+            EBin(op, EVar(_, id, false, false, false, t, l), y, ty, loc)
+                if id == last and op >= BIN_EQ and op <= BIN_GE and not is_volatile_ty(t) => {
+              v = k::eval_const(env, EBin(op, EInt(value, t, l), y, ty, loc));
+            }
+            _ => {}
+          }
+        }
+        if v.ok and not v.is_float and not v.is_addr and not has_label(s) {
+          s = if k::cv_truth(v) { yes } else { match no { Some(n) => n, None => SEmpty(line) } };
+          changed = true;
+        }
+      }
+      _ => {}
+    }
+    last = -1;
+    match s {
+      SLocalInit(id, t, items, true, _) if not written[id] and len(items) == 1
+          and (is_integer(t) or is_ptr_ty(t)) and type_size(env, t) <= 8 and not is_volatile_ty(t) => {
+        let cv = k::eval_const(env, items[0].expr);
+        if cv.ok and not cv.is_addr and not cv.is_float {
+          init.put(id, EInt(k::trunc_to_ty(env, cv.iv, t), t, 0));
+        }
+      }
+      SExpr(EAssign(EVar(_, id, false, false, false, t, _), x, _, _), _) if is_integer(t) and type_size(env, t) <= 8 and not is_volatile_ty(t) => {
+        let v = k::eval_const(env, x);
+        if v.ok and not v.is_float and not v.is_addr {
+          last = id;
+          value = k::trunc_to_ty(env, v.iv, t);
+        }
+      }
+      _ => {}
+    }
+    ys.push(s);
+  }
+  if changed { SBlock(ys, 0) } else { body }
+}
+
+// A numerical upper bound also limits which bits can possibly be set.
+fn low_bits(n: i64) -> i64 {
+  var m = n;
+  var count = 1;
+  while count < 64 {
+    m = m | be::bit_shr(m, count);
+    count = count * 2;
+  }
+  m
+}
+
+fn possible(f: LocalBits, x: Expr) -> i64 {
+  let t = expr_ty(x);
+  if not is_integer(t) or type_size(f.env, t) > 8 { return -1; }
+  k::trunc_to_ty(f.env, raw_mask(f, x), t)
+}
+
+// A union of constants can have a smaller maximum than its bitwise
+// union. Preserve the tighter bound across value-preserving casts.
+fn converted_limit(f: LocalBits, x: Expr, t: CType) -> i64 {
+  if not is_integer(t) or not is_integer(expr_ty(x)) or type_size(f.env, t) > 8 { return -1; }
+  let m = upper(f, x);
+  if m < 0 or k::trunc_to_ty(f.env, m, t) != m { return -1; }
+  m
+}
+
+fn upper(f: LocalBits, x: Expr) -> i64 {
+  match x {
+    EVar(_, id, false, false, false, _, _) if id >= 0 and id < len(f.mask) and f.ceiling[id] >= 0 =>
+      f.ceiling[id]
+    ECond(_, a, b, t, _) if is_integer(t) => {
+      let ma = converted_limit(f, a, t);
+      let y = converted_limit(f, b, t);
+      if ma < 0 or y < 0 { return possible(f, x); }
+      if ma > y { ma } else { y }
+    }
+    EBin(op, a, b, t, _) if op == BIN_SUB and is_integer(t) => {
+      let base = k::eval_const(f.env, a);
+      if base.ok and not base.is_addr and not base.is_float and base.iv >= 0 {
+        let hi = converted_limit(f, b, t);
+        if hi >= 0 and hi <= base.iv { return base.iv; }
+      }
+      possible(f, x)
+    }
+    ECast(arg, t, _) if is_integer(t) => {
+      let limit = converted_limit(f, arg, t);
+      if limit >= 0 { limit } else { possible(f, x) }
+    }
+    _ => possible(f, x)
+  }
+}
+
+record LoopLimit {
+  id: i64,
+  last: i64,
+  upper: i64,
+}
+
+fn starts_nonnegative(f: LocalBits, id: i64, init: Option[Stmt]) -> bool {
+  let s = match init { Some(x) => x, None => return false };
+  let v = match s {
+    SExpr(EAssign(EVar(_, i, false, false, _, _, _), x, _, _), _) if id == i => x
+    SLocalInit(i, _, items, true, _) if id == i and len(items) == 1 => items[0].expr
+    _ => return false
+  };
+  let kx = k::eval_const(f.env, v);
+  kx.ok and not kx.is_float and not kx.is_addr and k::trunc_to_ty(f.env, kx.iv, f.locals[id].ty) >= 0
+}
+
+// A pre-test loop establishes a fact on its true edge. Use that fact
+// until the first possible write. For a signed upper bound we also
+// need a nonnegative induction variable on every entry.
+fn loop_limit(f: LocalBits, init: Option[Stmt], cond: Option[Expr], step: Option[Expr], body: Stmt) -> Option[LoopLimit] {
+  let comparison = match cond { Some(x) => x, None => return None };
+  let c = match comparison {
+    // A signed loop counter is often compared with an unsigned size.
+    // Only strip a conversion when the entire range fits both types.
+    EBin(op, ECast(x, to, _), y, t, l) if op == BIN_LT and is_integer(expr_ty(x)) and is_integer(to)
+        and type_size(f.env, to) >= type_size(f.env, expr_ty(x)) => {
+      let v = k::eval_const(f.env, y);
+      if not v.ok or v.is_addr or v.is_float or v.iv <= 0 or k::trunc_to_ty(f.env, v.iv, expr_ty(x)) != v.iv {
+        return None;
+      }
+      EBin(op, x, y, t, l)
+    }
+    _ => comparison
+  };
+  let xs = match body { SBlock(items, _) => items, _ => return None };
+  match c {
+    EBin(op, EVar(_, id, false, false, false, t, _), x, _, _)
+        if id >= 0 and id < len(f.taken) and not f.taken[id] and is_integer(t)
+           and not is_volatile_ty(t) and not is_atomic_object_ty(t) and type_size(f.env, t) <= 8 => {
+      let cv = k::eval_const(f.env, x);
+      if not cv.ok or cv.is_addr or cv.is_float or cv.iv < 0 { return None; }
+      let u = is_unsigned_int(integer_storage(f.env, t));
+      var m = -1;
+      if op == BIN_LT and cv.iv > 0 {
+        m = cv.iv - 1;
+        if not u {
+          match step {
+            Some(EIncDec(EVar(_, i, false, false, _, _, _), true, _, _, _)) if i == id => {}
+            _ => return None
+          }
+          if not starts_nonnegative(f, id, init) { return None; }
+        }
+      } else if (op == BIN_GT or op == BIN_GE) and not u {
+        m = be::bit_shr(-1, 65 - 8 * type_size(f.env, t));
+      } else { return None; }
+      if has_label(body) { return None; }
+      let writes = List[bool]();
+      for _ in f.locals { writes.push(false); }
+      var last = 0;
+      for s in xs {
+        mark_addr_stmt(s, writes, writes);
+        if writes[id] { break; }
+        last += 1;
+      }
+      if last == 0 or (last != len(xs) and op == BIN_LT and not u) { return None; }
+      Some(LoopLimit { id: id, last: last, upper: m })
+    }
+    _ => None
+  }
+}
+
+fn raw_mask(f: LocalBits, x: Expr) -> i64 {
+  let v = k::eval_const(f.env, x);
+  if v.ok and not v.is_addr and not v.is_float { return v.iv; }
+  match x {
+    EVar(_, id, false, false, false, _, _) if not f.collecting and id >= 0 and id < len(f.mask) => f.mask[id]
+    ECast(y, t, _) if is_integer(t) => {
+      match unqual(t) {
+        TyBool => 1
+        _ => k::trunc_to_ty(f.env, possible(f, y), t)
+      }
+    }
+    ECond(_, a, b, _, _) => possible(f, a) | possible(f, b)
+    EStmtExpr(_, Some(result), _, _) => possible(f, result)
+    EBin(op, a, b, t, _) if op == BIN_DIV and is_unsigned_int(integer_storage(f.env, t)) => {
+      let d = k::eval_const(f.env, b);
+      let m = possible(f, a);
+      if m < 0 or not d.ok or d.is_addr or d.is_float or d.iv <= 0 { return -1; }
+      low_bits(m / d.iv)
+    }
+    EBin(op, a, b, t, _) if op == BIN_SHR => {
+      let n = k::eval_const(f.env, b);
+      let m = possible(f, a);
+      if m < 0 or not n.ok or n.is_addr or n.is_float or n.iv < 0 or n.iv >= 8 * type_size(f.env, t) { return -1; }
+      be::bit_shr(m, n.iv)
+    }
+    EMember(_, _, _, true, _, w, _, _, t, _) if w > 0 and w < 64 and is_unsigned_int(integer_storage(f.env, t)) =>
+      be::bit_shr(-1, 64 - w)
+    EBin(op, a, b, t, _) if op == BIN_ADD or op == BIN_MUL => {
+      let ma = possible(f, a);
+      let mb = possible(f, b);
+      if ma < 0 or mb < 0 { return -1; }
+      if op == BIN_MUL and (ma > 2147483647 or mb > 2147483647) { return -1; }
+      low_bits(if op == BIN_ADD { ma + mb } else { ma * mb })
+    }
+    EBin(op, a, b, t, _) if op == BIN_SHL => {
+      let mb = possible(f, b);
+      let ma = possible(f, a);
+      if mb < 0 or mb >= 8 * type_size(f.env, t) or ma < 0 or be::bit_shr(ma, 63 - mb) != 0 { return -1; }
+      low_bits(be::bit_shl(ma, mb))
+    }
+    EBin(op, a, b, _, _) if op == BIN_BAND => possible(f, a) & possible(f, b)
+    EBin(op, a, b, _, _) if op == BIN_BOR or op == BIN_BXOR => possible(f, a) | possible(f, b)
+    EBin(op, _, _, _, _) if (op >= BIN_EQ and op <= BIN_GE) or op == BIN_LAND or op == BIN_LOR => 1
+    _ => -1
+  }
+}
+
+// Bits set on every possible path. Only use a nonzero intersection to
+// answer a truth test, never as the value of the whole expression.
+fn required(f: LocalBits, x: Expr) -> i64 {
+  let t = expr_ty(x);
+  if not is_integer(t) or is_volatile_ty(t) or is_atomic_object_ty(t) or type_size(f.env, t) > 8 { return 0; }
+  let v = k::eval_const(f.env, x);
+  if v.ok and not v.is_addr and not v.is_float { return k::trunc_to_ty(f.env, v.iv, t); }
+  match x {
+    EVar(_, id, false, false, false, _, _) if id >= 0 and id < len(f.ones) => f.ones[id]
+    ECast(y, _, _) => k::trunc_to_ty(f.env, required(f, y), t)
+    EBin(op, a, b, _, _) if op == BIN_BAND => required(f, a) & required(f, b)
+    EBin(op, a, b, _, _) if op == BIN_BOR => required(f, a) | required(f, b)
+    _ => 0
+  }
+}
+
+// Possible strict comparisons with zero. Bit 0 allows a negative
+// number, bit 1 a positive one. Zero and NaN satisfy neither. Only
+// strict comparisons can use this information, since +0 and NaN
+// would give different answers to >= 0.
+fn fp_sign(f: LocalBits, x: Expr) -> i64 {
+  if not is_floating(expr_ty(x)) or f.env.strict_fp { return 3; }
+  match x {
+    EBuiltin(op, _, _, _) if op == BI_FABS => 2
+    ECast(y, _, _) if is_floating(expr_ty(y)) => fp_sign(f, y)
+    EUnary(op, y, _, _) if op == UN_NEG => {
+      let s = fp_sign(f, y);
+      ((s & 1) << 1) | (s >> 1)
+    }
+    EVar(_, id, false, false, false, t, _) if not f.collecting and id >= 0 and id < len(f.fp_sign)
+        and not f.taken[id] and not f.unknown[id] and not is_volatile_ty(t) and not is_atomic_object_ty(t)
+        and f.fp_sign[id] >= 0 => f.fp_sign[id]
+    EFloat(_, _, _, _) => {
+      let v = k::eval_const(f.env, x);
+      if not v.ok or not v.is_float { return 3; }
+      let n = k::cv_to_x80(f.env, v, expr_ty(x));
+      if x80::x80_is_zero(n) or x80::x80_is_nan(n) { 0 } else if n.neg { 1 } else { 2 }
+    }
+    _ => 3
+  }
+}
+
+fn note(f: LocalBits, id: i64, t: CType, x: Expr, op: i64) {
+  let merge = op != 0;
+  if id < 0 or id >= len(f.mask) { return; }
+  if is_floating(t) and not f.env.strict_fp and not merge and not is_volatile_ty(t) and not is_atomic_object_ty(t) {
+    while len(f.fp_sign) <= id { f.fp_sign.push(-1); }
+    let sign = fp_sign(f, x);
+    f.fp_sign[id] = if f.fp_sign[id] < 0 { sign } else { f.fp_sign[id] | sign };
+    mark_addr_expr(x, f.taken, f.unknown);
+    return;
+  }
+  if (not is_integer(t) and not is_ptr_ty(t)) or is_volatile_ty(t) or is_atomic_object_ty(t) or type_size(f.env, t) > 8 {
+    f.unknown[id] = true;
+    mark_addr_expr(x, f.taken, f.unknown);
+    return;
+  }
+  f.assignments.push(LocalWrite { id: id, value: if merge { None } else { Some(x) } });
+  if is_ptr_ty(t) {
+    mark_addr_expr(x, f.taken, f.unknown);
+    return;
+  }
+  let v = k::eval_const(f.env, x);
+  if not v.ok or v.is_addr or v.is_float or merge { f.exact[id] = false; }
+  // A write intersects the set of guaranteed bits. An OR preserves
+  // those already set, and an AND preserves just those in its mask.
+  if op != BIN_BOR {
+    let bits = if not v.ok or v.is_addr or v.is_float { 0 }
+               else if op == BIN_BAND { v.iv } else { k::trunc_to_ty(f.env, v.iv, t) };
+    f.ones[id] = f.ones[id] & bits;
+  }
+  if merge and not f.seen[id] { f.ones[id] = 0; }
+  if op == BIN_BAND {
+    mark_addr_expr(x, f.taken, f.unknown);
+    return;
+  }
+  // The collection pass can safely depend on constants and the
+  // operation alone, never on a partially collected mask of another local.
+  let m = match unqual(t) {
+    TyBool => if v.ok and not v.is_addr and not v.is_float { k::trunc_to_ty(f.env, v.iv, t) } else { 1 }
+    _ => k::trunc_to_ty(f.env, possible(f, x), t)
+  };
+  if not f.seen[id] { f.ceiling[id] = m; }
+  else if merge or m < 0 { f.ceiling[id] = -1; }
+  else if f.ceiling[id] >= 0 and m > f.ceiling[id] { f.ceiling[id] = m; }
+  if not f.seen[id] { f.mask[id] = m; }
+  else if f.mask[id] != m { f.mask[id] = f.mask[id] | m; f.exact[id] = false; }
+  f.seen[id] = true;
+  mark_addr_expr(x, f.taken, f.unknown);
+}
+
+fn collect(f: LocalBits, s: Stmt) {
+  match s {
+    SBlock(items, _) => { for x in items { collect(f, x); } }
+    SIf(c, y, n, _) => {
+      mark_addr_expr(c, f.taken, f.unknown);
+      collect(f, y);
+      if let Some(b) = n { collect(f, b); }
+    }
+    SLocalInit(id, t, xs, true, _) if is_record_ty(t) and not is_volatile_ty(t) and not is_atomic_object_ty(t) => {
+      f.fields.put(id, xs);
+      mark_addr_stmt(s, f.taken, f.unknown);
+    }
+    SLocalInit(id, t, xs, true, _) if (is_integer(t) or is_ptr_ty(t) or is_floating(t)) and len(xs) == 1 => note(f, id, t, xs[0].expr, 0)
+    SExpr(EAssign(EVar(_, id, false, false, false, t, _), x, _, _), _) => note(f, id, t, x, 0)
+    SExpr(ECompoundAssign(op, EVar(_, id, false, false, false, t, _), x, _, _, _), _)
+        if op == BIN_BOR or op == BIN_BAND => note(f, id, t, x, op)
+    // Facts here are unions over all writes. Repetition and ordering
+    // do not matter, including a loop reached by a goto or case label.
+    SLabel(_, b, _) | SCase(_, b, _) | SDefault(_, b, _) => collect(f, b)
+    SWhile(c, b, _) | SDoWhile(b, c, _) | SSwitch(c, b, _, _, _, _) => {
+      mark_addr_expr(c, f.taken, f.unknown);
+      collect(f, b);
+    }
+    SFor(init, c, step, b, _) => {
+      if let Some(x) = init { collect(f, x); }
+      if let Some(x) = c { mark_addr_expr(x, f.taken, f.unknown); }
+      if let Some(x) = step { mark_addr_expr(x, f.taken, f.unknown); }
+      collect(f, b);
+    }
+    // Nested expression writes, asm outputs and escaped addresses
+    // invalidate the whole fact.
+    _ => mark_addr_stmt(s, f.taken, f.unknown)
+  }
+}
+
+// Only carry a changing local from one statement to the next when
+// all of its writes execute in source order. Exclude nested expression
+// writes and escaped addresses. A single-pass do/while is a common
+// wrapper for a sequence of assignments.
+fn can_skip(s: Stmt) -> bool {
+  match s {
+    SBreak(_) | SContinue(_) | SGoto(_, _) | SGotoExpr(_, _) => true
+    SBlock(ss, _) => {
+      for x in ss { if can_skip(x) { return true; } }
+      false
+    }
+    SIf(_, y, n, _) => {
+      if can_skip(y) { return true; }
+      match n { Some(x) => can_skip(x), None => false }
+    }
+    _ => false
+  }
+}
+
+fn order_writes(f: LocalBits, s: Stmt) {
+  match s {
+    SBlock(ss, _) => { for x in ss { order_writes(f, x); } }
+    SDoWhile(body, EInt(0, _, _), _) if not can_skip(body) => order_writes(f, body)
+    SExpr(EAssign(EVar(_, _, false, false, false, _, _), x, _, _), _)
+      | SExpr(ECompoundAssign(_, EVar(_, _, false, false, false, _, _), x, _, _, _), _) =>
+        mark_addr_expr(x, f.taken, f.unordered)
+    _ => mark_addr_stmt(s, f.taken, f.unordered)
+  }
+}
+
+fn analyze(env: TypeEnv, d: FuncDef, written: List[bool]) -> LocalBits {
+  let f = LocalBits {
+    fp_sign: List[i64](),
+    unordered: List[bool](), fields: Map[i64, List[InitItem]](),
+    assignments: List[LocalWrite](), env: env, collecting: true, body: sequence(env, d.body, written), locals: d.locals,
+    callbacks: Map[i64, Text](), ceiling: List[i64](), mask: List[i64](), ones: List[i64](), exact: List[bool](), seen: List[bool](), taken: List[bool](), unknown: List[bool](),
+  };
+  let jumps = has_label(d.body);
+  for x in d.locals {
+    f.unordered.push(jumps or not written[x.id] or x.is_param);
+    f.ceiling.push(-1);
+    f.mask.push(-1);
+    f.ones.push(-1);
+    f.exact.push(true);
+    f.seen.push(false);
+    f.taken.push(false);
+    f.unknown.push(x.is_param);
+  }
+  collect(f, f.body);
+  if not jumps { order_writes(f, f.body); }
+  f.collecting = false;
+  for x in d.locals {
+    let id = x.id;
+    if f.unknown[id] or f.taken[id] or not f.seen[id] {
+      f.ceiling[id] = -1;
+      f.mask[id] = -1;
+      f.ones[id] = 0;
+      f.exact[id] = false;
+    }
+  }
+  f
+}
+
+fn add_constants(f: LocalBits, bindings: Map[i64, Expr]) {
+  for x in f.locals {
+    if f.exact[x.id] { bindings.put(x.id, EInt(f.mask[x.id], x.ty, 0)); }
+  }
+}
+
+// Recognize equal integer expressions only if neither evaluation can
+// change state. In particular volatile objects and memory reads through
+// pointers do not participate in this cancellation.
+fn same(env: TypeEnv, x: Expr, y: Expr) -> bool {
+  let a = expr_ty(x);
+  let b = expr_ty(y);
+  if not is_integer(a) or not is_integer(b) or is_volatile_ty(a) or is_volatile_ty(b)
+    or is_atomic_object_ty(a) or is_atomic_object_ty(b)
+    or type_size(env, a) != type_size(env, b)
+    or is_unsigned_int(integer_storage(env, a)) != is_unsigned_int(integer_storage(env, b)) { return false; }
+  match x {
+    EInt(m, _, _) => match y { EInt(n, _, _) => m == n, _ => false }
+    EVar(name, id, g, false, false, _, _) => match y {
+      EVar(n, j, global, false, false, _, _) => name == n and id == j and g == global
+      _ => false
+    }
+    ECast(p, _, _) => match y { ECast(q, _, _) => same(env, p, q), _ => false }
+    ECond(c, p, q, _, _) => match y {
+      ECond(d, a, b, _, _) => same(env, c, d) and same(env, p, a) and same(env, q, b)
+      _ => false
+    }
+    EUnary(op, p, _, _) => match y { EUnary(o, q, _, _) => op == o and same(env, p, q), _ => false }
+    EBin(op, l, r, _, _) => match y {
+      EBin(o, p, q, _, _) => op == o and same(env, l, p) and same(env, r, q)
+      _ => false
+    }
+    _ => false
+  }
+}
+
+// Bits for less, equal and greater, in that order. Require exactly the
+// same nonvolatile operands, including the signedness of their casts.
+fn order_set(op: i64, reverse: bool) -> i64 {
+  if op == BIN_EQ { return 2; }
+  if op == BIN_NE { return 5; }
+  if op == BIN_LT { return if reverse { 4 } else { 1 }; }
+  if op == BIN_GT { return if reverse { 1 } else { 4 }; }
+  if op == BIN_LE { return if reverse { 6 } else { 3 }; }
+  if op == BIN_GE { return if reverse { 3 } else { 6 }; }
+  0
+}
+
+// A comparison with a constant selects one interval on the ring of
+// machine integers. An interval can wrap past zero. Subtracting a
+// constant offset rotates it, even across a change of signedness.
+record Interval {
+  base: Expr,
+  start: i64,
+  span: i64,
+  mask: i64,
+}
+
+fn interval(env: TypeEnv, op: i64, a: Expr, b: Expr, invert: bool) -> Option[Interval] {
+  let size = type_size(env, expr_ty(a));
+  if (size != 4 and size != 8) or not same(env, a, a) or not same(env, b, b) { return None; }
+  if is_unsigned_int(integer_storage(env, expr_ty(a))) != is_unsigned_int(integer_storage(env, expr_ty(b))) { return None; }
+  var x = a;
+  var relation = order_set(op, false);
+  var k = k::eval_const(env, b);
+  if not k.ok {
+    x = b;
+    k = k::eval_const(env, a);
+    relation = order_set(op, true);
+  }
+  if not k.ok or k.is_addr or k.is_float or type_size(env, expr_ty(b)) != size { return None; }
+  if invert { relation = 7 - relation; }
+  let t = integer_storage(env, expr_ty(x));
+  let mask = if size == 8 { -1 } else { 0xffffffff };
+  let min = if is_unsigned_int(t) { 0 } else { 0 - (1 << (size * 8 - 1)) };
+  let max = (min - 1) & mask;
+  let value = k.iv & mask;
+  var low = min & mask;
+  var high = max;
+  if relation == 1 {
+    if value == low { return None; }
+    high = value - 1;
+  } else if relation == 2 { low = value; high = value; }
+  else if relation == 3 { high = value; }
+  else if relation == 4 {
+    if value == high { return None; }
+    low = value + 1;
+  } else if relation == 5 { low = value + 1; high = value - 1; }
+  else if relation == 6 { low = value; }
+  else { return None; }
+
+  let span = (high - low) & mask;
+  while true {
+    match x {
+      ECast(y, _, _) if type_size(env, expr_ty(y)) == size => { x = y; }
+      EBin(o, y, z, _, _) if (o == BIN_ADD or o == BIN_SUB) and type_size(env, expr_ty(y)) == size => {
+        let d = k::eval_const(env, z);
+        if not d.ok or d.is_addr or d.is_float { break; }
+        low = if o == BIN_ADD { low - d.iv } else { low + d.iv };
+        x = y;
+      }
+      _ => break
+    }
+  }
+  Some(Interval { base: x, start: low & mask, span: span, mask: mask })
+}
+
+fn combined(env: TypeEnv, either: bool, lhs: Expr, rhs: Expr) -> i64 {
+  if let EBin(a, x, y, _, _) = lhs {
+    if let EBin(b, u, v, _, _) = rhs {
+      let left = order_set(a, false);
+      if left == 0 or order_set(b, false) == 0 { return -1; }
+      let reverse = same(env, x, v) and same(env, y, u);
+      if not reverse and not (same(env, x, u) and same(env, y, v)) {
+        // For || the two failure sets must be disjoint. For && use
+        // the two success sets. Overlap requires a start in the other
+        // interval. Compare unsigned distances even at the sign bit.
+        let p = match interval(env, a, x, y, either) { Some(r) => r, None => return -1 };
+        let q = match interval(env, b, u, v, either) { Some(r) => r, None => return -1 };
+        if p.mask == q.mask and same(env, p.base, q.base)
+            and be::ult64(p.span, (q.start - p.start) & p.mask)
+            and be::ult64(q.span, (p.start - q.start) & p.mask) {
+          return if either { 1 } else { 0 };
+        }
+        return -1;
+      }
+      let right = order_set(b, reverse);
+      if either and (left | right) == 7 { return 1; }
+      if not either and (left & right) == 0 { return 0; }
+    }
+  }
+  -1
+}
+
+fn difference(env: TypeEnv, x: Expr, base: Expr, t: CType) -> Option[i64] {
+  if same(env, x, base) { return Some(0); }
+  match x {
+    EBin(op, a, b, ty, _) if (op == BIN_ADD or op == BIN_SUB) and type_size(env, ty) == type_size(env, t) => {
+      let v = k::eval_const(env, b);
+      if not v.ok or v.is_addr or v.is_float { return None; }
+      if let Some(n) = difference(env, a, base, t) {
+        return Some(k::trunc_to_ty(env, if op == BIN_ADD { n + v.iv } else { n - v.iv }, t));
+      }
+    }
+    _ => {}
+  }
+  None
+}
+
+// A small inline helper can return a bounded integer even when no
+// argument is known. In particular min(a, min(b, limit)) is bounded
+// for unsigned a and b. Prove the result, leaving all calls in place.
+fn result_limit(env: TypeEnv, written: List[bool], e: Expr, t: CType) -> i64 {
+  if not is_integer(t) or type_size(env, t) > 8 or not is_integer(expr_ty(e)) { return -1; }
+  let v = k::eval_const(env, e);
+  if v.ok and not v.is_addr and not v.is_float { return k::trunc_to_ty(env, v.iv, t); }
+  let m = match e {
+    ECast(a, to, _) => result_limit(env, written, a, to)
+    ECond(c, a, b, ty, _) => {
+      let ma = result_limit(env, written, a, ty);
+      let mb = result_limit(env, written, b, ty);
+      match c {
+        EBin(op, x, y, _, _) if (op == BIN_LT or op == BIN_LE) and is_unsigned_int(integer_storage(env, ty))
+            and is_unsigned_int(integer_storage(env, expr_ty(x))) and same(env, x, a) and same(env, y, b) =>
+          if mb < 0 or (ma >= 0 and ma < mb) { ma } else { mb }
+        _ => if ma < 0 or mb < 0 { -1 } else if ma > mb { ma } else { mb }
+      }
+    }
+    EStmtExpr(items, Some(value), ty, _) => {
+      let facts = Map[i64, Expr]();
+      for s in items {
+        match s {
+          SLocalInit(id, st, xs, true, _) if id >= 0 and id < len(written) and not written[id]
+              and is_integer(st) and not is_volatile_ty(st) and not is_atomic_object_ty(st) and len(xs) == 1 => {
+            let a = k::eval_const(env, xs[0].expr);
+            if a.ok and not a.is_addr and not a.is_float { facts.put(id, EInt(k::trunc_to_ty(env, a.iv, st), st, 0)); }
+          }
+          _ => {}
+        }
+      }
+      result_limit(env, written, substitute(env, facts, false, value), ty)
+    }
+    _ => -1
+  };
+  if m >= 0 and k::trunc_to_ty(env, m, t) == m { m } else { -1 }
+}
+
+// For a private loop variable, prove that it has no references except the
+// loop test and the address passed to its update. In the update function
+// the pointer can be used to access scalar members, but must not escape.
+// Count all other uses, including those in unevaluated branches. Returning
+// an overestimate only loses an optimization.
+fn other_uses(e: Expr, id: i64, members: bool) -> i64 {
+  match e {
+    EVar(_, v, false, false, _, _, _) if v == id => 1
+    EMember(EVar(_, v, false, false, _, _, _), true, _, _, _, _, _, _, t, _)
+        if v == id and members and not is_array_ty(t) and not aggregate_storage(t) => 0
+    EAddr(x, _, _) => other_uses(x, id, false)
+    EUnary(_, x, _, _) | ECast(x, _, _) | EDeref(x, _, _) | EIncDec(x, _, _, _, _)
+        | EMember(x, _, _, _, _, _, _, _, _, _) | EVaStart(x, _, _, _) | EVaEnd(x, _, _)
+        | EVaArg(x, _, _, _) => other_uses(x, id, members)
+    EBin(_, x, y, _, _) | EAssign(x, y, _, _) | ECompoundAssign(_, x, y, _, _, _)
+        | EComma(x, y, _, _) | EVaCopy(x, y, _, _) => other_uses(x, id, members) + other_uses(y, id, members)
+    ECond(c, x, y, _, _) => other_uses(c, id, members) + other_uses(x, id, members) + other_uses(y, id, members)
+    ECall(c, args, _, _) => {
+      var n = other_uses(c, id, members);
+      for a in args { n += other_uses(a, id, members); }
+      n
+    }
+    EAtomic(_, args, _, _, _) | EBuiltin(_, args, _, _) => {
+      var n = 0;
+      for a in args { n += other_uses(a, id, members); }
+      n
+    }
+    EStmtExpr(ss, result, _, _) => {
+      var n = 0;
+      for s in ss { n += stmt_uses(s, id, members); }
+      if let Some(x) = result { n += other_uses(x, id, members); }
+      n
+    }
+    ECompoundLit(items, _, _, _) => {
+      var n = 0;
+      for it in items { n += other_uses(it.expr, id, members); }
+      n
+    }
+    _ => 0
+  }
+}
+
+fn stmt_uses(s: Stmt, id: i64, members: bool) -> i64 {
+  match s {
+    SBlock(xs, _) | SVlaScope(xs, _) => {
+      var n = 0;
+      for x in xs { n += stmt_uses(x, id, members); }
+      n
+    }
+    SCleanup(call, xs, _) => {
+      // A compiler-inserted cleanup borrows the object only at scope exit.
+      var n = if members { other_uses(call, id, members) } else { 0 };
+      for x in xs { n += stmt_uses(x, id, members); }
+      n
+    }
+    SExpr(e, _) | SReturn(Some(e), _) | SGotoExpr(e, _) => other_uses(e, id, members)
+    SIf(c, y, no, _) => {
+      var n = other_uses(c, id, members) + stmt_uses(y, id, members);
+      if let Some(x) = no { n += stmt_uses(x, id, members); }
+      n
+    }
+    SWhile(c, b, _) | SDoWhile(b, c, _) | SSwitch(c, b, _, _, _, _) =>
+      other_uses(c, id, members) + stmt_uses(b, id, members)
+    SFor(init, cond, step, b, _) => {
+      var n = stmt_uses(b, id, members);
+      if let Some(x) = init { n += stmt_uses(x, id, members); }
+      if let Some(e) = cond { n += other_uses(e, id, members); }
+      if let Some(e) = step { n += other_uses(e, id, members); }
+      n
+    }
+    SCase(_, x, _) | SDefault(_, x, _) | SLabel(_, x, _) => stmt_uses(x, id, members)
+    SAsm(a) => {
+      var n = 0;
+      for arg in a.args { n += other_uses(arg, id, false); }
+      n
+    }
+    SLocalInit(_, _, xs, _, _) => {
+      var n = 0;
+      for it in xs { n += other_uses(it.expr, id, members); }
+      n
+    }
+    _ => 0
+  }
+}

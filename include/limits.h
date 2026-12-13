@@ -25,10 +25,18 @@
 #define UCHAR_MAX 255
 #endif
 #ifndef CHAR_MIN
+#ifdef __CHAR_UNSIGNED__
+#define CHAR_MIN 0
+#else
 #define CHAR_MIN SCHAR_MIN
 #endif
+#endif
 #ifndef CHAR_MAX
+#ifdef __CHAR_UNSIGNED__
+#define CHAR_MAX UCHAR_MAX
+#else
 #define CHAR_MAX SCHAR_MAX
+#endif
 #endif
 #ifndef MB_LEN_MAX
 #define MB_LEN_MAX 16
@@ -52,13 +60,13 @@
 #define UINT_MAX 4294967295U
 #endif
 #ifndef LONG_MIN
-#define LONG_MIN (-9223372036854775807L - 1)
+#define LONG_MIN (-__LONG_MAX__ - 1L)
 #endif
 #ifndef LONG_MAX
-#define LONG_MAX 9223372036854775807L
+#define LONG_MAX __LONG_MAX__
 #endif
 #ifndef ULONG_MAX
-#define ULONG_MAX 18446744073709551615UL
+#define ULONG_MAX (__LONG_MAX__ * 2UL + 1UL)
 #endif
 #ifndef LLONG_MIN
 #define LLONG_MIN (-9223372036854775807LL - 1)
@@ -68,6 +76,25 @@
 #endif
 #ifndef ULLONG_MAX
 #define ULLONG_MAX 18446744073709551615ULL
+#endif
+
+#if __STDC_VERSION__ > 201710L
+#ifndef BOOL_WIDTH
+#define BOOL_WIDTH __BOOL_WIDTH__
+#endif
+#ifndef CHAR_WIDTH
+#define CHAR_WIDTH CHAR_BIT
+#define SCHAR_WIDTH __SCHAR_WIDTH__
+#define UCHAR_WIDTH __SCHAR_WIDTH__
+#define SHRT_WIDTH __SHRT_WIDTH__
+#define USHRT_WIDTH __SHRT_WIDTH__
+#define INT_WIDTH __INT_WIDTH__
+#define UINT_WIDTH __INT_WIDTH__
+#define LONG_WIDTH __LONG_WIDTH__
+#define ULONG_WIDTH __LONG_WIDTH__
+#define LLONG_WIDTH __LONG_LONG_WIDTH__
+#define ULLONG_WIDTH __LONG_LONG_WIDTH__
+#endif
 #endif
 
 #endif

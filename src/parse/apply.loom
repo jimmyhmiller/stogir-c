@@ -1,0 +1,131 @@
+// GNU untyped calls. A capture lives in the forwarding function's frame.
+// Its register banks are followed by a pointer to the original stack
+// arguments. A separate result block keeps both integer and SSE returns
+// and up to two x87 results. Only the receiving function knows their type.
+use c.types *;
+use c.conv *;
+use c.abi *;
+use c.ast *;
+use c.context as ctx;
+
+fn has_sse(env: TypeEnv) -> bool { not env.no_sse and (env.code_bits == 64 or env.i386_sse != 0) }
+
+// A normal C call boundary keeps the registers used to repack the call
+// out of the enclosing function's live ranges. Leave callee-saved registers
+// alone, including when a translation unit dedicates one to a variable.
+fn forward(env: TypeEnv, assembly: List[Text], locals: List[LocalVar],
+           callee: Expr, saved: Expr, bytes: Expr, line: i64) -> Expr {
+  let b = loom::text_builder();
+  let vp = TyPtr(TyVoid);
+  let name = "__stogir_forward_args";
+  if env.arm_linux {
+    // The snapshot contains x0-x7, q0-q7, the incoming stack pointer
+    // and x8 (the indirect result pointer). Preserve x8 across the call
+    // as a memory return need not copy it into x0.
+    loom::add_text(b, "stp x29,x30,[sp,#-32]!\nmov x29,sp\nmov x16,x0\nmov x17,x1\n");
+    loom::add_text(b, "ldp x10,x8,[x17,#192]\nstp x3,x8,[x29,#16]\n");
+    loom::add_text(b, "add x9,x2,#15\nand x9,x9,#-16\nsub sp,sp,x9\nmov x11,sp\ncbz x2,2f\n");
+    loom::add_text(b, "1: ldrb w12,[x10],#1\nstrb w12,[x11],#1\nsubs x2,x2,#1\nb.ne 1b\n2:\n");
+    for i in 0..4 {
+      loom::add_text(b, "ldp x{i*2},x{i*2+1},[x17,#{i*16}]\n");
+      if not env.no_sse { loom::add_text(b, "ldp q{i*2},q{i*2+1},[x17,#{64+i*32}]\n"); }
+    }
+    loom::add_text(b, "blr x16\nldp x9,x10,[x29,#16]\nstp x0,x1,[x9]\nstr x10,[x9,#80]\n");
+    if not env.no_sse { loom::add_text(b, "stp q0,q1,[x9,#16]\nstp q2,q3,[x9,#48]\n"); }
+    loom::add_text(b, "mov x0,x9\nmov sp,x29\nldp x29,x30,[sp],#32\nret");
+    ctx::emit(assembly, name, loom::finish_text(b));
+    let result = ctx::address(ctx::storage(locals, 11, 0), line);
+    return ctx::context_call(name, [ECast(callee, vp, line), ECast(saved, vp, line),
+        ECast(bytes, size_type(env), line), result], vp, false, line);
+  }
+  if env.code_bits == 64 {
+    // target, capture, stack byte count, result. The full XMM bank
+    // gives a valid upper bound in %al for a variadic target.
+    loom::add_text(b, "pushq %rbp\nmovq %rsp,%rbp\nsubq $16,%rsp\nmovq %rdi,-8(%rbp)\nmovq %rcx,-16(%rbp)\n");
+    loom::add_text(b, "movq %rsi,%r11\nmovq %rdx,%rcx\nsubq %rcx,%rsp\nandq $-16,%rsp\n");
+    loom::add_text(b, "movq 176(%r11),%rsi\nmovq %rsp,%rdi\nrep movsb\n");
+    let regs = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
+    for i in 0..6 { loom::add_text(b, "movq {8*i}(%r11),%{regs[i]}\n"); }
+    if has_sse(env) {
+      for i in 0..8 { loom::add_text(b, "movups {48+16*i}(%r11),%xmm{i}\n"); }
+    }
+    loom::add_text(b, "movl ${if has_sse(env) { 8 } else { 0 }},%eax\ncall *-8(%rbp)\nmovq -16(%rbp),%rcx\n");
+    loom::add_text(b, "movq %rax,(%rcx)\nmovq %rdx,8(%rcx)\n");
+  } else {
+    // Always cdecl at the helper boundary, even under -mregparm.
+    loom::add_text(b, "pushl %ebp\nmovl %esp,%ebp\npushl %esi\npushl %edi\n");
+    loom::add_text(b, "movl 12(%ebp),%eax\nmovl 16(%ebp),%ecx\nsubl %ecx,%esp\nandl $-16,%esp\n");
+    loom::add_text(b, "movl 12(%eax),%esi\nmovl %esp,%edi\nrep movsb\nmovl -4(%ebp),%esi\nmovl -8(%ebp),%edi\n");
+    if has_sse(env) {
+      for i in 0..3 { loom::add_text(b, "movups {16+16*i}(%eax),%xmm{i}\n"); }
+    }
+    loom::add_text(b, "movl 8(%eax),%ecx\nmovl 4(%eax),%edx\nmovl (%eax),%eax\ncall *8(%ebp)\n");
+    loom::add_text(b, "movl 20(%ebp),%ecx\nmovl %eax,(%ecx)\nmovl %edx,4(%ecx)\n");
+  }
+  let ptr = if env.code_bits == 64 { "%rcx" } else { "%ecx" };
+  if has_sse(env) { loom::add_text(b, "movups %xmm0,16({ptr})\nmovups %xmm1,32({ptr})\n"); }
+  // SysV has an empty x87 stack across calls except for actual x87
+  // returns. Read the abridged tag word first. Unconditionally popping
+  // an empty stack would raise an invalid-operation exception.
+  if not env.no_x87 {
+    if env.code_bits == 64 {
+      loom::add_text(b, "subq $512,%rsp\nfxsave (%rsp)\nmovzbl 4(%rsp),%eax\n");
+    } else {
+      loom::add_text(b, "subl $512,%esp\nandl $-16,%esp\nfxsave (%esp)\nmovzbl 4(%esp),%eax\n");
+    }
+    loom::add_text(b, "testl %eax,%eax\njz 1f\nfstpt 48({ptr})\nleal -1(%eax),%edx\ntestl %eax,%edx\njz 1f\nfstpt 64({ptr})\n1:\n");
+  }
+  loom::add_text(b, if env.code_bits == 64 { "movq %rcx,%rax\nleave\nret" } else { "movl %ecx,%eax\nleave\nret" });
+  ctx::emit(assembly, name, loom::finish_text(b));
+  let result = ctx::address(ctx::storage(locals, 80 / type_size(env, vp), 0), line);
+  ctx::context_call(name, [ECast(callee, vp, line), ECast(saved, vp, line),
+      ECast(bytes, size_type(env), line), result], vp, true, line)
+}
+
+// Re-enter the normal typed return path, including cleanup attributes
+// and the function's own epilogue. A memory result has already been
+// written through the hidden result pointer, which the target returned.
+fn receive(env: TypeEnv, assembly: List[Text], ty: CType, value: Expr, line: i64) -> Expr {
+  var indirect = false;
+  var x87 = 0;
+  if env.code_bits == 64 {
+    if is_complex_ty(ty) and is_x87_ty(env, real_type(ty)) { x87 = 2; }
+    else {
+      match abi_class(env, ty) {
+        AbiIndirect(_, _) => { indirect = true; }
+        AbiX87 => { x87 = 1; }
+        _ => {}
+      }
+    }
+  } else {
+    indirect = is_record_ty(ty) or (is_complex_ty(ty) and type_size(env, ty) > 8);
+    if is_floating(ty) { x87 = 1; }
+  }
+  var ret = value;
+  if indirect {
+    let ptr = TyPtr(ty);
+    let slot = ECast(value, TyPtr(ptr), line);
+    let address = if env.arm_linux { EBin(BIN_ADD, slot, EInt(10, TyInt, line), TyPtr(ptr), line) } else { slot };
+    ret = EDeref(EDeref(address, ptr, line), ty, line);
+  } else if not is_void_ty(ty) {
+    let name = "__stogir_unpack_result_{x87}";
+    let b = loom::text_builder();
+    if env.arm_linux {
+      if not env.no_sse { loom::add_text(b, "ldp q0,q1,[x0,#16]\nldp q2,q3,[x0,#48]\n"); }
+      loom::add_text(b, "ldp x0,x1,[x0]\nret");
+      ctx::emit(assembly, name, loom::finish_text(b));
+      ret = ctx::context_call(name, [ECast(value, TyPtr(TyVoid), line)], ty, false, line);
+      return EStmtExpr([SReturn(Some(ret), line)], None, TyVoid, line);
+    }
+    let ptr = if env.code_bits == 64 { "%rdi" } else { "%ecx" };
+    if env.code_bits == 32 { loom::add_text(b, "movl 4(%esp),%ecx\n"); }
+    if x87 == 2 { loom::add_text(b, "fldt 64({ptr})\n"); }
+    if x87 > 0 { loom::add_text(b, "fldt 48({ptr})\n"); }
+    if has_sse(env) { loom::add_text(b, "movups 16({ptr}),%xmm0\nmovups 32({ptr}),%xmm1\n"); }
+    if env.code_bits == 64 { loom::add_text(b, "movq (%rdi),%rax\nmovq 8(%rdi),%rdx\nret"); }
+    else { loom::add_text(b, "movl (%ecx),%eax\nmovl 4(%ecx),%edx\nret"); }
+    ctx::emit(assembly, name, loom::finish_text(b));
+    ret = ctx::context_call(name, [ECast(value, TyPtr(TyVoid), line)], ty, true, line);
+  }
+  EStmtExpr([SReturn(Some(ret), line)], None, TyVoid, line)
+}

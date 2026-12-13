@@ -5,9 +5,31 @@ use c.spec as spec;
 use c.lex *;
 use c.pp *;
 use c.ast *;
+use c.types *;
 use c.parse *;
 use c.lower *;
+use c.arm_asm as arm_asm;
 use stogir_c.backend as be;
+
+fn write_deps(path: Text, target: Text, src: Text, deps: List[Text]) -> bool {
+  let b = loom::text_builder();
+  loom::add_text(b, "{target}:");
+  // Stdin names no file. Its included headers are still prerequisites.
+  for j in 0..len(deps) + 1 {
+    let d = if j == 0 { src } else { deps[j - 1] };
+    if d == "-" { continue; }
+    loom::add_byte(b, ' ');
+    for i in 0..len(d) {
+      if d[i] == ' ' or d[i] == '#' { loom::add_byte(b, 92 as u8); }
+      if d[i] == '$' { loom::add_byte(b, '$'); }
+      loom::add_byte(b, d[i]);
+    }
+  }
+  loom::add_text(b, "\n");
+  if be::write_text_file(path, loom::finish_text(b)) { return true; }
+  be::write_stderr("stogir-cc: cannot write {path}");
+  false
+}
 
 fn starts_with(s: Text, pref: Text) -> bool {
   if len(s) < len(pref) { return false; }
@@ -15,6 +37,40 @@ fn starts_with(s: Text, pref: Text) -> bool {
     if s[i] != pref[i] { return false; }
   }
   true
+}
+
+fn guard_number(a: Text, start: i64) -> Option[i64] {
+  var k = start;
+  let neg = k < len(a) and a[k] == '-';
+  if neg { k += 1; }
+  var base = 10;
+  if k + 1 < len(a) and a[k] == '0' and (a[k + 1] == 'x' or a[k + 1] == 'X') {
+    base = 16;
+    k += 2;
+  }
+  if k == len(a) { return None; }
+  var n = 0;
+  while k < len(a) {
+    let c = a[k];
+    let d = if c >= '0' and c <= '9' { (c as i64) - 48 }
+            else if c >= 'A' and c <= 'F' { (c as i64) - 55 }
+            else if c >= 'a' and c <= 'f' { (c as i64) - 87 } else { 16 };
+    n = n * base + d;
+    if d >= base or n > 2147483648 { return None; }
+    k += 1;
+  }
+  if neg { return Some(0 - n); }
+  if n > 2147483647 { return None; }
+  Some(n)
+}
+
+fn guard_symbol(s: Text) -> bool {
+  for k in 0..len(s) {
+    let c = s[k];
+    if (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_' or c == '.' or c == '$' { continue; }
+    if k == 0 or c < '0' or c > '9' { return false; }
+  }
+  len(s) > 0
 }
 
 fn ends_with(s: Text, suf: Text) -> bool {
@@ -45,25 +101,49 @@ fn base_name(path: Text) -> Text {
   if slash < 0 { path } else { loom::slice_text(path, slash + 1, len(path)) }
 }
 
-// The preprocessor's options among `args`, as given: what an assembly file
-// handed to the system's assembler is preprocessed with.
-fn cpp_options(args: List[Text]) -> List[Text] {
-  let out = List[Text]();
-  var i = 1;
-  while i < len(args) {
-    let a = args[i];
-    let separate = a == "-D" or a == "-U" or a == "-I" or a == "-isystem" or a == "-iquote"
-      or a == "-include" or a == "-isysroot";
-    if separate and i + 1 < len(args) {
-      out.push(a);
-      out.push(args[i + 1]);
-      i += 2;
-    } else {
-      if (starts_with(a, "-D") or starts_with(a, "-U") or starts_with(a, "-I")) and len(a) > 2 { out.push(a); }
-      i += 1;
+// Use the same preprocessing, target options and dependency writer
+// for .S as for -E -x assembler-with-cpp. Only assembled text reaches
+// the system assembler. Lowercase .s already contains assembler input.
+fn assemble(cfg: PpConfig, inp: Text, obj: Text, text_only: bool, options: List[Text],
+            deps: Text, dep_target: Text) -> bool {
+  var file = inp;
+  if cfg.assembler_input {
+    let pp = preprocess_file(cfg, inp);
+    for err in pp.errors { be::write_stderr(err); }
+    if len(pp.errors) != 0 { return false; }
+    if deps != "" and not write_deps(deps, if dep_target != "" { dep_target } else { obj }, inp, pp.deps) { return false; }
+    let source = format_pp_tokens(pp.tokens);
+    if text_only {
+      if obj == "-" { loom::print_line(source); return true; }
+      return be::write_text_file(obj, source);
     }
+    file = be::temporary_file();
+    if file == "" { return false; }
+    if not be::write_text_file(file, source) {
+      be::remove_file(file);
+      be::write_stderr("stogir-cc: cannot write preprocessed assembly");
+      return false;
+    }
+  } else if text_only { return true; }
+  let darwin = spec::target_macos(cfg.target);
+  let cmd = List[Text]();
+  if darwin {
+    cmd.push("cc"); cmd.push("-c"); cmd.push("-x"); cmd.push("assembler");
+  } else if cfg.target == "aarch64-unknown-linux-gnu" {
+    cmd.push("aarch64-linux-gnu-as");
+  } else {
+    cmd.push("as");
+    cmd.push(if cfg.code_bits == 64 { "--64" } else { "--32" });
   }
-  out
+  for dir in cfg.include_dirs { cmd.push("-I"); cmd.push(dir); }
+  for option in options {
+    if darwin { cmd.push("-Xassembler"); }
+    cmd.push(option);
+  }
+  cmd.push("-o"); cmd.push(obj); cmd.push(file);
+  let rc = be::run_command(cmd);
+  if cfg.assembler_input { be::remove_file(file); }
+  rc == 0
 }
 
 fn is_assembly(path: Text) -> bool {
@@ -92,9 +172,17 @@ fn default_sys_includes(shipped: Text, target: Text, sysroot: Text) -> List[Text
   dirs.push(shipped);
   // Debian and Ubuntu put glibc's target-specific headers (<bits/...>, <sys/...>,
   // <gnu/...>) in a directory named for the target, ahead of usr/include.
-  let multiarch = if spec::target_x64(target) { "usr/include/x86_64-linux-gnu" } else { "" };
+  let arm_linux = target == "aarch64-unknown-linux-gnu";
+  let multiarch = if spec::target_x64(target) { "usr/include/x86_64-linux-gnu" }
+                  else if arm_linux { "usr/include/aarch64-linux-gnu" } else { "" };
   if sysroot != "" {
     if multiarch != "" and be::file_exists(join_dir(sysroot, multiarch)) { dirs.push(join_dir(sysroot, multiarch)); }
+    if arm_linux {
+      for sub in ["usr/aarch64-linux-gnu/include", "include"] {
+        let d = join_dir(sysroot, sub);
+        if be::file_exists(join_dir(d, "stdio.h")) { dirs.push(d); }
+      }
+    }
     let sr = join_dir(sysroot, "usr/include");
     if be::file_exists(join_dir(sr, "stdio.h")) { dirs.push(sr); }
   }
@@ -107,12 +195,129 @@ fn default_sys_includes(shipped: Text, target: Text, sysroot: Text) -> List[Text
     if be::file_exists(join_dir(clt, "stdio.h")) { dirs.push(clt); }
     let xcode = "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include";
     if be::file_exists(join_dir(xcode, "stdio.h")) { dirs.push(xcode); }
+  } else if arm_linux and sysroot == "" {
+    dirs.push("/usr/aarch64-linux-gnu/include");
   } else if sysroot == "" {
     dirs.push("/usr/local/include");
     if multiarch != "" and be::file_exists(join_dir("/", multiarch)) { dirs.push(join_dir("/", multiarch)); }
     dirs.push("/usr/include");
   }
   dirs
+}
+
+// Only the result code leaves a compilation. Tokens, macro expansions,
+// types and the AST all share the lifetime of this translation unit.
+fn compile_input(cfg: PpConfig, inp: Text, env: TypeEnv, obj_file: Text, dep_file: Text,
+                 dep_target: Text, is_x64: bool, opt: i64, default_vis: i64, syntax_only: bool,
+                 text_only: bool, no_pic: bool, kernel_model: bool, no_sse: bool, do_time: bool) -> bool {
+  let t0 = if do_time { be::now_us() } else { 0 };
+  let pr = preprocess_file(cfg, inp);
+  for err in pr.errors { be::write_stderr(err); }
+  if len(pr.errors) > 0 { return false; }
+  let t1 = if do_time { be::now_us() } else { 0 };
+
+  let tu = parse_unit(pr.tokens, env, base_name(inp));
+  for err in tu.errors { be::write_stderr(err); }
+  if len(tu.errors) > 0 { return false; }
+  let t2 = if do_time { be::now_us() } else { 0 };
+
+  if dep_file != "" {
+    let dtgt = if dep_target != "" { dep_target } else { obj_file };
+    if not write_deps(dep_file, dtgt, inp, pr.deps) { return false; }
+  }
+  if syntax_only { return true; }
+  if not lower_unit(tu, is_x64, opt, default_vis, text_only, (is_x64 or tu.env.arm_linux) and (no_pic or kernel_model), kernel_model, no_sse, obj_file) {
+    be::write_stderr("stogir-cc: failed to emit object {obj_file}");
+    return false;
+  }
+  let t3 = if do_time { be::now_us() } else { 0 };
+  if do_time {
+    let pp_ms = (t1 - t0) / 1000;
+    let pa_ms = (t2 - t1) / 1000;
+    let lo_ms = (t3 - t2) / 1000;
+    let tot_ms = (t3 - t0) / 1000;
+    let ntoks = len(pr.tokens);
+    be::write_stderr("[time] {base_name(inp)}: total={tot_ms}ms (pp={pp_ms}ms parse={pa_ms}ms lower+cg={lo_ms}ms) toks={ntoks}");
+  }
+  true
+}
+
+// Match the promoted types of the arguments to the stdint constant
+// macros. On ILP32 the 64-bit typedefs use long long. Darwin uses long
+// for intmax_t but long long for int64_t.
+fn half_macros(macros: List[Text]) {
+  macros.push("#define __FLT16_MANT_DIG__ 11");
+  macros.push("#define __FLT16_DIG__ 3");
+  macros.push("#define __FLT16_DECIMAL_DIG__ 5");
+  macros.push("#define __FLT16_MIN_EXP__ (-13)");
+  macros.push("#define __FLT16_MIN_10_EXP__ (-4)");
+  macros.push("#define __FLT16_MAX_EXP__ 16");
+  macros.push("#define __FLT16_MAX_10_EXP__ 4");
+  macros.push("#define __FLT16_MAX__ 0x1.ffcp15F16");
+  macros.push("#define __FLT16_EPSILON__ 0x1p-10F16");
+  macros.push("#define __FLT16_MIN__ 0x1p-14F16");
+  macros.push("#define __FLT16_DENORM_MIN__ 0x1p-24F16");
+  macros.push("#define __FLT16_HAS_DENORM__ 1");
+  macros.push("#define __FLT16_HAS_INFINITY__ 1");
+  macros.push("#define __FLT16_HAS_QUIET_NAN__ 1");
+  macros.push("#define __FLT16_IS_IEC_60559__ 1");
+  macros.push("#define __FLT16_NORM_MAX__ 0x1.ffcp15F16");
+  macros.push("#define __BFLT16_MANT_DIG__ 8");
+  macros.push("#define __BFLT16_DIG__ 2");
+  macros.push("#define __BFLT16_DECIMAL_DIG__ 4");
+  macros.push("#define __BFLT16_MIN_EXP__ (-125)");
+  macros.push("#define __BFLT16_MIN_10_EXP__ (-37)");
+  macros.push("#define __BFLT16_MAX_EXP__ 128");
+  macros.push("#define __BFLT16_MAX_10_EXP__ 38");
+  macros.push("#define __BFLT16_MAX__ 0x1.fep127BF16");
+  macros.push("#define __BFLT16_EPSILON__ 0x1p-7BF16");
+  macros.push("#define __BFLT16_MIN__ 0x1p-126BF16");
+  macros.push("#define __BFLT16_DENORM_MIN__ 0x1p-133BF16");
+  macros.push("#define __BFLT16_HAS_DENORM__ 1");
+  macros.push("#define __BFLT16_HAS_INFINITY__ 1");
+  macros.push("#define __BFLT16_HAS_QUIET_NAN__ 1");
+  macros.push("#define __BFLT16_IS_IEC_60559__ 0");
+  macros.push("#define __BFLT16_NORM_MAX__ 0x1.fep127BF16");
+}
+
+fn integer_macros(macros: List[Text], mac: bool, bits: i64, short_wchar: bool) {
+  let wide = if mac or bits < 64 { "LL" } else { "L" };
+  let max_suffix = if bits < 64 { "LL" } else { "L" };
+  let signed_max = ["127", "32767", "2147483647", "9223372036854775807{wide}"];
+  let unsigned_max = ["255", "65535", "4294967295U", "18446744073709551615U{wide}"];
+  for i in 0..4 {
+    let width = 8 << i;
+    let fast = if mac or i == 0 or i == 3 { i } else if bits < 64 { 2 } else { 3 };
+    for prefix in ["INT", "INT_LEAST", "INT_FAST"] {
+      let k = if prefix == "INT_FAST" { fast } else { i };
+      macros.push("#define __{prefix}{width}_MAX__ {signed_max[k]}");
+      macros.push("#define __U{prefix}{width}_MAX__ {unsigned_max[k]}");
+    }
+    if i == 3 {
+      macros.push("#define __INT64_C(c) c ## {wide}");
+      macros.push("#define __UINT64_C(c) c ## U{wide}");
+    } else {
+      macros.push("#define __INT{width}_C(c) c");
+      if i == 2 { macros.push("#define __UINT32_C(c) c ## U"); }
+      else { macros.push("#define __UINT{width}_C(c) c"); }
+    }
+  }
+  macros.push("#define __INTMAX_C(c) c ## {max_suffix}");
+  macros.push("#define __UINTMAX_C(c) c ## U{max_suffix}");
+  macros.push("#define __SIG_ATOMIC_TYPE__ int");
+  macros.push("#define __SIG_ATOMIC_WIDTH__ 32");
+  macros.push("#define __SIG_ATOMIC_MAX__ 2147483647");
+  macros.push("#define __SIG_ATOMIC_MIN__ (-2147483647 - 1)");
+  if short_wchar {
+    macros.push("#define __WCHAR_MIN__ 0");
+    macros.push("#define __WCHAR_UNSIGNED__ 1");
+  } else {
+    // Keep the target's declared wchar_t (int on both Linux ABIs).
+    macros.push("#define __WCHAR_MIN__ (-__WCHAR_MAX__ - 1)");
+  }
+  macros.push(if mac { "#define __WINT_MIN__ (-2147483647 - 1)" } else { "#define __WINT_MIN__ 0U" });
+  macros.push("#define __BIGGEST_ALIGNMENT__ 16");
+  macros.push("#define __FLOAT_WORD_ORDER__ __ORDER_LITTLE_ENDIAN__");
 }
 
 fn run(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
@@ -137,6 +342,62 @@ fn run(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
   var sysroot = "";
   var opt = 0;
   var compile_only = false;
+  var text_only = false;
+  var no_stdinc = false;
+  var no_predefs = false;
+  var dollars = -1;
+  var language = "";
+  var char_mode = 0;
+  var syntax_only = false;
+  var freestanding = false;
+  var no_pic = false;
+  var pic_level = 0;
+  var pie = false;
+  var dynamic_tls = false;
+  var kernel_model = false;
+  var no_sse = false;
+  var no_x87 = false;
+  var sse_level = 0;
+  var sse2_off = false;
+  var mmx = -1;
+  var gnu_version = "";
+  var ms_bitfields = false;
+  let prefix_maps = List[PrefixMap]();
+  var code_bits = 64;
+  var regparm = 0;
+  var stack_align = 16;
+  var function_alignment = 0;
+  var entry_nops = 0;
+  var entry_before = 0;
+  var cf_protection = 0;
+  var arm_pac = 0;
+  var arm_target = "";
+  var arm_sysreg = false;
+  let reserved_regs = List[Text]();
+  var arm_bti = false;
+  var min_function_alignment = 0;
+  var branch_thunk = 0;
+  var no_jump_tables = false;
+  var return_thunk = false;
+  var profile = false;
+  var instrument_functions = false;
+  var omit_frame = true;
+  var fentry = false;
+  var trace_pc = false;
+  var strict_fp = false;
+  var debug_level = 0;
+  var signaling_nans = false;
+  var library_builtins = true;
+  let protection = stack_protection();
+  var auto_fill: i64 = -1;
+  let disabled_builtins = Map[Text, bool]();
+  var standard = "";
+  var implicit_funcs = -1;
+  var allow_int_conversion = false;
+  var lax_vectors = false;
+  var inline_mode = -1;
+  var short_wchar = false;
+  let as_options = List[Text]();
   var pp_only = false;
   var out_path = "";
   var dep_file = "";
@@ -146,12 +407,17 @@ fn run(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
   // declaration of it says.
   var default_vis = VIS_DEFAULT;
   let inputs = List[Text]();
+  let languages = List[Text]();
   var link_files = 0;
   let inc_dirs = List[Text]();
   let sys_dirs = List[Text]();
   // -D and -U, as directives, in the order given (GCC's and Clang's rule).
   let cmdline_macros = List[Text]();
+  var warnings_as_errors = false;
+  var inhibit_warnings = false;
   let force_incs = List[Text]();
+  let macro_incs = List[Text]();
+  var dump_macros = 0;
   // What goes to the linker, in the order given, as GCC passes it: position
   // matters to `-Wl,--whole-archive x.a -Wl,--no-whole-archive`, groups and
   // `-l`. A source input is its object, by index into `inputs`; -1 is as is.
@@ -162,8 +428,294 @@ fn run(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
   while i < len(args) {
     let a = args[i];
     if a == "--version" or a == "-v" or a == "-V" { show_version = true; i += 1; }
+    else if a == "-fdollars-in-identifiers" or a == "-fno-dollars-in-identifiers" {
+      dollars = if a == "-fdollars-in-identifiers" { 1 } else { 0 };
+      i += 1;
+    }
+    else if a == "-undef" { no_predefs = true; i += 1; }
+    else if a == "-nostdinc" { no_stdinc = true; i += 1; }
+    else if a == "-fsyntax-only" { syntax_only = true; compile_only = true; i += 1; }
+    else if starts_with(a, "-std=") { standard = loom::slice_text(a, 5, len(a)); i += 1; }
+    else if a == "-ansi" { standard = "c90"; i += 1; }
+    else if a == "-mms-bitfields" or a == "-mno-ms-bitfields" { ms_bitfields = a == "-mms-bitfields"; i += 1; }
+    else if a == "-fgnu89-inline" or a == "-fno-gnu89-inline" {
+      inline_mode = if a == "-fgnu89-inline" { 1 } else { 0 };
+      i += 1;
+    }
+    else if a == "-Wno-implicit-function-declaration" or a == "-Wno-error=implicit-function-declaration" {
+      implicit_funcs = 1; i += 1;
+    }
+    else if a == "-Werror=implicit-function-declaration" { implicit_funcs = 0; i += 1; }
+    else if a == "-Wno-int-conversion" { allow_int_conversion = true; i += 1; }
+    else if a == "-Wint-conversion" or a == "-Werror=int-conversion" { allow_int_conversion = false; i += 1; }
+    else if a == "-flax-vector-conversions" { lax_vectors = true; i += 1; }
+    else if a == "-fno-lax-vector-conversions" { lax_vectors = false; i += 1; }
+    else if a == "-fno-stack-protector" { protection.mode = 0; i += 1; }
+    else if a == "-fstack-protector" { protection.mode = 1; i += 1; }
+    else if a == "-fstack-protector-all" { protection.mode = 2; i += 1; }
+    else if a == "-fstack-protector-strong" { protection.mode = 3; i += 1; }
+    else if a == "-fstack-protector-explicit" { protection.mode = 4; i += 1; }
+    else if a == "-mstack-protector-guard=sysreg" {
+      arm_sysreg = true; protection.use_global = false; i += 1;
+    }
+    else if a == "-mstack-protector-guard-reg=sp_el0" or a == "-mstack-protector-guard-reg=tpidr_el0"
+         or a == "-mstack-protector-guard-reg=tpidr_el1" or a == "-mstack-protector-guard-reg=tpidr_el2" {
+      protection.segment = loom::slice_text(a, len("-mstack-protector-guard-reg="), len(a)); i += 1;
+    }
+    else if a == "-mstack-protector-guard=global" or a == "-mstack-protector-guard=tls" {
+      arm_sysreg = false; protection.use_global = a == "-mstack-protector-guard=global"; i += 1;
+    }
+    else if a == "-mstack-protector-guard-reg=fs" or a == "-mstack-protector-guard-reg=gs" {
+      protection.segment = loom::slice_text(a, len(a)-2, len(a)); i += 1;
+    }
+    else if starts_with(a, "-mstack-protector-guard-symbol=") {
+      let sym = loom::slice_text(a, len("-mstack-protector-guard-symbol="), len(a));
+      if not guard_symbol(sym) { be::write_stderr("stogir-cc: invalid guard symbol {a}"); return 1; }
+      protection.symbol = sym; i += 1;
+    }
+    else if starts_with(a, "-mstack-protector-guard-offset=") {
+      match guard_number(a, len("-mstack-protector-guard-offset=")) {
+        Some(off) => { protection.offset_set = true; protection.offset = off; }
+        None => { be::write_stderr("stogir-cc: invalid guard offset {a}"); return 1; }
+      }
+      i += 1;
+    }
+    else if starts_with(a, "--param=ssp-buffer-size=") or (a == "--param" and i+1 < len(args) and starts_with(args[i+1], "ssp-buffer-size=")) {
+      let arg = if a == "--param" { i += 1; args[i] } else { loom::slice_text(a, len("--param="), len(a)) };
+      match guard_number(arg, len("ssp-buffer-size=")) {
+        Some(n) if n >= 1 => { protection.threshold = n; }
+        _ => { be::write_stderr("stogir-cc: invalid {arg}"); return 1; }
+      }
+      i += 1;
+    }
+    else if a == "-ftrivial-auto-var-init=zero" { auto_fill = 0; i += 1; }
+    else if a == "-ftrivial-auto-var-init=pattern" { auto_fill = 254; i += 1; }
+    else if a == "-ftrivial-auto-var-init=uninitialized" { auto_fill = -1; i += 1; }
+    else if a == "-fno-builtin" or a == "-fbuiltin" { library_builtins = a == "-fbuiltin"; i += 1; }
+    else if starts_with(a, "-fno-builtin-") {
+      disabled_builtins.put(loom::slice_text(a, len("-fno-builtin-"), len(a)), true);
+      i += 1;
+    }
+    else if a == "-ffreestanding" or a == "-fhosted" { freestanding = a == "-ffreestanding"; i += 1; }
+    else if a == "-fshort-wchar" or a == "-fno-short-wchar" { short_wchar = a == "-fshort-wchar"; i += 1; }
+    else if a == "-funsigned-char" or a == "-fno-signed-char" { char_mode = -1; i += 1; }
+    else if a == "-fsigned-char" or a == "-fno-unsigned-char" { char_mode = 1; i += 1; }
+    else if a == "-dumpmachine" { loom::print_line(target); return 0; }
+    else if a == "-print-file-name=include" { loom::print_line(shipped); return 0; }
+    else if starts_with(a, "-print-file-name=") { loom::print_line(loom::slice_text(a, 17, len(a))); return 0; }
+    else if starts_with(a, "-fmacro-prefix-map=") or starts_with(a, "-ffile-prefix-map=") {
+      let start = if starts_with(a, "-fmacro-") { len("-fmacro-prefix-map=") } else { len("-ffile-prefix-map=") };
+      var split = start;
+      while split < len(a) and a[split] != '=' { split += 1; }
+      if split == len(a) { be::write_stderr("stogir-cc: invalid prefix map '{a}'"); return 1; }
+      prefix_maps.push(PrefixMap {
+        before: loom::slice_text(a, start, split),
+        after: loom::slice_text(a, split + 1, len(a)),
+      });
+      i += 1;
+    }
+    // GCC optimization parameters have a separate-argument spelling.
+    // Consume it in the driver so the value cannot become a source path.
+    else if a == "--param" {
+      if i + 1 == len(args) { be::write_stderr("stogir-cc: missing argument to '--param'"); return 1; }
+      i += 2;
+    }
+    else if starts_with(a, "-fgnuc-version=") { gnu_version = loom::slice_text(a, 15, len(a)); i += 1; }
+    else if a == "-fno-pic" or a == "-fno-PIC" or a == "-fno-pie" or a == "-fno-PIE" {
+      no_pic = true; dynamic_tls = false; pic_level = 0; pie = false; i += 1;
+    }
+    else if a == "-fpic" or a == "-fPIC" or a == "-fpie" or a == "-fPIE" {
+      pic_level = if a == "-fPIC" or a == "-fPIE" { 2 } else { 1 };
+      pie = a == "-fpie" or a == "-fPIE";
+      no_pic = false; dynamic_tls = not pie; i += 1;
+    }
+    else if starts_with(a, "-mcmodel=") { kernel_model = a == "-mcmodel=kernel"; i += 1; }
+    else if a == "-g0" or a == "-ggdb0" { debug_level = 0; i += 1; }
+    else if a == "-g1" or a == "-ggdb1" or a == "-gline-tables-only" { debug_level = 1; i += 1; }
+    else if a == "-g" or a == "-ggdb" or a == "-g2" or a == "-ggdb2"
+         or a == "-g3" or a == "-ggdb3" or a == "-gdwarf-4" { debug_level = 2; i += 1; }
+    else if a == "-frounding-math" or a == "-ftrapping-math" or a == "-ffp-model=strict" { strict_fp = true; i += 1; }
+    else if a == "-fsignaling-nans" or a == "-fno-signaling-nans" { signaling_nans = a == "-fsignaling-nans"; i += 1; }
+    else if a == "-fno-rounding-math" { strict_fp = false; i += 1; }
+    else if a == "-ffast-math" { strict_fp = false; signaling_nans = false; i += 1; }
+    else if starts_with(a, "-ffixed-") {
+      reserved_regs.push(loom::slice_text(a, len("-ffixed-"), len(a)));
+      i += 1;
+    }
+    else if starts_with(a, "-march=") or starts_with(a, "-mcpu=") {
+      arm_target = a; i += 1;
+    }
+    else if a == "-mgeneral-regs-only" { no_sse = true; no_x87 = true; mmx = 0; sse_level = 0; i += 1; }
+    else if a == "-mno-80387" or a == "-msoft-float" { no_x87 = true; i += 1; }
+    else if a == "-m80387" or a == "-mhard-float" { no_x87 = false; i += 1; }
+    else if a == "-mno-sse" { no_sse = true; sse_level = 0; sse2_off = true; i += 1; }
+    else if a == "-mno-sse2" or a == "-mno-sse3" or a == "-mno-ssse3"
+         or a == "-mno-sse4" or a == "-mno-sse4.1" or a == "-mno-sse4.2" {
+      let cap = if a == "-mno-sse2" { 1 } else if a == "-mno-sse3" { 2 }
+                else if a == "-mno-ssse3" { 3 } else if a == "-mno-sse4.2" { 5 } else { 4 };
+      if cap == 1 { sse2_off = true; }
+      if sse_level > cap { sse_level = cap; }
+      i += 1;
+    }
+    else if a == "-msse" or a == "-msse2" or a == "-msse3" or a == "-mssse3"
+         or a == "-msse4" or a == "-msse4.1" or a == "-msse4.2" or a == "-mavx" or a == "-mavx2" {
+      // AVX targets also have SSE4.2. Do not advertise 256-bit vector
+      // calling conventions until their register class is implemented.
+      let level = if a == "-msse" { 1 } else if a == "-msse2" { 2 }
+                  else if a == "-msse3" { 3 } else if a == "-mssse3" { 4 }
+                  else if a == "-msse4.1" { 5 } else { 6 };
+      no_sse = false;
+      if level >= 2 { sse2_off = false; }
+      if level > sse_level { sse_level = level; }
+      i += 1;
+    }
+    else if a == "-mmmx" or a == "-mno-mmx" { mmx = if a == "-mmmx" { 1 } else { 0 }; i += 1; }
+    else if a == "-m16" or a == "-m32" or a == "-m64" {
+      code_bits = if a == "-m16" { 16 } else if a == "-m32" { 32 } else { 64 };
+      i += 1;
+    }
+    else if starts_with(a, "-fpatchable-function-entry=") {
+      var j = len("-fpatchable-function-entry=");
+      var n = 0;
+      var before = false;
+      var digits = 0;
+      entry_before = 0;
+      while j < len(a) {
+        if a[j] >= '0' and a[j] <= '9' {
+          n = n * 10 + (a[j] as i64) - 48;
+          if n > 65535 { break; }
+          digits += 1;
+        } else if a[j] == ',' and not before and digits > 0 {
+          entry_nops = n;
+          n = 0;
+          digits = 0;
+          before = true;
+        } else { break; }
+        j += 1;
+      }
+      if before { entry_before = n; } else { entry_nops = n; }
+      if j != len(a) or digits == 0 or entry_before > entry_nops {
+        be::write_stderr("stogir-cc: invalid patchable function entry {a}"); return 1;
+      }
+      i += 1;
+    }
+    else if starts_with(a, "-fmin-function-alignment=") or starts_with(a, "-falign-functions=") {
+      let minimum = starts_with(a, "-fmin-function-alignment=");
+      let start = if minimum { len("-fmin-function-alignment=") } else { len("-falign-functions=") };
+      var j = start;
+      var n = 0;
+      while j < len(a) and a[j] >= '0' and a[j] <= '9' and n <= 65536 {
+        n = n * 10 + (a[j] as i64) - 48;
+        j += 1;
+      }
+      if j == start or (j != len(a) and (minimum or a[j] != ':')) or n > 65536 or (minimum and (n & (n - 1)) != 0) {
+        be::write_stderr("stogir-cc: invalid function alignment {a}"); return 1;
+      }
+      var align = 1;
+      while align < n { align = align * 2; }
+      if minimum { min_function_alignment = align; } else { function_alignment = align; }
+      i += 1;
+    }
+    else if a == "-fno-align-functions" { function_alignment = 0; i += 1; }
+    else if starts_with(a, "-mpreferred-stack-boundary=") or starts_with(a, "-mstack-alignment=") {
+      let exponent = starts_with(a, "-mpreferred-stack-boundary=");
+      var j = if exponent { 27 } else { 18 };
+      var n = 0;
+      while j < len(a) and a[j] >= '0' and a[j] <= '9' and n <= 4096 {
+        n = n * 10 + (a[j] as i64) - 48;
+        j += 1;
+      }
+      if j != len(a) or (if exponent { n < 2 or n > 12 } else { n < 4 or n > 4096 or (n & (n-1)) != 0 }) {
+        be::write_stderr("stogir-cc: invalid stack alignment {a}"); return 1;
+      }
+      stack_align = if exponent { 1 << n } else { n };
+      i += 1;
+    }
+    else if starts_with(a, "-mregparm=") {
+      if len(a) != 11 or a[10] < '0' or a[10] > '3' { be::write_stderr("stogir-cc: invalid register count {a}"); return 1; }
+      regparm = (a[10] as i64) - 48; i += 1;
+    }
+    else if a == "-fsanitize-coverage=trace-pc" or a == "-fno-sanitize-coverage=trace-pc" {
+      trace_pc = a == "-fsanitize-coverage=trace-pc"; i += 1;
+    }
+    else if a == "-fomit-frame-pointer" or a == "-fno-omit-frame-pointer" { omit_frame = a == "-fomit-frame-pointer"; i += 1; }
+    else if a == "-finstrument-functions" or a == "-fno-instrument-functions" {
+      instrument_functions = a == "-finstrument-functions";
+      i += 1;
+    }
+    else if a == "-pg" { profile = true; link_flags.push(a); link_input.push(-1); i += 1; }
+    else if a == "-mfentry" or a == "-mno-fentry" { fentry = a == "-mfentry"; i += 1; }
+    else if a == "-mindirect-branch=thunk-extern" { branch_thunk = 1; i += 1; }
+    else if a == "-mindirect-branch=thunk-inline" { branch_thunk = 2; i += 1; }
+    else if a == "-fno-jump-tables" or a == "-fjump-tables" { no_jump_tables = a == "-fno-jump-tables"; i += 1; }
+    else if a == "-mindirect-branch=keep" { branch_thunk = 0; i += 1; }
+    else if a == "-mindirect-branch-register" { i += 1; }
+    else if a == "-mfunction-return=thunk-extern" { return_thunk = true; i += 1; }
+    else if starts_with(a, "-msign-return-address=") {
+      if a == "-msign-return-address=none" { arm_pac = 0; }
+      else if a == "-msign-return-address=non-leaf" { arm_pac = 1; }
+      else if a == "-msign-return-address=all" { arm_pac = 5; }
+      else { be::write_stderr("stogir-cc: unsupported option {a}"); return 1; }
+      arm_bti = false;
+      i += 1;
+    }
+    else if starts_with(a, "-mbranch-protection=") {
+      arm_pac = 0;
+      arm_bti = false;
+      if a == "-mbranch-protection=standard" { arm_pac = 1; arm_bti = true; }
+      else if a != "-mbranch-protection=none" {
+        var first = len("-mbranch-protection=");
+        for j in first..(len(a) + 1) {
+          if j == len(a) or a[j] == '+' {
+            let feature = loom::slice_text(a, first, j);
+            if feature == "bti" { arm_bti = true; }
+            else if feature == "pac-ret" { arm_pac = 1; }
+            else if feature == "leaf" and arm_pac != 0 { arm_pac = arm_pac | 4; }
+            else if feature == "b-key" and arm_pac != 0 { arm_pac = (arm_pac & 4) | 2; }
+            else { be::write_stderr("stogir-cc: unsupported option {a}"); return 1; }
+            first = j + 1;
+          }
+        }
+      }
+      i += 1;
+    }
+    else if a == "-fcf-protection=none" { cf_protection = 0; i += 1; }
+    else if a == "-fcf-protection=branch" { cf_protection = 1; i += 1; }
+    else if a == "-fcf-protection=return" { cf_protection = 2; i += 1; }
+    else if a == "-fcf-protection" or a == "-fcf-protection=full" { cf_protection = 3; i += 1; }
+    else if a == "-mfunction-return=keep" { return_thunk = false; i += 1; }
+    else if a == "-mx32" or starts_with(a, "-flto") or starts_with(a, "-fsanitize=")
+         or starts_with(a, "-fstack-protector") or starts_with(a, "-mstack-protector-") or starts_with(a, "-ftrivial-auto-var-init=")
+         or starts_with(a, "-mindirect-branch=") or starts_with(a, "-mfunction-return=")
+         or starts_with(a, "-fcf-protection")
+         or starts_with(a, "-mharden-sls=")
+         or starts_with(a, "-falloc-token-") or starts_with(a, "-fzero-call-used-regs=") or starts_with(a, "-frandomize-layout")
+         or starts_with(a, "-fsanitize-coverage=") or starts_with(a, "-fsanitize-coverage-")
+         or starts_with(a, "-finline-stringops=") or a == "-mllvm" or a == "-mindirect-branch-cs-prefix"
+         or a == "-mrecord-mcount" or a == "-mno-direct-extern-access" {
+      be::write_stderr("stogir-cc: unsupported option {a}");
+      return 1;
+    }
+    else if starts_with(a, "-Wp,-MMD,") { dep_file = loom::slice_text(a, 9, len(a)); i += 1; }
+    else if starts_with(a, "-Wp,-MD,") { dep_file = loom::slice_text(a, 8, len(a)); i += 1; }
+    else if starts_with(a, "-Wa,") {
+      var start = 4;
+      for j in 4..(len(a) + 1) {
+        if j == len(a) or a[j] == ',' {
+          if start < j { as_options.push(loom::slice_text(a, start, j)); }
+          start = j + 1;
+        }
+      }
+      i += 1;
+    }
+    else if a == "-Xassembler" and i + 1 < len(args) { as_options.push(args[i + 1]); i += 2; }
+    else if a == "-S" { text_only = true; compile_only = true; i += 1; }
     else if a == "-c" { compile_only = true; i += 1; }
     else if a == "-E" { pp_only = true; i += 1; }
+    else if a == "-dM" { dump_macros = 1; i += 1; }
+    else if a == "-dD" { dump_macros = 2; i += 1; }
+    else if a == "-imacros" and i + 1 < len(args) { macro_incs.push(args[i + 1]); i += 2; }
+    else if starts_with(a, "-imacros") and len(a) > 8 { macro_incs.push(loom::slice_text(a, 8, len(a))); i += 1; }
     else if a == "-o" and i + 1 < len(args) { out_path = args[i + 1]; i += 2; }
     else if starts_with(a, "-o") and len(a) > 2 { out_path = loom::slice_text(a, 2, len(a)); i += 1; }
     else if a == "-O0" { opt = 0; i += 1; }
@@ -182,12 +734,18 @@ fn run(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
       link_input.push(-1);
       i += 2;
     }
+    else if a == "-Werror" or a == "-Wno-error" { warnings_as_errors = a == "-Werror"; i += 1; }
+    else if a == "-w" { inhibit_warnings = true; i += 1; }
     else if a == "-D" and i + 1 < len(args) { cmdline_macros.push(define_directive(args[i + 1])); i += 2; }
     else if starts_with(a, "-D") and len(a) > 2 { cmdline_macros.push(define_directive(loom::slice_text(a, 2, len(a)))); i += 1; }
     else if a == "-U" and i + 1 < len(args) { cmdline_macros.push("#undef {args[i + 1]}"); i += 2; }
     else if starts_with(a, "-U") and len(a) > 2 { cmdline_macros.push("#undef {loom::slice_text(a, 2, len(a))}"); i += 1; }
     else if a == "-include" and i + 1 < len(args) { force_incs.push(args[i + 1]); i += 2; }
     else if a == "-target" and i + 1 < len(args) { target = args[i + 1]; i += 2; }
+    else if starts_with(a, "--sysroot=") {
+      sysroot = loom::slice_text(a, 10, len(a));
+      link_flags.push(a); link_input.push(-1); i += 1;
+    }
     else if starts_with(a, "--target=") { target = loom::slice_text(a, 9, len(a)); i += 1; }
     // Dependency-file flags (-MF, -MT, -MQ, -MD, -MMD, -MP)
     else if a == "-MF" and i + 1 < len(args) { dep_file = args[i + 1]; i += 2; }
@@ -195,7 +753,8 @@ fn run(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
     else if a == "-MQ" and i + 1 < len(args) { dep_target = args[i + 1]; i += 2; }
     else if a == "-MD" or a == "-MMD" or a == "-MP" or a == "-M" or a == "-MM" { i += 1; }
     // Flags that take a following argument (do not misparse as input files!)
-    else if a == "-x" and i + 1 < len(args) { i += 2; }
+    else if a == "-x" and i + 1 < len(args) { language = args[i + 1]; i += 2; }
+    else if starts_with(a, "-x") and len(a) > 2 { language = loom::slice_text(a, 2, len(a)); i += 1; }
     else if a == "-arch" and i + 1 < len(args) {
       link_flags.push("-arch");
       link_input.push(-1);
@@ -215,6 +774,7 @@ fn run(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
     }
     else if starts_with(a, "-l") or starts_with(a, "-L") or starts_with(a, "-F")
             or starts_with(a, "-Wl,") or starts_with(a, "-mmacosx-version-min")
+            or a == "-nostartfiles" or a == "-pie" or a == "-no-pie" or a == "-static-pie"
             or a == "-shared" or a == "-static" or a == "-pthread" or a == "-bundle"
             or a == "-dynamiclib" or a == "-rdynamic" or a == "-nostdlib" or a == "-nodefaultlibs" {
       link_flags.push(a);
@@ -229,11 +789,12 @@ fn run(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
       }
       i += 1;
     }
-    else if starts_with(a, "-") {
-      // Ignore other compiler flags (-std=, -W*, -f*, -m*, -g*, -pipe, -pedantic, -w, etc.)
+    else if starts_with(a, "-") and a != "-" {
+      // Ignore other compiler flags (-W*, -f*, -m*, -g*, -pipe, -pedantic, -w, etc.)
       i += 1;
     }
-    else if ends_with(a, ".o") or ends_with(a, ".a") or ends_with(a, ".dylib") or ends_with(a, ".so") {
+    else if ends_with(a, ".o") or ends_with(a, ".lo") or ends_with(a, ".obj")
+            or ends_with(a, ".a") or ends_with(a, ".dylib") or ends_with(a, ".so") {
       link_flags.push(a);
       link_input.push(-1);
       link_files += 1;
@@ -243,10 +804,13 @@ fn run(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
       link_flags.push(a);
       link_input.push(len(inputs));
       inputs.push(a);
+      languages.push(if language == "none" { "" } else { language });
       i += 1;
     }
   }
 
+  if target == "aarch64-linux-gnu" or target == "arm64-linux-gnu" { target = "aarch64-unknown-linux-gnu"; }
+  let arm_linux = target == "aarch64-unknown-linux-gnu";
   if show_version and len(inputs) == 0 and link_files == 0 {
     loom::print_line("stogir-cc 0.1.0 (ISO C11/C17, coil-stogir-declarative backend, {target})");
     return 0;
@@ -257,29 +821,268 @@ fn run(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
     return 1;
   }
 
-  for d in default_sys_includes(shipped, target, sysroot) { sys_dirs.push(d); }
+  if not no_stdinc {
+    for d in default_sys_includes(shipped, target, sysroot) { sys_dirs.push(d); }
+  }
+  let char_signed = if char_mode == 0 { spec::target_char_signed(target) } else { char_mode > 0 };
+  let macros = List[Text]();
+  // GNU compatibility is selectable independently of the compiler's own version.
+  if gnu_version != "" {
+    let parts = List[i64]();
+    var value = 0;
+    var digit = false;
+    for i in 0..len(gnu_version) {
+      let c = gnu_version[i];
+      if c >= '0' and c <= '9' and value < 10000 {
+        value = value * 10 + (c as i64) - 48;
+        digit = true;
+      } else if c == '.' and digit and len(parts) < 2 {
+        parts.push(value);
+        digit = false;
+        value = 0;
+      } else {
+        be::write_stderr("stogir-cc: invalid GNU compatibility version '{gnu_version}'");
+        return 1;
+      }
+    }
+    if not digit { be::write_stderr("stogir-cc: invalid GNU compatibility version '{gnu_version}'"); return 1; }
+    parts.push(value);
+    while len(parts) < 3 { parts.push(0); }
+    macros.push("#define __GNUC__ {parts[0]}");
+    macros.push("#define __GNUC_MINOR__ {parts[1]}");
+    macros.push("#define __GNUC_PATCHLEVEL__ {parts[2]}");
+  }
+  if spec::target_x64(target) { macros.push("#define __GCC_ASM_FLAG_OUTPUTS__ 1"); }
+  if cf_protection != 0 {
+    if not spec::target_x64(target) or spec::target_macos(target) or code_bits == 16 {
+      be::write_stderr("stogir-cc: -fcf-protection requires i386 or x86-64 ELF"); return 1;
+    }
+    macros.push("#define __CET__ {cf_protection}");
+  }
+  if arm_pac != 0 or arm_bti {
+    if not arm_linux { be::write_stderr("stogir-cc: branch protection requires arm64 ELF"); return 1; }
+    if arm_pac != 0 { macros.push("#define __ARM_FEATURE_PAC_DEFAULT {arm_pac}"); cf_protection = cf_protection | 2; }
+    if arm_bti { macros.push("#define __ARM_FEATURE_BTI_DEFAULT 1"); cf_protection = cf_protection | 1; }
+  }
+  if entry_nops > 0 and not arm_linux and (not spec::target_x64(target) or spec::target_macos(target)) {
+    be::write_stderr("stogir-cc: patchable function entries require ELF on i386, x86-64 or arm64"); return 1;
+  }
+  if (branch_thunk != 0 or return_thunk or profile or fentry) and (not spec::target_x64(target) or code_bits == 16) {
+    be::write_stderr("stogir-cc: branch thunks and profiling require i386 or x86-64");
+    return 1;
+  }
+  if trace_pc and code_bits < 64 {
+    be::write_stderr("stogir-cc: trace-pc requires a 64-bit target");
+    return 1;
+  }
+  if code_bits < 64 {
+    if not spec::target_x64(target) { be::write_stderr("stogir-cc: an x86 target is required for -m{code_bits}"); return 1; }
+    no_sse = true;
+    if code_bits == 16 { sse_level = 0; mmx = 0; }
+    if mmx < 0 and sse_level > 0 { mmx = 1; }
+    for name in ["__x86_64__", "__x86_64", "__amd64__", "__amd64", "__LP64__", "_LP64", "__SIZEOF_INT128__"] {
+      macros.push("#undef {name}");
+    }
+    for name in ["i386", "__i386", "__i386__", "__ILP32__", "_ILP32"] { macros.push("#define {name} 1"); }
+    for name in ["LONG", "INTPTR", "PTRDIFF", "SIZE", "INT_FAST16", "INT_FAST32"] {
+      macros.push("#define __{name}_WIDTH__ 32");
+    }
+    for name in ["LONG", "POINTER", "PTRDIFF_T", "SIZE_T"] { macros.push("#define __SIZEOF_{name}__ 4"); }
+    for name in ["INT64", "INT_LEAST64", "INT_FAST64", "INTMAX"] {
+      macros.push("#define __{name}_TYPE__ long long int");
+      macros.push("#define __U{name}_TYPE__ long long unsigned int");
+    }
+    for name in ["INT_FAST16", "INT_FAST32"] {
+      macros.push("#define __{name}_TYPE__ int");
+      macros.push("#define __U{name}_TYPE__ unsigned int");
+    }
+    macros.push("#define __INTMAX_MAX__ 9223372036854775807LL");
+    macros.push("#define __UINTMAX_MAX__ 18446744073709551615ULL");
+    macros.push("#define __SIZEOF_LONG_DOUBLE__ 12");
+    macros.push("#define __INT64_C_SUFFIX__ LL");
+    macros.push("#define __UINT64_C_SUFFIX__ ULL");
+    macros.push("#define __INTMAX_C_SUFFIX__ LL");
+    macros.push("#define __UINTMAX_C_SUFFIX__ ULL");
+    macros.push("#define __SIZE_TYPE__ unsigned int");
+    macros.push("#define __PTRDIFF_TYPE__ int");
+    macros.push("#define __INTPTR_TYPE__ int");
+    macros.push("#define __UINTPTR_TYPE__ unsigned int");
+    macros.push("#define __LONG_MAX__ 2147483647L");
+    macros.push("#define __SIZE_MAX__ 4294967295U");
+    macros.push("#define __PTRDIFF_MAX__ 2147483647");
+    macros.push("#define __INTPTR_MAX__ 2147483647");
+    macros.push("#define __UINTPTR_MAX__ 4294967295U");
+  }
+  if no_sse {
+    macros.push("#undef __SSE__");
+    macros.push("#undef __SSE2__");
+    macros.push("#undef __SSE_MATH__");
+    macros.push("#undef __SSE2_MATH__");
+  }
+  if spec::target_x64(target) {
+    if code_bits == 64 and not no_sse {
+      let baseline = if sse2_off { 1 } else { 2 };
+      if sse_level < baseline { sse_level = baseline; }
+      if mmx < 0 { mmx = 1; }
+      macros.push("#define __SSE_MATH__ 1");
+      if sse_level > 1 { macros.push("#define __SSE2_MATH__ 1"); }
+    }
+    if sse_level > 0 { macros.push("#define __SSE__ 1"); }
+    if sse_level > 1 { macros.push("#define __SSE2__ 1"); }
+    if sse_level > 2 { macros.push("#define __SSE3__ 1"); }
+    if sse_level > 3 { macros.push("#define __SSSE3__ 1"); }
+    if sse_level > 4 { macros.push("#define __SSE4_1__ 1"); }
+    if sse_level > 5 { macros.push("#define __SSE4_2__ 1"); }
+    if mmx == 1 { macros.push("#define __MMX__ 1"); }
+  }
+  // The i386 scalar backend always uses x87, even when -msse2 enables
+  // the half-precision ABI. Check the requested ISA level separately.
+  if not no_predefs and ((code_bits == 64 and not no_sse) or (code_bits == 32 and sse_level >= 2)) {
+    half_macros(macros);
+  }
+  if not no_predefs { integer_macros(macros, spec::target_macos(target), code_bits, short_wchar); }
+  var arm_fixed = 0;
+  if arm_linux {
+    for name in reserved_regs {
+      let r = arm_asm::register(name);
+      if r < 0 { be::write_stderr("stogir-cc: unknown AArch64 register {name}"); return 1; }
+      arm_fixed = arm_fixed | be::bit_shl(1, r);
+    }
+    if no_sse {
+      for name in ["__ARM_NEON", "__ARM_FP", "__ARM_FEATURE_FMA"] { macros.push("#undef {name}"); }
+    }
+    if arm_target != "" {
+      let cpu = starts_with(arm_target, "-mcpu=");
+      let value = loom::slice_text(arm_target, if cpu { 6 } else { 7 }, len(arm_target));
+      for i in 0..len(value) {
+        let c = value[i];
+        if (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9')
+             or c == '.' or c == '-' or c == '_' or c == '+' { continue; }
+        be::write_stderr("stogir-cc: invalid architecture {value}"); return 1;
+      }
+      as_options.push(arm_target);
+      arm_target = if cpu { ".cpu {value}\n" } else { ".arch {value}\n" };
+    }
+    if not short_wchar { macros.push("#define __WCHAR_MIN__ 0U"); }
+    macros.push("#define __WCHAR_UNSIGNED__ 1");
+  }
+  if pic_level != 0 {
+    macros.push("#define __pic__ {pic_level}");
+    macros.push("#define __PIC__ {pic_level}");
+    if pie {
+      macros.push("#define __pie__ {pic_level}");
+      macros.push("#define __PIE__ {pic_level}");
+    }
+  }
+  if not char_signed { macros.push("#define __CHAR_UNSIGNED__ 1"); }
+  if short_wchar {
+    macros.push("#define __WCHAR_TYPE__ short unsigned int");
+    macros.push("#define __WCHAR_MAX__ 65535");
+    macros.push("#define __SIZEOF_WCHAR_T__ 2");
+    macros.push("#define __WCHAR_WIDTH__ 16");
+  }
+  // Header feature gates use the requested language version, even when
+  // accepting newer syntax as an extension.
+  let c90 = standard == "c89" or standard == "c90" or standard == "gnu89" or standard == "gnu90" or standard == "iso9899:1990";
+  let pre_c99 = c90 or standard == "iso9899:199409";
+  let gnu_inline = inline_mode == 1 or (inline_mode < 0 and pre_c99);
+  if gnu_inline {
+    macros.push("#undef __GNUC_STDC_INLINE__");
+    macros.push("#define __GNUC_GNU_INLINE__ 1");
+  }
+  var stdc_version = "";
+  if standard != "" {
+    if starts_with(standard, "gnu") { macros.push("#undef __STRICT_ANSI__"); }
+    else { macros.push("#define __STRICT_ANSI__ 1"); }
+    if standard == "iso9899:199409" {
+      stdc_version = "199409L";
+    } else if standard == "c99" or standard == "gnu99" or standard == "iso9899:1999" or standard == "c9x" or standard == "gnu9x" {
+      stdc_version = "199901L";
+    } else if standard == "c17" or standard == "gnu17" or standard == "c18" or standard == "gnu18" or standard == "iso9899:2017" or standard == "iso9899:2018" {
+      stdc_version = "201710L";
+    }
+  }
+  let c23 = standard == "gnu2x" or standard == "c2x" or standard == "gnu23" or standard == "c23";
+  if c23 {
+    stdc_version = if standard == "gnu23" or standard == "c23" { "202311L" } else { "202000L" };
+    macros.push("#define __CHAR8_TYPE__ unsigned char");
+  }
+  if arm_sysreg and (not arm_linux or protection.segment == "" or protection.segment == "fs"
+                       or protection.segment == "gs" or not protection.offset_set) {
+    be::write_stderr("stogir-cc: sysreg stack protection requires an AArch64 register and offset");
+    return 1;
+  }
+  if protection.mode != 0 {
+    if arm_linux {
+      protection.use_global = not arm_sysreg;
+    } else if not spec::target_x64(target) or code_bits == 16 {
+      be::write_stderr("stogir-cc: stack protection requires i386, x86-64 or arm64 ELF"); return 1;
+    }
+    if protection.segment == "" { protection.segment = if code_bits == 32 { "gs" } else { "fs" }; }
+    if not protection.offset_set { protection.offset = if code_bits == 32 { 20 } else { 40 }; }
+    if protection.mode == 1 { macros.push("#define __SSP__ 1"); }
+    if protection.mode == 2 { macros.push("#define __SSP_ALL__ 2"); }
+    if protection.mode == 3 { macros.push("#define __SSP_STRONG__ 3"); }
+    if protection.mode == 4 { macros.push("#define __SSP_EXPLICIT__ 4"); }
+  }
+  if opt > 0 { macros.push("#define __OPTIMIZE__ 1"); }
+  // -undef suppresses target and optimization macros. The language
+  // macros belong to pp_init so user -D and -U still take precedence.
+  let pp_macros = if no_predefs { List[Text]() } else { macros };
+  let first_user_macro = len(pp_macros) + 1;
+  for m in cmdline_macros { pp_macros.push(m); }
+  let strict_pre_c99 = pre_c99 and not starts_with(standard, "gnu");
   let cfg = PpConfig {
+    lex: LexMode {
+      identifier_escapes: true,
+      dollars: dollars != 0,
+      strict_pre_c99: strict_pre_c99,
+      digraphs: not (strict_pre_c99 and c90),
+      utf8_char: c23,
+    },
+    assembler_input: false,
+    no_predefs: no_predefs,
+    freestanding: freestanding,
+    c90: c90,
+    stdc_version: stdc_version,
+    code_bits: code_bits,
+    char_signed: char_signed,
+    prefix_maps: prefix_maps,
     target: target,
     include_dirs: inc_dirs,
     sys_include_dirs: sys_dirs,
-    cmdline_macros: cmdline_macros,
+    cmdline_macros: pp_macros,
+    first_user_macro: first_user_macro,
+    warnings_as_errors: warnings_as_errors and not inhibit_warnings,
     force_includes: force_incs,
+    macro_includes: macro_incs,
+    dump_macros: if pp_only { dump_macros } else { 0 },
   };
 
   let is_x64 = spec::target_x64(target);
-  let char_signed = spec::target_char_signed(target);
+
 
   // Preprocess-only mode (-E)
   if pp_only {
     let b = loom::text_builder();
-    for inp in inputs {
+    for k in 0..len(inputs) {
+      let inp = inputs[k];
+      let asm = languages[k] == "assembler-with-cpp" or (languages[k] == "" and ends_with(inp, ".S"));
+      cfg.assembler_input = asm;
+      cfg.lex.identifier_escapes = not cfg.assembler_input;
+      cfg.lex.dollars = if dollars < 0 { not asm } else { dollars == 1 };
+      let before = loom::heap_arena_open!();
       let pr = preprocess_file(cfg, inp);
       for err in pr.errors { be::write_stderr(err); }
-      if len(pr.errors) > 0 { return 1; }
-      loom::add_text(b, format_pp_tokens(pr.tokens));
+      let ok = len(pr.errors) == 0 and (dep_file == "" or write_deps(dep_file, if dep_target != "" { dep_target } else { out_path }, inp, pr.deps));
+      let text = if ok { format_pp_tokens(pr.tokens) } else { "" };
+      let temp = loom::heap_arena_close!(before);
+      if ok { loom::add_text(b, text); }
+      loom::heap_arena_free!(temp);
+      if not ok { return 1; }
     }
     let text = loom::finish_text(b);
-    if out_path != "" {
+    if out_path != "" and out_path != "-" {
       if not be::write_text_file(out_path, text) {
         be::write_stderr("stogir-cc: cannot write {out_path}");
         return 1;
@@ -299,62 +1102,84 @@ fn run(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
     let obj_file = if compile_only and out_path != "" {
       out_path
     } else if compile_only {
-      replace_ext(base_name(inp), ".o")
+      replace_ext(base_name(inp), if text_only { ".s" } else { ".o" })
     } else {
       let tmp = "/tmp/stogir_c_{pid}_{k}.o";
       temp_objs.push(tmp);
       tmp
     };
-    if is_assembly(inp) {
-      // stogir-cc has no assembler: the system's assembles, through its `cc`
-      // (which preprocesses a .S first), for the machine it runs on alone.
-      if target != be::host_target() {
+    let lang = languages[k];
+    cfg.assembler_input = lang == "assembler-with-cpp" or (lang == "" and ends_with(inp, ".S"));
+    cfg.lex.identifier_escapes = not cfg.assembler_input;
+    cfg.lex.dollars = if dollars < 0 { not cfg.assembler_input } else { dollars == 1 };
+    if cfg.assembler_input or lang == "assembler" or (lang == "" and is_assembly(inp)) {
+      if target != be::host_target() and not arm_linux {
         be::write_stderr("stogir-cc: cannot assemble {inp} for {target}: only this machine's assembler ({be::host_target()}) is run");
         return 1;
       }
-      let acmd = List[Text]();
-      acmd.push("cc");
-      acmd.push("-c");
-      for f in cpp_options(args) { acmd.push(f); }
-      acmd.push(inp);
-      acmd.push("-o");
-      acmd.push(obj_file);
-      let arc = be::run_command(acmd);
-      if arc != 0 { return arc; }
-      if dep_file != "" {
-        let dtgt = if dep_target != "" { dep_target } else { obj_file };
-        be::write_text_file(dep_file, "{dtgt}: {inp}\n");
-      }
+      let before = loom::heap_arena_open!();
+      let ok = assemble(cfg, inp, obj_file, text_only, as_options, dep_file, dep_target);
+      loom::heap_arena_free!(loom::heap_arena_close!(before));
+      if not ok { return 1; }
       objs.push(obj_file);
     } else {
-      let t0 = if do_time { be::now_us() } else { 0 };
-      let pr = preprocess_file(cfg, inp);
-      for err in pr.errors { be::write_stderr(err); }
-      if len(pr.errors) > 0 { return 1; }
-      let t1 = if do_time { be::now_us() } else { 0 };
-
-      let tu = parse_unit(pr.tokens, is_x64, char_signed);
-      for err in tu.errors { be::write_stderr(err); }
-      if len(tu.errors) > 0 { return 1; }
-      let t2 = if do_time { be::now_us() } else { 0 };
-
-      if not lower_unit(tu, is_x64, opt, default_vis, obj_file) {
-        be::write_stderr("stogir-cc: failed to emit object {obj_file}");
-        return 1;
+      let before = loom::heap_arena_open!();
+      let env = new_type_env(is_x64, char_signed);
+      env.gnu_mode = starts_with(standard, "gnu");
+      env.implicit_funcs = implicit_funcs == 1 or (implicit_funcs < 0 and pre_c99);
+      env.allow_int_conversion = allow_int_conversion;
+      env.lax_vectors = lax_vectors;
+      env.gnu_inline = gnu_inline;
+      env.pre_c99 = pre_c99;
+      env.ms_bitfields = ms_bitfields;
+      env.code_bits = code_bits;
+      env.arm_linux = arm_linux;
+      if debug_level != 0 and code_bits == 64 and (is_x64 or arm_linux) {
+        env.debug_level = debug_level;
+        env.debug_source = inp;
       }
-      let t3 = if do_time { be::now_us() } else { 0 };
-      if do_time {
-        let pp_ms = (t1 - t0) / 1000;
-        let pa_ms = (t2 - t1) / 1000;
-        let lo_ms = (t3 - t2) / 1000;
-        let tot_ms = (t3 - t0) / 1000;
-        let ntoks = len(pr.tokens);
-        be::write_stderr("[time] {base_name(inp)}: total={tot_ms}ms (pp={pp_ms}ms parse={pa_ms}ms lower+cg={lo_ms}ms) toks={ntoks}");
+      if arm_linux {
+        env.fixed_registers = arm_fixed;
+        env.arm_target = arm_target;
+        env.assembler_flags = as_options;
       }
-      if dep_file != "" {
-        let dtgt = if dep_target != "" { dep_target } else { obj_file };
-        be::write_text_file(dep_file, "{dtgt}: {inp}\n");
-      }
+      env.regparm = regparm;
+      env.i386_stack_align = stack_align;
+      env.function_alignment = if function_alignment > min_function_alignment { function_alignment } else { min_function_alignment };
+      env.entry_nops = entry_nops;
+      env.entry_before = entry_before;
+      env.branch_thunk = branch_thunk;
+      env.cf_protection = cf_protection;
+      env.arm_pac = arm_pac;
+      // An indirect switch would also need landing pads at internal
+      // labels. Use direct branches for both switches and computed gotos.
+      env.no_jump_tables = no_jump_tables or branch_thunk != 0 or (cf_protection & 1) != 0;
+      env.return_thunk = return_thunk;
+      env.trace_pc = trace_pc;
+      env.c23 = c23;
+      env.strict_fp = strict_fp or signaling_nans;
+      env.signaling_nans = signaling_nans and not strict_fp;
+      env.optimized = opt > 0;
+      env.protection = protection;
+      env.auto_fill = auto_fill;
+      env.library_builtins = library_builtins and not freestanding;
+      env.disabled_builtins = disabled_builtins;
+      env.dynamic_tls = dynamic_tls;
+      env.no_x87 = no_x87;
+      env.no_sse = no_sse;
+      env.omit_frame = code_bits == 64 and is_x64 and omit_frame and env.debug_level < 2 and not profile and not kernel_model and opt >= 2;
+      env.i386_sse = if code_bits == 32 { sse_level } else { 0 };
+      env.i386_mmx = code_bits == 32 and mmx == 1;
+      env.instrument_functions = instrument_functions;
+      env.profiling = if not profile { 0 } else if fentry { 2 } else { 1 };
+      env.short_wchar = short_wchar;
+      let stack = be::compiler_stack();
+      let ok = compile_input(cfg, inp, env, obj_file, dep_file, dep_target, is_x64, opt,
+                             default_vis, syntax_only, text_only, no_pic, kernel_model, no_sse, do_time);
+      be::restore_stack(stack);
+      loom::heap_arena_free!(loom::heap_arena_close!(before));
+      if not ok { return 1; }
+      if syntax_only { continue; }
       objs.push(obj_file);
     }
   }
@@ -363,7 +1188,8 @@ fn run(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
 
   let final_out = if out_path != "" { out_path } else { "a.out" };
   let lcmd = List[Text]();
-  lcmd.push("cc");
+  lcmd.push(if arm_linux { "aarch64-linux-gnu-gcc" } else { "cc" });
+  if code_bits < 64 { lcmd.push("-m32"); }
   for j in 0..len(link_flags) {
     let k = link_input[j];
     lcmd.push(if k < 0 { link_flags[j] } else { objs[k] });

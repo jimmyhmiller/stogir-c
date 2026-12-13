@@ -1,0 +1,5121 @@
+// Freestanding i386 and .code16gcc instruction selection. Both use the
+// ILP32 data model. GNU as supplies address and operand prefixes for
+// real mode. Integer results use eax and, for a second word, edx.
+use c.types *;
+use c.ast *;
+use c.analysis *;
+use c.fold as fold;
+use c.local_eval as local_eval;
+use c.bounds as bounds;
+use c.limits as ranges;
+use c.conv *;
+use c.const as k;
+use c.pp as pp;
+use c.x80 as x80;
+use c.decimal as dec;
+use c.gas as gas;
+use c.inline_asm as ia;
+use stogir_c.backend as be;
+
+data ExitAction {
+  Cleanup(call: Expr),
+  RestoreStack(slot: i64, depth: i64),
+}
+
+record LocalSlot {
+  offset: i64,
+  bytes: i64,
+  last_block: i64,
+}
+
+record Frame {
+  tu: TransUnit,
+  env: TypeEnv,
+  asm: gas::Assembly,
+  u: i64,
+  defs: Map[Text, FuncDef],
+  globals: Map[Text, GlobalVar],
+  dynamic: bool,
+  fn_def: FuncDef,
+  emitted_goto: bool,
+  calls: List[Text],
+  bindings: Map[i64, Expr],
+  pointees: Map[i64, Text],
+  records: Map[i64, k::ConstVal],
+  written: List[bool],
+  facts: bounds::LocalBits,
+  ranges: ranges::Scope,
+  peak: i64,
+  live_locals: i64,
+  lines: List[Text],
+  got_sites: List[i64],
+  got_regs: List[Text],
+  slots: List[i64],
+  reusable: List[LocalSlot],
+  subtree_end: List[i64],
+  saved: List[bool],
+  bytes: i64,
+  depth: i64,
+  va_offset: i64,
+  done: Text,
+  sret: i64,
+  frame_address: bool,
+  cleanups: List[ExitAction],
+  cleanup_base: i64,
+  break_scopes: List[i64],
+  continue_scopes: List[i64],
+  breaks: List[Text],
+  continues: List[Text],
+  pic: bool,
+  failed: bool,
+}
+
+fn error(f: Frame, msg: Text) {
+  if not f.failed { be::write_stderr("stogir-cc: {f.fn_def.name}: i386: {msg}"); }
+  f.failed = true;
+}
+
+fn emit(f: Frame, s: Text) {
+  f.lines.push(s);
+}
+
+fn fresh(f: Frame) -> Text {
+  let n = f.asm.count;
+  f.asm.count += 1;
+  ".Li386_{n}"
+}
+
+// An unreferenced initializer still evaluates all its expressions. Only
+// drop the writes if the object and all its elements are plain scalars.
+fn discardable_init(ty: CType) -> bool {
+  if is_volatile_ty(ty) or is_atomic_object_ty(ty) { return false; }
+  if let TyArray(el, _, _, dyn, _) = unqual(ty) {
+    return not dyn and discardable_init(el);
+  }
+  is_integer(ty) or is_ptr_ty(ty)
+}
+
+fn written_locals(def: FuncDef) -> List[bool] {
+  analyze_locals(def, List[bool]())
+}
+
+fn analyze_locals(def: FuncDef, taken: List[bool]) -> List[bool] {
+  let written = List[bool]();
+  for _ in def.locals { taken.push(false); written.push(false); }
+  mark_addr_stmt(def.body, taken, written);
+  // A whole array cannot be assigned. For arrays, retain whether any
+  // address or element value could be observed outside direct stores.
+  for lv in def.locals {
+    if taken[lv.id] and is_array_ty(lv.ty) { written[lv.id] = true; }
+  }
+  written
+}
+
+fn known(f: Frame, e: Expr) -> k::ConstVal {
+  k::eval_const(f.env, bound_expr(f.env, f.bindings, e))
+}
+
+// Follow only constant paths through a wrapper. An unknown statement
+// stops the walk, even if a later return has a constant value. Resolve
+// __builtin_constant_p with callee bindings only for an actual inline call.
+fn selected_stmt(env: TypeEnv, s: Stmt, bindings: Option[Map[i64, Expr]]) -> Stmt {
+  match s {
+    SBlock(xs, l) => {
+      for x in xs {
+        let part = selected_stmt(env, x, bindings);
+        match part { SEmpty(_) => {}, _ => return part }
+      }
+      SEmpty(l)
+    }
+    SIf(c, y, n, l) => {
+      let test = match bindings { Some(b) => bound_expr(env, b, c), None => c };
+      let cv = k::eval_const(env, test);
+      if not cv.ok or cv.is_addr { return s; }
+      if k::cv_truth(cv) { return selected_stmt(env, y, bindings); }
+      match n { Some(other) => selected_stmt(env, other, bindings), None => SEmpty(l) }
+    }
+    _ => s
+  }
+}
+
+// A fast path may use the original parameter before the fallback
+// mutates it. Only walk pure tests and a pure return. The same proof
+// is used to emit the value and to simplify a branch using the call.
+fn inline_result(f: Frame, d: FuncDef, args: List[Expr]) -> k::ConstVal {
+  if len(d.addr_labels) > 0 or not fold::small(f.env, d.ret_ty) or len(args) > 8 or len(args) != len(d.params) {
+    return k::cv_fail();
+  }
+  let params = Map[i64, Expr]();
+  for i in 0..len(args) {
+    let p = d.params[i];
+    if not fold::small(f.env, p.ty) or is_atomic_object_ty(p.ty) { return k::cv_fail(); }
+    let v = known(f, args[i]);
+    if not v.ok or v.is_float or v.is_addr { return k::cv_fail(); }
+    params.put(p.id, EInt(k::trunc_to_ty(f.env, v.iv, p.ty), p.ty, 0));
+  }
+  let body = selected_stmt(f.env, d.body, Some(params));
+  let x = match body { SReturn(Some(result), _) => result, _ => return k::cv_fail() };
+  let v = k::eval_const(f.env, bound_expr(f.env, params, x));
+  if not v.ok or v.is_addr or v.is_float { return k::cv_fail(); }
+  k::cv_int(k::trunc_to_ty(f.env, v.iv, d.ret_ty))
+}
+
+fn predicted_call(f: Frame, name: Text, args: List[Expr]) -> k::ConstVal {
+  let d = match f.defs.find(name) { Some(x) => x, None => return k::cv_fail() };
+  if (not d.is_static and f.pic) or len(args) > 8 { return k::cv_fail(); }
+  if let Some(a) = f.tu.symbol_attrs.find(name) { if a.weak { return k::cv_fail(); } }
+  let values = List[Expr]();
+  for x in args { values.push(bound_expr(f.env, f.bindings, x)); }
+  let v = fold::evaluate_call(f.env, f.globals, d, values, true);
+  if v.ok or len(f.calls) >= 12 or not d.has_body or d.is_variadic or len(d.params) != len(args) {
+    return v;
+  }
+  for n in f.calls { if n == name { return v; } }
+  if d.is_inline and (fold::small(f.env, d.ret_ty) or is_record_ty(d.ret_ty)) {
+    let r = fold::inline_query(f.env, f.globals, f.defs, f.tu, d, values);
+    if r.ok { return r; }
+  }
+  // Follow short wrappers with independent callee bindings. Only the
+  // result is predicted. Argument and body effects remain in the code.
+  let simple = match d.body {
+    SBlock(ss, _) if len(ss) == 1 => match ss[0] { SReturn(_, _) => true, _ => false }
+    _ => false
+  };
+  if not simple {
+    if f.env.code_bits == 16 or not can_inline_func(f.tu, f.calls, d, len(args)) { return v; }
+    return inline_result(f, d, args);
+  }
+  let locals = Map[i64, Expr]();
+  let written = written_locals(d);
+  for i in 0..len(args) {
+    let p = d.params[i];
+    if written[p.id] or is_volatile_ty(p.ty) or not is_integer(p.ty) { continue; }
+    let a = k::eval_const(f.env, values[i]);
+    if a.ok and not a.is_addr and not a.is_float {
+      locals.put(p.id, EInt(k::trunc_to_ty(f.env, a.iv, p.ty), p.ty, 0));
+    }
+  }
+  let body = selected_stmt(f.env, d.body, None);
+  let x = match body { SReturn(Some(result), _) => result, _ => return v };
+  let bindings = f.bindings;
+  let facts = f.facts;
+  let old_written = f.written;
+  f.calls.push(name);
+  f.bindings = locals;
+  f.written = written;
+  f.facts = bounds::analyze(f.env, d, written);
+  let r = predict_value(f, x);
+  f.facts = facts;
+  f.written = old_written;
+  f.bindings = bindings;
+  f.calls.pop();
+  r
+}
+
+fn fact(f: Frame, v: k::ConstVal, ty: CType, line: i64, fallback: Expr) -> Expr {
+  if v.ok and not v.is_addr and not v.is_float and (is_integer(ty) or is_ptr_ty(ty)) {
+    return EInt(k::trunc_to_ty(f.env, v.iv, ty), ty, line);
+  }
+  fallback
+}
+
+// Track the source of immutable copies, including a by-value argument
+// in a nested inline call. Only a read from constant storage can use it.
+fn record_source(f: Frame, e: Expr) -> k::ConstVal {
+  let t = expr_ty(e);
+  if not is_record_ty(t) or is_volatile_ty(t) or is_atomic_object_ty(t) { return k::cv_fail(); }
+  let src = match e {
+    ECall(EVar(name, id, true, true, _, _, _), args, _, _) if id != -2 => predicted_call(f, name, args)
+    EVar(_, id, false, false, _, _, _) => match f.records.find(id) { Some(x) => x, None => k::cv_fail() }
+    _ => k::eval_addr_of(f.env, bound_expr(f.env, f.bindings, e))
+  };
+  if not src.ok or not src.is_addr or src.is_str or src.addend < 0 { return k::cv_fail(); }
+  let g = match f.globals.find(src.sym) { Some(x) => x, None => return k::cv_fail() };
+  if g.is_const_sec and not g.is_tls and src.addend <= storage_bytes(f.env, g.sym_name, g.ty) - type_size(f.env, t) {
+    return src;
+  }
+  k::cv_fail()
+}
+
+// An immutable local initialized with designated fields has the same
+// scalar facts as an immutable global. Respect the destination width,
+// including the signedness and width of a bit-field.
+fn local_member(f: Frame, id: i64, off: i64, bit: bool, pos: i64, width: i64, t: CType) -> k::ConstVal {
+  if id < 0 or id >= len(f.written) or f.written[id] or f.facts.taken[id] or is_atomic_object_ty(t) {
+    return k::cv_fail();
+  }
+  if let Some(src) = f.records.find(id) {
+    if not bit { return fold::read(f.env, f.globals, src, off, t); }
+  }
+  let items = match f.facts.fields.find(id) { Some(xs) => xs, None => return k::cv_fail() };
+  for i in 0..len(items) {
+    let it = items[len(items) - i - 1];
+    if it.is_bitfield and bit {
+      if it.offset * 8 + it.bit_offset + it.bit_width <= off * 8 + pos
+          or off * 8 + pos + width <= it.offset * 8 + it.bit_offset { continue; }
+      if it.bit_width != width or it.bit_offset != pos or width <= 0 or width > 64 { return k::cv_fail(); }
+    } else if it.offset >= off + type_size(f.env, t) or off >= it.offset + type_size(f.env, it.ty) { continue; }
+    if it.reverse or it.offset != off or it.is_bitfield != bit or not is_integer(it.ty)
+        or type_size(f.env, it.ty) != type_size(f.env, t) { return k::cv_fail(); }
+    let v = k::eval_const(f.env, it.expr);
+    if not v.ok or v.is_addr or v.is_float { return k::cv_fail(); }
+    let raw = k::trunc_to_ty(f.env, v.iv, it.ty);
+    if bit and width < 64 {
+      let top = be::bit_shl(raw, 64 - width);
+      return k::cv_int(if is_unsigned_int(integer_storage(f.env, t)) { be::bit_shr(top, 64 - width) } else { be::bit_sar(top, 64 - width) });
+    }
+    return k::cv_int(k::trunc_to_ty(f.env, raw, t));
+  }
+  k::cv_fail()
+}
+
+// The upper endpoint suffices when all set bits are below the
+// sign bit, or for an unsigned comparison. Keep the value of any
+// side effects separate from this proof about the result.
+fn initializer_limit(f: Frame, e: Expr, t: CType) -> i64 {
+  match e {
+    ECall(EVar(name, id, true, true, false, _, _), _, _, _) if id != -2 => {
+      if let Some(a) = f.tu.symbol_attrs.find(name) { if a.weak { return -1; } }
+      let d = match f.defs.find(name) { Some(x) => x, None => return -1 };
+      if not d.is_static or not d.is_inline or len(d.locals) > 64 or not fold::small(f.env, d.ret_ty) { return -1; }
+      let x = match d.body {
+        SBlock(items, _) if len(items) == 1 => match items[0] { SReturn(Some(a), _) => a, _ => return -1 }
+        _ => return -1
+      };
+      let m = bounds::result_limit(f.env, written_locals(d), x, d.ret_ty);
+      if m >= 0 and k::trunc_to_ty(f.env, m, t) == m { m } else { -1 }
+    }
+    _ => bounds::converted_limit(f.facts, e, t)
+  }
+}
+
+fn compare_bound(f: Frame, op: i64, x: Expr, y: Expr) -> i64 {
+  let t = integer_storage(f.env, expr_ty(x));
+  if not fold::small(f.env, t) { return -1; }
+  let kx = k::eval_const(f.env, y);
+  if not kx.ok or kx.is_float or kx.is_addr { return -1; }
+  let m = bounds::upper(f.facts, x);
+  let c = kx.iv;
+  let u = is_unsigned_int(t);
+  if not u and m < 0 { return -1; }
+  let above = if u { be::ult64(m, c) } else { m < c };
+  let atleast = c == m or above;
+  if op == BIN_EQ and above { return 0; }
+  if op == BIN_NE and above { return 1; }
+  if op == BIN_GT and atleast { return 0; }
+  if op == BIN_LE and atleast { return 1; }
+  if op == BIN_GE and above { return 0; }
+  if op == BIN_LT and above { return 1; }
+  if c == 0 {
+    if op == BIN_GE { return 1; }
+    if op == BIN_LT { return 0; }
+  }
+  -1
+}
+
+fn constant_query(f: Frame, x: Expr) -> i64 {
+  let a = bound_expr(f.env, f.bindings, x);
+  let v = k::eval_const(f.env, a);
+  if v.ok { return if v.is_addr and not v.is_str { 0 } else { 1 }; }
+  match a {
+    EBin(op, l, r, _, _) if op >= BIN_EQ and op <= BIN_GE and compare_bound(f, op, l, r) >= 0 => 1
+    _ => 0
+  }
+}
+
+// Keep symbolic addresses out of integer facts. A pointer initializer
+// pointing at literal storage or an automatic object is non-null, even
+// when its address is unknown until link or run time.
+fn nonnull(f: Frame, e: Expr) -> bool {
+  if not is_ptr_ty(decay(expr_ty(e))) { return false; }
+  let v = match e {
+    ECast(x, _, _) if is_ptr_ty(decay(expr_ty(x))) => return nonnull(f, x)
+    EAddr(EVar(_, _, false, false, false, _, _), _, _) => return true
+    EMember(_, _, _, false, _, _, _, false, t, _) =>
+      fold::read(f.env, f.globals, k::eval_addr_of(f.env, e), 0, t)
+    EDeref(x, t, _) => fold::read(f.env, f.globals, k::eval_const(f.env, x), 0, t)
+    _ => k::eval_const(f.env, e)
+  };
+  if not v.ok or not v.is_addr { return false; }
+  if v.is_str { return v.addend >= 0 and v.addend <= len(v.str_bytes); }
+  if v.addend != 0 or not f.defs.has?(v.sym) { return false; }
+  match f.tu.symbol_attrs.find(v.sym) { Some(a) => not a.weak, None => true }
+}
+
+// Predict only the result. The branch must still evaluate the original
+// expression exactly once, including argument effects and volatile reads.
+fn predict(f: Frame, e: Expr) -> Expr {
+  match e {
+    EBuiltin(19, args, t, l) => EInt(constant_query(f, args[0]), t, l)
+    EBuiltin(op, args, t, l) if op == BI_CLRSB or op == BI_FFS or op == BI_POPCNT or op == BI_CTZ or op == BI_CLZ or op == BI_BSWAP =>
+      EBuiltin(op, [predict(f, args[0])], t, l)
+    EVar(_, _, true, false, false, ty, l) if is_floating(ty) and type_size(f.env, ty) == 8 and not f.env.strict_fp => {
+      let v = fold::fp_operand(f.env, f.globals, e);
+      if v.ok and v.is_float and not v.is_ld { EFloat(v.fv, "", ty, l) } else { e }
+    }
+    EVar(name, _, true, false, false, ty, l) if fold::small(f.env, ty) =>
+      fact(f, fold::read(f.env, f.globals, k::cv_addr(name, 0), 0, ty), ty, l, e)
+    ECall(EVar(name, id, true, true, false, _, _), args, ty, l) if id != -2 and (is_integer(ty) or is_ptr_ty(ty)) =>
+      fact(f, predicted_call(f, name, args), ty, l, e)
+    EMember(ECall(EVar(name, id, true, true, false, _, _), args, _, _), true, off, false, _, _, _, false, t, l) if id != -2 => {
+      let p = predicted_call(f, name, args);
+      fact(f, fold::read(f.env, f.globals, p, off, t), t, l, e)
+    }
+    EMember(EVar(_, id, false, false, _, _, _), true, off, false, _, _, _, false, t, l)
+        if fold::small(f.env, t) and f.records.has?(id) => {
+      let src = match f.records.find(id) { Some(x) => x, None => return e };
+      fact(f, fold::read(f.env, f.globals, src, off, t), t, l, e)
+    }
+    EMember(EVar(_, id, false, false, _, _, _), false, off, bit, pos, width, _, false, t, l) if fold::small(f.env, t) =>
+      fact(f, local_member(f, id, off, bit, pos, width, t), t, l, e)
+    EMember(ECall(EVar(name, id, true, true, false, _, _), args, _, _), false, off, false, _, _, _, false, t, l) if id != -2 => {
+      let src = predicted_call(f, name, args);
+      fact(f, fold::read(f.env, f.globals, src, off, t), t, l, e)
+    }
+    EMember(_, _, _, false, _, _, _, false, t, l) if fold::small(f.env, t) =>
+      fact(f, fold::read(f.env, f.globals, k::eval_addr_of(f.env, e), 0, t), t, l, e)
+    EDeref(p, t, l) if fold::small(f.env, t) =>
+      fact(f, fold::read(f.env, f.globals, k::eval_const(f.env, p), 0, t), t, l, e)
+    EStmtExpr(ss, Some(result), t, l) if is_integer(t) or is_ptr_ty(t) => {
+      let v = k::eval_const(f.env, result);
+      if v.ok { return fact(f, v, t, l, e); }
+      // A statement expression may report a saved predicate after
+      // performing unrelated work. Its immutable local is still known.
+      let locals = Map[i64, Expr]();
+      for s in ss {
+        match s {
+          SLocalInit(id, ty, items, true, _) if id >= 0 and id < len(f.written) and not f.written[id]
+              and is_integer(ty) and not is_volatile_ty(ty) and len(items) == 1 => {
+            let a = predict_value(f, items[0].expr);
+            if a.ok and not a.is_addr and not a.is_float {
+              locals.put(id, EInt(k::trunc_to_ty(f.env, a.iv, ty), ty, 0));
+            }
+          }
+          _ => {}
+        }
+      }
+      let saved = predict_value(f, bound_expr(f.env, locals, result));
+      if saved.ok { return fact(f, saved, t, l, e); }
+      fact(f, fold::statement_value(f.env, f.globals, len(f.written), ss, result), t, l, e)
+    }
+    ECompoundLit(items, _, t, l) if is_integer(t) and len(items) == 1 =>
+      ECast(predict(f, items[0].expr), t, l)
+    EUnary(3, x, t, l) if nonnull(f, x) or bounds::required(f.facts, x) != 0 => EInt(0, t, l)
+    EUnary(op, x, t, l) => EUnary(op, predict(f, x), t, l)
+    ECast(x, t, l) => ECast(predict(f, x), t, l)
+    ECond(c, x, y, t, l) => ECond(predict(f, c), predict(f, x), predict(f, y), t, l)
+    EBin(op, x, y, t, l) => {
+      let a = predict(f, x);
+      let b = predict(f, y);
+      if op == BIN_SHR or op == BIN_SHL {
+        let count = k::eval_const(f.env, b);
+        if count.ok and not count.is_addr and count.iv == 0 { return a; }
+        let value = k::eval_const(f.env, a);
+        if value.ok and not value.is_addr and (value.iv == 0 or
+            (op == BIN_SHR and value.iv == -1 and not is_unsigned_int(integer_storage(f.env, t)))) {
+          return a;
+        }
+      }
+      if op == BIN_LAND or op == BIN_LOR {
+        let answer = bounds::combined(f.env, op == BIN_LOR, x, y);
+        if answer >= 0 { return EInt(answer, t, l); }
+        let v = k::eval_const(f.env, b);
+        if v.ok and not v.is_addr and k::cv_truth(v) == (op == BIN_LOR) {
+          return EInt(if op == BIN_LOR { 1 } else { 0 }, t, l);
+        }
+      }
+      if op == BIN_EQ or op == BIN_NE {
+        let lv = k::eval_const(f.env, a);
+        let rv = k::eval_const(f.env, b);
+        let ptr = if lv.is_addr { lv } else { rv };
+        let num = if lv.is_addr { rv } else { lv };
+        if ptr.ok and ptr.is_addr and ptr.addend == 0 and num.ok and not num.is_addr
+            and not num.is_float and num.iv == 0 and is_ptr_ty(decay(expr_ty(if lv.is_addr { a } else { b }))) {
+          if let Some(d) = f.defs.find(ptr.sym) {
+            let weak = match f.tu.symbol_attrs.find(d.name) { Some(attrs) => attrs.weak, None => false };
+            if not weak and d.has_body { return EInt(if op == BIN_EQ { 0 } else { 1 }, t, l); }
+          }
+        }
+      }
+      if op == BIN_BAND and (bounds::possible(f.facts, a) & bounds::possible(f.facts, b)) == 0 {
+        return EInt(0, t, l);
+      }
+      if op >= BIN_EQ and op <= BIN_GE {
+        if bounds::same(f.env, a, b) {
+          return EInt(if (bounds::order_set(op, false) & 2) != 0 { 1 } else { 0 }, t, l);
+        }
+        let cmp = compare_bound(f, op, a, b);
+        if cmp >= 0 { return EInt(cmp, t, l); }
+      }
+      if op == BIN_SUB and is_unsigned_int(integer_storage(f.env, t)) {
+        if let Some(delta) = bounds::difference(f.env, a, b, t) { return EInt(delta, t, l); }
+      }
+      EBin(op, a, b, t, l)
+    }
+    _ => e
+  }
+}
+
+fn predict_value(f: Frame, e: Expr) -> k::ConstVal {
+  match e {
+    EBin(op, l, r, _, _) if op >= BIN_EQ and op <= BIN_GE and is_floating(expr_ty(l)) => {
+      let v = fold::fp_comparison(f.env, f.globals, op, l, r);
+      if v >= 0 { return k::cv_int(v); }
+      if op == BIN_LT or op == BIN_GT {
+        let a = bounds::fp_sign(f.facts, if op == BIN_LT { l } else { r });
+        let b = bounds::fp_sign(f.facts, if op == BIN_LT { r } else { l });
+        if (a & 1) == 0 and (b & 2) == 0 { return k::cv_int(0); }
+      }
+    }
+    _ => {}
+  }
+  k::eval_const(f.env, predict(f, bound_expr(f.env, f.bindings, e)))
+}
+
+// A call result may be known even if the call must still run. A
+// variable initialized by an assignment rather than a declaration can
+// use this information only if all writes agree and it cannot escape.
+fn bind_assignments(f: Frame) {
+  bounds::add_constants(f.facts, f.bindings);
+  let values = Map[i64, i64]();
+  let invalid = Map[i64, bool]();
+  for a in f.facts.assignments {
+    let id = a.id;
+    if f.facts.unknown[id] or f.facts.taken[id] or f.facts.exact[id] or not f.written[id] or invalid.has?(id) { continue; }
+    let t = f.facts.locals[id].ty;
+    let v = match a.value { Some(x) => predict_value(f, x), None => k::cv_fail() };
+    if not v.ok or v.is_addr or v.is_float or (is_ptr_ty(t) and v.iv != 0) {
+      invalid.put(id, true);
+      continue;
+    }
+    let n = k::trunc_to_ty(f.env, v.iv, t);
+    if let Some(old) = values.find(id) { if old != n { invalid.put(id, true); } }
+    values.put(id, n);
+  }
+  for a in f.facts.assignments {
+    if not invalid.has?(a.id) {
+      if let Some(n) = values.find(a.id) {
+        f.bindings.put(a.id, EInt(n, f.facts.locals[a.id].ty, 0));
+      }
+    }
+  }
+}
+
+fn bind(f: Frame, bindings: Map[i64, Expr], written: List[bool], id: i64, t: CType, e: Expr) {
+  if written[id] or is_volatile_ty(t) or is_atomic_object_ty(t) or not (is_integer(t) or is_ptr_ty(t)) { return; }
+  let x = bound_expr(f.env, f.bindings, e);
+  let v = k::eval_const(f.env, x);
+  if (v.ok and not v.is_float) or (is_ptr_ty(t) and k::object_bytes(f.env, x, true) >= 0) {
+    bindings.put(id, ECast(x, t, expr_line(e)));
+  } else if (is_integer(t) or is_ptr_ty(t)) and (match e {
+    EStmtExpr(_, _, _, _) | ECall(_, _, _, _) | ECast(_, _, _) | EBin(_, _, _, _, _) | EMember(_, _, _, _, _, _, _, _, _, _) => true
+    _ => false
+  }) {
+    let predicted = predict_value(f, e);
+    if predicted.ok and not predicted.is_float and not predicted.is_addr
+        and (is_integer(t) or predicted.iv == 0) {
+      bindings.put(id, EInt(k::trunc_to_ty(f.env, predicted.iv, t), t, expr_line(e)));
+    }
+  }
+}
+
+fn width(f: Frame, t: CType) -> i64 {
+  if is_ptr_ty(t) or is_func_ty(t) or is_array_ty(t) or aggregate_storage(t) or is_vector_ty(t) { 4 }
+  else { type_size(f.env, t) }
+}
+
+fn uns(f: Frame, t: CType) -> bool {
+  is_ptr_ty(decay(t)) or is_unsigned_int(integer_storage(f.env, t))
+}
+
+fn mem(f: Frame, offset: i64) -> Text {
+  let bp = if f.env.code_bits == 16 { "%bp" } else { "%ebp" };
+  if offset == 0 { "({bp})" } else { "{offset}({bp})" }
+}
+
+fn literal32(n: i64) -> i64 {
+  let x = n & 0xffffffff;
+  if x >= 0x80000000 { x - 0x100000000 } else { x }
+}
+
+fn reserve(f: Frame, bytes: i64) -> i64 {
+  f.bytes = (f.bytes + bytes + 3) & -4;
+  if f.bytes > f.peak { f.peak = f.bytes; }
+  0 - f.bytes
+}
+
+// The caller aligns esp before pushing the return address and ebp.
+// Hosted i386 uses 16 bytes. Freestanding ABIs such as the 32-bit
+// Linux kernel request four, avoiding padding at every nesting level.
+fn reserve_aligned(f: Frame, n: i64, align: i64) -> i64 {
+  if f.env.code_bits == 32 and align > 4 {
+    let a = if align > f.env.i386_stack_align { f.env.i386_stack_align } else { align };
+    f.bytes += (8 - f.bytes - n) & (a - 1);
+  }
+  reserve(f, n)
+}
+
+// Blocks are numbered in preorder. A slot whose last owner's entire
+// subtree precedes a new block cannot still be live there. Keep the
+// check conservative when code generation visits blocks out of order.
+// The parser extends the lifetime of address-valued statement expressions.
+fn shared_slot(f: Frame, bid: i64, size: i64, align: i64) -> i64 {
+  let parents = f.fn_def.blocks;
+  if bid <= 0 or bid >= len(parents) { return reserve_aligned(f, size, align); }
+  if len(f.subtree_end) == 0 {
+    for i in 0..len(parents) { f.subtree_end.push(i); }
+    var j = len(parents);
+    while j > 0 {
+      j -= 1;
+      let p = parents[j];
+      if p >= 0 and f.subtree_end[p] < f.subtree_end[j] { f.subtree_end[p] = f.subtree_end[j]; }
+    }
+  }
+  for slot in f.reusable {
+    if bid > slot.last_block and slot.bytes >= size and (align <= 4 or ((8 + slot.offset) & (align - 1)) == 0) {
+      slot.last_block = f.subtree_end[bid];
+      return slot.offset;
+    }
+  }
+  let pos = reserve_aligned(f, size, align);
+  f.reusable.push(LocalSlot { offset: pos, bytes: (size + 3) & -4, last_block: f.subtree_end[bid] });
+  pos
+}
+
+// If the incoming stack boundary is weaker than an object's required
+// alignment, no constant offset from EBP can guarantee it. Round the
+// address within a larger slot. Every slot starts on a four-byte boundary.
+fn local_alignment(f: Frame, id: i64) -> i64 {
+  if id < 0 or id >= len(f.fn_def.locals) or f.env.code_bits != 32 { return 0; }
+  let lv = f.fn_def.locals[id];
+  if lv.is_param or lv.is_vla or lv.align <= f.env.i386_stack_align { return 0; }
+  lv.align
+}
+
+fn slot_address(f: Frame, pos: i64, align: i64, off: i64, reg: Text) {
+  if align == 0 {
+    emit(f, "leal {mem(f, pos + off)},{reg}");
+    return;
+  }
+  emit(f, "leal {mem(f, pos + align - 4)},{reg}");
+  emit(f, "andl ${0-align},{reg}");
+  if off != 0 { emit(f, "addl ${off},{reg}"); }
+}
+
+// Preprocessing and constant folding leave many locals in dead branches
+// (especially inside macros). Allocate storage for the blocks we emit,
+// not for every temporary parsed in an unevaluated expression. Parameters
+// and compiler temporaries already have a location.
+fn local_slot(f: Frame, id: i64) -> i64 {
+  if f.slots[id] == 0 {
+    let local = f.fn_def.locals[id];
+    let n = if local.is_vla { 4 } else { type_size(f.env, local.ty) };
+    let bytes = if n <= 0 { 1 } else { n };
+    let align = local_alignment(f, id);
+    f.slots[id] = if align != 0 { shared_slot(f, local.block, bytes + align - 4, 4) }
+                  else { shared_slot(f, local.block, bytes, if local.is_vla { 4 } else { local.align }) };
+    // Reusing a slot must not extend the lifetime of unrelated scratch
+    // space above it, for example while preparing an inline call.
+    if 0 - f.slots[id] > f.live_locals { f.live_locals = 0 - f.slots[id]; }
+  }
+  f.slots[id]
+}
+
+// Reserve the block's locals before emitting its statements. Code order
+// need not be execution order. For example, a loop body (including any
+// inline scratch) precedes the assignment in its loop test in the output.
+fn block_locals(f: Frame, items: List[Stmt]) {
+  for item in items {
+    match item {
+      SLocalInit(id, _, _, _, _) => { local_slot(f, id); }
+      _ => {}
+    }
+  }
+}
+
+fn release_scratch(f: Frame, mark: i64) {
+  f.bytes = if f.live_locals > mark { f.live_locals } else { mark };
+}
+
+fn push(f: Frame, arg: Text) {
+  emit(f, "pushl {arg}");
+  f.depth += 4;
+}
+
+fn pop(f: Frame, dest: Text) {
+  emit(f, "popl {dest}");
+  f.depth -= 4;
+}
+
+fn drop(f: Frame, bytes: i64) {
+  if bytes > 0 {
+    emit(f, "addl ${bytes},%esp");
+    f.depth -= bytes;
+  }
+}
+
+fn imm(f: Frame, n: i64, reg: Text) {
+  if literal32(n) == 0 { emit(f, "xorl {reg},{reg}"); }
+  else if f.env.code_bits == 16 and n >= -128 and n <= 127 {
+    push(f, "${n}");
+    pop(f, reg);
+  }
+  else { emit(f, "movl ${literal32(n)},{reg}"); }
+}
+
+fn imm_value(f: Frame, n: i64, ty: CType) {
+  imm(f, n, "%eax");
+  if width(f, ty) == 8 { imm(f, be::bit_shr(n, 32), "%edx"); }
+}
+
+fn scalar_ok(f: Frame, ty: CType) -> bool {
+  if width(f, ty) > 8 and not is_x87_ty(f.env, ty) {
+    error(f, "unsupported scalar type '{type_name(f.env, ty)}'");
+    return false;
+  }
+  true
+}
+
+fn word64(f: Frame, ty: CType) -> bool {
+  width(f, ty) == 8
+}
+
+fn extension(f: Frame, ty: CType) -> Text {
+  let z = is_half(ty) or uns(f, ty);
+  match width(f, ty) {
+    1 => if z { "movzbl" } else { "movsbl" }
+    2 => if z { "movzwl" } else { "movswl" }
+    _ => "movl"
+  }
+}
+
+fn store_op(f: Frame, ty: CType) -> Text {
+  match width(f, ty) { 1 => "movb", 2 => "movw", _ => "movl" }
+}
+
+fn source_reg(f: Frame, ty: CType) -> Text {
+  match width(f, ty) { 1 => "%al", 2 => "%ax", _ => "%eax" }
+}
+
+fn narrow(f: Frame, ty: CType) {
+  if width(f, ty) < 4 { emit(f, "{extension(f, ty)} {source_reg(f, ty)},%eax"); }
+}
+
+// The i386 ABI stores ten significant bytes in a twelve-byte object.
+// A long double result is the address of such an object in eax. Keep the
+// padding zero for generic atomic operations. Float and double keep their
+// bit patterns in eax or edx:eax. No x87 stack entry lives across a call.
+fn by_address(f: Frame, t: CType) -> bool {
+  aggregate_storage(t) or is_vector_ty(t) or is_x87_ty(f.env, t)
+}
+
+fn extended_constant(f: Frame, x: x80::X80) {
+  let pos = reserve(f, 12);
+  emit(f, "movl ${literal32(x.mant)},{mem(f, pos)}");
+  emit(f, "movl ${literal32(be::bit_shr(x.mant, 32))},{mem(f, pos+4)}");
+  emit(f, "movl ${x80::x80_sign_exp(x)},{mem(f, pos+8)}");
+  emit(f, "leal {mem(f, pos)},%eax");
+}
+
+fn extended_copy(f: Frame, negate: bool) {
+  let pos = reserve(f, 12);
+  for off in [0, 4] {
+    emit(f, "movl {off}(%eax),%ecx");
+    emit(f, "movl %ecx,{mem(f, pos+off)}");
+  }
+  emit(f, "movzwl 8(%eax),%ecx");
+  if negate { emit(f, "xorl $0x8000,%ecx"); }
+  emit(f, "movl %ecx,{mem(f, pos+8)}");
+  emit(f, "leal {mem(f, pos)},%eax");
+}
+
+fn fp_size(f: Frame, t: CType) -> Text {
+  if is_x87_ty(f.env, t) { "t" } else if word64(f, t) { "l" } else { "s" }
+}
+
+fn fp_push(f: Frame, t: CType) {
+  if is_x87_ty(f.env, t) {
+    push(f, "8(%eax)");
+    push(f, "4(%eax)");
+    push(f, "(%eax)");
+    return;
+  }
+  if word64(f, t) { push(f, "%edx"); }
+  push(f, "%eax");
+}
+
+fn fp_pop(f: Frame, t: CType) {
+  pop(f, "%eax");
+  if word64(f, t) { pop(f, "%edx"); }
+}
+
+fn fp_to_regs(f: Frame, t: CType) {
+  if is_x87_ty(f.env, t) {
+    let pos = reserve(f, 12);
+    emit(f, "fstpt {mem(f, pos)}");
+    emit(f, "movw $0,{mem(f, pos+10)}");
+    emit(f, "leal {mem(f, pos)},%eax");
+    return;
+  }
+  sub_sp(f, width(f, t));
+  emit(f, "fstp{fp_size(f, t)} (%esp)");
+  fp_pop(f, t);
+}
+
+fn fp_truth(f: Frame, t: CType) {
+  // Ignore the sign of zero. All NaNs are true.
+  if is_half(t) { emit(f, "testl $32767,%eax"); return; }
+  if is_x87_ty(f.env, t) {
+    emit(f, "movzwl 8(%eax),%ecx");
+    emit(f, "andl $0x7fff,%ecx");
+    emit(f, "orl 4(%eax),%ecx");
+    emit(f, "orl (%eax),%ecx");
+  } else if word64(f, t) {
+    emit(f, "addl %edx,%edx");
+    emit(f, "orl %edx,%eax");
+  } else { emit(f, "addl %eax,%eax"); }
+}
+
+// The i386 ABI passes a scalar half on the stack in one word and
+// returns it in the low 16 bits of xmm0. Wider floating results are on
+// the x87 stack. Keep half payloads in ax between operations, including
+// signaling NaNs and signed zero. The libgcc conversions use cdecl.
+fn half_helper(f: Frame, name: Text, from: CType, to: CType) {
+  let before = f.depth;
+  sub_sp(f, (0 - before - arg_size(f, from)) & (f.env.i386_stack_align - 1));
+  fp_push(f, from);
+  direct_call(f, name);
+  drop(f, f.depth - before);
+  if is_half(to) {
+    emit(f, "movd %xmm0,%eax");
+    emit(f, "movzwl %ax,%eax");
+  } else { fp_to_regs(f, to); }
+}
+
+fn half_cast(f: Frame, from: CType, to: CType) {
+  if let TyHalf(bf) = unqual(from) {
+    if let TyHalf(target) = unqual(to) { if target == bf { return; } }
+    if let TyBool = unqual(to) {
+      fp_truth(f, from);
+      emit(f, "setne %al");
+      emit(f, "movzbl %al,%eax");
+      return;
+    }
+    if bf { emit(f, "shll $16,%eax"); }
+    else { half_helper(f, "__extendhfsf2", from, TyFloat); }
+    cast_result(f, TyFloat, to);
+    return;
+  }
+  let suffix = match unqual(to) { TyHalf(true) => "bf2", _ => "hf2" };
+  if not is_floating(from) or is_decimal(from) {
+    let wide = if is_decimal(from) { TyDouble } else { TyLDouble };
+    cast_result(f, from, wide);
+    half_cast(f, wide, to);
+    return;
+  }
+  let src = if is_x87_ty(f.env, from) { "xf" } else if word64(f, from) { "df" } else { "sf" };
+  half_helper(f, "__trunc{src}{suffix}", from, to);
+}
+
+fn fp_cast(f: Frame, from: CType, to: CType) {
+  if is_floating(from) {
+    if is_floating(to) and width(f, from) == width(f, to) { return; }
+    match unqual(to) {
+      TyBool => {
+        fp_truth(f, from);
+        emit(f, "setne %al");
+        emit(f, "movzbl %al,%eax");
+        return;
+      }
+      _ => {}
+    }
+    if is_x87_ty(f.env, from) { emit(f, "fldt (%eax)"); }
+    else {
+      fp_push(f, from);
+      emit(f, "fld{fp_size(f, from)} (%esp)");
+      drop(f, width(f, from));
+    }
+  } else {
+    if not word64(f, from) {
+      if uns(f, from) { emit(f, "xorl %edx,%edx"); } else { emit(f, "cltd"); }
+    }
+    push(f, "%edx");
+    push(f, "%eax");
+    emit(f, "fildll (%esp)");
+    drop(f, 8);
+    if word64(f, from) and uns(f, from) {
+      let done = fresh(f);
+      emit(f, "testl %edx,%edx");
+      emit(f, "jns {done}");
+      push(f, "$0x5f800000"); // 2^64
+      emit(f, "fadds (%esp)");
+      drop(f, 4);
+      emit(f, "{done}:");
+    }
+  }
+  if is_floating(to) { fp_to_regs(f, to); return; }
+  // C truncates toward zero independently of the caller's rounding mode.
+  // Avoid fisttp, which requires SSE3 even for an x87 operation.
+  sub_sp(f, 12);
+  let u64 = word64(f, to) and uns(f, to);
+  if u64 {
+    let small = fresh(f);
+    emit(f, "movl $0x5f000000,(%esp)"); // 2^63
+    emit(f, "fcoms (%esp)");
+    emit(f, "fnstsw %ax");
+    emit(f, "sahf");
+    emit(f, "movl $0,%ecx");
+    emit(f, "jb {small}");
+    emit(f, "fsubs (%esp)");
+    emit(f, "movl $0x80000000,%ecx");
+    emit(f, "{small}:");
+  }
+  emit(f, "fnstcw 8(%esp)");
+  emit(f, "movzwl 8(%esp),%eax");
+  emit(f, "orw $0xc00,%ax");
+  emit(f, "movw %ax,10(%esp)");
+  emit(f, "fldcw 10(%esp)");
+  emit(f, "fistpll (%esp)");
+  emit(f, "fldcw 8(%esp)");
+  pop(f, "%eax");
+  pop(f, "%edx");
+  drop(f, 4);
+  if u64 { emit(f, "xorl %ecx,%edx"); }
+  narrow(f, to);
+}
+
+fn fp_binary(f: Frame, op: i64, t: CType, rhs: Expr) {
+  if is_half(t) {
+    half_cast(f, t, TyFloat);
+    fp_binary(f, op, TyFloat, rhs);
+    if op < BIN_EQ or op > BIN_GE { half_cast(f, TyFloat, t); }
+    return;
+  }
+  fp_push(f, t);
+  expr(f, rhs);
+  cast_result(f, expr_ty(rhs), t);
+  fp_push(f, t);
+  let n = width(f, t);
+  let size = fp_size(f, t);
+  if op >= BIN_EQ and op <= BIN_GE {
+    emit(f, "fld{size} (%esp)");
+    emit(f, "fld{size} {n}(%esp)");
+    emit(f, if op >= BIN_LT and op <= BIN_GE { "fcompp" } else { "fucompp" });
+    drop(f, n * 2);
+    emit(f, "fnstsw %ax");
+    emit(f, "sahf");
+  } else {
+    let insn = if op == BIN_ADD { "fadd" } else if op == BIN_SUB { "fsub" }
+               else if op == BIN_MUL { "fmul" } else { "fdiv" };
+    if is_x87_ty(f.env, t) {
+      // x87 has no 80-bit memory form of arithmetic instructions.
+      // AT&T fsubp and fdivp compute st(0) op st(1), then pop.
+      emit(f, "fldt (%esp)");
+      emit(f, "fldt {n}(%esp)");
+      emit(f, "{insn}p");
+      drop(f, n * 2);
+      fp_to_regs(f, t);
+      return;
+    }
+    emit(f, "fld{size} {n}(%esp)");
+    emit(f, "{insn}{size} (%esp)");
+    drop(f, n);
+    emit(f, "fstp{size} (%esp)");
+    fp_pop(f, t);
+  }
+}
+
+// Complex numbers and vectors are address-valued here. Materializing each
+// operand before looking at its components preserves side effects and gives
+// the existing scalar selector responsibility for conversions and rounding.
+fn part(f: Frame, obj: Expr, elem: CType, i: i64) -> Expr {
+  EMember(obj, false, i * type_size(f.env, elem), false, 0, 0, 0, false, elem, 0)
+}
+
+fn store_part(f: Frame, elem: CType, pos: i64) {
+  if is_x87_ty(f.env, elem) {
+    emit(f, "leal {mem(f, pos)},%ecx");
+    copy_record(f, 12);
+  } else { put(f, elem, mem(f, pos), mem(f, pos+4), 0, 0, false); }
+}
+
+fn make_parts(f: Frame, elem: CType, items: List[Expr]) {
+  let bytes = type_size(f.env, elem);
+  let pos = reserve(f, bytes * len(items));
+  for i in 0..len(items) {
+    let item = items[i];
+    expr(f, item);
+    cast_result(f, expr_ty(item), elem);
+    store_part(f, elem, pos + i * bytes);
+  }
+  emit(f, "leal {mem(f, pos)},%eax");
+}
+
+fn scalar_constant(f: Frame, cv: k::ConstVal, ty: CType) {
+  if is_x87_ty(f.env, ty) { extended_constant(f, k::cv_to_x80(f.env, cv, ty)); }
+  else if is_half(ty) { imm_value(f, k::half_bits(cv.fv, ty), ty); }
+  else if is_decimal(ty) { imm_value(f, cv.iv, ty); }
+  else if cv.is_float { imm_value(f, if word64(f, ty) { be::f64_bits(cv.fv) } else { k::literal_f32_bits(cv.fv) }, ty); }
+  else { imm_value(f, cv.iv, ty); }
+}
+
+fn complex_constant(f: Frame, cv: k::ConstVal, t: CType) {
+  let elem = real_type(t);
+  let n = type_size(f.env, elem);
+  let pos = reserve(f, 2 * n);
+  scalar_constant(f, cv, elem);
+  store_part(f, elem, pos);
+  scalar_constant(f, match cv.imag { Some(v) => v, None => k::cv_int(0) }, elem);
+  store_part(f, elem, pos+n);
+  emit(f, "leal {mem(f, pos)},%eax");
+}
+
+fn complex_cast(f: Frame, from: CType, to: CType) {
+  let a = real_type(from);
+  let b = real_type(to);
+  if is_complex_ty(from) and is_complex_ty(to) and types_compat(f.env, a, b) { return; }
+  let x = saved_value(f, from);
+  if is_complex_ty(from) {
+    let re = part(f, x, a, 0);
+    let im = part(f, x, a, 1);
+    if is_complex_ty(to) { make_parts(f, b, [re, im]); }
+    else if (match unqual(to) { TyBool => true, _ => false }) {
+      logical(f, EBin(BIN_LOR, re, im, TyInt, 0));
+    } else { expr(f, re); cast_result(f, a, to); }
+  } else { make_parts(f, b, [x, EInt(0, TyInt, 0)]); }
+  f.slots.pop();
+}
+
+fn complex_unary(f: Frame, op: i64, t: CType) {
+  let elem = real_type(t);
+  let x = saved_value(f, t);
+  let re = part(f, x, elem, 0);
+  let im = part(f, x, elem, 1);
+  make_parts(f, elem, [if op == UN_NEG { EUnary(UN_NEG, re, elem, 0) } else { re },
+                       EUnary(UN_NEG, im, elem, 0)]);
+  f.slots.pop();
+}
+
+fn complex_binary(f: Frame, op: i64, t: CType, rhs: Expr) {
+  let elem = real_type(t);
+  let x = saved_value(f, t);
+  expr(f, rhs);
+  cast_result(f, expr_ty(rhs), t);
+  let y = saved_value(f, t);
+  let a = part(f, x, elem, 0);
+  let b = part(f, x, elem, 1);
+  let c = part(f, y, elem, 0);
+  let d = part(f, y, elem, 1);
+  if op == BIN_EQ or op == BIN_NE {
+    let test = if op == BIN_EQ { BIN_LAND } else { BIN_LOR };
+    logical(f, EBin(test, EBin(op, a, c, TyInt, 0), EBin(op, b, d, TyInt, 0), TyInt, 0));
+  } else if op == BIN_ADD or op == BIN_SUB {
+    let im = if is_complex_ty(expr_ty(rhs)) { EBin(op, b, d, elem, 0) } else { b };
+    make_parts(f, elem, [EBin(op, a, c, elem, 0), im]);
+  } else if not is_complex_ty(expr_ty(rhs)) {
+    make_parts(f, elem, [EBin(op, a, c, elem, 0), EBin(op, b, c, elem, 0)]);
+  } else if is_floating(elem) {
+    // libgcc handles scaling, infinities, and NaNs. These helpers take
+    // four real arguments on the stack even in a regparm translation unit.
+    let mode = if is_x87_ty(f.env, elem) { "xc" } else if word64(f, elem) { "dc" } else { "sc" };
+    let name = if op == BIN_MUL { "__mul{mode}3" } else { "__div{mode}3" };
+    if is_half(elem) {
+      let params = List[Expr]();
+      for arg in [a, b, c, d] { params.push(ECast(arg, TyFloat, 0)); }
+      emit_call(f, None, name, true, params, TyComplex(TyFloat));
+      complex_cast(f, TyComplex(TyFloat), t);
+    } else { emit_call(f, None, name, true, [a, b, c, d], t); }
+  } else {
+    let ac = EBin(BIN_MUL, a, c, elem, 0);
+    let bd = EBin(BIN_MUL, b, d, elem, 0);
+    let ad = EBin(BIN_MUL, a, d, elem, 0);
+    let bc = EBin(BIN_MUL, b, c, elem, 0);
+    if op == BIN_MUL {
+      make_parts(f, elem, [EBin(BIN_SUB, ac, bd, elem, 0), EBin(BIN_ADD, bc, ad, elem, 0)]);
+    } else {
+      let denom = EBin(BIN_ADD, EBin(BIN_MUL, c, c, elem, 0), EBin(BIN_MUL, d, d, elem, 0), elem, 0);
+      let re = EBin(BIN_ADD, ac, bd, elem, 0);
+      let im = EBin(BIN_SUB, bc, ad, elem, 0);
+      make_parts(f, elem, [EBin(BIN_DIV, re, denom, elem, 0), EBin(BIN_DIV, im, denom, elem, 0)]);
+    }
+  }
+  f.slots.pop();
+  f.slots.pop();
+}
+
+fn vector_splat(f: Frame, from: CType, ty: CType) {
+  let elem = match unqual(ty) { TyVector(e, _) => e, _ => return };
+  cast_result(f, from, elem);
+  let count = type_size(f.env, ty) / type_size(f.env, elem);
+  let lane = saved_value(f, elem);
+  let values = List[Expr]();
+  for i in 0..count { values.push(lane); }
+  make_parts(f, elem, values);
+  f.slots.pop();
+}
+
+fn vector_cast(f: Frame, from: CType, to: CType) {
+  if is_vector_ty(from) and is_vector_ty(to) { return; }
+  if is_vector_ty(to) {
+    if type_size(f.env, from) == type_size(f.env, to) {
+      let v = saved_value(f, from);
+      address(f, v, 0);
+      f.slots.pop();
+    } else { vector_splat(f, from, to); }
+    return;
+  }
+  if word64(f, to) { emit(f, "movl 4(%eax),%edx"); }
+  emit(f, "{extension(f, to)} (%eax),%eax");
+}
+
+fn vector_unary(f: Frame, op: i64, ty: CType) {
+  let elem = match unqual(ty) { TyVector(e, _) => e, _ => return };
+  let x = saved_value(f, ty);
+  let values = List[Expr]();
+  for i in 0..type_size(f.env, ty) / type_size(f.env, elem) {
+    values.push(EUnary(op, part(f, x, elem, i), elem, 0));
+  }
+  make_parts(f, elem, values);
+  f.slots.pop();
+}
+
+fn vector_binary(f: Frame, op: i64, ty: CType, rhs: Expr, result: CType) {
+  let elem = match unqual(ty) { TyVector(e, _) => e, _ => return };
+  let out = match unqual(result) { TyVector(e, _) => e, _ => return };
+  let x = saved_value(f, ty);
+  expr(f, rhs);
+  if not is_vector_ty(expr_ty(rhs)) { vector_splat(f, expr_ty(rhs), ty); }
+  let y = saved_value(f, ty);
+  let values = List[Expr]();
+  for i in 0..type_size(f.env, ty) / type_size(f.env, elem) {
+    let a = part(f, x, elem, i);
+    let b = part(f, y, elem, i);
+    if op >= BIN_EQ and op <= BIN_GE {
+      // A true GNU vector comparison lane has every bit set.
+      let test = EBin(op, a, b, TyInt, 0);
+      values.push(EUnary(UN_NEG, ECast(test, out, 0), out, 0));
+    } else { values.push(EBin(op, a, b, elem, 0)); }
+  }
+  make_parts(f, out, values);
+  f.slots.pop();
+  f.slots.pop();
+}
+
+fn direct_call(f: Frame, name: Text) {
+  f.asm.refs.push(name);
+  if f.pic {
+    f.saved[9] = true;
+    got_base(f, "%ebx");
+    emit(f, "call {name}@PLT");
+  } else { emit(f, "call {name}"); }
+}
+
+// A decimal return value is in eax or edx:eax, unlike a binary float
+// which arrives on the x87 stack. BID helpers always use cdecl.
+fn decimal_binary(f: Frame, op: i64, t: CType, rhs: Expr) {
+  let n = width(f, t);
+  let before = f.depth;
+  sub_sp(f, ((0 - before - n * 2) & (f.env.i386_stack_align - 1)) + n);
+  fp_push(f, t);
+  expr(f, rhs);
+  cast_result(f, expr_ty(rhs), t);
+  emit(f, "movl %eax,{n}(%esp)");
+  if n == 8 { emit(f, "movl %edx,12(%esp)"); }
+  direct_call(f, dec::op_name(f.env, op, t));
+  drop(f, f.depth - before);
+}
+
+fn decimal_test(f: Frame, t: CType) {
+  decimal_binary(f, BIN_NE, t, EZero(t, 0));
+  emit(f, "testl %eax,%eax");
+}
+
+fn decimal_cast(f: Frame, from: CType, to: CType) {
+  if is_decimal(from) and is_decimal(to) and width(f, from) == width(f, to) { return; }
+  if let TyBool = unqual(to) {
+    decimal_test(f, from);
+    emit(f, "setne %al");
+    emit(f, "movzbl %al,%eax");
+    return;
+  }
+  let before = f.depth;
+  let size = if width(f, from) < 4 { 4 } else { width(f, from) };
+  sub_sp(f, (0 - before - size) & (f.env.i386_stack_align - 1));
+  fp_push(f, from);
+  direct_call(f, dec::cast_name(f.env, from, to));
+  drop(f, f.depth - before);
+  if is_floating(to) { fp_to_regs(f, to); }
+  else { narrow(f, to); }
+}
+
+fn cast_result(f: Frame, from: CType, to: CType) {
+  if is_void_ty(to) { return; }
+  if is_complex_ty(from) or is_complex_ty(to) { complex_cast(f, from, to); return; }
+  if is_vector_ty(to) or is_vector_ty(from) { vector_cast(f, from, to); return; }
+  if aggregate_storage(to) { return; }
+  if not scalar_ok(f, from) or not scalar_ok(f, to) { return; }
+  if is_half(from) or is_half(to) { half_cast(f, from, to); return; }
+  if is_decimal(from) or is_decimal(to) { decimal_cast(f, from, to); return; }
+  if is_floating(from) or is_floating(to) { fp_cast(f, from, to); return; }
+  match integer_storage(f.env, to) {
+    TyBool => {
+      if word64(f, from) { emit(f, "orl %edx,%eax"); }
+      else { emit(f, "testl %eax,%eax"); }
+      emit(f, "setne %al");
+      emit(f, "movzbl %al,%eax");
+      return;
+    }
+    _ => {}
+  }
+  if word64(f, to) and not word64(f, from) {
+    if uns(f, from) { emit(f, "xorl %edx,%edx"); } else { emit(f, "cltd"); }
+  } else if width(f, to) < 4 and
+      (width(f, to) < width(f, from) or uns(f, to) != uns(f, from)) {
+    narrow(f, to);
+  }
+}
+
+// The i386 PLT expects the caller's GOT pointer in EBX. Recover the
+// current PC without assuming that an absolute code address is known.
+fn got_base(f: Frame, reg: Text) {
+  f.got_sites.push(len(f.lines));
+  f.got_regs.push(reg);
+  let here = fresh(f);
+  emit(f, "call {here}\n{here}:\npopl {reg}\naddl $_GLOBAL_OFFSET_TABLE_+(.-{here}),{reg}");
+}
+
+// Compute the GOT once per invocation when several references need it.
+// Use a fixed frame slot across calls, dynamic allocations and inline
+// assembly. Do not tie up one of the few i386 general purpose registers.
+fn share_got(f: Frame) -> Text {
+  if len(f.got_sites) < 2 or f.env.code_bits != 32 { return ""; }
+  let home = mem(f, reserve(f, 4));
+  for i in 0..len(f.got_sites) {
+    f.lines[f.got_sites[i]] = "movl {home},{f.got_regs[i]}";
+  }
+  let here = fresh(f);
+  "call {here}\n{here}:\npopl {home}\naddl $_GLOBAL_OFFSET_TABLE_+(.-{here}),{home}\n"
+}
+
+// ELF i386 uses GS for the thread pointer. In a shared library, use
+// the general-dynamic pair so a module loaded after thread creation
+// gets the correct per-thread allocation. The resolver takes EAX.
+fn tls_address(f: Frame, name: Text, off: i64) {
+  f.asm.refs.push(name);
+  if f.env.dynamic_tls {
+    let before = f.depth;
+    sub_sp(f, (0 - before) & (f.env.i386_stack_align - 1));
+    f.saved[9] = true;
+    got_base(f, "%ebx");
+    emit(f, "leal {name}@tlsgd(,%ebx,1),%eax");
+    emit(f, "call ___tls_get_addr@PLT");
+    drop(f, f.depth - before);
+  } else {
+    got_base(f, "%eax");
+    emit(f, "movl {name}@gotntpoff(%eax),%eax");
+    emit(f, "addl %gs:0,%eax");
+  }
+  if off != 0 { emit(f, "addl ${off},%eax"); }
+}
+
+fn symbol_address(f: Frame, name: Text, add: i64) {
+  f.asm.refs.push(name);
+  if f.pic {
+    got_base(f, "%eax");
+    emit(f, "movl {name}@GOT(%eax),%eax");
+    if add != 0 { emit(f, "addl ${add},%eax"); }
+  } else {
+    emit(f, "movl ${name}{gas::plus_offset(add)},%eax");
+  }
+}
+
+fn string_name(f: Frame, bytes: List[i64], align: i64) -> Text {
+  let id = gas::intern_literal(f.asm, f.u, bytes, align);
+  be::symbol_name(f.u, id)
+}
+
+// A direct memory operand where neither evaluation nor a scratch register
+// is needed. Displacements are relative to the object, in bytes.
+fn unplaced_parameter(f: Frame, id: i64) -> bool {
+  id >= 0 and id < len(f.fn_def.locals) and f.slots[id] == 0 and f.fn_def.locals[id].is_param
+}
+
+fn direct(f: Frame, e: Expr, off: i64) -> Text {
+  if is_atomic_object_ty(expr_ty(e)) { return ""; }
+  match e {
+    EVar(name, id, true, false, false, _, _) if id <= -16 and off == 0 => name
+    EVar(_, id, false, false, false, t, _) if id >= 0 =>
+      if unplaced_parameter(f, id) or f.facts.callbacks.has?(id) or has_runtime_size(f.env, t) or local_alignment(f, id) != 0 { "" } else { mem(f, local_slot(f, id) + off) }
+    EVar(name, _, true, false, false, _, _) if not f.pic and len(name) > 0 and name[0] != '%' => { f.asm.refs.push(name); "{name}{gas::plus_offset(off)}" }
+    EMember(base, false, pos, _, _, _, _, _, _, _) => direct(f, base, off + pos)
+    EDeref(EBin(14, base, EInt(n, _, _), _, _), ty, _) if is_array_ty(expr_ty(base)) =>
+      direct(f, base, off + n * type_size(f.env, ty))
+    _ => ""
+  }
+}
+
+fn simple(f: Frame, e: Expr) -> Text {
+  match e {
+    EInt(n, _, _) => "${literal32(n)}"
+    EZero(_, _) => "$0"
+    EVar(_, id, false, false, false, t, _) if unplaced_parameter(f, id) and width(f, t) == 4 => {
+      let v = known(f, e);
+      if v.ok and not v.is_addr and not v.is_float { "${literal32(v.iv)}" } else { "" }
+    }
+    EVar(_, _, _, _, _, t, _) if is_integer(t) or is_ptr_ty(t) => {
+      if width(f, t) == 4 { direct(f, e, 0) } else { "" }
+    }
+    EMember(_, _, _, false, _, _, _, false, t, _) if (is_integer(t) or is_ptr_ty(t)) and width(f, t) == 4 => direct(f, e, 0)
+    ECast(x, to, _) if width(f, to) == 4 and width(f, expr_ty(x)) == 4
+        and not is_decimal(to) and not is_decimal(expr_ty(x)) and not is_floating(to) and not is_floating(expr_ty(x)) => simple(f, x)
+    _ => ""
+  }
+}
+
+// Remove integer promotions that leave the 32-bit register value alone.
+// For a cast to _Bool, even a nonzero byte may need to become one.
+fn unpromote(f: Frame, e: Expr) -> Expr {
+  var x = e;
+  loop {
+    match x {
+      ECast(y, t, _) if width(f, t) == 4 and width(f, decay(expr_ty(y))) <= 4
+          and not is_decimal(t) and not is_decimal(expr_ty(y)) and not is_floating(t) and not is_floating(expr_ty(y)) => { x = y; }
+      _ => break
+    }
+  }
+  x
+}
+
+// One instruction that produces the value in the requested register without
+// disturbing any others. Empty means the general evaluator is needed.
+fn into_reg(f: Frame, e: Expr, reg: Text) -> Text {
+  let ty = decay(expr_ty(e));
+  if width(f, ty) > 4 or aggregate_storage(ty) or is_floating(ty) { return ""; }
+  let x = unpromote(f, e);
+  let t = expr_ty(x);
+  if (is_integer(t) or is_ptr_ty(t)) and width(f, t) <= 4 {
+    let place = plain(f, x);
+    if place != "" { return "{extension(f, t)} {place},{reg}"; }
+  }
+  match x {
+    EAddr(y, _, _) => {
+      let place = direct(f, y, 0);
+      if place != "" { return "leal {place},{reg}"; }
+    }
+    EVar(_, _, false, _, _, _, _) if is_array_ty(t) => {
+      let place = direct(f, x, 0);
+      if place != "" { return "leal {place},{reg}"; }
+    }
+    _ => {}
+  }
+  let cv = known(f, e);
+  if not cv.ok or cv.is_float { return ""; }
+  if cv.is_addr {
+    if cv.is_str or f.pic { return ""; }
+    f.asm.refs.push(cv.sym);
+    return "movl ${cv.sym}{gas::plus_offset(cv.addend)},{reg}";
+  }
+  if cv.iv == 0 { "xorl {reg},{reg}" } else { "movl ${literal32(cv.iv)},{reg}" }
+}
+
+fn address(f: Frame, e: Expr, off: i64) {
+  match e {
+    EVar(_, id, false, false, false, t, _) if has_runtime_size(f.env, t) => {
+      emit(f, "movl {mem(f, local_slot(f, id))},%eax");
+      if off != 0 { emit(f, "addl ${off},%eax"); }
+    }
+    EVar(name, _, true, false, true, _, _) if f.env.code_bits == 32 => tls_address(f, name, off)
+    EVar(name, id, global, func, _, _, _) => {
+      if global or func { symbol_address(f, name, off); }
+      else if id >= 0 { slot_address(f, local_slot(f, id), local_alignment(f, id), off, "%eax"); }
+      else { error(f, "unbound variable {name}"); }
+    }
+    EMember(base, arrow, pos, _, _, _, _, _, _, _) => {
+      if arrow {
+        expr(f, base);
+        if off + pos != 0 { emit(f, "addl ${off + pos},%eax"); }
+      } else { address(f, base, off + pos); }
+    }
+    EDeref(ptr, _, _) => {
+      expr(f, ptr);
+      if off != 0 { emit(f, "addl ${off},%eax"); }
+    }
+    EStr(bytes, n, _, _) => symbol_address(f, string_name(f, bytes, n), off)
+    ECompoundLit(items, sz, t, _) => {
+      let a = type_align(f.env, t);
+      let align = if f.env.code_bits == 32 and a > f.env.i386_stack_align { a } else { 0 };
+      let pos = if align != 0 { reserve(f, sz + align - 4) } else { reserve_aligned(f, sz, a) };
+      f.live_locals = f.bytes;
+      init_object(f, pos, align, t, items);
+      slot_address(f, pos, align, off, "%eax");
+    }
+    _ => {
+      if by_address(f, expr_ty(e)) {
+        expr(f, e);
+        if off != 0 { emit(f, "addl ${off},%eax"); }
+      } else { error(f, "bad lvalue at line {expr_line(e)}"); }
+    }
+  }
+}
+
+// A packed field may occupy fewer bytes than the underlying type or
+// straddle the end of a word. Never fetch a missing byte from a neighboring
+// object. ecx addresses the first byte, eax and edx hold the two words.
+fn field_word(f: Frame, at: i64, bytes: i64, reg: Text) {
+  if bytes >= 4 { emit(f, "movl {at}(%ecx),{reg}"); }
+  else if bytes == 3 {
+    f.saved[9] = true;
+    emit(f, "movzbl {at + 2}(%ecx),%ebx");
+    emit(f, "movzwl {at}(%ecx),{reg}");
+    emit(f, "shll $16,%ebx");
+    emit(f, "orl %ebx,{reg}");
+  } else if bytes == 2 { emit(f, "movzwl {at}(%ecx),{reg}"); }
+  else { emit(f, "movzbl {at}(%ecx),{reg}"); }
+}
+
+fn partial_field(f: Frame, t: CType, bit: i64, n: i64) -> bool {
+  bit >= 8 or (bit + n + 7) / 8 != width(f, t)
+}
+
+fn ordered_word(f: Frame, off: i64, bytes: i64, reg: Text, rev: bool) {
+  let n = if bytes > 4 { 4 } else { bytes };
+  field_word(f, if rev { off + bytes - n } else { off }, n, reg);
+  if rev and n > 1 {
+    emit(f, "bswap {reg}");
+    if n < 4 { emit(f, "shrl ${32 - n * 8},{reg}"); }
+  }
+}
+
+fn read_field(f: Frame, t: CType, bit: i64, n: i64, rev: bool) {
+  let off = bit / 8;
+  let bytes = (bit % 8 + n + 7) / 8;
+  let shift = if rev { bytes * 8 - n - bit % 8 } else { bit % 8 };
+  emit(f, "movl %eax,%ecx");
+  ordered_word(f, off, bytes, "%eax", rev);
+  if bytes > 4 { ordered_word(f, if rev { off } else { off + 4 }, bytes - 4, "%edx", rev); }
+  if bytes == 9 {
+    let top = if rev { off } else { off + 8 };
+    emit(f, "movzbl {top}(%ecx),%ecx");
+    emit(f, "shrdl ${shift},%edx,%eax");
+    emit(f, "shrdl ${shift},%ecx,%edx");
+    extract(f, t, 0, n);
+  } else { extract(f, t, shift, n); }
+}
+
+fn swap_result(f: Frame, t: CType) {
+  let size = width(f, t);
+  if size == 2 { emit(f, "rorw $8,%ax"); narrow(f, t); }
+  if size >= 4 { emit(f, "bswap %eax"); }
+  if size == 8 { emit(f, "bswap %edx"); emit(f, "xchgl %eax,%edx"); }
+}
+
+// Values held by address use a native-order temporary. On a store keep
+// the source (the assignment result) in eax and the destination in ecx.
+fn reverse_copy(f: Frame, t: CType, reading: bool) {
+  let size = type_size(f.env, t);
+  let stride = if is_complex_ty(t) { size / 2 } else { size };
+  if reading {
+    let pos = reserve(f, size);
+    emit(f, "leal {mem(f, pos)},%ecx");
+  }
+  for part in 0..size / stride {
+    let base = part * stride;
+    for i in 0..stride {
+      emit(f, "movb {base + i}(%eax),%dl");
+      emit(f, "movb %dl,{base + stride - 1 - i}(%ecx)");
+    }
+  }
+  if reading { emit(f, "movl %ecx,%eax"); }
+}
+
+fn load_value(f: Frame, e: Expr) {
+  let t = expr_ty(e);
+  if is_atomic_object_ty(t) {
+    atomic(f, AT_LOAD, [EAddr(e, TyPtr(t), expr_line(e))], unqual(t), false);
+    return;
+  }
+  if by_address(f, t) or is_array_ty(t) or is_func_ty(t) {
+    address(f, e, 0);
+    if reverse_member(e) and not is_array_ty(t) { reverse_copy(f, t, true); }
+    else if is_x87_ty(f.env, t) { extended_copy(f, false); }
+    return;
+  }
+  if not scalar_ok(f, t) { return; }
+  match e {
+    EMember(_, _, _, true, bit, n, _, rev, _, _) if rev or partial_field(f, t, bit, n) => {
+      address(f, e, 0);
+      read_field(f, t, bit, n, rev);
+      return;
+    }
+    _ => {}
+  }
+  let place = direct(f, e, 0);
+  if place != "" {
+    let just_stored = len(f.lines) > 0 and f.lines[len(f.lines)-1] == "movl %eax,{place}";
+    if not just_stored or width(f, t) != 4 or is_volatile_ty(t) {
+      emit(f, "{extension(f, t)} {place},%eax");
+    }
+    if word64(f, t) { emit(f, "movl {direct(f, e, 4)},%edx"); }
+  } else {
+    address(f, e, 0);
+    if word64(f, t) { emit(f, "movl 4(%eax),%edx"); }
+    emit(f, "{extension(f, t)} (%eax),%eax");
+  }
+  match e {
+    EMember(_, _, _, true, bit, n, _, _, _, _) => extract(f, t, bit, n)
+    EMember(_, _, _, false, _, _, _, true, _, _) => swap_result(f, t)
+    _ => {}
+  }
+}
+
+fn extract(f: Frame, t: CType, bit: i64, n: i64) {
+  if n <= 0 or bit + n > 64 { error(f, "invalid bit-field width"); return; }
+  let u = uns(f, t);
+  let right = if u { "shrl" } else { "sarl" };
+  if n <= 32 {
+    if bit >= 32 {
+      emit(f, "movl %edx,%eax");
+      if bit + n < 64 { emit(f, "shll ${64 - n - bit},%eax"); }
+    } else if bit + n > 32 {
+      emit(f, "shrdl ${bit},%edx,%eax");
+      if n < 32 { emit(f, "shll ${32 - n},%eax"); }
+    } else if bit + n < 32 { emit(f, "shll ${32 - n - bit},%eax"); }
+    if n < 32 { emit(f, "{right} ${32 - n},%eax"); }
+    if word64(f, t) {
+      if u { emit(f, "xorl %edx,%edx"); } else { emit(f, "cltd"); }
+    }
+  } else {
+    if bit > 0 {
+      emit(f, "shrdl ${bit},%edx,%eax");
+      emit(f, "shrl ${bit},%edx");
+    }
+    if n < 64 {
+      emit(f, "shll ${64 - n},%edx");
+      emit(f, "{right} ${64 - n},%edx");
+    }
+  }
+}
+
+fn merge_word(f: Frame, reg: Text, place: Text, mask: i64) {
+  let field = literal32(mask);
+  if field == 0 { return; }
+  if field != -1 {
+    f.saved[9] = true;
+    emit(f, "andl ${field},{reg}");
+    emit(f, "movl {place},%ebx");
+    emit(f, "andl ${be::bit_not(field)},%ebx");
+    emit(f, "orl %ebx,{reg}");
+  }
+  emit(f, "movl {reg},{place}");
+}
+
+// Assign an unaligned slice. Consume low bits first and preserve the
+// untouched portions of the first and last bytes in a read/modify/write.
+fn write_field(f: Frame, t: CType, place: Text, bit: i64, n: i64, rev: bool) {
+  if place != "(%ecx)" { emit(f, "leal {place},%ecx"); }
+  let wide = word64(f, t);
+  if wide { push(f, "%edx"); }
+  push(f, "%eax");
+  let bytes = (bit % 8 + n + 7) / 8;
+  let start = if rev { bytes * 8 - bit % 8 - n } else { bit % 8 };
+  var pos = start;
+  while pos < start + n {
+    let shift = pos % 8;
+    let left = start + n - pos;
+    let count = if shift != 0 or left < 8 {
+      if left < 8 - shift { left } else { 8 - shift }
+    } else if left >= 32 { 32 } else if left >= 16 { 16 } else { 8 };
+    let at = bit / 8 + (if rev { bytes - pos / 8 - (count + 7) / 8 } else { pos / 8 });
+    if count == 32 {
+      if rev { emit(f, "bswap %eax"); }
+      emit(f, "movl %eax,{at}(%ecx)");
+    }
+    else if count == 16 {
+      if rev { emit(f, "rorw $8,%ax"); }
+      emit(f, "movw %ax,{at}(%ecx)");
+    }
+    else if count == 8 { emit(f, "movb %al,{at}(%ecx)"); }
+    else {
+      f.saved[9] = true;
+      let mask = be::bit_shl(be::bit_shl(1, count) - 1, shift);
+      push(f, "%eax");
+      if shift > 0 { emit(f, "shll ${shift},%eax"); }
+      emit(f, "andl ${mask},%eax");
+      emit(f, "movzbl {at}(%ecx),%ebx");
+      emit(f, "andl ${255 - mask},%ebx");
+      emit(f, "orl %ebx,%eax");
+      emit(f, "movb %al,{at}(%ecx)");
+      pop(f, "%eax");
+    }
+    pos += count;
+    if pos < start + n {
+      if count == 32 { emit(f, "movl %edx,%eax"); }
+      else if wide {
+        emit(f, "shrdl ${count},%edx,%eax");
+        emit(f, "shrl ${count},%edx");
+      } else { emit(f, "shrl ${count},%eax"); }
+    }
+  }
+  pop(f, "%eax");
+  if wide { pop(f, "%edx"); }
+  extract(f, t, 0, n);
+}
+
+fn put(f: Frame, t: CType, place: Text, high: Text, bit: i64, n: i64, rev: bool) {
+  if n > 0 and (rev or partial_field(f, t, bit, n)) {
+    write_field(f, t, place, bit, n, rev);
+    return;
+  }
+  if n > 0 and word64(f, t) {
+    if bit + n > 64 { error(f, "invalid bit-field width"); return; }
+    let mask = if n == 64 { -1 } else { be::bit_shl(be::bit_shl(1, n) - 1, bit) };
+    push(f, "%edx");
+    push(f, "%eax");
+    if bit >= 32 {
+      emit(f, "movl %eax,%edx");
+      if bit > 32 { emit(f, "shll ${bit - 32},%edx"); }
+    } else if bit > 0 {
+      emit(f, "shldl ${bit},%eax,%edx");
+      emit(f, "shll ${bit},%eax");
+    }
+    merge_word(f, "%eax", place, mask);
+    merge_word(f, "%edx", high, be::bit_shr(mask, 32));
+    pop(f, "%eax");
+    pop(f, "%edx");
+    extract(f, t, 0, n);
+    return;
+  }
+  if n > 0 {
+    let mask = (be::bit_shl(1, n) - 1) & 0xffffffff;
+    let keep = literal32(be::bit_not(be::bit_shl(mask, bit)));
+    emit(f, "andl ${literal32(mask)},%eax");
+    push(f, "%eax");
+    if bit > 0 { emit(f, "shll ${bit},%eax"); }
+    emit(f, "{extension(f, t)} {place},%edx");
+    emit(f, "andl ${keep},%edx");
+    emit(f, "orl %edx,%eax");
+    emit(f, "{store_op(f, t)} {source_reg(f, t)},{place}");
+    pop(f, "%eax");
+    if not uns(f, t) { extract(f, t, 0, n); }
+    return;
+  }
+  if rev { swap_result(f, t); }
+  emit(f, "{store_op(f, t)} {source_reg(f, t)},{place}");
+  if word64(f, t) { emit(f, "movl %edx,{high}"); }
+  if rev { swap_result(f, t); }
+}
+
+// Store the result through a previously saved address or a direct operand.
+fn store_value(f: Frame, e: Expr, place: Text) {
+  var low = place;
+  var high = "";
+  if low == "" {
+    pop(f, "%ecx");
+    low = "(%ecx)";
+    high = "4(%ecx)";
+  } else if word64(f, expr_ty(e)) { high = direct(f, e, 4); }
+  match e {
+    EMember(_, _, _, _, bit, n, _, rev, t, _) => put(f, t, low, high, bit, n, rev)
+    _ => put(f, expr_ty(e), low, high, 0, 0, false)
+  }
+}
+
+// A sequence using ESI/EDI as scratch must preserve a global register
+// variable locally. Saving it only in the prologue would lose writes to
+// the variable and expose temporary values to other functions. Borrow
+// after evaluating arguments and return before entering any C code.
+fn fixed_index(f: Frame, r: i64) -> bool {
+  (r == 3 or r == 4) and (f.env.fixed_registers & (1 << (r + 3))) != 0
+}
+
+fn borrow_index(f: Frame, r: i64) -> i64 {
+  if not fixed_index(f, r) { f.saved[r] = true; return 0; }
+  let slot = reserve(f, 4);
+  emit(f, "movl %{ia::reg_name(r, 4)},{mem(f, slot)}");
+  slot
+}
+
+fn return_index(f: Frame, r: i64, slot: i64) {
+  if slot != 0 { emit(f, "movl {mem(f, slot)},%{ia::reg_name(r, 4)}"); }
+}
+
+fn copy_record(f: Frame, bytes: i64) {
+  copy_sized(f, bytes, -1);
+}
+
+fn copy_sized(f: Frame, bytes: i64, size_var: i64) {
+  // Source in eax, destination in ecx. A structure assignment yields the
+  // destination's value, represented here by its address.
+  let si = borrow_index(f, 3);
+  let di = borrow_index(f, 4);
+  emit(f, "movl %eax,%esi");
+  emit(f, "movl %ecx,%edi");
+  emit(f, "movl %ecx,%eax");
+  if size_var >= 0 { emit(f, "movl {mem(f, local_slot(f, size_var))},%ecx"); }
+  else { imm(f, bytes, "%ecx"); }
+  emit(f, "rep movsb");
+  return_index(f, 4, di);
+  return_index(f, 3, si);
+}
+
+fn assign(f: Frame, lhs: Expr, rhs: Expr) {
+  let t = expr_ty(lhs);
+  if is_atomic_object_ty(t) {
+    atomic(f, AT_STORE, [EAddr(lhs, TyPtr(t), expr_line(lhs)), rhs], unqual(t), true);
+    return;
+  }
+  if by_address(f, t) {
+    address(f, lhs, 0);
+    match unqual(t) {
+      TyStruct(tag) | TyUnion(tag) if f.env.tags[tag].size_var >= 0 => {
+        // A statement expression producing this record may allocate
+        // another variable-sized temporary below the current stack top.
+        let slot = reserve(f, 4);
+        emit(f, "movl %eax,{mem(f, slot)}");
+        expr(f, rhs);
+        emit(f, "movl {mem(f, slot)},%ecx");
+        copy_sized(f, 0, size_local(f.env, tag, f.fn_def.name));
+      }
+      _ => {
+        push(f, "%eax");
+        expr(f, rhs);
+        pop(f, "%ecx");
+        if reverse_member(lhs) { reverse_copy(f, t, false); }
+        else { copy_record(f, type_size(f.env, t)); }
+      }
+    }
+    return;
+  }
+  let place = direct(f, lhs, 0);
+  if place == "" { address(f, lhs, 0); push(f, "%eax"); }
+  expr(f, rhs);
+  store_value(f, lhs, place);
+}
+
+fn immediate_store(f: Frame, t: CType, where: Text, e: Expr) -> bool {
+  if where == "" or not is_integer(t) or word64(f, t) { return false; }
+  let cv = known(f, e);
+  if not cv.ok or cv.is_addr or cv.is_float { return false; }
+  emit(f, "{store_op(f, t)} ${literal32(cv.iv)},{where}");
+  true
+}
+
+fn init_object(f: Frame, pos: i64, align: i64, ty: CType, items: List[InitItem]) {
+  if aggregate_storage(ty) or is_vector_ty(ty) or is_array_ty(ty) or len(items) == 0 {
+    let size = type_size(f.env, ty);
+    if size >= 16 or align != 0 {
+      let di = borrow_index(f, 4);
+      slot_address(f, pos, align, 0, "%edi");
+      imm(f, 0, "%eax");
+      imm(f, size, "%ecx");
+      emit(f, "rep stosb");
+      return_index(f, 4, di);
+    } else {
+      for i in 0..size / 4 { emit(f, "movl $0,{mem(f, pos + i * 4)}"); }
+      for i in (size / 4) * 4..size { emit(f, "movb $0,{mem(f, pos + i)}"); }
+    }
+  }
+  for it in items {
+    let at = pos + it.offset;
+    if align == 0 and not it.is_bitfield and not it.reverse and immediate_store(f, it.ty, mem(f, at), it.expr) { continue; }
+    expr(f, it.expr);
+    if by_address(f, it.ty) {
+      slot_address(f, pos, align, it.offset, "%ecx");
+      if it.reverse { reverse_copy(f, it.ty, false); }
+      else { copy_record(f, type_size(f.env, it.ty)); }
+    } else if align != 0 {
+      slot_address(f, pos, align, it.offset, "%ecx");
+      put(f, it.ty, "(%ecx)", "4(%ecx)", it.bit_offset, it.bit_width, it.reverse);
+    } else {
+      put(f, it.ty, mem(f, at), mem(f, at + 4), it.bit_offset, it.bit_width, it.reverse);
+    }
+  }
+}
+
+fn flag(op: i64, u: bool, positive: bool) -> Text {
+  if not positive {
+    let inv = match op {
+      6 => 7, 7 => 6, 8 => 11, 9 => 10, 10 => 9, _ => 8
+    };
+    return flag(inv, u, true);
+  }
+  match op {
+    6 => "e"
+    7 => "ne"
+    8 => if u { "b" } else { "l" }
+    9 => if u { "be" } else { "le" }
+    10 => if u { "a" } else { "g" }
+    _ => if u { "ae" } else { "ge" }
+  }
+}
+
+// The parser captures each nonconstant bound in a local at the
+// declaration. Both allocation and pointer arithmetic use those saved
+// bounds, including the inner dimensions of multidimensional arrays.
+fn scale_runtime(f: Frame, t: CType, reg: Text) {
+  match unqual(t) {
+    TyStruct(tag) | TyUnion(tag) if f.env.tags[tag].size_var >= 0 => {
+      emit(f, "imull {mem(f, local_slot(f, size_local(f.env, tag, f.fn_def.name)))},{reg}");
+    }
+    TyArray(elem, count, _, dynamic, id) => {
+      if dynamic {
+        if id < 0 or id >= len(f.slots) { error(f, "missing array bound"); return; }
+        emit(f, "imull {mem(f, local_slot(f, id))},{reg}");
+      } else if count != 1 { emit(f, "imull ${count},{reg}"); }
+      scale_runtime(f, elem, reg);
+    }
+    _ => {
+      let size = type_size(f.env, t);
+      if size != 1 { emit(f, "imull ${size},{reg}"); }
+    }
+  }
+}
+
+fn scale(f: Frame, t: CType) -> i64 {
+  if not is_ptr_ty(decay(t)) { return 1; }
+  if has_runtime_size(f.env, pointee_of(decay(t))) { return 0; }
+  let bytes = type_size(f.env, pointee_of(decay(t)));
+  if bytes < 1 { 1 } else { bytes }
+}
+
+fn load_second(f: Frame, rhs: Expr, factor: i64, reg_only: bool) -> Text {
+  if factor == 1 and not reg_only {
+    let src = simple(f, rhs);
+    if src != "" { return src; }
+  }
+  let cv = known(f, rhs);
+  if factor == 1 and not cv.ok {
+    let load = into_reg(f, rhs, "%ecx");
+    if load != "" { emit(f, load); return "%ecx"; }
+  }
+  if cv.ok and not cv.is_addr and not cv.is_float {
+    let v = literal32(cv.iv * factor);
+    if not reg_only { return "${v}"; }
+    imm(f, v, "%ecx");
+  } else {
+    push(f, "%eax");
+    expr(f, rhs);
+    if factor != 1 { emit(f, "imull ${factor},%eax,%ecx"); }
+    else { emit(f, "movl %eax,%ecx"); }
+    pop(f, "%eax");
+  }
+  "%ecx"
+}
+
+fn pair_rhs(f: Frame, rhs: Expr, t: CType) {
+  f.saved[9] = true;
+  push(f, "%edx");
+  push(f, "%eax");
+  expr(f, rhs);
+  cast_result(f, decay(expr_ty(rhs)), t);
+  emit(f, "movl %eax,%ecx");
+  emit(f, "movl %edx,%ebx");
+  pop(f, "%eax");
+  pop(f, "%edx");
+}
+
+fn compare(f: Frame, op: i64, lhs: Expr, rhs: Expr, target: Text, positive: bool) {
+  let t = decay(expr_ty(lhs));
+  if is_complex_ty(t) {
+    expr(f, lhs);
+    complex_binary(f, op, t, rhs);
+    emit(f, "testl %eax,%eax");
+    if positive { emit(f, "jnz {target}"); } else { emit(f, "jz {target}"); }
+    return;
+  }
+  if is_decimal(t) {
+    expr(f, lhs);
+    decimal_binary(f, op, t, rhs);
+    emit(f, "testl %eax,%eax");
+    emit(f, "j{flag(op, false, positive)} {target}");
+    return;
+  }
+  if is_floating(t) {
+    expr(f, lhs);
+    fp_binary(f, op, t, rhs);
+    // Unordered sets ZF, CF and PF together. Only != is true then.
+    let skip = fresh(f);
+    if (op == BIN_NE) == positive { emit(f, "jp {target}"); }
+    else { emit(f, "jp {skip}"); }
+    emit(f, "j{flag(op, true, positive)} {target}");
+    emit(f, "{skip}:");
+    return;
+  }
+  let cc = flag(op, uns(f, t), positive);
+  if width(f, t) <= 4 {
+    let x = unpromote(f, lhs);
+    let ty = expr_ty(x);
+    if (is_integer(ty) or is_ptr_ty(ty)) and width(f, ty) <= 4 {
+      let place = plain(f, x);
+      if place != "" {
+        let rhs_cv = known(f, rhs);
+        if rhs_cv.ok and not rhs_cv.is_addr and not rhs_cv.is_float {
+          let n = literal32(rhs_cv.iv);
+          let truncated = literal32(k::trunc_to_ty(f.env, n, ty));
+          // A sign-extending operand compared as unsigned still has the
+          // same unsigned order on all representable narrow constants.
+          if truncated == n {
+            let size = match width(f, ty) { 1 => "b", 2 => "w", _ => "l" };
+            let u = uns(f, t) or width(f, ty) < 4 and uns(f, ty);
+            emit(f, "cmp{size} ${n},{place}");
+            emit(f, "j{flag(op, u, positive)} {target}");
+            return;
+          }
+        }
+      }
+    }
+  }
+  expr(f, lhs);
+  if word64(f, t) {
+    pair_rhs(f, rhs, t);
+    let same = fresh(f);
+    let next = fresh(f);
+    emit(f, "cmpl %ebx,%edx");
+    emit(f, "je {same}");
+    emit(f, "j{cc} {target}");
+    emit(f, "jmp {next}");
+    emit(f, "{same}:");
+    emit(f, "cmpl %ecx,%eax");
+    emit(f, "j{flag(op, true, positive)} {target}");
+    emit(f, "{next}:");
+  } else {
+    let src = load_second(f, rhs, 1, false);
+    if src == "$0" { emit(f, "testl %eax,%eax"); }
+    else { emit(f, "cmpl {src},%eax"); }
+    emit(f, "j{cc} {target}");
+  }
+}
+
+fn condition(f: Frame, e: Expr, target: Text, when_true: bool) {
+  let cv = known(f, e);
+  if cv.ok and not cv.is_addr and not cv.is_float {
+    if (cv.iv != 0) == when_true { emit(f, "jmp {target}"); }
+    return;
+  }
+  match e {
+    EComma(l, r, _, _) => { discard(f, l); condition(f, r, target, when_true); }
+    EUnary(3, x, _, _) => condition(f, x, target, not when_true)
+    EBin(op, l, r, _, _) if op == BIN_LOR or op == BIN_LAND => {
+      let v = predict_value(f, l);
+      if v.ok and not v.is_addr {
+        discard(f, l);
+        if k::cv_truth(v) != (op == BIN_LOR) { condition(f, r, target, when_true); }
+        else if k::cv_truth(v) == when_true { emit(f, "jmp {target}"); }
+        return;
+      }
+      if (op == BIN_LOR) == when_true {
+        condition(f, l, target, when_true);
+        condition(f, r, target, when_true);
+      } else {
+        let skip = fresh(f);
+        condition(f, l, skip, not when_true);
+        condition(f, r, target, when_true);
+        emit(f, "{skip}:");
+      }
+    }
+    EBin(op, l, r, _, _) if op >= BIN_EQ and op <= BIN_GE => compare(f, op, l, r, target, when_true)
+    _ => {
+      let x = unpromote(f, e);
+      let t = expr_ty(x);
+      let place = if (is_integer(t) or is_ptr_ty(t)) and width(f, t) <= 4 { plain(f, x) } else { "" };
+      if place != "" {
+        let size = match width(f, t) { 1 => "b", 2 => "w", _ => "l" };
+        emit(f, "cmp{size} $0,{place}");
+        if when_true { emit(f, "jnz {target}"); } else { emit(f, "jz {target}"); }
+        return;
+      }
+      expr(f, e);
+      if is_complex_ty(expr_ty(e)) {
+        complex_cast(f, expr_ty(e), TyBool);
+        emit(f, "testl %eax,%eax");
+      } else if is_decimal(expr_ty(e)) { decimal_test(f, expr_ty(e)); }
+      else if is_floating(expr_ty(e)) { fp_truth(f, expr_ty(e)); }
+      else if word64(f, expr_ty(e)) { emit(f, "orl %edx,%eax"); }
+      else { emit(f, "testl %eax,%eax"); }
+      if when_true { emit(f, "jnz {target}"); } else { emit(f, "jz {target}"); }
+    }
+  }
+}
+
+fn logical(f: Frame, e: Expr) {
+  let yes = fresh(f);
+  let end = fresh(f);
+  condition(f, e, yes, true);
+  imm(f, 0, "%eax");
+  emit(f, "jmp {end}");
+  emit(f, "{yes}:");
+  imm(f, 1, "%eax");
+  emit(f, "{end}:");
+}
+
+fn shift(f: Frame, op: i64, t: CType, rhs: Expr) {
+  let big = word64(f, t);
+  let left = op == BIN_SHL;
+  let u = uns(f, t);
+  let m = if left { "shll" } else if u { "shrl" } else { "sarl" };
+  let cv = known(f, rhs);
+  let fixed = cv.ok and not cv.is_addr;
+  let n = cv.iv & 63;
+  var src = "%cl";
+  if fixed {
+    if n == 0 { return; }
+    src = "${n & 31}";
+  } else {
+    if big { push(f, "%edx"); }
+    let unused = load_second(f, rhs, 1, true);
+    if big { pop(f, "%edx"); }
+  }
+  if not big { emit(f, "{m} {src},%eax"); return; }
+  if not fixed or (n & 31) != 0 {
+    if left {
+      emit(f, "shldl {src},%eax,%edx");
+      emit(f, "shll {src},%eax");
+    } else {
+      emit(f, "shrdl {src},%edx,%eax");
+      emit(f, "{m} {src},%edx");
+    }
+  }
+  if fixed and n < 32 { return; }
+  let end = fresh(f);
+  if not fixed {
+    emit(f, "testb $32,%cl");
+    emit(f, "jz {end}");
+  }
+  if left {
+    emit(f, "movl %eax,%edx");
+    imm(f, 0, "%eax");
+  } else {
+    emit(f, "movl %edx,%eax");
+    if u { imm(f, 0, "%edx"); } else { emit(f, "cltd"); }
+  }
+  if not fixed { emit(f, "{end}:"); }
+}
+
+fn neg_pair(f: Frame, low: Text, high: Text) {
+  emit(f, "negl {low}");
+  emit(f, "adcl $0,{high}");
+  emit(f, "negl {high}");
+}
+
+// Long division for freestanding code. esi:edi carries the dividend and
+// accumulates the quotient, while edx:eax accumulates the remainder.
+fn divide_pair(f: Frame, u: bool, mod: bool) {
+  let si = borrow_index(f, 3);
+  let di = borrow_index(f, 4);
+  let start = fresh(f);
+  let less = fresh(f);
+  let sub = fresh(f);
+  if not u {
+    let pos = fresh(f);
+    let abs = fresh(f);
+    emit(f, "movl %edx,%esi");
+    if not mod { emit(f, "xorl %ebx,%esi"); }
+    push(f, "%esi");
+    emit(f, "testl %edx,%edx");
+    emit(f, "jns {pos}");
+    neg_pair(f, "%eax", "%edx");
+    emit(f, "{pos}:");
+    emit(f, "testl %ebx,%ebx");
+    emit(f, "jns {abs}");
+    neg_pair(f, "%ecx", "%ebx");
+    emit(f, "{abs}:");
+  }
+  emit(f, "movl %eax,%edi");
+  emit(f, "movl %edx,%esi");
+  imm(f, 0, "%eax");
+  imm(f, 0, "%edx");
+  push(f, "$64");
+  emit(f, "{start}:");
+  emit(f, "addl %edi,%edi");
+  emit(f, "adcl %esi,%esi");
+  emit(f, "adcl %eax,%eax");
+  emit(f, "adcl %edx,%edx");
+  emit(f, "cmpl %ebx,%edx");
+  emit(f, "jb {less}");
+  emit(f, "ja {sub}");
+  emit(f, "cmpl %ecx,%eax");
+  emit(f, "jb {less}");
+  emit(f, "{sub}:");
+  emit(f, "subl %ecx,%eax");
+  emit(f, "sbbl %ebx,%edx");
+  emit(f, "incl %edi");
+  emit(f, "{less}:");
+  emit(f, "decl (%esp)");
+  emit(f, "jnz {start}");
+  pop(f, "%ecx");
+  if not mod {
+    emit(f, "movl %edi,%eax");
+    emit(f, "movl %esi,%edx");
+  }
+  if not u {
+    let end = fresh(f);
+    pop(f, "%ecx");
+    emit(f, "testl %ecx,%ecx");
+    emit(f, "jns {end}");
+    neg_pair(f, "%eax", "%edx");
+    emit(f, "{end}:");
+  }
+  return_index(f, 4, di);
+  return_index(f, 3, si);
+}
+
+fn math(f: Frame, op: i64, t: CType, rhs: Expr) {
+  if is_vector_ty(t) { vector_binary(f, op, t, rhs, t); return; }
+  if is_complex_ty(t) { complex_binary(f, op, t, rhs); return; }
+  if is_decimal(t) { decimal_binary(f, op, t, rhs); return; }
+  if is_floating(t) { fp_binary(f, op, t, rhs); return; }
+  if op == BIN_SHL or op == BIN_SHR { shift(f, op, t, rhs); return; }
+  let ptrdiff = op == BIN_SUB and is_ptr_ty(t) and is_ptr_ty(decay(expr_ty(rhs)));
+  let factor = if ptrdiff { 1 } else { scale(f, t) };
+  let insn = match op {
+    3 => "orl", 4 => "xorl", 5 => "andl", 14 => "addl", 15 => "subl", 16 => "imull", _ => ""
+  };
+  if word64(f, t) {
+    pair_rhs(f, rhs, t);
+    if op == BIN_MUL {
+      emit(f, "imull %eax,%ebx");
+      emit(f, "imull %ecx,%edx");
+      emit(f, "addl %edx,%ebx");
+      emit(f, "mull %ecx");
+      emit(f, "addl %ebx,%edx");
+    } else if op == BIN_DIV or op == BIN_MOD {
+      divide_pair(f, uns(f, t), op == BIN_MOD);
+    } else {
+      let other = if op == BIN_ADD { "adcl" } else if op == BIN_SUB { "sbbl" } else { insn };
+      emit(f, "{insn} %ecx,%eax");
+      emit(f, "{other} %ebx,%edx");
+    }
+    return;
+  }
+  let div = op == BIN_DIV or op == BIN_MOD;
+  let src = if factor == 0 {
+    push(f, "%eax");
+    expr(f, rhs);
+    emit(f, "movl %eax,%ecx");
+    scale_runtime(f, pointee_of(t), "%ecx");
+    pop(f, "%eax");
+    "%ecx"
+  } else { load_second(f, rhs, factor, div) };
+  if div {
+    if uns(f, t) {
+      imm(f, 0, "%edx");
+      emit(f, "divl {src}");
+    } else {
+      emit(f, "cltd");
+      emit(f, "idivl {src}");
+    }
+    if op == BIN_MOD { emit(f, "movl %edx,%eax"); }
+  } else if src == "$1" and op == BIN_ADD { emit(f, "incl %eax"); }
+  else if src == "$1" and op == BIN_SUB { emit(f, "decl %eax"); }
+  else if src != "$0" or (op != BIN_ADD and op != BIN_SUB and op != BIN_BOR) {
+    emit(f, "{insn} {src},%eax");
+  }
+  if ptrdiff and scale(f, t) != 1 {
+    if scale(f, t) == 0 {
+      imm(f, 1, "%ecx");
+      scale_runtime(f, pointee_of(t), "%ecx");
+    } else { imm(f, scale(f, t), "%ecx"); }
+    emit(f, "cltd");
+    emit(f, "idivl %ecx");
+  }
+}
+
+// Addressable temporaries use the fixed frame. This also permits a
+// retrying update to evaluate the right operand and the address once,
+// in the same order as the other targets.
+fn temporary(f: Frame, t: CType) -> Expr {
+  let id = len(f.slots);
+  let slot = reserve_aligned(f, type_size(f.env, t), type_align(f.env, t));
+  f.slots.push(slot);
+  EVar("", id, false, false, false, t, 0)
+}
+
+fn saved_value(f: Frame, t: CType) -> Expr {
+  let x = temporary(f, t);
+  let slot = f.slots[len(f.slots)-1];
+  if by_address(f, t) {
+    emit(f, "leal {mem(f, slot)},%ecx");
+    copy_record(f, type_size(f.env, t));
+  } else { put(f, t, mem(f, slot), mem(f, slot+4), 0, 0, false); }
+  x
+}
+
+fn release_temp(f: Frame, x: Expr) {
+  let pos = f.slots[len(f.slots)-1];
+  f.slots.pop();
+  if f.bytes == 0 - pos { f.bytes -= (type_size(f.env, expr_ty(x)) + 3) & -4; }
+}
+
+fn may_call(x: Expr) -> bool {
+  match x {
+    EVar(_, _, _, _, _, _, _) | EInt(_, _, _) | EFloat(_, _, _, _) | EZero(_, _) => false
+    ECast(a, _, _) | EUnary(_, a, _, _) | EAddr(a, _, _) | EDeref(a, _, _) => may_call(a)
+    EBin(_, a, b, _, _) => may_call(a) or may_call(b)
+    EMember(a, _, _, _, _, _, _, _, _, _) => may_call(a)
+    _ => true
+  }
+}
+
+fn atomic_update(f: Frame, lhs: Expr, op: i64, rhs: Expr, t: CType, post: bool) {
+  let ty = unqual(expr_ty(lhs));
+  let line = expr_line(lhs);
+  if not (is_integer(ty) or is_ptr_ty(ty) or is_floating(ty) or is_complex_ty(ty)) or not scalar_ok(f, ty) {
+    error(f, "unsupported atomic update type");
+    return;
+  }
+  let fetch = match op {
+    14 => AT_FETCH_ADD 15 => AT_FETCH_SUB 5 => AT_FETCH_AND 3 => AT_FETCH_OR 4 => AT_FETCH_XOR _ => 0
+  };
+  let p = EAddr(lhs, TyPtr(expr_ty(lhs)), line);
+  if fetch != 0 and is_integer(ty) and is_integer(t) and width(f, t) >= width(f, ty)
+      and (match integer_storage(f.env, ty) { TyBool => false, _ => true }) {
+    atomic(f, fetch, [p, ECast(rhs, ty, line)], ty, not post);
+    return;
+  }
+  expr(f, rhs);
+  let operand = saved_value(f, decay(expr_ty(rhs)));
+  address(f, lhs, 0);
+  let ptr = saved_value(f, TyPtr(ty));
+  atomic(f, AT_LOAD, [ptr], ty, false);
+  let expected = saved_value(f, ty);
+  let fp = is_floating(t) or is_complex_ty(t) or is_floating(ty) or is_complex_ty(ty);
+  let fenv_ty = TyArray(TyULLong, 16, true, false, 0);
+  var env = EInt(0, TyInt, line);
+  if fp {
+    env = temporary(f, fenv_ty);
+    emit_call(f, None, "feholdexcept", true, [EAddr(env, TyPtr(TyVoid), line)], TyInt);
+  }
+  let retry = fresh(f);
+  emit(f, "{retry}:");
+  expr(f, expected);
+  cast_result(f, ty, t);
+  math(f, op, t, operand);
+  cast_result(f, t, ty);
+  let desired = saved_value(f, ty);
+  atomic(f, AT_CAS, [ptr, EAddr(expected, TyPtr(ty), line), desired], ty, false);
+  emit(f, "testl %eax,%eax");
+  if fp {
+    // A failed compare-and-exchange discards the attempted operation's
+    // floating-point exceptions. Merge only the final flags on success.
+    let done = fresh(f);
+    emit(f, "jne {done}");
+    emit_call(f, None, "feclearexcept", true, [EInt(61, TyInt, line)], TyInt);
+    emit(f, "jmp {retry}");
+    emit(f, "{done}:");
+    emit_call(f, None, "feupdateenv", true, [EAddr(env, TyPtr(TyVoid), line)], TyInt);
+  } else { emit(f, "je {retry}"); }
+  expr(f, if post { expected } else { desired });
+  release_temp(f, desired);
+  if fp { release_temp(f, env); }
+  release_temp(f, expected);
+  release_temp(f, ptr);
+  release_temp(f, operand);
+}
+
+// Generic libatomic entry points for records without a native-sized
+// representation. Arguments and results are pointers to the exact bytes.
+fn atomic_record(f: Frame, op: i64, args: List[Expr], t: CType, updated: bool) {
+  let n = type_size(f.env, t);
+  let order = EInt(5, TyInt, 0);
+  let actual = [EInt(n, TyUInt, 0), args[0]];
+  var name = "";
+  let out = temporary(f, t);
+  let result = EAddr(out, TyPtr(t), 0);
+  let extended = (is_x87_ty(f.env, t) or is_complex_ty(t)) and (op == AT_CAS or op == AT_XCHG or op == AT_STORE);
+  var desired: Expr = result;
+  if extended {
+    let value = temporary(f, t);
+    assign(f, value, args[if op == AT_CAS { 2 } else { 1 }]);
+    desired = EAddr(value, TyPtr(t), 0);
+  }
+  if op == AT_CAS {
+    name = "__atomic_compare_exchange";
+    actual.push(args[1]);
+    actual.push(if extended { desired } else { ECast(args[2], TyPtr(t), 0) });
+    actual.push(order);
+  } else if op == AT_LOAD {
+    name = "__atomic_load";
+    actual.push(result);
+  } else if op == AT_STORE or op == AT_XCHG {
+    name = if op == AT_STORE { "__atomic_store" } else { "__atomic_exchange" };
+    if extended { actual.push(desired); }
+    else if updated {
+      assign(f, out, args[1]);
+      actual.push(result);
+    } else { actual.push(ECast(args[1], TyPtr(t), 0)); }
+    if op == AT_XCHG { actual.push(result); }
+  } else { error(f, "unsupported generic atomic operation"); return; }
+  actual.push(order);
+  let first = if op == AT_CAS { 3 } else if op == AT_LOAD { 1 } else { 2 };
+  for i in first..len(args) { discard(f, args[i]); }
+  emit_call(f, None, name, true, actual, if op == AT_CAS { TyBool } else { TyVoid });
+  if op != AT_CAS { expr(f, if extended and op == AT_STORE { desired } else { result }); }
+  if extended { f.slots.pop(); }
+  f.slots.pop();
+}
+
+fn increment(f: Frame, x: Expr, inc: bool, post: bool, t: CType, line: i64) {
+  // ++ and -- compute in the promoted type, just like += 1 and -= 1.
+  // Narrow the register as well as the stored value on wraparound.
+  let calc = integer_promote(integer_storage(f.env, t));
+  update(f, x, if inc { BIN_ADD } else { BIN_SUB }, EInt(1, TyInt, line), calc, post);
+}
+
+fn update(f: Frame, lhs: Expr, op: i64, rhs: Expr, t: CType, post: bool) {
+  let ty = expr_ty(lhs);
+  if is_atomic_object_ty(ty) { atomic_update(f, lhs, op, rhs, t, post); return; }
+  if by_address(f, ty) {
+    address(f, lhs, 0);
+    push(f, "%eax");
+    if reverse_member(lhs) { reverse_copy(f, ty, true); }
+    if post {
+      let old = saved_value(f, ty);
+      push(f, "%eax");
+      f.slots.pop();
+    }
+    cast_result(f, ty, t);
+    math(f, op, t, rhs);
+    cast_result(f, t, ty);
+    if post { pop(f, "%edx"); }
+    pop(f, "%ecx");
+    if reverse_member(lhs) {
+      if post { push(f, "%edx"); }
+      reverse_copy(f, ty, false);
+      if post { pop(f, "%eax"); }
+    } else {
+      copy_record(f, type_size(f.env, ty));
+      if post { emit(f, "movl %edx,%eax"); }
+    }
+    return;
+  }
+  if not post and may_call(rhs) {
+    expr(f, rhs);
+    let value = saved_value(f, decay(expr_ty(rhs)));
+    update(f, lhs, op, value, t, false);
+    release_temp(f, value);
+    return;
+  }
+  let at = direct(f, lhs, 0);
+  if at == "" {
+    address(f, lhs, 0);
+    push(f, "%eax");
+    match lhs {
+      EMember(_, _, _, true, bit, n, _, rev, _, _) => read_field(f, ty, bit, n, rev)
+      _ => {
+        if word64(f, ty) { emit(f, "movl 4(%eax),%edx"); }
+        emit(f, "{extension(f, ty)} (%eax),%eax");
+        if reverse_member(lhs) { swap_result(f, ty); }
+      }
+    }
+  } else { load_value(f, lhs); }
+  if post {
+    // Preserve the exact old value even on narrow/bit-field wraparound.
+    if word64(f, ty) { push(f, "%edx"); }
+    push(f, "%eax");
+  }
+  cast_result(f, ty, t);
+  math(f, op, t, rhs);
+  cast_result(f, t, ty);
+  if post and at == "" {
+    let skip = if word64(f, ty) { 8 } else { 4 };
+    emit(f, "movl {skip}(%esp),%ecx");
+    push(f, "%ecx");
+  }
+  store_value(f, lhs, at);
+  if post {
+    pop(f, "%eax");
+    if word64(f, ty) { pop(f, "%edx"); }
+    if at == "" { drop(f, 4); }
+  }
+}
+
+fn regparm(f: Frame, name: Text, variadic: bool) -> i64 {
+  if variadic { return 0; }
+  if let Some(a) = f.tu.symbol_attrs.find(name) {
+    if a.regparm >= 0 { return a.regparm; }
+  }
+  f.env.regparm
+}
+
+fn arg_reg(i: i64) -> Text {
+  if i == 0 { "%eax" } else if i == 1 { "%edx" } else { "%ecx" }
+}
+
+// i386 regparm also passes small structures in consecutive words, but
+// never splits one across registers and the stack.
+fn register_arg(f: Frame, t: CType) -> bool {
+  match unqual(t) {
+    // Without AVX, a wide vector falls back to an oversized integer
+    // argument, so subsequent integers also go on the stack.
+    TyVector(elem, n) => {
+      if n > 16 { return true; }
+      if n > 4 { return false; }
+      if type_size(f.env, elem) == n { return true; }
+      n == 4 and f.env.i386_sse < 2
+    }
+    _ => is_integer(t) or is_ptr_ty(t) or is_record_ty(t)
+  }
+}
+
+// GCC's i386 vector ABI has three argument registers per enabled
+// register class. Variadic functions receive all arguments on the stack.
+fn vector_register(f: Frame, ty: CType, mm: i64, xmm: i64) -> Text {
+  if not is_vector_ty(ty) { return ""; }
+  let n = type_size(f.env, ty);
+  if n == 8 and f.env.i386_mmx and mm < 3 { return "%mm{mm}"; }
+  if n == 16 and f.env.i386_sse > 0 and xmm < 3 { return "%xmm{xmm}"; }
+  ""
+}
+
+fn vector_move(n: i64) -> Text {
+  if n == 8 { "movq" } else { "movups" }
+}
+
+// i386 returns float _Complex and small GNU integer complex values in
+// edx:eax. Larger pairs use the usual hidden structure result pointer.
+fn pair_in_regs(f: Frame, t: CType) -> bool {
+  (is_complex_ty(t) and type_size(f.env, t) <= 8) or (is_vector_ty(t) and type_size(f.env, t) <= 4)
+}
+
+fn memory_result(f: Frame, t: CType) -> bool {
+  (aggregate_storage(t) or is_vector_ty(t)) and not pair_in_regs(f, t) and vector_register(f, t, 0, 0) == ""
+}
+
+fn arg_alignment(f: Frame, t: CType) -> i64 {
+  if is_vector_ty(t) and type_size(f.env, t) >= 16 { type_size(f.env, t) } else { 4 }
+}
+
+fn arg_size(f: Frame, t: CType) -> i64 {
+  (type_size(f.env, decay(t)) + 3) & -4
+}
+
+fn sub_sp(f: Frame, n: i64) {
+  if n > 0 {
+    emit(f, "subl ${n},%esp");
+    f.depth += n;
+  }
+}
+
+// No parameter is read by a return of a constant, or a direct call
+// taking only constants. Simple local initializers can precede a
+// configuration-dependent early return. We still emit the callee body.
+fn constant_stub(env: TypeEnv, d: FuncDef) -> bool {
+  let body = match d.body { SBlock(xs, _) => xs, _ => return false };
+  var s = SEmpty(0);
+  for stmt in body {
+    match stmt {
+      SEmpty(_) => {}
+      SLocalInit(_, t, items, _, _) if is_integer(t) or is_ptr_ty(t) => {
+        for item in items { if not k::eval_const(env, item.expr).ok { return false; } }
+      }
+      _ => {
+        s = selected_stmt(env, stmt, None);
+        if not (match s { SEmpty(_) => true, _ => false }) { break; }
+      }
+    }
+  }
+  var e = match s { SReturn(Some(x), _) => x, _ => return false };
+  loop { match e { ECast(x, _, _) => { e = x; }, _ => break } }
+  match e {
+    ECall(EVar(_, _, true, true, false, _, _), args, _, _) => {
+      for x in args { if not k::eval_const(env, x).ok { return false; } }
+      true
+    }
+    _ => k::eval_const(env, e).ok
+  }
+}
+
+// A difference of two linker-defined addresses need not itself be a
+// link-time constant. Neither address needs a relocation when unused.
+fn unused_read(e: Expr) -> bool {
+  match e {
+    EVar(_, _, _, _, _, ty, _) => (is_integer(ty) or is_ptr_ty(ty)) and not is_volatile_ty(ty) and not is_atomic_object_ty(ty)
+    ECast(x, t, _) if is_ptr_ty(t) or is_integer(t) => unused_read(x)
+    _ => false
+  }
+}
+
+fn unused_constant(f: Frame, e: Expr) -> bool {
+  if known(f, e).ok { return true; }
+  match e {
+    ECast(x, t, _) if is_integer(t) and is_integer(expr_ty(x)) => unused_constant(f, x)
+    EBin(op, a, b, _, _) if op == BIN_SUB => {
+      let x = known(f, a);
+      let y = known(f, b);
+      x.ok and x.is_addr and y.ok and y.is_addr
+    }
+    _ => false
+  }
+}
+
+// regparm occupies consecutive argument words, starting in eax. Pack
+// argument values on the stack while evaluating nested calls.
+// The caller and its inlined callees share one frame. Evaluate arguments
+// using the caller's locals exactly once, then switch to independent slots,
+// constant bindings and labels. A record result must outlive the callee.
+// Split an argument's live range at an initial assignment such as
+// x = translate(x). Require a unique write and no address escape. This
+// lets the RHS use the caller's value and the remainder use its result.
+fn initial_write(d: FuncDef) -> i64 {
+  let ss = match d.body { SBlock(items, _) if len(items) > 1 => items, _ => return -1 };
+  match ss[0] {
+    SExpr(EAssign(EVar(_, id, false, false, false, t, _), rhs, _, _), _)
+        if id >= 0 and d.locals[id].is_param and is_integer(t) and not is_volatile_ty(t) and not is_atomic_object_ty(t) => {
+      let written = List[bool]();
+      let taken = List[bool]();
+      for _ in d.locals { written.push(false); taken.push(false); }
+      mark_addr_expr(rhs, taken, written);
+      for i in 1..len(ss) { mark_addr_stmt(ss[i], taken, written); }
+      if written[id] or taken[id] { -1 } else { id }
+    }
+    _ => -1
+  }
+}
+
+fn inline_body(f: Frame, start_id: i64, input: Option[Expr], incoming: List[i64]) {
+  if let Some(x) = input {
+    match f.facts.body {
+      SBlock(xs, _) if len(xs) > 1 => match xs[0] {
+        SExpr(EAssign(EVar(_, id, false, false, false, t, _), rhs, _, _), _) if id == start_id => {
+          block_locals(f, xs);
+          f.bindings.put(id, x);
+          let v = predict_value(f, rhs);
+          stmt(f, xs[0]);
+          loom::remove(f.bindings, id);
+          if v.ok and not v.is_addr and not v.is_float {
+            f.bindings.put(id, EInt(k::trunc_to_ty(f.env, v.iv, t), t, 0));
+          }
+          for i in 1..len(xs) { stmt(f, xs[i]); }
+          return;
+        }
+        _ => {}
+      }
+      _ => {}
+    }
+  }
+  match f.facts.body {
+    SBlock(items, _) => block_values(f, items, false, incoming, true)
+    _ => stmt(f, f.facts.body)
+  }
+}
+
+fn inline_call(f: Frame, name: Text, args: List[Expr], specialized: Option[Stmt]) -> bool {
+  let def = match f.defs.find(name) { Some(d) => with_pack(f.env, d, args), None => return false };
+  // Empty stubs are common when a feature is disabled. A discarded
+  // address constant must not produce a relocation to an absent symbol.
+  if def.has_body and is_void_ty(def.ret_ty) and not def.returns_twice
+      and (def.is_static or not f.pic) and (len(def.params) == len(args) or (def.is_variadic and len(args) > len(def.params)))
+      and (match selected_stmt(f.env, def.body, None) { SEmpty(_) => true, _ => false }) {
+    // Eliminating a call with no observable effects is also valid for
+    // a noinline stub. A weak definition can still be overridden.
+    if let Some(a) = f.tu.symbol_attrs.find(name) { if a.weak { return false; } }
+    for param in def.params { if is_volatile_ty(param.ty) { return false; } }
+    for arg in args { if not unused_constant(f, arg) { discard(f, arg); } }
+    return true;
+  }
+  if not can_inline_func(f.tu, f.calls, def, len(args)) { return false; }
+  if f.env.code_bits == 16 { return false; }
+  let result_cv = inline_result(f, def, args);
+  if result_cv.ok {
+    imm_value(f, result_cv.iv, def.ret_ty);
+    return true;
+  }
+  if len(args) <= 4 and pure_integer_call(f, name, args) {
+    let folded = finite_result(f, def, args);
+    if folded.ok {
+      for arg in args { discard(f, arg); }
+      imm_value(f, folded.iv, def.ret_ty);
+      return true;
+    }
+  }
+  let slots = List[i64]();
+  let written = written_locals(def);
+  let ignores = constant_stub(f.env, def);
+  let bindings = Map[i64, Expr]();
+  let masks = Map[i64, i64]();
+  let ones = Map[i64, i64]();
+  let callbacks = Map[i64, Text]();
+  let limits = Map[i64, i64]();
+  let records = Map[i64, k::ConstVal]();
+  let start_id = initial_write(def);
+  let incoming = List[i64]();
+  let initial = List[Expr]();
+  var start_value: Option[Expr] = None;
+  let record_ret = by_address(f, def.ret_ty);
+  let result = if record_ret { reserve_aligned(f, type_size(f.env, def.ret_ty), type_align(f.env, def.ret_ty)) } else { 0 };
+  let before = f.bytes;
+  let ptr = if record_ret { reserve(f, 4) } else { 0 };
+  if record_ret {
+    emit(f, "leal {mem(f, result)},%eax");
+    emit(f, "movl %eax,{mem(f, ptr)}");
+  }
+  for _ in def.locals { slots.push(0); }
+  for i in 0..len(args) {
+    let param = def.params[i];
+    if (ignores or not param.referenced) and not is_volatile_ty(param.ty) and not is_atomic_object_ty(param.ty)
+        and (unused_constant(f, args[i]) or unused_read(args[i])) { continue; }
+    if is_record_ty(param.ty) and not written[param.id] and not is_volatile_ty(param.ty) {
+      let src = record_source(f, args[i]);
+      if src.ok { records.put(param.id, src); }
+    }
+    if param.id == start_id and fold::small(f.env, param.ty) {
+      let v = predict_value(f, args[i]);
+      if v.ok and not v.is_addr and not v.is_float {
+        start_value = Some(EInt(k::trunc_to_ty(f.env, v.iv, param.ty), param.ty, 0));
+      }
+    }
+    if start_id < 0 and written[param.id] and (is_integer(param.ty) or is_ptr_ty(param.ty))
+        and not is_volatile_ty(param.ty) and not is_atomic_object_ty(param.ty) and type_size(f.env, param.ty) <= 8 {
+      let v = known(f, args[i]);
+      if v.ok and not v.is_float and not v.is_addr {
+        initial.push(EInt(k::trunc_to_ty(f.env, v.iv, param.ty), param.ty, 0));
+        incoming.push(param.id);
+      }
+    }
+    bind(f, bindings, written, param.id, param.ty, args[i]);
+    if is_integer(param.ty) and not written[param.id] and not is_volatile_ty(param.ty) {
+      let limit = bounds::converted_limit(f.facts, args[i], param.ty);
+      if limit >= 0 { limits.put(param.id, limit); }
+      let required = bounds::required(f.facts, args[i]);
+      if required != 0 { ones.put(param.id, k::trunc_to_ty(f.env, required, param.ty)); }
+      let possible = bounds::possible(f.facts, args[i]);
+      if possible != -1 { masks.put(param.id, k::trunc_to_ty(f.env, possible, param.ty)); }
+    }
+    // An immutable function argument can be materialized on demand.
+    // A direct inline use then needs no relocation to an unused copy.
+    if not written[param.id] and is_ptr_ty(param.ty) and is_func_ty(pointee_of(param.ty))
+        and not is_volatile_ty(param.ty) and not is_atomic_object_ty(param.ty) {
+      let cv = known(f, args[i]);
+      if cv.ok and cv.is_addr and not cv.is_str and cv.addend == 0 {
+        if let Some(cb) = f.defs.find(cv.sym) {
+          if cb.is_static and types_compat(f.env, cb.ty, pointee_of(param.ty)) {
+            callbacks.put(param.id, cb.name);
+            continue;
+          }
+        }
+      }
+    }
+    // The argument and parameter can share a location if both denote
+    // immutable, unexposed scalars with identical representations.
+    if not written[param.id] and not is_volatile_ty(param.ty) and not is_atomic_object_ty(param.ty)
+        and (is_integer(param.ty) or is_ptr_ty(param.ty)) {
+      // A genuine constant argument needs neither an evaluation nor a
+      // stack slot. A value inferred from a call can still have effects.
+      if type_size(f.env, param.ty) <= 8 and bindings.has?(param.id) {
+        let x = known(f, args[i]);
+        if x.ok and not x.is_float and not x.is_addr {
+          let v = k::cv_cast(f.env, x, expr_ty(args[i]), param.ty);
+          if v.ok {
+            bindings.put(param.id, EInt(v.iv, param.ty, 0));
+            continue;
+          }
+        }
+      }
+      if let EVar(_, id, false, false, false, src, _) = args[i] {
+        if id >= 0 and id < len(f.written) and not f.written[id] and f.slots[id] != 0
+            and not is_volatile_ty(src) and not is_atomic_object_ty(src)
+            and local_alignment(f, id) == 0 and types_compat(f.env, src, param.ty) {
+          slots[param.id] = f.slots[id];
+          continue;
+        }
+      }
+    }
+    let abi_ty = param_abi_ty(f.env, param.ty);
+    let bytes = type_size(f.env, param.ty);
+    let pos = reserve(f, if bytes <= 0 { 1 } else { bytes });
+    slots[param.id] = pos;
+    // A compound literal passed by value has no caller-visible address.
+    // Construct it directly in the parameter instead of making a second
+    // copy whose lifetime extends to the end of the surrounding block.
+    if let ECompoundLit(items, sz, t, _) = args[i] {
+      if is_record_ty(t) and sz == bytes and types_compat(f.env, t, abi_ty)
+          and not is_volatile_ty(t) and not is_volatile_ty(abi_ty) {
+        init_object(f, pos, 0, t, items);
+        continue;
+      }
+    }
+    expr(f, args[i]);
+    if by_address(f, abi_ty) {
+      emit(f, "leal {mem(f, pos)},%ecx");
+      copy_record(f, type_size(f.env, abi_ty));
+    } else {
+      cast_result(f, decay(expr_ty(args[i])), abi_ty);
+      put(f, abi_ty, mem(f, pos), mem(f, pos + 4), 0, 0, false);
+    }
+  }
+  let parent = f.fn_def;
+  let old_slots = f.slots;
+  let old_reusable = f.reusable;
+  let old_subtree = f.subtree_end;
+  let old_live = f.live_locals;
+  f.live_locals = f.bytes;
+  let old_records = f.records;
+  f.records = records;
+  let old_pointees = f.pointees;
+  f.pointees = Map[i64, Text]();
+  let old_written = f.written;
+  let old_bindings = f.bindings;
+  let old_facts = f.facts;
+  let old_done = f.done;
+  let old_sret = f.sret;
+  let old_base = f.cleanup_base;
+  f.cleanup_base = len(f.cleanups);
+  f.calls.push(name);
+  f.slots = slots;
+  f.reusable = List[LocalSlot]();
+  f.subtree_end = List[i64]();
+  f.written = written;
+  f.bindings = bindings;
+  f.facts = bounds::analyze(f.env, def, written);
+  if let Some(body) = specialized { f.facts.body = body; }
+  f.facts.callbacks = callbacks;
+  for param in def.params {
+    if let Some(m) = limits.find(param.id) { f.facts.ceiling[param.id] = m; }
+    if let Some(m) = masks.find(param.id) { f.facts.mask[param.id] = m; }
+    if let Some(m) = ones.find(param.id) { f.facts.ones[param.id] = m; }
+  }
+  bind_assignments(f);
+  let parent_goto = f.emitted_goto;
+  f.emitted_goto = false;
+  f.fn_def = def;
+  f.done = fresh(f);
+  f.sret = ptr;
+  for sym in def.used_statics { f.asm.refs.push(sym); }
+  for i in 0..len(incoming) { bindings.put(incoming[i], initial[i]); }
+  inline_labels(f.tu, def, true);
+  inline_body(f, start_id, start_value, incoming);
+  inline_labels(f.tu, def, false);
+  emit(f, "{f.done}:");
+  f.fn_def = parent;
+  f.emitted_goto = parent_goto;
+  f.slots = old_slots;
+  f.reusable = old_reusable;
+  f.subtree_end = old_subtree;
+  f.pointees = old_pointees;
+  f.records = old_records;
+  f.written = old_written;
+  f.bindings = old_bindings;
+  f.facts = old_facts;
+  f.done = old_done;
+  f.sret = old_sret;
+  f.cleanup_base = old_base;
+  f.calls.pop();
+  f.live_locals = old_live;
+  release_scratch(f, before);
+  true
+}
+
+fn push_arg(f: Frame, arg: Expr) {
+  let ty = decay(expr_ty(arg));
+  if by_address(f, ty) {
+    expr(f, arg);
+    sub_sp(f, arg_size(f, ty));
+    emit(f, "movl %esp,%ecx");
+    copy_record(f, type_size(f.env, ty));
+  } else {
+    let src = simple(f, arg);
+    if src != "" and not word64(f, ty) {
+      push(f, src);
+    } else {
+      expr(f, arg);
+      if word64(f, ty) { push(f, "%edx"); }
+      push(f, "%eax");
+    }
+  }
+}
+
+// Binary16 nextafter cannot be widened to a libm call. With matching
+// signs the raw words order by magnitude. With different signs step
+// toward zero unless taking the first step out of a signed zero.
+fn next_half(f: Frame, x: Expr, y: Expr) {
+  let done = fresh(f);
+  let quiet = fresh(f);
+  let y_nan = fresh(f);
+  let minus = fresh(f);
+  let nonzero = fresh(f);
+  expr(f, x);
+  push(f, "%eax");
+  expr(f, y);
+  emit(f, "movzwl %ax,%edx");
+  pop(f, "%eax");
+  emit(f, "movzwl %ax,%eax");
+  emit(f, "movl %eax,%ecx");
+  emit(f, "andl $32767,%ecx");
+  emit(f, "cmpl $31744,%ecx");
+  emit(f, "ja {quiet}");
+  emit(f, "movl %edx,%ecx");
+  emit(f, "andl $32767,%ecx");
+  emit(f, "cmpl $31744,%ecx");
+  emit(f, "ja {y_nan}");
+  emit(f, "cmpl %edx,%eax");
+  emit(f, "je {done}");
+  emit(f, "testl $32767,%eax");
+  emit(f, "jnz {nonzero}");
+  emit(f, "andl $32768,%edx");
+  emit(f, "movl %edx,%eax");
+  emit(f, "testl %ecx,%ecx");
+  emit(f, "setne %al");
+  emit(f, "jmp {done}");
+  emit(f, "{nonzero}:");
+  emit(f, "movl %eax,%ecx");
+  emit(f, "xorl %edx,%ecx");
+  emit(f, "testl $32768,%ecx");
+  emit(f, "jnz {minus}");
+  emit(f, "cmpl %edx,%eax");
+  emit(f, "ja {minus}");
+  emit(f, "incl %eax");
+  emit(f, "jmp {done}");
+  emit(f, "{minus}:");
+  emit(f, "decl %eax");
+  emit(f, "jmp {done}");
+  emit(f, "{y_nan}:");
+  emit(f, "movl %edx,%eax");
+  emit(f, "{quiet}:");
+  emit(f, "orl $512,%eax");
+  emit(f, "{done}:");
+}
+
+fn half_math(f: Frame, stem: Text, args: List[Expr], ty: CType) {
+  if stem == "nextafter" { next_half(f, args[0], args[1]); return; }
+  if stem == "modf" {
+    // libm writes a double. Convert it before storing through the
+    // caller's half pointer, evaluating that pointer only once.
+    let before = f.depth;
+    let whole = reserve(f, 8);
+    let target = reserve(f, 4);
+    expr(f, args[1]);
+    emit(f, "movl %eax,{mem(f, target)}");
+    sub_sp(f, (0 - before - 12) & (f.env.i386_stack_align - 1));
+    emit(f, "leal {mem(f, whole)},%eax");
+    push(f, "%eax");
+    expr(f, args[0]);
+    half_cast(f, ty, TyDouble);
+    fp_push(f, TyDouble);
+    direct_call(f, "modf");
+    drop(f, f.depth - before);
+    fp_to_regs(f, TyDouble);
+    half_cast(f, TyDouble, ty);
+    push(f, "%eax");
+    emit(f, "movl {mem(f, whole)},%eax");
+    emit(f, "movl {mem(f, whole+4)},%edx");
+    half_cast(f, TyDouble, ty);
+    emit(f, "movl {mem(f, target)},%ecx");
+    emit(f, "movw %ax,(%ecx)");
+    pop(f, "%eax");
+    return;
+  }
+  let wide = List[Expr]();
+  for a in args { wide.push(if is_half(expr_ty(a)) { ECast(a, TyDouble, expr_line(a)) } else { a }); }
+  emit_call(f, None, stem, true, wide, if is_half(ty) { TyDouble } else { ty });
+  if is_half(ty) { half_cast(f, TyDouble, ty); }
+}
+
+fn emit_call(f: Frame, target: Option[Expr], name: Text, variadic: bool, args: List[Expr], t: CType) {
+  let argc = regparm(f, name, variadic);
+  let record_ret = memory_result(f, t);
+  let variable = record_ret and has_runtime_size(f.env, t);
+  let buffer = if variable {
+    let slot = reserve(f, 4);
+    imm(f, 1, "%eax");
+    scale_runtime(f, t, "%eax");
+    emit(f, "subl %eax,%esp");
+    let a = type_align(f.env, t);
+    emit(f, "andl ${if a > 16 { 0-a } else { -16 }},%esp");
+    emit(f, "movl %esp,{mem(f, slot)}");
+    f.dynamic = true;
+    f.depth = 0;
+    slot
+  } else if record_ret { reserve_aligned(f, type_size(f.env, t), type_align(f.env, t)) } else { 0 };
+  var regs = if record_ret and argc > 0 { 1 } else { 0 };
+  let hidden = record_ret and argc == 0;
+  var stack = if hidden { 4 } else { 0 };
+  var full = false;
+  let in_regs = List[bool]();
+  let padding = List[i64]();
+  let vector_regs = List[Text]();
+  var mm = 0;
+  var xmm = 0;
+  var align = f.env.i386_stack_align;
+  var prefix = true;
+  for a in args {
+    let ty = decay(expr_ty(a));
+    let n = arg_size(f, ty);
+    let vr = if variadic { "" } else { vector_register(f, ty, mm, xmm) };
+    vector_regs.push(vr);
+    if vr != "" {
+      if n == 8 { mm += 1; } else { xmm += 1; }
+      in_regs.push(true);
+      padding.push(0);
+      prefix = false;
+    } else if not full and register_arg(f, ty) and regs + n / 4 <= argc {
+      if stack > 0 { prefix = false; }
+      in_regs.push(true);
+      padding.push(0);
+      regs += n / 4;
+    } else {
+      in_regs.push(false);
+      if register_arg(f, ty) { full = true; }
+      let a = arg_alignment(f, ty);
+      if a > align { align = a; }
+      let gap = (0 - stack) & (a - 1);
+      padding.push(gap);
+      stack += gap + n;
+    }
+  }
+  let outer = f.depth;
+  var restore = 0;
+  if align > f.env.i386_stack_align {
+    restore = reserve(f, 4);
+    emit(f, "movl %esp,{mem(f, restore)}");
+    emit(f, "andl ${0-align},%esp");
+    f.depth = 0;
+  }
+  let before = f.depth;
+  if let Some(callee) = target {
+    expr(f, callee);
+    push(f, "%eax");
+  }
+  if f.env.code_bits == 32 { sub_sp(f, (0 - f.depth - stack) & (align-1)); }
+  // For a prefix of word arguments, try moving the values straight to
+  // their regparm registers. The first argument alone can use the general
+  // evaluator, since the remaining loads leave eax untouched.
+  let moves = List[Text]();
+  var placed = 0;
+  if prefix and not record_ret and regs > 0 and regs <= len(args)
+     and not aggregate_storage(expr_ty(args[0])) and arg_size(f, expr_ty(args[0])) == 4 {
+    placed = 1;
+    while placed < regs {
+      let line = into_reg(f, args[placed], arg_reg(placed));
+      if line == "" { placed = 0; break; }
+      moves.push(line);
+      placed += 1;
+    }
+  }
+  // Stack arguments go below the temporary register arguments. A
+  // floating argument goes on the stack without consuming a regparm slot.
+  var i = len(args);
+  while i > placed {
+    i -= 1;
+    if not in_regs[i] { push_arg(f, args[i]); sub_sp(f, padding[i]); }
+  }
+  // Materialize vector arguments before loading *any* argument registers.
+  // Evaluating another argument may call a function and clobber them.
+  let vectors = List[Text]();
+  if mm + xmm != 0 {
+    for j in 0..len(args) {
+      if vector_regs[j] == "" { continue; }
+      let n = type_size(f.env, expr_ty(args[j]));
+      let pos = reserve(f, n);
+      expr(f, args[j]);
+      emit(f, "leal {mem(f, pos)},%ecx");
+      copy_record(f, n);
+      vectors.push("{vector_move(n)} {mem(f, pos)},{vector_regs[j]}");
+    }
+  }
+  i = len(args);
+  while i > placed {
+    i -= 1;
+    if in_regs[i] and vector_regs[i] == "" { push_arg(f, args[i]); }
+  }
+  if record_ret {
+    if variable { emit(f, "movl {mem(f, buffer)},%eax"); }
+    else { emit(f, "leal {mem(f, buffer)},%eax"); }
+    push(f, "%eax");
+  }
+  if placed > 0 {
+    expr(f, args[0]);
+    for line in moves { emit(f, line); }
+  } else {
+    for j in 0..regs { pop(f, arg_reg(j)); }
+  }
+  for move in vectors { emit(f, move); }
+  if name != "" {
+    direct_call(f, name);
+  } else {
+    f.saved[9] = true;
+    emit(f, "movl {f.depth - before - 4}(%esp),%ebx");
+    emit(f, gas::indirect(f.tu, f.fn_def.name, "ebx", false, fresh(f)));
+  }
+  if hidden { f.depth -= 4; }
+  if align > 16 {
+    emit(f, "movl {mem(f, restore)},%esp");
+    f.depth = outer;
+  } else { drop(f, f.depth - before); }
+  let result_reg = vector_register(f, t, 0, 0);
+  if result_reg != "" {
+    let n = type_size(f.env, t);
+    let pos = reserve(f, n);
+    emit(f, "{vector_move(n)} {result_reg},{mem(f, pos)}");
+    emit(f, "leal {mem(f, pos)},%eax");
+  } else if variable { emit(f, "movl {mem(f, buffer)},%eax"); }
+  else if record_ret { emit(f, "leal {mem(f, buffer)},%eax"); }
+  else if is_half(t) {
+    emit(f, "movd %xmm0,%eax");
+    emit(f, "movzwl %ax,%eax");
+  } else if pair_in_regs(f, t) {
+    if is_complex_ty(t) and is_half(real_type(t)) { emit(f, "movd %xmm0,%eax"); }
+    atomic_result(f, t, type_size(f.env, t));
+  }
+  else if is_floating(t) { fp_to_regs(f, t); }
+  else if not is_void_ty(t) { narrow(f, t); }
+  if mm > 0 or result_reg == "%mm0" { emit(f, "emms"); }
+}
+
+// Full-width overflow arithmetic for mixed types, narrow results and
+// 64-bit products. Use the native flags below for same-mode add/subtract
+// and single-word multiplication. Keep all four limbs for the general case.
+fn overflow_input(f: Frame, x: Expr, at: i64) {
+  let ty = expr_ty(x);
+  expr(f, x);
+  cast_result(f, ty, TyULLong);
+  emit(f, "movl %eax,{mem(f, at)}");
+  emit(f, "movl %edx,{mem(f, at+4)}");
+  if uns(f, ty) { emit(f, "xorl %edx,%edx"); }
+  else { emit(f, "sarl $31,%edx"); }
+  emit(f, "movl %edx,{mem(f, at+8)}");
+}
+
+fn full_overflow(f: Frame, op: i64, args: List[Expr], ty: CType) {
+  expr(f, args[2]);
+  push(f, "%eax");
+  let a = reserve(f, 12);
+  let b = reserve(f, 12);
+  let out = reserve(f, 16);
+  overflow_input(f, args[0], a);
+  overflow_input(f, args[1], b);
+  if op == BI_MULO {
+    // Unsigned 64x64 followed by the two signed high-half corrections.
+    for i in 0..2 {
+      for j in 0..2 {
+        let at = out + 4*(i+j);
+        emit(f, "movl {mem(f, a+4*i)},%eax");
+        emit(f, "mull {mem(f, b+4*j)}");
+        if i == 0 and j == 0 {
+          emit(f, "movl %eax,{mem(f, at)}");
+          emit(f, "movl %edx,{mem(f, at+4)}");
+        } else if i == 0 {
+          emit(f, "addl %eax,{mem(f, at)}");
+          emit(f, "adcl $0,%edx");
+          emit(f, "movl %edx,{mem(f, at+4)}");
+          emit(f, "movl $0,{mem(f, at+8)}");
+        } else {
+          emit(f, "addl %eax,{mem(f, at)}");
+          emit(f, "adcl %edx,{mem(f, at+4)}");
+          if j == 0 { emit(f, "adcl $0,{mem(f, at+8)}"); }
+        }
+      }
+    }
+    for i in 0..2 {
+      if uns(f, expr_ty(args[i])) { continue; }
+      let self = if i == 0 { a } else { b };
+      let other = if i == 0 { b } else { a };
+      emit(f, "movl {mem(f, self+8)},%eax");
+      emit(f, "movl %eax,%edx");
+      emit(f, "andl {mem(f, other)},%eax");
+      emit(f, "andl {mem(f, other+4)},%edx");
+      emit(f, "subl %eax,{mem(f, out+8)}");
+      emit(f, "sbbl %edx,{mem(f, out+12)}");
+    }
+  } else {
+    for i in 0..4 {
+      let src = if i == 3 { 8 } else { 4*i };
+      let insn = if op == BI_ADDO { if i == 0 { "addl" } else { "adcl" } }
+                 else { if i == 0 { "subl" } else { "sbbl" } };
+      emit(f, "movl {mem(f, a+src)},%eax");
+      emit(f, "{insn} {mem(f, b+src)},%eax");
+      emit(f, "movl %eax,{mem(f, out+4*i)}");
+    }
+  }
+  // Store the low bits, then compare all discarded bits with the required
+  // zero or sign extension. Do not write beyond the destination object.
+  pop(f, "%ecx");
+  emit(f, "{extension(f, ty)} {mem(f, out)},%eax");
+  emit(f, "{store_op(f, ty)} {source_reg(f, ty)},(%ecx)");
+  if word64(f, ty) {
+    emit(f, "movl {mem(f, out+4)},%eax");
+    emit(f, "movl %eax,4(%ecx)");
+  }
+  if uns(f, ty) { emit(f, "xorl %edx,%edx"); } else { emit(f, "cltd"); }
+  let last = if word64(f, ty) { 1 } else { 0 };
+  emit(f, "xorl {mem(f, out+4*last)},%eax");
+  for i in last+1..4 {
+    emit(f, "movl {mem(f, out+4*i)},%ecx");
+    emit(f, "xorl %edx,%ecx");
+    emit(f, "orl %ecx,%eax");
+  }
+  emit(f, "setne %al");
+  emit(f, "movzbl %al,%eax");
+}
+
+// Work on the stored representation. An x87 load could quiet a
+// signaling NaN or change its payload before we observe or copy it.
+fn floating_bits(f: Frame, op: i64, args: List[Expr]) {
+  let ty = expr_ty(args[0]);
+  let ext = is_x87_ty(f.env, ty);
+  let wide = word64(f, ty);
+  expr(f, args[0]);
+  if op == BI_COPYSIGN {
+    fp_push(f, ty);
+    expr(f, args[1]);
+    if is_half(ty) {
+      emit(f, "andl $32768,%eax");
+      pop(f, "%ecx");
+      emit(f, "andl $32767,%ecx");
+      emit(f, "orl %ecx,%eax");
+    } else if ext {
+      let pos = reserve(f, 12);
+      emit(f, "movzwl 8(%eax),%ecx");
+      emit(f, "andl $32768,%ecx");
+      pop(f, mem(f, pos));
+      pop(f, mem(f, pos+4));
+      pop(f, "%edx");
+      emit(f, "andl $32767,%edx");
+      emit(f, "orl %ecx,%edx");
+      emit(f, "movl %edx,{mem(f, pos+8)}");
+      emit(f, "leal {mem(f, pos)},%eax");
+    } else {
+      let top = if wide { "%edx" } else { "%eax" };
+      emit(f, "movl {top},%ecx");
+      emit(f, "andl $0x80000000,%ecx");
+      fp_pop(f, ty);
+      emit(f, "andl $0x7fffffff,{top}");
+      emit(f, "orl %ecx,{top}");
+    }
+    return;
+  }
+  // ECX holds the sign and exponent. EDX is zero for a zero fraction,
+  // excluding the explicit integer bit in the extended format.
+  let half = is_half(ty);
+  let bf = match unqual(ty) { TyHalf(b) => b, _ => false };
+  let shift = if half { if bf { 7 } else { 10 } } else if ext { 0 } else if wide { 20 } else { 23 };
+  if op == BI_ISSIGNALING {
+    if ext { emit(f, "testl $0x40000000,4(%eax)"); }
+    else if wide { emit(f, "testl $0x80000,%edx"); }
+    else { emit(f, "testl ${be::bit_shl(1, shift-1)},%eax"); }
+    emit(f, "sete %cl");
+    push(f, "%ecx");
+  }
+  let mask = if half and not bf { 31 } else if ext { 32767 } else if wide { 2047 } else { 255 };
+  let sign = if ext or half { 15 } else { 31 };
+  if ext {
+    emit(f, "movzwl 8(%eax),%ecx");
+    emit(f, "movl 4(%eax),%edx");
+    emit(f, "xorl $0x80000000,%edx");
+    emit(f, "orl (%eax),%edx");
+  } else if wide {
+    emit(f, "movl %edx,%ecx");
+    emit(f, "andl $0xfffff,%edx");
+    emit(f, "orl %eax,%edx");
+  } else {
+    emit(f, "movl %eax,%ecx");
+    emit(f, "movl %eax,%edx");
+    emit(f, "andl ${be::bit_shl(1, shift)-1},%edx");
+  }
+  if op == BI_SIGNBIT or op == BI_ISINF_SIGN {
+    emit(f, "movl %ecx,%eax");
+    emit(f, "shrl ${sign},%eax");
+    if op == BI_SIGNBIT { return; }
+    push(f, "%eax");
+  }
+  if shift > 0 { emit(f, "shrl ${shift},%ecx"); }
+  emit(f, "andl ${mask},%ecx");
+  if op == BI_ISNORMAL {
+    emit(f, "decl %ecx");
+    emit(f, "cmpl ${mask-1},%ecx");
+    emit(f, "setb %al");
+  } else if op == BI_ISFINITE {
+    emit(f, "cmpl ${mask},%ecx");
+    emit(f, "setne %al");
+  } else {
+    emit(f, "cmpl ${mask},%ecx");
+    emit(f, "sete %al");
+    emit(f, "testl %edx,%edx");
+    emit(f, if op == BI_ISNAN or op == BI_ISSIGNALING { "setne %cl" } else { "sete %cl" });
+    emit(f, "andb %cl,%al");
+    if op == BI_ISSIGNALING {
+      pop(f, "%ecx");
+      emit(f, "andb %cl,%al");
+    }
+  }
+  emit(f, "movzbl %al,%eax");
+  if op == BI_ISINF_SIGN {
+    pop(f, "%ecx");
+    emit(f, "negl %ecx");
+    emit(f, "orl $1,%ecx");
+    emit(f, "imull %ecx,%eax");
+  }
+}
+
+fn builtin(f: Frame, op: i64, args: List[Expr], t: CType) {
+  if op == BI_ARG_PACK_LEN { imm(f, len(f.fn_def.params) - f.fn_def.pack_start, "%eax"); return; }
+  if op == BI_FIELD_VALUE {
+    expr(f, args[0]);
+    extract(f, t, 0, known(f, args[1]).iv);
+    return;
+  }
+  if (op >= BI_SIGNBIT and op <= BI_COPYSIGN) or op == BI_ISSIGNALING { floating_bits(f, op, args); return; }
+  if op == BI_VECTOR_SPLAT { expr(f, args[0]); vector_splat(f, expr_ty(args[0]), t); return; }
+  if op == BI_IS_LOCK_FREE {
+    emit_call(f, None, "__atomic_is_lock_free", true, args, TyBool);
+    return;
+  }
+  if op == BI_ABS {
+    expr(f, args[0]);
+    if word64(f, t) {
+      emit(f, "movl %edx,%ecx");
+      emit(f, "sarl $31,%ecx");
+      emit(f, "xorl %ecx,%eax");
+      emit(f, "xorl %ecx,%edx");
+      emit(f, "subl %ecx,%eax");
+      emit(f, "sbbl %ecx,%edx");
+    } else {
+      emit(f, "cltd");
+      emit(f, "xorl %edx,%eax");
+      emit(f, "subl %edx,%eax");
+    }
+    return;
+  }
+  if op == BI_STACK_SAVE {
+    emit(f, "leal {f.depth}(%esp),%eax");
+    f.dynamic = true;
+    return;
+  }
+  if op == BI_STACK_RESTORE {
+    expr(f, args[0]);
+    // Like alloca, preserve enclosing expression temporaries. Release
+    // moves the stack upwards, so copy from high addresses down.
+    for i in 0..f.depth / 4 {
+      let offset = 4 * (i + 1);
+      emit(f, "movl {f.depth - offset}(%esp),%edx");
+      emit(f, "movl %edx,-{offset}(%eax)");
+    }
+    emit(f, "leal -{f.depth}(%eax),%esp");
+    f.dynamic = true;
+    return;
+  }
+  if op == BI_ALLOCA {
+    expr(f, args[0]);
+    // Preserve live expression temporaries at the top of the stack.
+    let align = if len(args) > 1 { known(f, args[1]).iv } else { 1 };
+    emit(f, "addl ${14+align},%eax");
+    emit(f, "andl $-16,%eax");
+    emit(f, "movl %esp,%edx");
+    emit(f, "subl %eax,%esp");
+    for i in 0..f.depth / 4 {
+      emit(f, "movl {4*i}(%edx),%ecx");
+      emit(f, "movl %ecx,{4*i}(%esp)");
+    }
+    emit(f, "leal {f.depth+align-1}(%esp),%eax");
+    if align > 1 { emit(f, "andl ${-align},%eax"); }
+    // Preserve alloca across VLA scope exits, including break and goto.
+    // The restored stack must still include the temporaries which were
+    // live on entry to the corresponding scope.
+    if len(args) == 1 {
+      for i in f.cleanup_base..len(f.cleanups) {
+        match f.cleanups[i] {
+          RestoreStack(slot, mark) => {
+            emit(f, "leal {f.depth - mark}(%esp),%edx");
+            emit(f, "movl %edx,{mem(f, slot)}");
+          }
+          _ => {}
+        }
+      }
+    }
+    f.dynamic = true;
+    return;
+  }
+  if op == BI_UNREACHABLE { return; }
+  if op == BI_PREFETCH {
+    expr(f, args[0]);
+    if f.env.i386_sse > 0 {
+      let hint = known(f, args[1]).iv & 3;
+      let op_name = match hint { 0 => "prefetchnta", 1 => "prefetcht2", 2 => "prefetcht1", _ => "prefetcht0" };
+      emit(f, "{op_name} (%eax)");
+    }
+    return;
+  }
+  if op == BI_TRAP { emit(f, "ud2"); return; }
+  if op == BI_THREAD_POINTER { emit(f, "movl %gs:0,%eax"); return; }
+  if op == BI_FRAME_ADDR or op == BI_RETURN_ADDR {
+    f.frame_address = true;
+    emit(f, "movl %ebp,%eax");
+    let n = known(f, args[0]);
+    if not n.ok or n.iv < 0 or n.iv > 1024 { error(f, "invalid frame depth"); return; }
+    for _ in 0..n.iv { emit(f, "movl (%eax),%eax"); }
+    if op == BI_RETURN_ADDR { emit(f, "movl 4(%eax),%eax"); }
+    return;
+  }
+  if op == BI_REMAINING {
+    expr(f, args[1]);
+    push(f, "%eax");
+    expr(f, args[0]);
+    pop(f, "%ecx");
+    emit(f, "subl %ecx,%eax");
+    emit(f, "sbbl %ecx,%ecx");
+    emit(f, "notl %ecx");
+    emit(f, "andl %ecx,%eax");
+    if len(args) == 3 {
+      let done = fresh(f);
+      imm(f, known(f, args[2]).iv, "%ecx");
+      emit(f, "cmpl %ecx,%eax");
+      emit(f, "jbe {done}");
+      emit(f, "movl %ecx,%eax");
+      emit(f, "{done}:");
+    }
+    return;
+  }
+  if op == BI_OBJECT_SIZE {
+    if len(args) == 3 { expr(f, args[2]); return; }
+    imm(f, inline_size(f.env, f.bindings, args), "%eax");
+    return;
+  }
+  if op == BI_CONSTANT {
+    imm(f, constant_query(f, args[0]), "%eax");
+    return;
+  }
+  if op == BI_MEMCPY or op == BI_MEMMOVE or op == BI_MEMSET {
+    let name = if op == BI_MEMCPY { "memcpy" } else if op == BI_MEMMOVE { "memmove" } else { "memset" };
+    emit_call(f, None, name, false, args, t);
+    return;
+  }
+  if op == BI_ADDO or op == BI_SUBO or op == BI_MULO {
+    let ty = pointee_of(decay(expr_ty(args[2])));
+    if width(f, ty) < 4 or (word64(f, ty) and op == BI_MULO)
+       or not fits_input(f.env, expr_ty(args[0]), ty) or not fits_input(f.env, expr_ty(args[1]), ty) {
+      full_overflow(f, op, args, ty);
+      return;
+    }
+    if word64(f, ty) {
+      expr(f, args[2]);
+      push(f, "%eax");
+      expr(f, args[0]);
+      cast_result(f, expr_ty(args[0]), ty);
+      pair_rhs(f, args[1], ty);
+      if op == BI_ADDO {
+        emit(f, "addl %ecx,%eax");
+        emit(f, "adcl %ebx,%edx");
+      } else {
+        emit(f, "subl %ecx,%eax");
+        emit(f, "sbbl %ebx,%edx");
+      }
+      pop(f, "%ecx");
+      emit(f, "movl %eax,(%ecx)");
+      emit(f, "movl %edx,4(%ecx)");
+      let flag = if uns(f, ty) { "c" } else { "o" };
+      emit(f, "set{flag} %al");
+      emit(f, "movzbl %al,%eax");
+      return;
+    }
+    if width(f, ty) != 4 { error(f, "unsupported overflow result width"); return; }
+    expr(f, args[2]);
+    push(f, "%eax");
+    expr(f, args[0]);
+    let r = load_second(f, args[1], 1, true);
+    let insn = if op == BI_ADDO { "addl" } else if op == BI_SUBO { "subl" } else if uns(f, ty) { "mull" } else { "imull" };
+    if op == BI_MULO { emit(f, "{insn} {r}"); }
+    else { emit(f, "{insn} {r},%eax"); }
+    pop(f, "%ecx");
+    emit(f, "movl %eax,(%ecx)");
+    let cc = if uns(f, ty) { "c" } else { "o" };
+    emit(f, "set{cc} %al");
+    emit(f, "movzbl %al,%eax");
+    return;
+  }
+  if len(args) == 0 { error(f, "unsupported builtin {op}"); return; }
+  let big = word64(f, expr_ty(args[0]));
+  expr(f, args[0]);
+  if op == BI_UNORDERED or op == BI_LESSGREATER or op == BI_ISGREATER or op == BI_ISGREATEREQUAL {
+    fp_binary(f, BIN_EQ, expr_ty(args[0]), args[1]);
+    // fucompp sets PF on unordered, ZF on either equal or unordered.
+    emit(f, if op == BI_UNORDERED { "setp %al" } else if op == BI_LESSGREATER { "setne %al" }
+            else if op == BI_ISGREATER { "seta %al" } else { "setae %al" });
+    emit(f, "movzbl %al,%eax");
+  } else if op == BI_FABS {
+    // Loading a signaling float or double into the x87 stack would
+    // already quiet it. Change only the sign in its representation.
+    if is_x87_ty(f.env, t) {
+      extended_copy(f, false);
+      emit(f, "andl $32767,8(%eax)");
+    } else if is_half(t) { emit(f, "andl $32767,%eax"); }
+    else if big { emit(f, "andl $2147483647,%edx"); }
+    else { emit(f, "andl $2147483647,%eax"); }
+  } else if op == BI_SQRT {
+    fp_push(f, t);
+    emit(f, "fld{fp_size(f, t)} (%esp)");
+    drop(f, width(f, t));
+    emit(f, "fsqrt");
+    fp_to_regs(f, t);
+  } else if op == BI_BSWAP {
+    if width(f, t) == 2 { emit(f, "xchgb %al,%ah"); }
+    else {
+      emit(f, "bswap %eax");
+      if big { emit(f, "bswap %edx"); emit(f, "xchgl %eax,%edx"); }
+    }
+  } else if op == BI_CLZ or op == BI_CTZ or op == BI_FFS or op == BI_CLRSB {
+    if op == BI_CLRSB {
+      if big {
+        emit(f, "movl %edx,%ecx");
+        emit(f, "sarl $31,%ecx");
+        emit(f, "xorl %ecx,%edx");
+        emit(f, "xorl %ecx,%eax");
+        emit(f, "shldl $1,%eax,%edx");
+      } else {
+        emit(f, "cltd");
+        emit(f, "xorl %edx,%eax");
+      }
+      emit(f, "leal 1(%eax,%eax),%eax");
+    }
+    let first = op == BI_CTZ or op == BI_FFS;
+    let insn = if first { "bsfl" } else { "bsrl" };
+    let end = fresh(f);
+    if big {
+      if not first { emit(f, "xchgl %eax,%edx"); }
+      emit(f, "{insn} %eax,%eax");
+      emit(f, "jnz {end}");
+      emit(f, "{insn} %edx,%eax");
+      if op == BI_FFS {
+        let nz = fresh(f);
+        emit(f, "jnz {nz}");
+        imm(f, -33, "%eax");
+        emit(f, "{nz}:");
+      }
+      if first { emit(f, "addl $32,%eax"); }
+      else { emit(f, "subl $32,%eax"); }
+    } else {
+      emit(f, "{insn} %eax,%eax");
+      if op == BI_FFS { emit(f, "jnz {end}"); imm(f, -1, "%eax"); }
+    }
+    emit(f, "{end}:");
+    if op == BI_FFS { emit(f, "incl %eax"); }
+    if not first {
+      emit(f, "negl %eax");
+      emit(f, "addl $31,%eax");
+    }
+  } else if op == BI_POPCNT {
+    imm(f, 0, "%ecx");
+    let times = if big { 2 } else { 1 };
+    for i in 0..times {
+      if i == 1 { emit(f, "movl %edx,%eax"); }
+      let again = fresh(f);
+      emit(f, "{again}:");
+      emit(f, "shrl $1,%eax");
+      emit(f, "adcl $0,%ecx");
+      emit(f, "testl %eax,%eax");
+      emit(f, "jnz {again}");
+    }
+    emit(f, "movl %ecx,%eax");
+  } else { error(f, "unsupported builtin {op}"); }
+}
+
+fn label(f: Frame, name: Text) -> Text {
+  "{f.done}_label_{name}"
+}
+
+// i386 atomics. Evaluate each operand once, outside any retry loop.
+// Use the same strong ordering for all memory orders. A failed CAS
+// supplies the new expected value in EAX or EDX:EAX.
+fn atomic_bits(f: Frame, e: Expr, n: i64) {
+  expr(f, e);
+  if by_address(f, expr_ty(e)) {
+    if n == 8 { emit(f, "movl 4(%eax),%edx"); }
+    let op = if n == 1 { "movzbl" } else if n == 2 { "movzwl" } else { "movl" };
+    emit(f, "{op} (%eax),%eax");
+  }
+  if n == 8 { push(f, "%edx"); }
+  push(f, "%eax");
+}
+
+fn atomic_result(f: Frame, t: CType, n: i64) {
+  if by_address(f, t) {
+    let pos = reserve(f, n);
+    let bits = if n == 1 { TyUChar } else if n == 2 { TyUShort } else if n == 8 { TyULLong } else { TyUInt };
+    put(f, bits, mem(f, pos), mem(f, pos+4), 0, 0, false);
+    emit(f, "leal {mem(f, pos)},%eax");
+  } else { narrow(f, t); }
+}
+
+fn atomic(f: Frame, op: i64, args: List[Expr], t: CType, updated: bool) {
+  let n = type_size(f.env, t);
+  if n != 1 and n != 2 and n != 4 and n != 8 {
+    if by_address(f, t) { atomic_record(f, op, args, t, updated); return; }
+    error(f, "unsupported atomic object width {n}");
+    return;
+  }
+  let wide = n == 8;
+  if op == AT_LOAD and wide and f.env.no_x87 {
+    // Even a failed CMPXCHG8B writes its memory operand. In integer-only
+    // code defer to the target runtime for an atomic read of const data.
+    for i in 1..len(args) { discard(f, args[i]); }
+    emit_call(f, None, "__atomic_load_8", true, [args[0], EInt(5, TyInt, 0)], TyULLong);
+    atomic_result(f, t, n);
+    return;
+  }
+  let suf = if n == 1 { "b" } else if n == 2 { "w" } else { "l" };
+  let load = if n == 1 { "movzbl" } else if n == 2 { "movzwl" } else { "movl" };
+  let value = if n == 1 { "%al" } else if n == 2 { "%ax" } else { "%eax" };
+  let desired = if n == 1 { "%cl" } else if n == 2 { "%cx" } else { "%ecx" };
+  let cmp = if wide { "lock cmpxchg8b (%esi)" } else { "lock cmpxchg{suf} {desired},(%esi)" };
+  let cas = op == AT_CAS or op == AT_SYNC_BCAS or op == AT_SYNC_VCAS;
+  expr(f, args[0]);
+  push(f, "%eax");
+  if cas {
+    atomic_bits(f, args[1], if op == AT_CAS { 4 } else { n });
+    atomic_bits(f, args[2], n);
+  } else if op != AT_LOAD { atomic_bits(f, args[1], n); }
+  let orders = if cas { 3 } else if op == AT_LOAD { 1 } else { 2 };
+  for i in orders..len(args) { discard(f, args[i]); }
+
+  if op == AT_LOAD {
+    pop(f, "%ecx");
+    if not wide { emit(f, "{load} (%ecx),%eax"); }
+    else {
+      // A single 64-bit read, also valid on read-only pages. The
+      // extended significand represents every signed 64-bit integer.
+      sub_sp(f, 8);
+      emit(f, "fildll (%ecx)");
+      emit(f, "fistpll (%esp)");
+      pop(f, "%eax");
+      pop(f, "%edx");
+    }
+    atomic_result(f, t, n);
+    return;
+  }
+  let si = borrow_index(f, 3);
+  let di = if op == AT_CAS { borrow_index(f, 4) } else { 0 };
+  if wide { f.saved[9] = true; }
+  if cas {
+    if wide { pop(f, "%ebx"); }
+    pop(f, "%ecx");
+    if op == AT_CAS {
+      pop(f, "%edi");
+      emit(f, "{load} (%edi),%eax");
+      if wide { emit(f, "movl 4(%edi),%edx"); }
+    } else {
+      pop(f, "%eax");
+      if wide { pop(f, "%edx"); }
+    }
+    pop(f, "%esi");
+    emit(f, cmp);
+    return_index(f, 3, si);
+    if op == AT_SYNC_VCAS { atomic_result(f, t, n); return; }
+    if op == AT_CAS {
+      let done = fresh(f);
+      emit(f, "je {done}");
+      emit(f, "mov{suf} {value},(%edi)");
+      if wide { emit(f, "movl %edx,4(%edi)"); }
+      emit(f, "{done}:");
+      return_index(f, 4, di);
+    }
+    emit(f, "sete %al");
+    emit(f, "movzbl %al,%eax");
+    return;
+  }
+
+  if op == AT_STORE or op == AT_XCHG {
+    if wide {
+      pop(f, "%ebx");
+      pop(f, "%ecx");
+      pop(f, "%esi");
+      emit(f, "movl (%esi),%eax");
+      emit(f, "movl 4(%esi),%edx");
+      let retry = fresh(f);
+      emit(f, "{retry}:");
+      emit(f, cmp);
+      emit(f, "jne {retry}");
+      if updated { emit(f, "movl %ebx,%eax"); emit(f, "movl %ecx,%edx"); }
+    } else {
+      pop(f, "%eax");
+      pop(f, "%esi");
+      if updated { emit(f, "movl %eax,%ecx"); }
+      emit(f, "xchg{suf} {value},(%esi)");
+      if updated { emit(f, "movl %ecx,%eax"); }
+    }
+    return_index(f, 3, si);
+    if updated or op == AT_XCHG { atomic_result(f, t, n); }
+    return;
+  }
+
+  let insn = match op {
+    5 => "addl" 6 => "subl" 7 => "andl" 8 => "orl" 9 => "xorl" 14 => "andl"
+    _ => { error(f, "unsupported atomic operation"); return; }
+  };
+  let bytes = if wide { 8 } else { 4 };
+  let lo = if wide { "%ebx" } else { "%ecx" };
+  emit(f, "movl {bytes}(%esp),%esi");
+  emit(f, "{load} (%esi),%eax");
+  if wide { emit(f, "movl 4(%esi),%edx"); }
+  let retry = fresh(f);
+  emit(f, "{retry}:");
+  emit(f, "movl %eax,{lo}");
+  emit(f, "{insn} (%esp),{lo}");
+  if wide {
+    let hi = if op == AT_FETCH_ADD { "adcl" } else if op == AT_FETCH_SUB { "sbbl" } else { insn };
+    emit(f, "movl %edx,%ecx");
+    emit(f, "{hi} 4(%esp),%ecx");
+  }
+  if op == AT_FETCH_NAND {
+    emit(f, "notl {lo}");
+    if wide { emit(f, "notl %ecx"); }
+  }
+  emit(f, cmp);
+  emit(f, "jne {retry}");
+  drop(f, bytes + 4);
+  if updated {
+    emit(f, "movl {lo},%eax");
+    if wide { emit(f, "movl %ecx,%edx"); }
+  }
+  return_index(f, 3, si);
+  atomic_result(f, t, n);
+}
+
+fn expr(f: Frame, e: Expr) {
+  if f.failed { return; }
+  let ty = expr_ty(e);
+  if not scalar_ok(f, ty) { return; }
+  let cv = known(f, e);
+  if cv.ok and not cv.is_addr and not is_vector_ty(ty) {
+    if is_complex_ty(ty) { complex_constant(f, cv, ty); }
+    else { scalar_constant(f, cv, ty); }
+    return;
+  }
+  match e {
+    EInt(n, t, _) => imm_value(f, n, t)
+    EZero(t, _) => imm_value(f, 0, t)
+    ECompoundLit(items, _, t, _) if (is_integer(t) or is_floating(t)) and len(items) == 1 => {
+      expr(f, items[0].expr);
+      cast_result(f, expr_ty(items[0].expr), t);
+    }
+    EStr(_, _, _, _) | ECompoundLit(_, _, _, _) => address(f, e, 0)
+    EVar(name, _, true, _, _, _, _) if len(name) > 0 and name[0] == '%' => {
+      if name != "%eax" { emit(f, "movl {name},%eax"); }
+    }
+    EVar(_, id, false, false, false, _, _) if f.facts.callbacks.has?(id) => {
+      if let Some(target) = f.facts.callbacks.find(id) { symbol_address(f, target, 0); }
+    }
+    EVar(_, _, _, _, _, _, _) | EMember(_, _, _, _, _, _, _, _, _, _) | EDeref(_, _, _) => load_value(f, e)
+    EAddr(x, _, _) => address(f, x, 0)
+    ELabelAddr(_, entry, _, _) => imm_value(f, entry.id, ty)
+    ECast(x, t, _) => { expr(f, x); cast_result(f, decay(expr_ty(x)), t); }
+    EUnary(3, _, _, _) => logical(f, e)
+    EUnary(op, x, t, _) => {
+      expr(f, x);
+      if is_vector_ty(t) { vector_unary(f, op, t); }
+      else if is_complex_ty(t) and (op == UN_NEG or op == UN_BITNOT) { complex_unary(f, op, t); }
+      else if op == UN_NEG {
+        if is_x87_ty(f.env, t) { extended_copy(f, true); }
+        else if is_floating(t) or is_decimal(t) {
+          let sign = if word64(f, t) { "%edx" } else { "%eax" };
+          if is_half(t) { emit(f, "xorl $32768,%eax"); }
+          else { emit(f, "xorl $0x80000000,{sign}"); }
+        } else if word64(f, t) { neg_pair(f, "%eax", "%edx"); }
+        else { emit(f, "negl %eax"); }
+      } else if op == UN_BITNOT {
+        emit(f, "notl %eax");
+        if word64(f, t) { emit(f, "notl %edx"); }
+      }
+    }
+    EBin(op, l, r, _, _) => {
+      if is_vector_ty(ty) {
+        expr(f, l);
+        vector_binary(f, op, expr_ty(l), r, ty);
+      } else if op == BIN_COMPLEX { make_parts(f, real_type(ty), [l, r]); }
+      else if op == BIN_LAND or op == BIN_LOR or (op >= BIN_EQ and op <= BIN_GE) { logical(f, e); }
+      else {
+        expr(f, l);
+        math(f, op, decay(expr_ty(l)), r);
+      }
+    }
+    EComma(l, r, _, _) => { discard(f, l); expr(f, r); }
+    EAssign(l, r, _, _) => assign(f, l, r)
+    ECompoundAssign(op, l, r, t, _, _) => update(f, l, op, r, t, false)
+    EIncDec(x, inc, post, t, line) => increment(f, x, inc, post, t, line)
+    ECond(c, y, n, _, _) => {
+      let v = known(f, c);
+      let cv = if v.ok { v } else { predict_value(f, c) };
+      if cv.ok and not cv.is_addr {
+        if not v.ok { discard(f, c); }
+        expr(f, if k::cv_truth(cv) { y } else { n });
+      } else {
+        let other = fresh(f);
+        let end = fresh(f);
+        condition(f, c, other, false);
+        expr(f, y);
+        emit(f, "jmp {end}");
+        emit(f, "{other}:");
+        expr(f, n);
+        emit(f, "{end}:");
+      }
+    }
+    ECall(c, actual, t, _) => {
+      let args = expand_args(f.fn_def, actual);
+      let variadic = match unqual(pointee_of(decay(expr_ty(c)))) {
+        TyFunc(_, _, v, _, _) => v
+        _ => false
+      };
+      match c {
+        EVar(name, id, _, true, _, _, _) => {
+          if id == -2 and name == "strlen" and len(args) == 1 {
+            let n = fold::string_length(f.env, f.globals, known(f, args[0]));
+            if n >= 0 { imm(f, n, "%eax"); return; }
+          }
+          if id == -2 and k::string_query(name) {
+            let v = known(f, e);
+            if v.ok { imm(f, v.iv, "%eax"); return; }
+          }
+          if id == -2 and len(args) > 0 and is_floating(expr_ty(args[0])) {
+            let stem = pp::math_stem(name);
+            if stem != "" and not pp::complex_math(stem) {
+              if not f.env.strict_fp {
+                let v = k::math_constant(f.env, stem, args, t);
+                if v.ok { scalar_constant(f, v, t); return; }
+              }
+              if is_half(expr_ty(args[0])) { half_math(f, stem, args, t); return; }
+            }
+          }
+          if id == -2 or not inline_call(f, name, args, None) { emit_call(f, None, name, variadic, args, t); }
+        }
+        EVar(_, id, false, false, false, _, _) if f.facts.callbacks.has?(id) => {
+          if let Some(target) = f.facts.callbacks.find(id) {
+            if not inline_call(f, target, args, None) { emit_call(f, None, target, variadic, args, t); }
+          }
+        }
+        _ => emit_call(f, Some(c), "", variadic, args, t)
+      }
+    }
+    EStmtExpr(stmts, result, _, _) => {
+      block_locals(f, stmts);
+      for s in stmts { stmt(f, s); }
+      if let Some(r) = result { expr(f, r); }
+    }
+    EVaStart(ap, _, _, _) => {
+      address(f, ap, 0);
+      emit(f, "leal {mem(f, f.va_offset)},%ecx");
+      emit(f, "movl %ecx,(%eax)");
+    }
+    EVaEnd(ap, _, _) => expr(f, ap)
+    EVaCopy(dst, src, _, _) => assign(f, dst, src)
+    EVaArg(ap, t, _, _) => {
+      address(f, ap, 0);
+      emit(f, "movl (%eax),%ecx");
+      let align = arg_alignment(f, t);
+      if align > 4 {
+        emit(f, "addl ${align-1},%ecx");
+        emit(f, "andl ${0-align},%ecx");
+        emit(f, "movl %ecx,(%eax)");
+      }
+      emit(f, "addl ${arg_size(f, t)},(%eax)");
+      if by_address(f, t) { emit(f, "movl %ecx,%eax"); }
+      else {
+        emit(f, "{extension(f, t)} (%ecx),%eax");
+        if word64(f, t) { emit(f, "movl 4(%ecx),%edx"); }
+      }
+    }
+    EAtomic(op, args, _, _, _) if op == AT_FENCE or op == AT_SIGNAL_FENCE => {
+      // Instructions are emitted in order. A thread fence can require hardware.
+      if len(args) > 0 { discard(f, args[0]); }
+      if op == AT_FENCE { emit(f, "lock addl $0,(%esp)"); }
+    }
+    EAtomic(op, args, t, _, _) => atomic(f, op & 15, args, t, op >= AT_UPDATED)
+    EBuiltin(op, args, t, _) => builtin(f, op, args, t)
+    _ => error(f, "unsupported expression at line {expr_line(e)}")
+  }
+}
+
+fn plain(f: Frame, e: Expr) -> Text {
+  match e {
+    EMember(_, _, _, true, _, _, _, _, _, _) | EMember(_, _, _, _, _, _, _, true, _, _) => ""
+    _ => direct(f, e, 0)
+  }
+}
+
+// A discarded integer computation still evaluates its operands. In
+// particular the arguments of a pure call may have effects themselves.
+// Keep short-circuiting, floating exceptions and observable loads intact.
+fn plain_integer(t: CType) -> bool {
+  is_integer(t) and not is_volatile_ty(t) and not is_atomic_object_ty(t)
+}
+
+fn pure_integer(f: Frame, e: Expr, depth: i64) -> bool {
+  if not plain_integer(expr_ty(e)) { return false; }
+  match e {
+    EInt(_, _, _) | EVar(_, _, _, false, _, _, _) => true
+    EUnary(_, x, _, _) | ECast(x, _, _) => pure_integer(f, x, depth)
+    EBin(_, l, r, _, _) | EComma(l, r, _, _) => pure_integer(f, l, depth) and pure_integer(f, r, depth)
+    ECond(c, a, b, _, _) => pure_integer(f, c, depth) and pure_integer(f, a, depth) and pure_integer(f, b, depth)
+    ECall(EVar(name, _, true, true, false, _, _), args, _, _) if depth < 3 => {
+      for a in args { if not pure_integer(f, a, depth + 1) { return false; } }
+      (f.env.optimized and not f.env.strict_fp and declared_pure(f.tu, name))
+        or pure_integer_callee(f, name, args, depth)
+    }
+    _ => false
+  }
+}
+
+fn pure_return(f: Frame, s: Stmt, depth: i64) -> bool {
+  match s {
+    SBlock(ss, _) => len(ss) == 1 and pure_return(f, ss[0], depth)
+    SReturn(Some(x), _) => pure_integer(f, x, depth)
+    _ => false
+  }
+}
+
+fn pure_integer_call(f: Frame, name: Text, args: List[Expr]) -> bool {
+  pure_integer_callee(f, name, args, 0)
+}
+
+fn pure_integer_callee(f: Frame, name: Text, args: List[Expr], depth: i64) -> bool {
+  let d = match f.defs.find(name) { Some(x) => x, None => return false };
+  if not d.has_body or not d.is_static or d.is_variadic or d.returns_twice
+      or not plain_integer(d.ret_ty) or len(d.params) != len(args) or len(d.locals) != len(args) { return false; }
+  for p in d.params { if not plain_integer(p.ty) { return false; } }
+  pure_return(f, d.body, depth + 1)
+}
+
+// A comma can carry a known value after some required evaluation.
+fn final_operand(e: Expr) -> Expr {
+  match e {
+    EComma(_, r, _, _) => final_operand(r)
+    ECast(x, t, l) if is_integer(t) and is_integer(expr_ty(x)) => ECast(final_operand(x), t, l)
+    _ => e
+  }
+}
+
+// For an integer expression with one Boolean input, evaluating both
+// possible inputs is exhaustive. Keep any effects of obtaining the input
+// and emit just the common result when the two agree.
+fn finite_result(f: Frame, d: FuncDef, args: List[Expr]) -> k::ConstVal {
+  let values = List[Expr]();
+  var bit = -1;
+  for i in 0..len(args) {
+    let x = final_operand(args[i]);
+    let v = known(f, x);
+    if v.ok and not v.is_addr and not v.is_float {
+      values.push(EInt(v.iv, d.params[i].ty, 0));
+    } else {
+      let m = bounds::upper(f.facts, x);
+      if m < 0 or m > 1 or (m == 1 and bit >= 0) { return k::cv_fail(); }
+      if m == 1 { bit = i; }
+      values.push(EInt(0, d.params[i].ty, 0));
+    }
+  }
+  let result = inline_result(f, d, values);
+  if not result.ok { return k::cv_fail(); }
+  if bit >= 0 {
+    values[bit] = EInt(1, d.params[bit].ty, 0);
+    let other = inline_result(f, d, values);
+    if not other.ok or other.iv != result.iv { return k::cv_fail(); }
+  }
+  result
+}
+
+// An integer operation with an identity operand may be dropped when
+// only the store would be observed. Keep volatile and atomic updates.
+fn identity_update(f: Frame, op: i64, lhs: Expr, rhs: Expr, calc: CType) -> bool {
+  if not (op == BIN_ADD or op == BIN_SUB or op == BIN_BOR or op == BIN_BXOR) { return false; }
+  if not is_integer(calc) or not plain_integer(expr_ty(lhs)) { return false; }
+  match lhs { EVar(_, _, _, false, _, _, _) => {}, _ => return false }
+  match rhs {
+    ECall(EVar(name, _, true, true, _, _, _), args, _, _) if len(args) <= 4 and pure_integer_call(f, name, args) => {
+      let d = match f.defs.find(name) { Some(x) => x, None => return false };
+      let value = finite_result(f, d, args);
+      value.ok and value.iv == 0
+    }
+    EInt(n, _, _) => n == 0
+    _ => false
+  }
+}
+
+fn discard(f: Frame, e: Expr) {
+  match e {
+    EInt(_, _, _) => {}
+    EVar(_, _, _, _, _, t, _) if plain_integer(t) or (is_ptr_ty(t) and not is_volatile_ty(t) and not is_atomic_object_ty(t)) => {}
+    ECompoundAssign(op, l, r, t, _, _) if identity_update(f, op, l, r, t) => discard(f, r)
+    EDeref(ptr, t, _) if plain_integer(t) => discard(f, ptr)
+    ECast(x, t, _) | EUnary(_, x, t, _) if is_integer(t) and is_integer(expr_ty(x)) => discard(f, x)
+    EBin(op, l, r, _, _) if op != BIN_LOR and op != BIN_LAND and is_integer(expr_ty(l)) and is_integer(expr_ty(r)) => {
+      discard(f, l);
+      discard(f, r);
+    }
+    ECall(EVar(name, _, true, true, _, _, _), args, _, _) if pure_integer_call(f, name, args) => {
+      for arg in args { discard(f, arg); }
+    }
+    EIncDec(x, inc, _, t, line) => {
+      var place = plain(f, x);
+      if place == "" and plain_integer(expr_ty(x)) and width(f, t) <= 4
+          and (match integer_storage(f.env, t) { TyBool => false, _ => true })
+          and (match x { EVar(_, _, _, false, _, _, _) | EDeref(_, _, _) => true, _ => false }) {
+        address(f, x, 0);
+        place = "(%eax)";
+      }
+      if place != "" and not is_floating(t) and width(f, t) <= 4 and (match integer_storage(f.env, t) { TyBool => false, _ => true }) and scale(f, t) == 1 {
+        let op = if inc { "inc" } else { "dec" };
+        let size = match width(f, t) { 1 => "b", 2 => "w", _ => "l" };
+        emit(f, "{op}{size} {place}");
+      } else { increment(f, x, inc, false, t, line); }
+    }
+    EAssign(l, r, t, _) => {
+      if not immediate_store(f, t, plain(f, l), r) { assign(f, l, r); }
+    }
+    EComma(l, r, _, _) => { discard(f, l); discard(f, r); }
+    ECast(x, t, _) if is_void_ty(t) => discard(f, x)
+    _ => expr(f, e)
+  }
+}
+
+// Materialize floating operands in stable frame slots. All input
+// evaluations finish before the template sees any x87 or XMM register.
+// For a read/write output, use the lvalue address captured earlier.
+fn asm_fp_input(f: Frame, o: ia::Operand, e: Expr, destination: i64) {
+  let t = expr_ty(e);
+  if destination != 0 {
+    emit(f, "movl {mem(f, destination)},%eax");
+    if not by_address(f, t) {
+      if o.width == 8 { emit(f, "movl 4(%eax),%edx"); }
+      emit(f, "movl (%eax),%eax");
+    }
+  } else { expr(f, e); }
+  if by_address(f, t) {
+    emit(f, "leal {mem(f, o.offset)},%ecx");
+    copy_record(f, o.width);
+  } else {
+    emit(f, "movl %eax,{mem(f, o.offset)}");
+    if o.width == 8 { emit(f, "movl %edx,{mem(f, o.offset + 4)}"); }
+  }
+}
+
+fn asm_fp_stack(f: Frame, p: ia::Plan, load: bool) {
+  if p.x87 { emit(f, ia::fp_stack(p, if f.env.code_bits == 16 { "bp" } else { "ebp" }, load)); }
+}
+
+fn asm_outputs(f: Frame, p: ia::Plan, destinations: List[i64]) {
+  // First capture every result, including condition codes, before evaluating
+  // the destination addresses with the usual temporary registers.
+  let positions = List[i64]();
+  asm_fp_stack(f, p, false);
+  for i in 0..p.asm.outputs {
+    let o = p.ops[i];
+    if o.memory or o.reg == 14 { positions.push(0); continue; }
+    if o.reg >= 16 {
+      if o.reg < 32 { emit(f, "{ia::xmm_move(o.width)} %{ia::reg_name(o.reg, 16)},{mem(f, o.offset)}"); }
+      else if o.width == 12 { emit(f, "movw $0,{mem(f, o.offset + 10)}"); }
+      positions.push(o.offset);
+      continue;
+    }
+    let e = p.asm.args[i];
+    let place = plain(f, e);
+    if place != "" and o.width <= 4 and (o.cc == "" or o.width == 1) {
+      if o.cc != "" { emit(f, "set{o.cc} {place}"); }
+      else { emit(f, "{store_op(f, expr_ty(e))} %{ia::reg_name(o.reg, o.width)},{place}"); }
+      positions.push(0);
+      continue;
+    }
+    let at = reserve(f, if o.width >= 8 { o.width } else { 4 });
+    positions.push(at);
+    if o.cc != "" { emit(f, "set{o.cc} {mem(f, at)}"); }
+    else {
+      emit(f, "movl %{ia::reg_name(o.reg, 4)},{mem(f, at)}");
+      for j in 1..(o.width / 4) {
+        emit(f, "movl %{ia::reg_name(ia::adjacent(o.reg, j), 4)},{mem(f, at+4*j)}");
+      }
+    }
+  }
+  for i in 0..p.asm.outputs {
+    let o = p.ops[i];
+    if positions[i] == 0 { continue; }
+    let e = p.asm.args[i];
+    let place = if destinations[i] != 0 { "" } else { direct(f, e, 0) };
+    if destinations[i] != 0 { push(f, mem(f, destinations[i])); }
+    else if place == "" { address(f, e, 0); push(f, "%eax"); }
+    let at = positions[i];
+    if by_address(f, expr_ty(e)) {
+      if place == "" { pop(f, "%ecx"); }
+      else { emit(f, "leal {place},%ecx"); }
+      emit(f, "leal {mem(f, at)},%eax");
+      copy_record(f, o.width);
+      continue;
+    }
+    if o.cc != "" { emit(f, "movzbl {mem(f, at)},%eax"); }
+    else {
+      emit(f, "movl {mem(f, at)},%eax");
+      if o.width == 8 { emit(f, "movl {mem(f, at+4)},%edx"); }
+    }
+    store_value(f, e, place);
+  }
+}
+
+// When an immutable pointer names a fixed object in this very frame,
+// an asm memory operand can use the object directly. In particular all
+// six allocatable registers may be clobbered by the template.
+fn memory_place(f: Frame, e: Expr) -> Text {
+  match e {
+    EDeref(p, _, _) => match unpromote(f, p) {
+      EVar(_, id, false, false, false, _, _) => match f.pointees.find(id) { Some(place) => place, None => "" }
+      EAddr(x, _, _) => plain(f, x)
+      _ => ""
+    }
+    _ => plain(f, e)
+  }
+}
+
+// A write-only operand without '&' can overwrite a consumed input.
+// A matching input or an existing output still owns its register.
+fn reusable(p: ia::Plan, at: i64, byte: bool) -> i64 {
+  let o = p.ops[at];
+  if not o.write or o.read or o.memory or o.width > 4 or ia::contains(p.asm.constraints[at], '&') { return -1; }
+  for x in p.ops { if x.tied == at { return -1; } }
+  for x in p.ops {
+    let r = x.reg;
+    if x.write or x.memory or x.tied >= 0 or x.width > 4 or r < 0 or r == 14 or (byte and (r == 3 or r == 4)) { continue; }
+    var used = false;
+    for i in 0..p.asm.outputs {
+      let y = p.ops[i];
+      if y.reg == r { used = true; }
+      if not y.memory and y.reg >= 0 and y.reg < 14 {
+        for j in 1..(y.width / 4) { if ia::adjacent(y.reg, j) == r { used = true; } }
+      }
+    }
+    if not used { return r; }
+  }
+  -1
+}
+
+fn assembly(f: Frame, a: InlineAsm) {
+  let constants = List[k::ConstVal]();
+  for i in 0..len(a.args) {
+    let cv = known(f, a.args[i]);
+    if cv.ok and cv.is_str and (ia::contains(a.constraints[i], 'i') or ia::contains(a.constraints[i], 's')) {
+      cv.sym = string_name(f, cv.str_bytes, cv.str_elem_size);
+      cv.is_str = false;
+    }
+    constants.push(cv);
+  }
+  let p = ia::plan(f.env, a, f.asm.count, constants, false);
+  f.asm.count += 1;
+  if p.invalid { error(f, p.diagnostic); return; }
+  if f.env.fixed_registers != 0 {
+    for r in [3, 4] {
+      if fixed_index(f, r) {
+        if p.busy[r] {
+          var named = false;
+          for i in 0..len(p.ops) {
+            if p.ops[i].reg != r { continue; }
+            if let EVar(_, id, true, false, _, _, _) = a.args[i] {
+              if id == -16 - r - 3 { named = true; }
+            }
+          }
+          if not named { error(f, "asm conflicts with global register %{ia::reg_name(r, 4)}"); return; }
+        }
+        p.busy[r] = true;
+      }
+    }
+  }
+  for i in 0..len(p.ops) {
+    let o = p.ops[i];
+    if o.imm != "" or o.cc != "" or o.tied >= 0 or o.memory or o.reg >= 16 { continue; }
+    let width = ia::group_width(p, i);
+    if width <= 4 or (o.width == 8 and ia::contains(a.constraints[i], 'A')) { continue; }
+    if not ia::assign_group(p, o, width / 4) { error(f, "asm line {a.line} requires consecutive registers"); return; }
+  }
+  // Satisfy constrained register operands first. A register-or-memory
+  // input can use its original location when no register is left.
+  for priority in 0..3 {
+    for i in 0..len(p.ops) {
+      let o = p.ops[i];
+      if o.imm != "" or o.cc != "" or o.tied >= 0 { continue; }
+      if o.reg >= 0 { continue; }
+      if o.memory {
+        o.imm = memory_place(f, a.args[i]);
+        if o.imm != "" { continue; }
+      }
+      let byte = not o.memory and (o.width == 1 or ia::contains(a.constraints[i], 'q') or ia::contains(a.constraints[i], 'Q'));
+      let c = a.constraints[i];
+      let can_mem = not o.memory and (ia::contains(c, 'm') or ia::contains(c, 'o') or ia::contains(c, 'g'));
+      let flexible = not o.write and can_mem;
+      if priority != (if flexible { 2 } else if byte { 0 } else { 1 }) { continue; }
+      for r in [0, 1, 2, 9, 3, 4] {
+        if not p.busy[r] and (not byte or (r != 3 and r != 4)) {
+          o.reg = r;
+          p.busy[r] = true;
+          break;
+        }
+      }
+      if o.reg < 0 and not flexible { o.reg = reusable(p, i, byte); }
+      if o.reg < 0 and can_mem and o.write {
+        // A directly addressable output is valid even if every register
+        // is occupied by fixed read/write operands. A separate matching
+        // input still needs its register.
+        var tied = false;
+        for x in p.ops { if x.tied == i { tied = true; } }
+        if not tied {
+          o.imm = memory_place(f, a.args[i]);
+          if o.imm != "" { o.memory = true; continue; }
+        }
+      }
+      if o.reg < 0 and flexible {
+        let e = a.args[i];
+        if not is_array_ty(expr_ty(e)) and not is_func_ty(expr_ty(e)) { o.imm = plain(f, e); }
+        if o.imm == "" {
+          // Computed inputs need their own stable address. All inputs
+          // are evaluated before loading any of the fixed registers.
+          let slot = reserve(f, 4);
+          expr(f, e);
+          o.imm = mem(f, slot);
+          emit(f, "movl %eax,{o.imm}");
+        }
+        o.memory = true;
+        continue;
+      }
+      if o.reg < 0 { error(f, "asm line {a.line} out of registers"); return; }
+    }
+  }
+  for r in [3, 4, 9] { if p.busy[r] and not fixed_index(f, r) { f.saved[r] = true; } }
+  // Capture the address of each computed output before loading input
+  // registers. A read/write lvalue such as *next() must be evaluated
+  // exactly once, including when the asm branches to a label.
+  let destinations = List[i64]();
+  for i in 0..a.outputs {
+    let o = p.ops[i];
+    var slot = 0;
+    if not o.memory and o.reg != 14 and direct(f, a.args[i], 0) == "" {
+      slot = reserve(f, 4);
+      address(f, a.args[i], 0);
+      emit(f, "movl %eax,{mem(f, slot)}");
+    }
+    destinations.push(slot);
+  }
+  let inputs = List[Text]();
+  var ready = true;
+  for i in 0..len(p.ops) {
+    let o = p.ops[i];
+    if o.tied >= 0 { o.reg = p.ops[o.tied].reg; }
+    if o.reg >= 16 {
+      o.offset = reserve(f, o.width);
+      if o.read { ready = false; }
+      continue;
+    }
+    if o.imm != "" or o.cc != "" or o.reg == 14 or (not o.memory and not o.read) { continue; }
+    if o.memory or o.width > 4 or (i < a.outputs and destinations[i] != 0) { ready = false; continue; }
+    let load = into_reg(f, a.args[i], "%{ia::reg_name(o.reg, 4)}");
+    if load == "" { ready = false; }
+    inputs.push(load);
+  }
+  if ready {
+    for line in inputs { emit(f, line); }
+  } else {
+    for i in 0..len(p.ops) {
+      let o = p.ops[i];
+      if o.imm != "" or o.cc != "" or o.reg == 14 { continue; }
+      if o.reg >= 16 {
+        if o.read { asm_fp_input(f, o, a.args[i], if i < a.outputs { destinations[i] } else { 0 }); }
+        continue;
+      }
+      if o.memory { address(f, a.args[i], 0); }
+      else if o.read and by_address(f, expr_ty(a.args[i])) {
+        if i < a.outputs and destinations[i] != 0 { emit(f, "movl {mem(f, destinations[i])},%eax"); }
+        else { expr(f, a.args[i]); }
+        var n = o.width;
+        while n >= 4 { n -= 4; push(f, "{n}(%eax)"); }
+        if n > 0 { emit(f, "{extension(f, expr_ty(a.args[i]))} (%eax),%eax"); push(f, "%eax"); }
+        continue;
+      }
+      else if o.read and i < a.outputs and destinations[i] != 0 {
+        let ty = expr_ty(a.args[i]);
+        emit(f, "movl {mem(f, destinations[i])},%eax");
+        if o.width == 8 { emit(f, "movl 4(%eax),%edx"); }
+        emit(f, "{extension(f, ty)} (%eax),%eax");
+      }
+      else if o.read { expr(f, a.args[i]); }
+      else { continue; }
+      if o.width == 8 and not o.memory { push(f, "%edx"); }
+      push(f, "%eax");
+    }
+    var i = len(p.ops);
+    while i > 0 {
+      i -= 1;
+      let o = p.ops[i];
+      if o.imm != "" or o.cc != "" or o.reg == 14 or o.reg >= 16 or (not o.read and not o.memory) { continue; }
+      pop(f, "%{ia::reg_name(o.reg, 4)}");
+      if not o.memory {
+        for j in 1..(o.width / 4) { pop(f, "%{ia::reg_name(ia::adjacent(o.reg, j), 4)}"); }
+      }
+    }
+  }
+  for o in p.ops {
+    if o.reg >= 16 and o.reg < 32 and o.read {
+      emit(f, "{ia::xmm_move(o.width)} {mem(f, o.offset)},%{ia::reg_name(o.reg, 16)}");
+    }
+  }
+  asm_fp_stack(f, p, true);
+  let body = ia::expand(p);
+  if p.invalid { error(f, p.diagnostic); return; }
+  gas::record_refs(f.asm, body);
+  emit(f, body);
+  asm_outputs(f, p, destinations);
+  if len(a.labels) > 0 {
+    let after = fresh(f);
+    emit(f, "jmp {after}");
+    for j in 0..len(a.labels) {
+      emit(f, ".Lstogir_taken{p.id}_{j}:");
+      asm_outputs(f, p, destinations);
+      goto_label(f, a.labels[j]);
+    }
+    emit(f, "{after}:");
+  }
+}
+
+fn case_name(f: Frame, id: i64) -> Text {
+  "{f.done}_case{id}"
+}
+
+// A fixed, in-bounds fill of a write-only local array has just one
+// observable result: the final counter. Require a plain signed int so
+// the loop reaches its bound without wrapping. Leave variable limits,
+// side effects, volatile and atomic stores to normal loop lowering.
+fn unused_fill(f: Frame, init: Option[Stmt], cond: Option[Expr], step: Option[Expr], body: Stmt) -> bool {
+  let id = match step {
+    Some(EIncDec(EVar(_, v, false, false, false, TyInt, _), true, _, _, _)) => v
+    _ => return false
+  };
+  let n = match cond {
+    Some(EBin(8, EVar(_, v, false, false, false, TyInt, _), EInt(k, TyInt, _), _, _))
+        if v == id and k > 0 and k <= 2147483647 => k
+    _ => return false
+  };
+  let index = match init {
+    Some(SExpr(EAssign(x, EInt(0, TyInt, _), _, _), _)) => x
+    _ => return false
+  };
+  match index { EVar(_, v, false, false, false, TyInt, _) if v == id => {} _ => return false }
+  let one = match body { SBlock(ss, _) if len(ss) == 1 => ss[0], _ => body };
+  match one {
+    SExpr(EAssign(EDeref(EBin(14, EVar(_, a, false, false, false, TyArray(elem, count, true, false, _), _),
+        EVar(_, v, false, false, false, TyInt, _), _, _), t, _), rhs, _, _), _)
+        if a >= 0 and a < len(f.written) and not f.written[a] and n <= count and v == id
+            and plain_integer(elem) and plain_integer(t) => {
+      var x = rhs;
+      loop {
+        match x {
+          ECast(arg, ty, _) | EUnary(_, arg, ty, _) if is_integer(ty) => { x = arg; }
+          EInt(_, _, _) => { assign(f, index, EInt(n, TyInt, expr_line(index))); return true; }
+          _ => return false
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+// The nonzero member tested at loop entry is still nonzero on the way
+// to the update if this private object cannot be touched by the body.
+// A switch at the start of an inlined update can then drop its leading
+// zero case. There is no preceding arm that could fall through into it.
+fn guarded_step(f: Frame, cond: Option[Expr], step: Expr, body: Stmt) -> bool {
+  let test = match cond { Some(c) => c, None => return false };
+  let field = match test {
+    EBin(7, x, y, _, _) => {
+      let v = k::eval_const(f.env, y);
+      if not v.ok or v.is_addr or v.is_float or v.iv != 0 or v.hi != 0 { return false; }
+      unpromote(f, x)
+    }
+    _ => return false
+  };
+  let id = match field {
+    EMember(EVar(_, i, false, false, false, obj, _), false, _, false, _, _, _, false, t, _)
+        if is_record_ty(obj) and not is_volatile_ty(obj) and plain_integer(t) and width(f, t) == 4 => i
+    _ => return false
+  };
+  let off = match field { EMember(_, _, pos, _, _, _, _, _, _, _) => pos, _ => return false };
+  if id < 0 or id >= len(f.fn_def.locals) or f.fn_def.locals[id].is_param { return false; }
+  let name = match step { ECall(EVar(n, _, true, true, _, _, _), _, _, _) => n, _ => return false };
+  let args = match step { ECall(_, xs, _, _) => xs, _ => return false };
+  if len(args) == 0 { return false; }
+  match unpromote(f, args[0]) {
+    EAddr(EVar(_, i, false, false, false, _, _), _, _) if i == id => {}
+    _ => return false
+  }
+  let d = match f.defs.find(name) { Some(def) => def, None => return false };
+  if len(d.params) == 0 or not is_void_ty(d.ret_ty) or not d.is_static or len(d.addr_labels) != 0 { return false; }
+  let param = d.params[0].id;
+  let xs = match d.body { SBlock(items, _) if len(items) > 0 => items, _ => return false };
+  if bounds::has_label(body) or bounds::stmt_uses(f.fn_def.body, id, false) != 2
+      or bounds::stmt_uses(d.body, param, true) != 0 { return false; }
+  match xs[0] {
+    SSwitch(e, SBlock(arms, line), cases, has_default, default_id, ln) if len(arms) > 0 => {
+      match unpromote(f, e) {
+        EMember(EVar(_, i, false, false, false, _, _), true, pos, false, _, _, _, false, t, _)
+            if i == param and pos == off and plain_integer(t) and width(f, t) == 4 => {}
+        _ => return false
+      }
+      let first = match arms[0] {
+        SCase(i, b, _) if not bounds::has_label(b) => i
+        _ => return false
+      };
+      let remaining = List[CaseEntry]();
+      for c in cases {
+        if c.case_id == first {
+          if c.lo != 0 or c.hi != 0 { return false; }
+        } else { remaining.push(c); }
+      }
+      if len(remaining) == len(cases) { return false; }
+      let rest = List[Stmt]();
+      for i in 1..len(arms) {
+        if len(rest) == 0 {
+          match arms[i] {
+            SCase(_, _, _) | SDefault(_, _, _) => {}
+            _ => {
+              if bounds::has_label(arms[i]) { return false; }
+              continue;
+            }
+          }
+        }
+        rest.push(arms[i]);
+      }
+      let copy = [SSwitch(e, SBlock(rest, line), remaining, has_default, default_id, ln)];
+      for i in 1..len(xs) { copy.push(xs[i]); }
+      inline_call(f, name, args, Some(SBlock(copy, ln)))
+    }
+    _ => false
+  }
+}
+
+fn loop_body(f: Frame, init: Option[Stmt], cond: Option[Expr], step: Option[Expr], body: Stmt, first: bool) {
+  if first and unused_fill(f, init, cond, step, body) { return; }
+  let top = fresh(f);
+  let test = fresh(f);
+  let next = fresh(f);
+  let end = fresh(f);
+  f.breaks.push(end);
+  f.break_scopes.push(len(f.cleanups));
+  f.continues.push(next);
+  f.continue_scopes.push(len(f.cleanups));
+  if let Some(s) = init { stmt(f, s); }
+  if first { emit(f, "jmp {test}"); }
+  emit(f, "{top}:");
+  let limit = if first { bounds::loop_limit(f.facts, init, cond, step, body) } else { None };
+  match limit {
+    Some(a) => {
+      let m = f.facts.mask[a.id];
+      let prev = f.facts.ceiling[a.id];
+      f.facts.ceiling[a.id] = a.upper;
+      f.facts.mask[a.id] = m & bounds::low_bits(a.upper);
+      match body {
+        SBlock(xs, _) => {
+          block_locals(f, xs);
+          for i in 0..len(xs) {
+            if i == a.last {
+              f.facts.mask[a.id] = m;
+              f.facts.ceiling[a.id] = prev;
+            }
+            stmt(f, xs[i]);
+          }
+        }
+        _ => stmt(f, body)
+      }
+      f.facts.mask[a.id] = m;
+      f.facts.ceiling[a.id] = prev;
+    }
+    None => stmt(f, body)
+  }
+  emit(f, "{next}:");
+  if let Some(s) = step { if not first or not guarded_step(f, cond, s, body) { discard(f, s); } }
+  emit(f, "{test}:");
+  match cond {
+    Some(c) => condition(f, c, top, true)
+    None => emit(f, "jmp {top}")
+  }
+  emit(f, "{end}:");
+  f.continues.pop();
+  f.continue_scopes.pop();
+  f.breaks.pop();
+  f.break_scopes.pop();
+}
+
+fn unwind(f: Frame, depth: i64) {
+  let saved = f.depth;
+  var i = len(f.cleanups);
+  while i > depth {
+    i -= 1;
+    match f.cleanups[i] {
+      Cleanup(call) => discard(f, call)
+      RestoreStack(slot, mark) => {
+        emit(f, "movl {mem(f, slot)},%esp");
+        f.depth = mark;
+      }
+    }
+  }
+  f.depth = saved;
+}
+
+fn goto_label(f: Frame, name: Text) {
+  f.emitted_goto = true;
+  if let Some(d) = f.fn_def.label_vla_depth.find(name) { unwind(f, f.cleanup_base + d); }
+  emit(f, "jmp {label(f, name)}");
+}
+
+fn exits(f: Frame, s: Stmt) -> bool {
+  match s {
+    SExpr(EBuiltin(op, _, _, _), _) if op == BI_UNREACHABLE or op == BI_TRAP => true
+    SBreak(_) | SContinue(_) | SGoto(_, _) | SReturn(_, _) | SGotoExpr(_, _) => true
+    SBlock(xs, _) | SCleanup(_, xs, _) => len(xs) > 0 and exits(f, xs[len(xs) - 1])
+    SCase(_, b, _) | SDefault(_, b, _) | SLabel(_, b, _) => exits(f, b)
+    SIf(c, y, n, _) => {
+      if not bounds::has_label(s) {
+        let v = predict_value(f, c);
+        if v.ok and not v.is_addr {
+          if k::cv_truth(v) { return exits(f, y); }
+          return match n { Some(other) => exits(f, other), None => false };
+        }
+      }
+      match n { Some(other) => exits(f, y) and exits(f, other), None => false }
+    }
+    _ => false
+  }
+}
+
+// The x86 atomic headers specialize templates via switch (sizeof(*p)).
+// Keep fallthrough after the selected arm. For a non-flat switch or a
+// label that could be reached independently use normal dispatch instead.
+fn constant_switch(f: Frame, e: Expr, body: Stmt, cases: List[CaseEntry], fallback: i64) -> bool {
+  let direct = known(f, e);
+  let cv = if direct.ok { direct } else { predict_value(f, e) };
+  if not cv.ok or cv.is_addr or cv.is_float { return false; }
+  let items = match body { SBlock(xs, _) => xs, _ => return false };
+  let ty = integer_promote(integer_storage(f.env, expr_ty(e)));
+  let key = k::trunc_to_ty(f.env, cv.iv, ty);
+  var selected = fallback;
+  for c in cases {
+    let lo = k::trunc_to_ty(f.env, c.lo, ty);
+    let hi = k::trunc_to_ty(f.env, c.hi, ty);
+    if be::ule64(key - lo, hi - lo) { selected = c.case_id; }
+  }
+  var start = -1;
+  for i in 0..len(items) {
+    var s = items[i];
+    loop {
+      match s {
+        SCase(id, b, _) | SDefault(id, b, _) => {
+          if id == selected { start = i; }
+          s = b;
+        }
+        _ => break
+      }
+    }
+    if bounds::has_label(s) { return false; }
+  }
+  if start < 0 and selected >= 0 { return false; }
+  // A known result need not be a constant expression. Preserve all
+  // effects of the selector, even if there is no matching case.
+  if not direct.ok { discard(f, e); }
+  if start < 0 { return true; }
+  for i in start..len(items) {
+    stmt(f, items[i]);
+    if exits(f, items[i]) { break; }
+  }
+  true
+}
+
+// A test can use a just-stored value through casts and a single
+// argument of a direct call. No expression on this path can clobber
+// the object before its read. Keep both the store and call effects.
+fn forward_test(f: Frame, lhs: Expr, rhs: Expr, test: Expr) -> Expr {
+  match test {
+    EUnary(op, x, t, l) => EUnary(op, forward_test(f, lhs, rhs, x), t, l)
+    ECast(x, t, l) => ECast(forward_test(f, lhs, rhs, x), t, l)
+    ECall(c, args, t, l) if len(args) == 1 => match c {
+      EVar(_, id, true, true, false, _, _) if id != -2 => ECall(c, [forward_test(f, lhs, rhs, args[0])], t, l)
+      _ => test
+    }
+    EDeref(EBin(BIN_ADD, EVar(_, id, false, false, false, at, _), sub, _, _), t, line)
+        if is_array_ty(at) and plain_integer(t) and fold::small(f.env, t)
+           and (match rhs { EInt(_, _, _) => true, _ => false }) => match lhs {
+      EDeref(EBin(BIN_ADD, EVar(_, other, false, false, false, _, _), idx, _, _), ty, _)
+          if id == other and types_compat(f.env, ty, t) and plain_integer(ty)
+          and (match idx { EInt(_, _, _) => bounds::same(f.env, idx, sub), _ => false }) =>
+        fact(f, predict_value(f, rhs), t, line, test)
+      _ => test
+    }
+    EVar(_, id, false, false, false, t, l) if not is_volatile_ty(t) and not is_atomic_object_ty(t) => match lhs {
+      EVar(_, who, false, false, false, _, _) if who == id => {
+        // A label can enter the body, but never the test. Use the
+        // post-store binding before retiring it at the alternate entry.
+        let v = if f.bindings.has?(id) { known(f, test) } else { predict_value(f, rhs) };
+        fact(f, v, t, l, test)
+      }
+      _ => test
+    }
+    EMember(EVar(_, id, false, false, false, pt, _), true, off, false, _, _, _, false, t, l)
+        if id >= 0 and id < len(f.written) and not f.written[id] and not is_volatile_ty(pt)
+           and not is_atomic_object_ty(pt) and fold::small(f.env, t) and not is_atomic_object_ty(t) => match lhs {
+      EMember(EVar(_, who, false, false, false, _, _), true, pos, false, _, _, _, false, st, _)
+          if id == who and pos == off and types_compat(f.env, st, t) => fact(f, predict_value(f, rhs), t, l, test)
+      _ => test
+    }
+    _ => test
+  }
+}
+
+// Even an escaped variable can supply a bit mask to the first copy
+// after an assignment, before a subsequent call could clobber it.
+fn first_copy(f: Frame, e: Expr, id: i64, mask: i64) {
+  match e {
+    ECast(x, _, _) | EUnary(_, x, _, _) => first_copy(f, x, id, mask)
+    EBin(_, a, b, _, _) if k::eval_const(f.env, b).ok => first_copy(f, a, id, mask)
+    EStmtExpr(ss, _, _, _) if len(ss) > 0 => match ss[0] {
+      SLocalInit(to, t, items, true, _) if len(items) == 1 and fold::small(f.env, t)
+          and not f.written[to] and not f.facts.taken[to] => match items[0].expr {
+        EVar(_, src, false, false, false, _, _) if src == id =>
+          { f.facts.mask[to] = k::trunc_to_ty(f.env, mask, t); }
+        _ => {}
+      }
+      _ => {}
+    }
+    _ => {}
+  }
+}
+
+record Alternatives {
+  id: i64,
+  a: Expr,
+  b: Expr,
+}
+
+// Recover both values at the join of a conditional compound assignment.
+// This is useful even if their union is not a contiguous range.
+fn alternatives(f: Frame, s: Stmt) -> Option[Alternatives] {
+  match s {
+    SIf(c, SExpr(ECompoundAssign(op, EVar(_, id, false, false, false, t, _), rhs, ot, _, l), _), None, _)
+        if id >= 0 and id < len(f.written) and not f.facts.taken[id] and f.bindings.has?(id)
+           and fold::small(f.env, t) and fold::small(f.env, ot) and not is_atomic_object_ty(t) => {
+      let a = match f.bindings.find(id) { Some(x) => x, None => return None };
+      let writes = List[bool]();
+      for _ in f.written { writes.push(false); }
+      mark_addr_expr(c, writes, writes);
+      mark_addr_expr(rhs, writes, writes);
+      if writes[id] { return None; }
+      let v = predict_value(f, EBin(op, ECast(a, ot, l), ECast(rhs, ot, l), ot, l));
+      if not v.ok or v.is_addr or v.is_float { return None; }
+      Some(Alternatives { id: id, a: a, b: EInt(k::trunc_to_ty(f.env, v.iv, t), t, l) })
+    }
+    _ => None
+  }
+}
+
+fn after_store(f: Frame, prev: Stmt, item: Stmt, joined: Option[Alternatives]) -> Stmt {
+  match item {
+    SDoWhile(b, EInt(0, t, l), ln) => return SDoWhile(after_store(f, prev, b, joined), EInt(0, t, l), ln)
+    SBlock(xs, l) if len(xs) == 1 => return SBlock([after_store(f, prev, xs[0], joined)], l)
+    SIf(c, y, n, line) => {
+      if let Some(values) = joined {
+        let locals = Map[i64, Expr]();
+        locals.put(values.id, values.a);
+        let a = k::eval_const(f.env, substitute(f.env, locals, false, c));
+        locals.put(values.id, values.b);
+        let b = k::eval_const(f.env, substitute(f.env, locals, false, c));
+        if a.ok and b.ok and not a.is_addr and not b.is_addr and k::cv_truth(a) == k::cv_truth(b) {
+          return SIf(EInt(if k::cv_truth(a) { 1 } else { 0 }, TyInt, line), y, n, line);
+        }
+      }
+      match prev {
+        SExpr(EAssign(lhs, rhs, _, _), _) => return SIf(forward_test(f, lhs, rhs, c), y, n, line)
+        _ => {}
+      }
+    }
+    SReturn(Some(x), _) => match prev {
+      SExpr(EAssign(EVar(_, id, false, false, false, t, _), rhs, _, _), _)
+          if fold::small(f.env, t) and not is_atomic_object_ty(t) =>
+        first_copy(f, x, id, k::trunc_to_ty(f.env, bounds::possible(f.facts, rhs), t))
+      _ => {}
+    }
+    _ => {}
+  }
+  item
+}
+
+// Short-lived facts for statement lists. These are valid only between
+// a definite assignment and the next possible write, escape or alternate
+// entry. A parameter may also carry a constant on entry to an inline call.
+fn local_assignment(f: Frame, active: List[i64], s: Stmt) {
+  match s {
+    SCase(_, body, _) | SDefault(_, body, _) | SLabel(_, body, _) => local_assignment(f, active, body)
+    SExpr(EAssign(EVar(_, id, false, false, false, t, _), rhs, _, _), _)
+        if id >= 0 and id < len(f.written) and not f.facts.taken[id] and f.written[id] and not trackable(f, id, t) =>
+      local_value(f, active, id, t, rhs)
+    SLocalInit(id, t, xs, true, _) if f.written[id] and len(xs) == 1
+        and not trackable(f, id, t) and (not f.facts.taken[id] or not bounds::has_label(f.facts.body)) =>
+      local_value(f, active, id, t, xs[0].expr)
+    _ => {}
+  }
+}
+
+fn local_value(f: Frame, active: List[i64], id: i64, t: CType, rhs: Expr) {
+  if f.bindings.has?(id) or (not fold::small(f.env, t) and not is_ptr_ty(t))
+      or is_volatile_ty(t) or is_atomic_object_ty(t) { return; }
+  let v = predict_value(f, rhs);
+  if v.ok and not v.is_addr and not v.is_float {
+    f.bindings.put(id, EInt(k::trunc_to_ty(f.env, v.iv, t), t, 0));
+    active.push(id);
+  }
+}
+
+fn block_values(f: Frame, stmts: List[Stmt], unreachable: bool, active: List[i64], root: bool) {
+  block_locals(f, stmts);
+  var dead = unreachable;
+  let writes = List[bool]();
+  var joined: Option[Alternatives] = None;
+  for i in 0..len(stmts) {
+    var item = if i == 0 { stmts[i] } else { after_store(f, stmts[i-1], stmts[i], joined) };
+    // A scalar assignment with a read-only right side cannot change
+    // a distinct local array. Limit the earlier store to a constant so
+    // a new value of the scalar cannot change the forwarded expression.
+    if i >= 2 {
+      if let SIf(test, yes, no, line) = item {
+        if let SExpr(EAssign(EVar(_, _, false, false, false, ty, _), value, _, _), _) = stmts[i-1] {
+          if let SExpr(EAssign(lhs, rhs, _, _), _) = stmts[i-2] {
+            if (match lhs { EDeref(_, _, _) => true, _ => false })
+                and (match rhs { EInt(_, _, _) => true, _ => false })
+                and plain_integer(ty) and pure_integer(f, value, 0) {
+              item = SIf(forward_test(f, lhs, rhs, test), yes, no, line);
+            }
+          }
+        }
+      }
+    }
+    // Only at function scope is there no enclosing switch or later arm
+    // that could jump back into this suffix. Without an earlier goto or
+    // an address-taken label, all jumps within the suffix are dead too.
+    if dead and root and not f.emitted_goto and len(f.fn_def.addr_labels) == 0 { break; }
+    if dead and not bounds::has_label(item) { continue; }
+    joined = alternatives(f, item);
+    if len(active) > 0 {
+      if len(writes) == 0 { for _ in f.written { writes.push(false); } }
+      for id in active { writes[id] = false; }
+      mark_addr_stmt(item, writes, writes);
+      let entry = bounds::has_label(item);
+      var j = len(active);
+      while j > 0 {
+        j -= 1;
+        let id = active[j];
+        if entry or writes[id] {
+          loom::remove(f.bindings, id);
+          active[j] = active[len(active)-1];
+          active.pop();
+        }
+      }
+    }
+    // A range checked before copying a member is valid for just the
+    // following statement, with no intervening writes or alternate entry.
+    // Compiler temporaries end with the full expression. local_slot
+    // and compound literals raise live_locals when a longer lifetime
+    // is required, including inside a statement expression.
+    let scratch = f.bytes;
+    let checked = ranges::checked_copy(f.ranges, f.facts.taken, stmts, i);
+    if checked >= 0 {
+      let prior = f.facts.ceiling[checked];
+      if not bounds::has_label(item) {
+        if let Some(m) = f.ranges.locals.find(checked) { f.facts.ceiling[checked] = m; }
+      }
+      stmt(f, item);
+      f.facts.ceiling[checked] = prior;
+      loom::remove(f.ranges.locals, checked);
+    } else { stmt(f, item); }
+    release_scratch(f, scratch);
+    local_assignment(f, active, item);
+    dead = exits(f, item);
+  }
+  for id in active { loom::remove(f.bindings, id); }
+}
+
+fn statement_list(f: Frame, stmts: List[Stmt], unreachable: bool) {
+  block_values(f, stmts, unreachable, List[i64](), false);
+}
+
+fn trackable(f: Frame, id: i64, t: CType) -> bool {
+  id >= 0 and id < len(f.facts.unordered) and not f.facts.unordered[id] and not f.facts.taken[id]
+    and fold::small(f.env, t) and not is_atomic_object_ty(t)
+}
+
+fn track(f: Frame, id: i64, t: CType, x: Expr) {
+  let v = predict_value(f, x);
+  if v.ok and not v.is_float and not v.is_addr {
+    f.bindings.put(id, EInt(k::trunc_to_ty(f.env, v.iv, t), t, 0));
+  } else { loom::remove(f.bindings, id); }
+}
+
+fn stmt(f: Frame, s: Stmt) {
+  if f.failed { return; }
+  match s {
+    SBlock(stmts, _) => statement_list(f, stmts, false)
+    SEmpty(_) => {}
+    SVlaScope(items, _) => {
+      let slot = reserve(f, 4);
+      let mark = f.depth;
+      emit(f, "movl %esp,{mem(f, slot)}");
+      f.cleanups.push(RestoreStack(slot, mark));
+      statement_list(f, items, false);
+      f.cleanups.pop();
+      f.depth = mark;
+      if len(items) == 0 or not exits(f, items[len(items)-1]) { emit(f, "movl {mem(f, slot)},%esp"); }
+    }
+    SCleanup(call, body, _) => {
+      f.cleanups.push(Cleanup(call));
+      block_locals(f, body);
+      for item in body { stmt(f, item); }
+      f.cleanups.pop();
+      if len(body) == 0 or not exits(f, body[len(body)-1]) { discard(f, call); }
+    }
+    SExpr(e, _) => {
+      discard(f, discarded(f.tu, f.defs, e));
+      match e {
+        EAssign(EVar(_, id, false, false, false, t, _), rhs, _, _) if trackable(f, id, t) => track(f, id, t, rhs)
+        ECompoundAssign(op, lhs, rhs, opt, _, line) => match lhs {
+          EVar(_, id, false, false, false, t, _) if trackable(f, id, t) => {
+            let x = EBin(op, ECast(lhs, opt, line), ECast(rhs, opt, line), opt, line);
+            track(f, id, t, x);
+          }
+          _ => {}
+        }
+        _ => {}
+      }
+    }
+    SAsm(a) => {
+      let mark = f.bytes;
+      assembly(f, a);
+      release_scratch(f, mark);
+    }
+    SLocalInit(id, ty, items, init, _) => {
+      local_slot(f, id);
+      let fill = f.fn_def.locals[id].auto_fill;
+      if f.fn_def.locals[id].is_vla {
+        imm(f, 1, "%eax");
+        scale_runtime(f, ty, "%eax");
+        emit(f, "subl %eax,%esp");
+        let align = f.fn_def.locals[id].align;
+        let mask = if align > 16 { 0-align } else { -16 };
+        emit(f, "andl ${mask},%esp");
+        emit(f, "movl %esp,{mem(f, local_slot(f, id))}");
+        if fill >= 0 {
+          let di = borrow_index(f, 4);
+          emit(f, "movl %eax,%ecx");
+          emit(f, "movl %esp,%edi");
+          imm(f, fill, "%eax");
+          emit(f, "rep stosb");
+          return_index(f, 4, di);
+        }
+        f.dynamic = true;
+        f.depth = 0;
+        return;
+      }
+      if fill >= 0 {
+        let bytes = type_size(f.env, ty);
+        let pos = local_slot(f, id);
+        let align = local_alignment(f, id);
+        if align == 0 and bytes <= 12 {
+          let word = fill * 16843009;
+          for i in 0..bytes / 4 { emit(f, "movl ${word},{mem(f, pos + i * 4)}"); }
+          for i in (bytes / 4) * 4..bytes { emit(f, "movb ${fill},{mem(f, pos + i)}"); }
+        } else {
+          let di = borrow_index(f, 4);
+          slot_address(f, pos, align, 0, "%edi");
+          imm(f, fill, "%eax");
+          imm(f, bytes, "%ecx");
+          emit(f, "rep stosb");
+          return_index(f, 4, di);
+        }
+        return;
+      }
+      if init {
+        if not f.fn_def.locals[id].referenced and not f.written[id] and discardable_init(ty) {
+          for it in items { discard(f, it.expr); }
+          return;
+        }
+        if len(items) == 1 {
+          if is_record_ty(ty) and not f.written[id] and not is_volatile_ty(ty) {
+            let src = record_source(f, items[0].expr);
+            if src.ok { f.records.put(id, src); }
+          }
+          bind(f, f.bindings, f.written, id, ty, items[0].expr);
+          if trackable(f, id, ty) { track(f, id, ty, items[0].expr); }
+          if not f.written[id] and fold::small(f.env, ty) and not f.facts.taken[id] {
+            let limit = initializer_limit(f, items[0].expr, ty);
+            f.facts.ceiling[id] = limit;
+            if limit >= 0 { f.facts.mask[id] = f.facts.mask[id] & bounds::low_bits(limit); }
+            f.facts.mask[id] = f.facts.mask[id] & k::trunc_to_ty(f.env, bounds::possible(f.facts, items[0].expr), ty);
+          }
+          if is_ptr_ty(ty) and not f.written[id] and not is_volatile_ty(ty) {
+            // A constant table lookup can return the address of an entry.
+            // Keep the actual call and fold only reads of immutable data.
+            if not f.facts.taken[id] and not is_atomic_object_ty(ty) {
+              if let ECall(EVar(name, n, true, true, false, _, _), args, _, _) = items[0].expr {
+                if n != -2 {
+                  let src = predicted_call(f, name, args);
+                  if src.ok and src.is_addr and not src.is_str { f.records.put(id, src); }
+                }
+              }
+            }
+            match unpromote(f, items[0].expr) {
+              EAddr(x, _, _) => {
+                let place = plain(f, x);
+                if place != "" { f.pointees.put(id, place); }
+              }
+              _ => {}
+            }
+          }
+        }
+        init_object(f, local_slot(f, id), local_alignment(f, id), ty, items);
+      }
+    }
+    SReturn(result, _) => {
+      if let Some(e) = result {
+        expr(f, e);
+        if f.sret != 0 {
+          emit(f, "movl {mem(f, f.sret)},%ecx");
+          match unqual(f.fn_def.ret_ty) {
+            TyStruct(tag) | TyUnion(tag) if f.env.tags[tag].size_var >= 0 =>
+              copy_sized(f, 0, size_local(f.env, tag, f.fn_def.name))
+            _ => copy_record(f, type_size(f.env, f.fn_def.ret_ty))
+          }
+        }
+      }
+      if len(f.cleanups) > f.cleanup_base {
+        let save = not is_void_ty(f.fn_def.ret_ty);
+        let wide = word64(f, f.fn_def.ret_ty);
+        // Stack restoration may discard everything pushed after a
+        // dynamic allocation. Preserve the result in the fixed frame.
+        let slot = if save { reserve(f, if wide { 8 } else { 4 }) } else { 0 };
+        if save { emit(f, "movl %eax,{mem(f, slot)}"); }
+        if wide { emit(f, "movl %edx,{mem(f, slot+4)}"); }
+        unwind(f, f.cleanup_base);
+        if wide { emit(f, "movl {mem(f, slot+4)},%edx"); }
+        if save { emit(f, "movl {mem(f, slot)},%eax"); }
+      }
+      emit(f, "jmp {f.done}");
+    }
+    SIf(c, y, n, _) => {
+      let v = known(f, c);
+      let cv = if v.ok { v } else { predict_value(f, c) };
+      if cv.ok and not cv.is_addr and not cv.is_float and not bounds::has_label(s) {
+        if not v.ok { discard(f, c); }
+        if cv.iv != 0 { stmt(f, y); }
+        else if let Some(other) = n { stmt(f, other); }
+        return;
+      }
+      let other = fresh(f);
+      condition(f, c, other, false);
+      match y {
+        SBlock(items, _) if cv.ok and not cv.is_addr and not k::cv_truth(cv) =>
+          statement_list(f, items, true)
+        _ => stmt(f, y)
+      }
+      match n {
+        None => emit(f, "{other}:")
+        Some(body) => {
+          let end = fresh(f);
+          emit(f, "jmp {end}");
+          emit(f, "{other}:");
+          stmt(f, body);
+          emit(f, "{end}:");
+        }
+      }
+    }
+    SWhile(c, b, _) => loop_body(f, None, Some(c), None, b, true)
+    SDoWhile(b, c, _) => loop_body(f, None, Some(c), None, b, false)
+    SFor(init, cond, step, b, _) => loop_body(f, init, cond, step, b, true)
+    SContinue(_) => {
+      unwind(f, f.continue_scopes[len(f.continues)-1]);
+      emit(f, "jmp {f.continues[len(f.continues)-1]}");
+    }
+    SBreak(_) => {
+      unwind(f, f.break_scopes[len(f.breaks)-1]);
+      emit(f, "jmp {f.breaks[len(f.breaks)-1]}");
+    }
+    SLabel(name, b, _) => { emit(f, "{label(f, name)}:"); stmt(f, b); }
+    SGoto(name, _) => goto_label(f, name)
+    SGotoExpr(x, _) => {
+      // The constant evaluator represents &&label by the function's
+      // label ID, including in static jump-table initializers.
+      expr(f, x);
+      for entry in f.fn_def.addr_labels {
+        let next = fresh(f);
+        emit(f, "cmpl ${entry.id},%eax");
+        emit(f, "jne {next}");
+        goto_label(f, entry.name);
+        emit(f, "{next}:");
+      }
+      emit(f, "ud2");
+    }
+    SSwitch(e, b, cases, has_default, id, _) => {
+      let end = fresh(f);
+      f.breaks.push(end);
+      f.break_scopes.push(len(f.cleanups));
+      if constant_switch(f, e, b, cases, id) {
+        emit(f, "{end}:");
+        f.breaks.pop();
+        f.break_scopes.pop();
+        return;
+      }
+      expr(f, e);
+      for c in cases {
+        let target = case_name(f, c.case_id);
+        if word64(f, expr_ty(e)) {
+          let skip = fresh(f);
+          if c.hi != c.lo {
+            // Subtract the full 64-bit low endpoint, then compare the
+            // unsigned difference to the span without disturbing edx:eax.
+            let span = c.hi - c.lo;
+            f.saved[9] = true;
+            emit(f, "movl %eax,%ecx");
+            emit(f, "movl %edx,%ebx");
+            emit(f, "subl ${literal32(c.lo)},%ecx");
+            emit(f, "sbbl ${literal32(be::bit_shr(c.lo, 32))},%ebx");
+            emit(f, "cmpl ${literal32(be::bit_shr(span, 32))},%ebx");
+            emit(f, "jb {target}");
+            emit(f, "ja {skip}");
+            emit(f, "cmpl ${literal32(span)},%ecx");
+            emit(f, "jbe {target}");
+            emit(f, "{skip}:");
+            continue;
+          }
+          emit(f, "cmpl ${literal32(be::bit_shr(c.lo, 32))},%edx");
+          emit(f, "jne {skip}");
+          emit(f, "cmpl ${literal32(c.lo)},%eax");
+          emit(f, "je {target}");
+          emit(f, "{skip}:");
+        } else if c.lo == c.hi {
+          emit(f, "cmpl ${literal32(c.lo)},%eax");
+          emit(f, "je {target}");
+        } else {
+          emit(f, "leal {literal32(0 - c.lo)}(%eax),%ecx");
+          emit(f, "cmpl ${literal32(c.hi - c.lo)},%ecx");
+          emit(f, "jbe {target}");
+        }
+      }
+      if has_default { emit(f, "jmp {case_name(f, id)}"); }
+      else { emit(f, "jmp {end}"); }
+      stmt(f, b);
+      emit(f, "{end}:");
+      f.breaks.pop();
+      f.break_scopes.pop();
+    }
+    SCase(id, b, _) | SDefault(id, b, _) => { emit(f, "{case_name(f, id)}:"); stmt(f, b); }
+    _ => error(f, "unsupported dynamic scope")
+  }
+}
+
+// Read the guard in ECX after saving register parameters. Neither word
+// of an EDX:EAX return value may be overwritten at the common exit.
+fn guard_got(f: Frame) -> Text {
+  let here = fresh(f);
+  "call {here}\n{here}:\npopl %ecx\naddl $_GLOBAL_OFFSET_TABLE_+(.-{here}),%ecx\n"
+}
+
+fn guard_load(f: Frame) -> Text {
+  let p = f.env.protection;
+  let name = if p.use_global { "__stack_chk_guard" } else { p.symbol };
+  let seg = if p.use_global { "" } else { "%{p.segment}:" };
+  if name == "" { return "movl {seg}{p.offset},%ecx\n"; }
+  f.asm.refs.push(name);
+  if not f.pic { return "movl {seg}{name},%ecx\n"; }
+  "{guard_got(f)}movl {name}@GOT(%ecx),%ecx\nmovl {seg}(%ecx),%ecx\n"
+}
+
+fn compile(tu: TransUnit, state: gas::Assembly, u: i64, defs: Map[Text, FuncDef], globals: Map[Text, GlobalVar], def: FuncDef, pic: bool, program: ranges::Program) {
+  let taken = List[bool]();
+  let written = analyze_locals(def, taken);
+  let protected = protect_frame(tu, def, taken);
+  let f = Frame {
+    tu: tu, env: tu.env, ranges: ranges::scope(program), asm: state, u: u, defs: defs, globals: globals, fn_def: def, emitted_goto: false, dynamic: false,
+    calls: [def.name], bindings: Map[i64, Expr](), pointees: Map[i64, Text](), records: Map[i64, k::ConstVal](), written: written, facts: bounds::analyze(tu.env, def, written), peak: 0, live_locals: 0,
+    lines: List[Text](), got_sites: List[i64](), got_regs: List[Text](),
+    slots: List[i64](), reusable: List[LocalSlot](), subtree_end: List[i64](), saved: List[bool](),
+    bytes: 0, depth: 0, va_offset: 8, done: "", sret: 0, frame_address: false,
+    cleanups: List[ExitAction](), cleanup_base: 0, break_scopes: List[i64](), continue_scopes: List[i64](),
+    breaks: List[Text](),
+    continues: List[Text](), pic: pic, failed: false,
+  };
+  f.done = fresh(f);
+  // Bound immutable arguments of a private function from all its known
+  // call sites. An escaping address or opaque reference rules this out.
+  if def.is_static and def.references == def.direct_calls {
+    for param in def.params {
+      let id = param.id;
+      if written[id] or f.facts.taken[id] or not is_integer(param.ty)
+          or is_volatile_ty(param.ty) or is_atomic_object_ty(param.ty) { continue; }
+      let m = ranges::parameter(program, def, id, 0);
+      if m >= 0 {
+        f.facts.ceiling[id] = m;
+        f.facts.mask[id] = f.facts.mask[id] & bounds::low_bits(m);
+        if m == 0 { f.bindings.put(id, EInt(0, param.ty, 0)); }
+      }
+    }
+  }
+  bind_assignments(f);
+  for _ in 0..10 { f.saved.push(false); }
+  for _ in def.locals { f.slots.push(0); }
+  let regs = regparm(f, def.name, def.is_variadic);
+  // A push both reserves the parameter's stack slot and initializes it.
+  let params = List[Text]();
+  // Reserve -4(%ebp) before laying out register arguments or locals.
+  if protected { reserve(f, 4); params.push("%ecx"); }
+  var r = 0;
+  if memory_result(f, def.ret_ty) {
+    if regs > 0 {
+      f.sret = reserve(f, 4);
+      params.push("%eax");
+      r += 1;
+    } else { f.sret = 8; f.va_offset += 4; }
+  }
+  let vector_ids = List[i64]();
+  let vector_regs = List[Text]();
+  var mm = 0;
+  var xmm = 0;
+  for a in def.params {
+    let abi_ty = param_abi_ty(f.env, a.ty);
+    let n = arg_size(f, abi_ty);
+    let vr = if def.is_variadic { "" } else { vector_register(f, abi_ty, mm, xmm) };
+    if vr != "" {
+      if n == 8 { mm += 1; } else { xmm += 1; }
+      vector_ids.push(a.id);
+      vector_regs.push(vr);
+    } else if register_arg(f, abi_ty) and r + n / 4 <= regs {
+      let pos = reserve(f, n);
+      f.slots[a.id] = pos;
+      for i in 0..n/4 {
+        params.push(arg_reg(r + n / 4 - 1 - i));
+      }
+      r += n / 4;
+    } else {
+      if register_arg(f, abi_ty) { r = regs; }
+      let align = arg_alignment(f, abi_ty);
+      f.va_offset += (8 - f.va_offset) & (align - 1);
+      f.slots[a.id] = f.va_offset;
+      f.va_offset += n;
+    }
+  }
+  if def.apply_id >= 0 {
+    let pos = reserve(f, 64);
+    f.slots[def.apply_id] = pos;
+    for i in 0..3 {
+      emit(f, "movl {arg_reg(i)},{mem(f, pos + i*4)}");
+      if f.env.i386_sse != 0 { emit(f, "movups %xmm{i},{mem(f, pos + 16 + i*16)}"); }
+    }
+    emit(f, "leal 8(%ebp),%eax");
+    emit(f, "movl %eax,{mem(f, pos + 12)}");
+  }
+  if protected { emit(f, "{guard_load(f)}movl %ecx,-4(%ebp)"); }
+  // GPR arguments occupy consecutive push slots below the optional guard.
+  for i in 0..len(vector_ids) {
+    let id = vector_ids[i];
+    let n = type_size(f.env, def.locals[id].ty);
+    let pos = reserve_aligned(f, n, n);
+    f.slots[id] = pos;
+    emit(f, "{vector_move(n)} {vector_regs[i]},{mem(f, pos)}");
+  }
+  if mm > 0 { emit(f, "emms"); }
+  let result = local_eval::closed(tu, defs, def);
+  if result.ok {
+    if not is_void_ty(def.ret_ty) { imm_value(f, result.iv, def.ret_ty); }
+  } else { inline_body(f, -1, None, List[i64]()); }
+  if def.name == "main" and is_integer(def.ret_ty) { imm_value(f, 0, def.ret_ty); }
+  if f.depth != 0 and not f.failed { error(f, "unbalanced stack"); }
+  if f.failed { state.failed = true; return; }
+  f.bytes = f.peak;
+  let got = share_got(f);
+  let b = loom::text_builder();
+  let name = def.name;
+  be::sym_intern(u, name, if def.is_static { 0 } else { 1 });
+  // Unlike a native code section the function text is emitted by gas.
+  // Keep its binding and visibility directives even without any callers.
+  state.refs.push(name);
+  var sec = ".text";
+  if let Some(a) = tu.symbol_attrs.find(name) { if a.section != "" { sec = a.section; } }
+  loom::add_text(b, ".section {sec},\"ax\",@progbits\n");
+  if tu.env.code_bits == 16 { loom::add_text(b, ".code16gcc\n"); }
+  else { loom::add_text(b, ".code32\n"); }
+  let align = gas::function_alignment(tu, name, 1);
+  if align > 1 { loom::add_text(b, ".balign {align}\n"); }
+  if not def.is_static { loom::add_text(b, ".globl {name}\n"); }
+  loom::add_text(b, gas::patch_entry(tu, name, true));
+  loom::add_text(b, ".type {name},@function\n{name}:\n");
+  loom::add_text(b, gas::landing_pad(tu, name));
+  loom::add_text(b, gas::patch_entry(tu, name, false));
+  loom::add_text(b, gas::profile_entry(tu, name));
+  var saves = 0;
+  for k in [3, 4, 9] { if f.saved[k] { saves += 4; } }
+  if tu.env.code_bits == 32 { f.bytes += (8 - saves - f.bytes) & (tu.env.i386_stack_align - 1); }
+  let frame = f.bytes != 0 or f.va_offset != 8 or def.is_variadic or f.frame_address or f.dynamic or tu.env.code_bits == 32;
+  let extra = f.bytes - len(params) * 4;
+  if frame {
+    if tu.env.code_bits == 16 and len(params) == 0 and extra > 0 and extra < 65536 {
+      loom::add_text(b, "enterl ${extra},$0\n");
+    } else {
+      loom::add_text(b, "pushl %ebp\nmovl %esp,%ebp\n");
+      for reg in params { loom::add_text(b, "pushl {reg}\n"); }
+      if extra == 4 { loom::add_text(b, "pushl %ecx\n"); }
+      else if extra > 0 { loom::add_text(b, "subl ${extra},%esp\n"); }
+    }
+  }
+  for k in [3, 4, 9] {
+    if f.saved[k] { loom::add_text(b, "pushl %{ia::reg_name(k, 4)}\n"); }
+  }
+  loom::add_text(b, got);
+  var i = 0;
+  while i < len(f.lines) {
+    let line = f.lines[i];
+    if i == 0 and len(params) != 0 and params[0] == "%eax" and line == "movl -4(%bp),%eax" {
+      i += 1;
+      continue;
+    }
+    i += 1;
+    if i < len(f.lines) {
+      let next = f.lines[i];
+      if len(line) > 4 and loom::slice_text(line, 0, 4) == "jmp " and next == "{loom::slice_text(line, 4, len(line))}:" { continue; }
+      if (line == "pushl %eax" and next == "popl %eax") or (line == "pushl %edx" and next == "popl %edx") { i += 1; continue; }
+      if line == "pushl %eax" and (next == "popl %edx" or next == "popl %ecx") {
+        loom::add_text(b, "movl %eax,{loom::slice_text(next, 5, len(next))}\n");
+        i += 1;
+        continue;
+      }
+    }
+    if i == len(f.lines) and line == "jmp {f.done}" { continue; }
+    loom::add_text(b, "{line}\n");
+  }
+  loom::add_text(b, "{f.done}:\n");
+  if protected {
+    let ok = fresh(f);
+    loom::add_text(b, "{guard_load(f)}cmpl -4(%ebp),%ecx\nje {ok}\n");
+    if f.pic {
+      loom::add_text(b, "{guard_got(f)}call *__stack_chk_fail@GOT(%ecx)\n");
+    } else { loom::add_text(b, "call __stack_chk_fail\n"); }
+    loom::add_text(b, "ud2\n{ok}:\n");
+  }
+  let result_reg = vector_register(f, def.ret_ty, 0, 0);
+  if result_reg != "" {
+    let n = type_size(f.env, def.ret_ty);
+    loom::add_text(b, "{vector_move(n)} (%eax),{result_reg}\n");
+  } else if is_half(def.ret_ty) { loom::add_text(b, "movd %eax,%xmm0\n"); }
+  else if is_complex_ty(def.ret_ty) and is_half(real_type(def.ret_ty)) { loom::add_text(b, "movd (%eax),%xmm0\n"); }
+  else if pair_in_regs(f, def.ret_ty) {
+    let n = type_size(f.env, def.ret_ty);
+    if n == 8 { loom::add_text(b, "movl 4(%eax),%edx\n"); }
+    let op = if n == 1 { "movzbl" } else if n == 2 { "movzwl" } else { "movl" };
+    loom::add_text(b, "{op} (%eax),%eax\n");
+  } else if is_x87_ty(f.env, def.ret_ty) { loom::add_text(b, "fldt (%eax)\n"); }
+  else if is_floating(def.ret_ty) {
+    if word64(f, def.ret_ty) { loom::add_text(b, "pushl %edx\n"); }
+    loom::add_text(b, "pushl %eax\nfld{fp_size(f, def.ret_ty)} (%esp)\naddl ${width(f, def.ret_ty)},%esp\n");
+  }
+  if f.dynamic and saves > 0 { loom::add_text(b, "leal {0 - f.bytes - saves}(%ebp),%esp\n"); }
+  for k in [9, 4, 3] { if f.saved[k] { loom::add_text(b, "popl %{ia::reg_name(k, 4)}\n"); } }
+  if frame { loom::add_text(b, "leavel\n"); }
+  if gas::return_thunk(tu, def.name) {
+    if memory_result(f, def.ret_ty) and regs == 0 {
+      loom::add_text(b, "popl %ecx\nmovl %ecx,(%esp)\n");
+    }
+    loom::add_text(b, "jmp __x86_return_thunk\n");
+  }
+  else if memory_result(f, def.ret_ty) and regs == 0 { loom::add_text(b, "retl $4\n"); }
+  else { loom::add_text(b, "retl\n"); }
+  loom::add_text(b, ".size {name},.-{name}\n");
+  tu.file_asm.push(loom::finish_text(b));
+}

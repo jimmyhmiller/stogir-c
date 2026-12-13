@@ -1,0 +1,442 @@
+// GNU block-scope definitions. A free automatic object is passed by
+// address, so a nested function and its enclosing scope see the same
+// object. A function without captures retains the normal C ABI.
+use c.types *;
+use c.layout *;
+use c.ast *;
+use c.lex *;
+use c.context as ctx;
+use c.abi *;
+use c.arguments *;
+use c.conv *;
+
+record Capture {
+  owner: i64,
+  object: LocalVar,
+  param: LocalVar,
+}
+
+record Frame {
+  symbol: Text,
+  token: Token,
+  level: i64,
+  first_scope: i64,
+  locals: List[LocalVar],
+  params: List[LocalVar],
+  captures: List[Capture],
+  entry: List[Stmt],
+  block: i64,
+  callback: i64,
+  init: List[Stmt],
+  drop: List[Stmt],
+  has_receiver: bool,
+  defined: bool,
+}
+
+record Call {
+  caller: Frame,
+  callee: Frame,
+  args: List[Expr],
+  signature: List[ParamType],
+  fixed: i64,
+  line: i64,
+}
+
+record Table {
+  parents: Map[Text, Frame],
+  stack: List[Frame],
+  symbols: Map[Text, Frame],
+  definitions: List[Frame],
+  calls: List[Call],
+}
+
+fn empty() -> Table {
+  Table { parents: Map[Text, Frame](), stack: List[Frame](), symbols: Map[Text, Frame](),
+          definitions: List[Frame](), calls: List[Call]() }
+}
+
+fn frame(t: Token, symbol: Text, level: i64) -> Frame {
+  Frame { token: t, symbol: symbol, level: level, first_scope: 1,
+          block: 0, callback: -1, init: List[Stmt](), drop: List[Stmt](),
+          locals: List[LocalVar](), params: List[LocalVar](),
+          captures: List[Capture](), entry: List[Stmt](), has_receiver: false, defined: false }
+}
+
+fn enter(f: Frame, first_scope: i64, locals: List[LocalVar], params: List[LocalVar]) {
+  f.first_scope = first_scope;
+  f.locals = locals;
+  f.params = params;
+  f.defined = true;
+}
+
+fn current(tab: Table) -> Frame { tab.stack[len(tab.stack) - 1] }
+
+fn address(env: TypeEnv, target: Frame, level: i64, origin: LocalVar, ln: i64) -> Expr {
+  let ty = TyPtr(origin.ty);
+  origin.referenced = true;
+  if level == target.level {
+    let obj = EVar(origin.name, origin.id, false, false, false, origin.ty, ln);
+    return EAddr(obj, ty, ln);
+  }
+  for c in target.captures {
+    if c.owner == level and c.object.id == origin.id {
+      return EVar(c.param.name, c.param.id, false, false, false, ty, ln);
+    }
+  }
+  let id = len(target.locals);
+  let param = LocalVar {
+    auto_fill: -1, referenced: true, id: id, name: ".capture.{id}", ty: ty,
+    align: type_align(env, ty), is_param: true, param_idx: len(target.params),
+    is_vla: false, block: 0,
+  };
+  target.locals.push(param);
+  target.params.push(param);
+  target.captures.push(Capture { owner: level, object: origin, param: param });
+  EVar(param.name, id, false, false, false, ty, ln)
+}
+
+// A shadowing declaration is resolved before this point. The declaration's
+// scope determines which frame owns the local number.
+fn owner_at(tab: Table, scope: i64) -> i64 {
+  var owner = len(tab.stack) - 1;
+  while owner > 0 and tab.stack[owner].first_scope > scope { owner -= 1; }
+  owner
+}
+
+// A VLA type refers to a local holding a bound. Like the array itself,
+// this local belongs to the frame where the declaration was evaluated.
+// Capture its address and read the saved value once on entry.
+fn bound(env: TypeEnv, tab: Table, owner: i64, id: i64, ln: i64) -> i64 {
+  if id < 0 or owner >= len(tab.stack) - 1 { return id; }
+  let f = current(tab);
+  let key = "{f.symbol}:{owner}:{id}";
+  if let Some(old) = env.bound_copies.find(key) { return old; }
+  let from = tab.stack[owner].locals[id];
+  let value = EDeref(address(env, f, owner, from, ln), TyULong, ln);
+  let local = len(f.locals);
+  f.locals.push(LocalVar {
+    auto_fill: -1, referenced: true, id: local, name: ".bound.{local}", ty: TyULong,
+    align: type_align(env, TyULong), is_param: false, param_idx: -1,
+    is_vla: false, block: 0,
+  });
+  let item = InitItem { reverse: false, offset: 0, ty: TyULong, is_bitfield: false,
+                         bit_offset: 0, bit_width: 0, expr: value };
+  f.entry.push(SLocalInit(local, TyULong, [item], true, ln));
+  env.bound_copies.put(key, local);
+  local
+}
+
+fn local_type(env: TypeEnv, tab: Table, ty: CType, owner: i64, ln: i64) -> CType {
+  match ty {
+    TyArray(el, n, fixed, dyn, id) => TyArray(local_type(env, tab, el, owner, ln), n, fixed, dyn,
+      if dyn { bound(env, tab, owner, id, ln) } else { id })
+    TyQual(inner, c, v, r, a, al) => TyQual(local_type(env, tab, inner, owner, ln), c, v, r, a, al)
+    TyPtr(to) => TyPtr(local_type(env, tab, to, owner, ln))
+    TyStruct(tag) | TyUnion(tag) => {
+      let d = env.tags[tag];
+      if d.size_var >= 0 { bound(env, tab, d.owner, d.size_var, ln); }
+      ty
+    }
+    _ => ty
+  }
+}
+
+fn outer(env: TypeEnv, tab: Table, scope: i64, id: i64, ln: i64) -> Expr {
+  let owner = owner_at(tab, scope);
+  let obj = tab.stack[owner].locals[id];
+  let ty = local_type(env, tab, obj.ty, owner, ln);
+  EDeref(address(env, current(tab), owner, obj, ln), ty, ln)
+}
+
+fn copy_params(params: List[ParamType]) -> List[ParamType] {
+  let result = List[ParamType]();
+  for p in params { result.push(p); }
+  result
+}
+
+// Retain a private parameter list on direct calls. Source declarations
+// and typedefs must keep their original type during semantic checking.
+fn call(tab: Table, f: Frame, ty: CType, args: List[Expr], line: i64) -> Expr {
+  match unqual(ty) {
+    TyFunc(ret, ps, va, old, ms) => {
+      let sig = copy_params(ps);
+      let fixed = if old { len(args) } else { len(ps) };
+      tab.calls.push(Call { caller: current(tab), callee: f, args: args,
+                            signature: sig, fixed: fixed, line: line });
+      EVar(f.symbol, -1, true, true, false, TyFunc(ret, sig, va, old, ms), line)
+    }
+    _ => EVar(f.symbol, -1, true, true, false, ty, line)
+  }
+}
+
+fn add_params(out: List[ParamType], f: Frame) {
+  for c in f.captures { out.push(ParamType { name: c.param.name, ty: c.param.ty }); }
+}
+
+// Reserve a position in the enclosing block for the callback. Its captures
+// are known only after the group of local functions has been read.
+fn declaration(tab: Table, f: Frame, scope_id: i64, out: List[Stmt]) {
+  let ln = f.token.line;
+  tab.parents.put(f.symbol, current(tab));
+  f.block = scope_id;
+  out.push(SBlock(f.init, ln));
+  out.push(SCleanup(EStmtExpr(f.drop, None, TyVoid, ln), List[Stmt](), ln));
+}
+
+fn object_local(env: TypeEnv, owner: Frame, scope_id: i64, ty: CType) -> LocalVar {
+  let id = len(owner.locals);
+  let lv = LocalVar {
+    auto_fill: -1, referenced: true, id: id, name: ".callback.{id}", ty: ty,
+    align: type_align(env, ty), is_param: false, param_idx: -1,
+    is_vla: false, block: scope_id,
+  };
+  owner.locals.push(lv);
+  lv
+}
+
+// An invocation creates at most one pointer per declaration. Siblings and
+// recursive uses must see the very same pointer as the defining scope.
+fn reference(env: TypeEnv, tab: Table, f: Frame, ty: CType, ln: i64) -> Expr {
+  let owner = tab.stack[f.level - 1];
+  if f.callback < 0 {
+    let v = object_local(env, owner, f.block, TyPtr(ty));
+    f.callback = v.id;
+  }
+  let ref = address(env, current(tab), owner.level, owner.locals[f.callback], ln);
+  EDeref(EDeref(ref, TyPtr(ty), ln), ty, ln)
+}
+
+// A heap trampoline installed by libgcc supplies the static chain in
+// %r10 (SysV AMD64) or %ecx (i386). Adapt that incoming call to the same
+// private signature as direct calls. Preserve all user parameters, even
+// when some hidden pointers have to be placed on the stack.
+fn bridge64(env: TypeEnv, f: Frame, ret: CType, params: List[ParamType]) -> Text {
+  var gp = match abi_class(env, ret) { AbiIndirect(_, _) => 1, _ => 0 };
+  var fp = 0;
+  var bytes = 0;
+  var alignment = 16;
+  for p in params {
+    let ty = decay(p.ty);
+    let cls = abi_class(env, ty);
+    let need = x64_regs_of(cls);
+    let memory = match cls { AbiIndirect(_, _) | AbiX87 => true, _ => false };
+    if not memory and gp + need[0] <= 6 and fp + need[1] <= 8 {
+      gp += need[0];
+      fp += need[1];
+    } else {
+      let al = type_align(env, ty);
+      if al > alignment { alignment = al; }
+      bytes = align_to(bytes, al) + align_to(type_size(env, ty), 8);
+    }
+  }
+  let regs = ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"];
+  let b = loom::text_builder();
+  let n = len(f.captures);
+  let overflow = gp + n - 6;
+  if overflow > 0 {
+    let size = align_to(bytes + overflow * 8, alignment);
+    loom::add_text(b, "pushq %rbp\nmovq %rsp,%rbp\n");
+    if alignment > 16 { loom::add_text(b, "andq $-{alignment},%rsp\n"); }
+    loom::add_text(b, "subq ${size},%rsp\n");
+    for i in 0..bytes/8 {
+      loom::add_text(b, "movq {16 + i * 8}(%rbp),%r11\nmovq %r11,{i * 8}(%rsp)\n");
+    }
+  }
+  for i in 0..n {
+    if gp + i < 6 {
+      loom::add_text(b, "movq {8 * i}(%r10),{regs[gp + i]}\n");
+    } else {
+      let offset = bytes + (gp + i - 6) * 8;
+      loom::add_text(b, "movq {8 * i}(%r10),%r11\nmovq %r11,{offset}(%rsp)\n");
+    }
+  }
+  if overflow > 0 {
+    loom::add_text(b, "call {f.symbol}\nleave\nret");
+  } else {
+    loom::add_text(b, "jmp {f.symbol}");
+  }
+  loom::finish_text(b)
+}
+
+// GCC's Linux AArch64 trampoline enters with the chain in x18. The
+// private function takes the captures after all of its declared arguments.
+fn bridge_arm(env: TypeEnv, f: Frame, params: List[ParamType]) -> Text {
+  var gp = 0;
+  var fp = 0;
+  var stack = 0;
+  for arg in params {
+    let t = decay(arg.ty);
+    let cls = abi_class(env, t);
+    let count = match cls {
+      AbiHfa(n, _) => n
+      AbiWide | AbiPair(_) => 2
+      AbiVoid => 0
+      _ => 1
+    };
+    let indirect = match cls { AbiIndirect(_, _) => true, _ => false };
+    let wide = not indirect and aligned_pair(env, t);
+    let floating = match cls { AbiHfa(_, _) | AbiFloat(_) => true, _ => false };
+    if floating {
+      if fp + count <= 8 { fp += count; continue; }
+      fp = 8;
+    } else {
+      if wide { gp += gp & 1; }
+      if gp + count <= 8 { gp += count; continue; }
+      gp = 8;
+    }
+    if wide { stack = align_to(stack, 16); }
+    stack += if indirect { 8 } else { align_to(type_size(env, t), 8) };
+  }
+  let b = loom::text_builder();
+  let n = len(f.captures);
+  let overflow = gp + n - 8;
+  if overflow > 0 {
+    let size = align_to(stack + overflow * 8, 16);
+    loom::add_text(b, "stp x29,x30,[sp,#-16]!\nmov x29,sp\n");
+    if size >= 4096 { loom::add_text(b, "sub sp,sp,#{size / 4096},lsl #12\n"); }
+    loom::add_text(b, "sub sp,sp,#{size % 4096}\nmov x10,sp\n");
+    if stack > 0 {
+      loom::add_text(b, "add x11,x29,#16\n");
+      for i in 0..stack/8 { loom::add_text(b, "ldr x12,[x11],#8\nstr x12,[x10],#8\n"); }
+    }
+  }
+  for i in 0..n {
+    if gp + i < 8 {
+      loom::add_text(b, "ldr x{gp+i},[x18,#{i*8}]\n");
+    } else {
+      loom::add_text(b, "ldr x12,[x18,#{i*8}]\nstr x12,[x10],#8\n");
+    }
+  }
+  if overflow > 0 {
+    loom::add_text(b, "bl {f.symbol}\nmov sp,x29\nldp x29,x30,[sp],#16\nret");
+  } else { loom::add_text(b, "b {f.symbol}"); }
+  loom::finish_text(b)
+}
+
+fn bridge32(env: TypeEnv, f: Frame, ret: CType, params: List[ParamType]) -> Text {
+  let sret = aggregate_storage(ret) and not (is_complex_ty(ret) and type_size(env, ret) <= 8);
+  var bytes = if sret { 4 } else { 0 };
+  for p in params { bytes += align_to(type_size(env, decay(p.ty)), 4); }
+  let b = loom::text_builder();
+  loom::add_text(b, "pushl %ebp\nmovl %esp,%ebp\nandl $-16,%esp\n");
+  let total = bytes + 4 * len(f.captures);
+  let pad = align_to(total, 16) - total;
+  if pad != 0 { loom::add_text(b, "subl ${pad},%esp\n"); }
+  for i in 0..len(f.captures) {
+    let disp = (len(f.captures) - i - 1) * 4;
+    loom::add_text(b, "pushl {disp}(%ecx)\n");
+  }
+  for i in 0..bytes/4 {
+    let disp = 8 + bytes - (i + 1) * 4;
+    loom::add_text(b, "pushl {disp}(%ebp)\n");
+  }
+  loom::add_text(b, "call {f.symbol}\nleave\nret");
+  if sret { loom::add_text(b, " $4"); }
+  loom::finish_text(b)
+}
+
+fn callback(env: TypeEnv, owner: Frame, f: Frame, fd: FuncDef,
+            assembly: List[Text], errors: List[Text]) {
+  let t = f.token;
+  let ln = t.line;
+  let ptr = owner.locals[f.callback];
+  if len(f.captures) == 0 {
+    let fn_ref = EVar(f.symbol, -1, true, true, false, fd.ty, ln);
+    let item = InitItem { reverse: false, offset: 0, ty: ptr.ty, is_bitfield: false, bit_offset: 0, bit_width: 0,
+                          expr: EAddr(fn_ref, ptr.ty, ln) };
+    f.init.push(SLocalInit(ptr.id, ptr.ty, [item], true, ln));
+    return;
+  }
+  let name = "{f.symbol}.callback";
+  if let TyFunc(ret, params, va, _, ms) = unqual(fd.ty) {
+    var supported = (env.is_x64 or env.arm_linux) and not ms and not va;
+    if env.code_bits != 64 {
+      if env.regparm != 0 or is_vector_ty(ret) { supported = false; }
+      for p in params { if is_vector_ty(p.ty) { supported = false; } }
+    }
+    if not supported {
+      errors.push("{t.file}:{ln}: error: unsupported calling convention for captured nested callback '{t.text}'");
+      return;
+    }
+    let body = if env.arm_linux { bridge_arm(env, f, params) } else if env.code_bits == 64 {
+      bridge64(env, f, ret, params)
+    } else {
+      bridge32(env, f, ret, params)
+    };
+    ctx::emit(assembly, name, body);
+  }
+  let vp = TyPtr(TyVoid);
+  let chain = object_local(env, owner, f.block, TyArray(vp, len(f.captures), true, false, -1));
+  let items = List[InitItem]();
+  for c in f.captures {
+    let ptr_value = address(env, owner, c.owner, c.object, ln);
+    items.push(InitItem { reverse: false, offset: len(items) * type_size(env, vp), ty: vp,
+                          is_bitfield: false, bit_offset: 0, bit_width: 0, expr: ptr_value });
+  }
+  f.init.push(SLocalInit(chain.id, chain.ty, items, true, ln));
+  let target = EAddr(EVar(name, -2, true, true, false, fd.ty, ln), vp, ln);
+  let create = ctx::context_call("__gcc_nested_func_ptr_created",
+    [ctx::address(chain, ln), target, ctx::address(ptr, ln)], TyVoid, true, ln);
+  f.init.push(SExpr(create, ln));
+  f.drop.push(SExpr(ctx::context_call("__gcc_nested_func_ptr_deleted", List[Expr](), TyVoid, true, ln), ln));
+}
+
+// Recursive and sibling calls can precede the first mention of a captured
+// variable. Propagate required addresses until every caller can supply them,
+// then pass them after named arguments and before any variadic arguments.
+fn finish(env: TypeEnv, tab: Table, funcs: List[FuncDef], indices: Map[Text, i64], assembly: List[Text], errors: List[Text]) {
+  var changed = true;
+  while changed {
+    changed = false;
+    for f in tab.definitions {
+      if f.callback < 0 { continue; }
+      if let Some(owner) = tab.parents.find(f.symbol) {
+        let before = len(owner.captures);
+        for c in f.captures { address(env, owner, c.owner, c.object, f.token.line); }
+        if len(owner.captures) != before { changed = true; }
+      }
+    }
+    for site in tab.calls {
+      let before = len(site.caller.captures);
+      for c in site.callee.captures {
+        address(env, site.caller, c.owner, c.object, site.line);
+      }
+      if len(site.caller.captures) != before { changed = true; }
+    }
+  }
+  for f in tab.definitions {
+    let t = f.token;
+    if not f.defined {
+      errors.push("{t.file}:{t.line}: error: nested function '{t.text}' declared but never defined");
+      continue;
+    }
+    let idx = match indices.find(f.symbol) { Some(i) => i, None => continue };
+    let fd = funcs[idx];
+    if f.callback >= 0 {
+      if let Some(owner) = tab.parents.find(f.symbol) { callback(env, owner, f, fd, assembly, errors); }
+    }
+    if len(f.captures) == 0 { continue; }
+    if let TyFunc(ret, params, va, old, ms) = unqual(fd.ty) {
+      let sig = copy_params(params);
+      add_params(sig, f);
+      fd.ty = TyFunc(ret, sig, va, old, ms);
+    }
+  }
+  for site in tab.calls {
+    let n = len(site.callee.captures);
+    if n == 0 or site.fixed > len(site.args) { continue; }
+    let count = len(site.args);
+    for _ in 0..n { site.args.push(EInt(0, TyInt, site.line)); }
+    var i = count;
+    while i > site.fixed {
+      i -= 1;
+      site.args[i + n] = site.args[i];
+    }
+    i = site.fixed;
+    for c in site.callee.captures {
+      site.args[i] = address(env, site.caller, c.owner, c.object, site.line);
+      i += 1;
+    }
+    add_params(site.signature, site.callee);
+  }
+}

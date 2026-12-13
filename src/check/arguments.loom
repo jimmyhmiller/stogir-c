@@ -1,0 +1,20 @@
+use c.abi *;
+
+// The integer and vector registers a parameter of class `cls` takes; a
+// parameter that needs more than are left goes on the stack whole (§3.2.3).
+fn x64_regs_of(cls: AbiClass) -> List[i64] {
+  match cls {
+    AbiInt(_, _) => [1, 0]
+    AbiFloat(_) => [0, 1]
+    AbiWide => [2, 0]
+    AbiEightbytes(lo_c, hi_c, _) => {
+      let gi = (if lo_c != 2 { 1 } else { 0 }) + (if hi_c == 1 { 1 } else { 0 });
+      let fi = (if lo_c == 2 { 1 } else { 0 }) + (if hi_c == 2 { 1 } else { 0 });
+      [gi, fi]
+    }
+    // In memory: a byval copy on the stack.
+    AbiIndirect(_, _) | AbiX87 => [0, 0]
+    AbiVoid => [0, 0]
+    AbiWord(_) | AbiPair(_) | AbiHfa(_, _) => [0, 0]
+  }
+}

@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 """Differential C11/C17 compliance test runner for stogir-cc vs clang."""
+import ctypes.util
 import glob
 import os
+import platform
 import subprocess
 import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-STOGIR_CC = os.path.join(ROOT, "out", "bin", "stogir-cc")
+STOGIR_CC = os.getenv("STOGIR_CC", os.path.join(ROOT, "out", "bin", "stogir-cc"))
 TESTS_DIR = os.path.join(ROOT, "tests")
 # The reference compiler: clang by name (on Linux `cc` is usually gcc, which only
 # warns on several constraint violations the error tests rely on clang rejecting).
 CLANG = os.environ.get("CLANG", "clang")
 ENV = dict(os.environ)
+ENV.setdefault("DECLARATIVE_CHECK", "1")
 ENV.setdefault("DEVELOPER_DIR", "/Library/Developer/CommandLineTools")
 
 
@@ -46,7 +49,7 @@ def clang_wrong(c_file):
         return any(line.startswith("// clang-wrong:") for line in f)
 
 
-def test_single(c_file, opts=("-O0", "-O2")):
+def test_single(c_file, opts=("-O0", "-O2"), flags=()):
     name = os.path.relpath(c_file, TESTS_DIR)
     libs = link_flags(c_file)
     with tempfile.TemporaryDirectory() as td:
@@ -54,14 +57,14 @@ def test_single(c_file, opts=("-O0", "-O2")):
             ref_run = Expected(os.path.splitext(c_file)[0] + ".expected")
         else:
             ref_bin = os.path.join(td, "ref")
-            r = run_cmd([CLANG, "-std=c11", "-Wno-everything", c_file, *libs, "-o", ref_bin])
+            r = run_cmd([CLANG, *flags, "-std=c11", "-Wno-everything", c_file, *libs, "-o", ref_bin])
             if r.returncode != 0:
                 return False, f"{name}: reference cc failed:\n{r.stderr}"
             ref_run = run_cmd([ref_bin])
 
         for opt in opts:
             cand_bin = os.path.join(td, f"cand_{opt.lstrip('-')}")
-            c = run_cmd([STOGIR_CC, opt, c_file, *libs, "-o", cand_bin])
+            c = run_cmd([STOGIR_CC, *flags, opt, c_file, *libs, "-o", cand_bin])
             if c.returncode != 0:
                 return False, f"{name} ({opt}): stogir-cc failed (rc={c.returncode}):\n{c.stderr}\n{c.stdout}"
             cand_run = run_cmd([cand_bin])
@@ -100,7 +103,10 @@ def test_abi_crosslink():
                 if c1.returncode != 0:
                     return False, f"abi_cross ({opt}/{mode}) callee compile failed:\n{c1.stderr}"
                 if mode in ("stogir_caller", "both_stogir"):
-                    c2 = run_cmd([STOGIR_CC, opt, "-c", b_c, "-o", o2])
+                    # Exercise the same arguments with dynamic stack space.
+                    # Clang 20/21 round VLA allocations to 16 even when a
+                    # subsequent call requires a 64-byte stack boundary.
+                    c2 = run_cmd([STOGIR_CC, opt, "-DTEST_DYNAMIC_FRAME", "-c", b_c, "-o", o2])
                 else:
                     c2 = run_cmd([CLANG, "-std=c11", "-c", b_c, "-o", o2])
                 if c2.returncode != 0:
@@ -116,6 +122,82 @@ def test_abi_crosslink():
                         f"  cand rc={rr.returncode} out={rr.stdout!r}"
                     )
     return True, "PASS abi_cross (clang<->stogir-cc both directions, -O0 & -O2)"
+
+
+def test_half_abi(target=()):
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        return True, "SKIP binary16 SysV ABI"
+    src = os.path.join(TESTS_DIR, "abi_cross", "half.c")
+    variants = {"clang": (CLANG, "-O2"), "O0": (STOGIR_CC, "-O0"), "O2": (STOGIR_CC, "-O2")}
+    with tempfile.TemporaryDirectory() as td:
+        exe = os.path.join(td, "probe")
+        for name, flags in variants.items():
+            for role, opts in (("caller", []), ("callee", ["-DCALLEE"])):
+                obj = os.path.join(td, f"{role}-{name}.o")
+                r = run_cmd([*flags, *target, *opts, "-c", src, "-o", obj])
+                if r.returncode:
+                    return False, f"binary16 {role} {name} failed to compile\n{r.stderr}"
+        for caller in variants:
+            for callee in variants:
+                r = run_cmd([CLANG, *target, os.path.join(td, f"caller-{caller}.o"),
+                             os.path.join(td, f"callee-{callee}.o"), "-o", exe])
+                if not r.returncode:
+                    r = run_cmd([exe])
+                if r.returncode:
+                    return False, f"binary16 {caller}/{callee} exited {r.returncode}\n{r.stderr}"
+    return True, "PASS binary16 SysV ABI, all nine caller/callee pairs"
+
+
+def test_ifunc(flags=()):
+    """The global IFUNC is exported. Its resolver and hidden sibling stay local."""
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        return True, "SKIP indirect functions (requires Linux x86)"
+    src = os.path.join(TESTS_DIR, "gnu", "ifunc.c")
+    with tempfile.TemporaryDirectory() as td:
+        lib = os.path.join(td, "indirect.so")
+        exe = os.path.join(td, "caller")
+        caller = os.path.join(td, "caller.c")
+        with open(caller, "w") as f:
+            f.write("extern int plus(int, int), run(void);\n"
+                    "int main(void) { return run() || plus(34, 8) != 42; }\n")
+        for opt in ("-O0", "-O2"):
+            c = run_cmd([STOGIR_CC, *flags, opt, "-fPIC", "-shared", "-DSHARED", src, "-o", lib])
+            if c.returncode:
+                return False, f"FAIL IFUNC shared library {opt}\n{c.stderr}"
+            symbols = run_cmd(["readelf", "--dyn-syms", "-W", lib])
+            exported = {line.split()[-1] for line in symbols.stdout.splitlines() if " IFUNC " in line}
+            if exported != {"plus"}:
+                return False, f"FAIL IFUNC exports {exported}\n{symbols.stderr}"
+            if platform.libc_ver()[0] == "glibc":
+                c = run_cmd([CLANG, *flags, caller, lib, "-o", exe])
+                if c.returncode or run_cmd([exe]).returncode:
+                    return False, f"FAIL IFUNC resolution {opt}\n{c.stderr}"
+        with open(caller, "w") as f:
+            f.write('extern int missing(void) __attribute__((ifunc("unknown")));\n')
+        c = run_cmd([STOGIR_CC, *flags, "-c", caller, "-o", exe])
+        if not c.returncode or "undefined ifunc resolver" not in c.stderr:
+            return False, f"FAIL IFUNC missing resolver diagnostic\n{c.stderr}"
+    return True, "PASS ELF indirect functions and resolver visibility"
+
+
+def test_elf_tls(flags=()):
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        return True, "SKIP ELF TLS (requires Linux x86-64)"
+    src = os.path.join(TESTS_DIR, "abi_cross", "tls.c")
+    with tempfile.TemporaryDirectory() as td:
+        binary = os.path.join(td, "tls")
+        for opt in ("-O0", "-O2"):
+            for shared in (False, True):
+                for provider, caller in ((STOGIR_CC, CLANG), (CLANG, STOGIR_CC)):
+                    obj = binary + (".so" if shared else ".o")
+                    mode = ["-shared", "-fPIC"] if shared else ["-c"]
+                    for cmd in ([provider, *flags, opt, *mode, "-DPROVIDER", src, "-o", obj],
+                                [caller, *flags, opt, src, obj, "-pthread", "-o", binary], [binary]):
+                        r = run_cmd(cmd)
+                        if r.returncode:
+                            return False, (f"FAIL ELF TLS provider={provider}, {opt}, shared={shared}, "
+                                           f"command {cmd} rc={r.returncode}\n{r.stderr}")
+    return True, "PASS ELF thread-local storage, mixed objects and shared libraries"
 
 
 def test_x64_elf_cross():
@@ -157,7 +239,254 @@ def test_cmdline_macros():
         rr = run_cmd([cand_bin])
         if rr.returncode != ref_run.returncode or rr.stdout != ref_run.stdout:
             return False, f"cmdline_macros MISMATCH:\n  ref  {ref_run.stdout!r}\n  cand {rr.stdout!r}"
+        probe = os.path.join(td, "probe.c")
+        with open(probe, "w") as f:
+            f.write("#define APPLY(x) x + 1\nint x = APPLY(3);\n")
+        for flags, ok in [
+            (["-DVALUE=1", "-DVALUE=2"], False),
+            (["-DVALUE=1", "-UVALUE", "-DVALUE=2"], True),
+            (["-DAPPLY(x)=x  + 1"], True),
+            (["-DAPPLY(x)=x - 1"], False),
+            (["-D__SIZEOF_INT128__=0"], False),
+            (["-U__SIZEOF_INT128__", "-D__SIZEOF_INT128__=0"], True),
+            (["-DVALUE=1", "-DVALUE=2", "-Wno-error"], True),
+        ]:
+            result = run_cmd([STOGIR_CC, "-Werror", *flags, "-E", probe])
+            if (result.returncode == 0) != ok or (not ok and "redefined" not in result.stderr):
+                return False, f"cmdline_macros redefinition check {flags}: {result.stderr}"
     return True, "PASS cmdline_macros (-D/-U in order, function-like -D)"
+
+
+def test_dialects():
+    src = os.path.join(TESTS_DIR, "cmdline", "gnu89.c")
+    with tempfile.TemporaryDirectory() as td:
+        exe = os.path.join(td, "dialect")
+        for opts in (["-std=gnu89", "-DLEGACY"], ["-ansi", "-DLEGACY"],
+                     ["-std=gnu11", "-fgnu89-inline", "-Wno-implicit-function-declaration"]):
+            for level in ("-O0", "-O2"):
+                cc = run_cmd([STOGIR_CC, *opts, level, src, "-o", exe])
+                if cc.returncode or run_cmd([exe]).returncode:
+                    return False, f"FAIL {opts} {level} {cc.stderr}"
+        for opts in (["-std=c99"], ["-std=gnu89", "-Werror=implicit-function-declaration"]):
+            cc = run_cmd([STOGIR_CC, *opts, "-fgnu89-inline", "-c", src, "-o", exe])
+            if not cc.returncode or "call to undeclared function 'later'" not in cc.stderr:
+                return False, f"FAIL implicit declaration diagnostic with {opts} {cc.stderr}"
+        src = os.path.join(TESTS_DIR, "cmdline", "tokens.c")
+        for std in ("c90", "iso9899:199409", "c99"):
+            cc = run_cmd([STOGIR_CC, "-std=" + std, "-O2", src, "-o", exe])
+            if cc.returncode or run_cmd([exe]).returncode:
+                return False, f"FAIL preprocessing token boundaries in {std} {cc.stderr}"
+        src = os.path.join(TESTS_DIR, "cmdline", "conversions.c")
+        opts = ["-std=gnu17", "-Wno-implicit-function-declaration", "-Wno-int-conversion",
+                "-flax-vector-conversions"]
+        cc = run_cmd([STOGIR_CC, *opts, "-O2", src, "-o", exe])
+        if cc.returncode or run_cmd([exe]).returncode:
+            return False, f"FAIL GNU conversions {cc.stderr}"
+        for switch, message in (("-Werror=int-conversion", "pointer to integer conversion"),
+                                ("-fno-lax-vector-conversions", "incompatible vector conversion")):
+            cc = run_cmd([STOGIR_CC, *opts, switch, "-c", src, "-o", exe])
+            if not cc.returncode or message not in cc.stderr:
+                return False, f"FAIL {switch} {cc.stderr}"
+    return True, "PASS GNU89 promotions, inline linkage and GNU conversions"
+
+
+def test_builtin_flags():
+    src = os.path.join(TESTS_DIR, "cmdline", "builtins.c")
+    with tempfile.TemporaryDirectory() as td:
+        exe = os.path.join(td, "builtins")
+        for opt, expected in (("-fno-builtin-llabs", -2), ("-fno-builtin", -2),
+                              ("-ffreestanding", -2), ("-fno-builtin-abs", 9)):
+            for level in ("-O0", "-O2"):
+                cc = run_cmd([STOGIR_CC, opt, f"-DEXPECTED={expected}", level, src, "-o", exe])
+                if cc.returncode:
+                    return False, f"FAIL {opt} {level} {cc.stderr}"
+                result = run_cmd([exe])
+                if result.returncode:
+                    return False, f"FAIL {opt} {level} builtin control, exit {result.returncode}"
+    return True, "PASS library builtin flags and explicit intrinsics"
+
+
+def test_macro_dumps():
+    with tempfile.TemporaryDirectory() as td:
+        defs = os.path.join(td, "from_macros.h")
+        force = os.path.join(td, "forced.h")
+        source = os.path.join(td, "probe.c")
+        with open(defs, "w") as f:
+            f.write("ignored text\n#define BASE 13\n#define GONE 8\n#define SUM(a,...) a + __VA_ARGS__\n")
+        with open(force, "w") as f:
+            f.write("#if BASE != 13\n#error imacros must precede include\n#endif\nint forced = BASE;\n")
+        with open(source, "w") as f:
+            f.write('#ifndef __has_include\n#error missing __has_include\n#endif\n'
+                    '#define HEADER(x) #x\n#if !defined(__has_include) || !__has_include(HEADER(forced.h))\n'
+                    '#error missing local header\n#endif\n'
+                    '#undef GONE\n#define REF BASE\n#define NAMED(x,rest...) x,rest\nint v = SUM(REF, 4);\n')
+        args = [STOGIR_CC, "-include", force, "-imacros", defs, source]
+        r = run_cmd([*args, "-fsyntax-only"])
+        if r.returncode:
+            return False, f"FAIL -imacros\n{r.stderr}"
+        for mode in ("-dD", "-dM"):
+            r = run_cmd([*args, "-E", mode])
+            lines = r.stdout.splitlines()
+            for item in ("#define BASE 13", "#define REF BASE", "#define SUM(a,...) a + __VA_ARGS__",
+                         "#define NAMED(x,rest...) x,rest"):
+                if r.returncode or lines.count(item) != 1 or "ignored text" in r.stdout:
+                    return False, f"FAIL {mode} for {item}\n{r.stderr}"
+            ordered = ["#define GONE 8", "int forced = 13;", "#undef GONE", "int v = 13 + 4;"]
+            if mode == "-dD":
+                if not all(x in lines for x in ordered) or sorted(ordered, key=lines.index) != ordered:
+                    return False, f"FAIL -dD order\n{r.stdout[-400:]}"
+            elif any(x in lines for x in ordered) or not all(x.startswith("#define ") for x in lines if x):
+                return False, f"FAIL -dM left non-definitions\n{r.stdout[-400:]}"
+    return True, "PASS macro dumps, macro-only headers and include queries"
+
+
+def test_large_macros():
+    """Cross multiple expansion batches with nested macros still on the rescan stack."""
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "large.c")
+        with open(src, "w") as f:
+            f.write("#define ITEM(n) x##n #n __COUNTER__ __LINE__\n")
+            f.write("#define LATE(n) ITEM(n) __DATE__ __TIME__\n")
+            f.write("#define ROW(x) " + "ITEM(x) " * 87 + "\n")
+            f.write("#define GROUP(x) " + "ROW(x) " * 11 + "\n")
+            for i in range(100):
+                f.write(f"GROUP({i})\n")
+                if i > 50:
+                    f.write(f"LATE({i})\n")
+            f.write("#define FINISH(n) LATE(n)\nFINISH(end)\n")
+        env = dict(ENV, SOURCE_DATE_EPOCH="1640995200")
+        results = []
+        for cc in (CLANG, STOGIR_CC):
+            r = subprocess.run([cc, "-E", "-P", src], env=env, capture_output=True,
+                               text=True, timeout=30)
+            if r.returncode:
+                return False, f"large_macros {cc} failed: {r.stderr[:400]}"
+            results.append(r.stdout.split())
+        ref, cand = results
+        if ref != cand:
+            i = next((i for i, pair in enumerate(zip(ref, cand)) if pair[0] != pair[1]),
+                     min(len(ref), len(cand)))
+            return False, f"large_macros word {i}: expected {ref[i:i+6]}, got {cand[i:i+6]}"
+    return True, "PASS large_macros (batched rescans, token pasting and builtins)"
+
+
+def test_translation_limits():
+    """Stress declarator/statement depth and offsets larger than a signed disp32."""
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "limits.c")
+        obj = os.path.join(td, "limits.o")
+        depth = 6000
+        with open(src, "w") as f:
+            f.write("extern int " + "(" * depth + "value" + ")" * depth + ";\n")
+            f.write("extern int " + "*" * depth + "indirect;\n")
+            f.write("int get(void) { return " + "(" * depth + "value" + ")" * depth + "; }\n")
+            f.write("int range(int n) { switch (n) {\n")
+            for i in range(12000):
+                f.write(f"case {i}:\n")
+            f.write("return 1; default: return 0; } }\n")
+            # Compile only. A frame this large must not need thousands of
+            # instructions to probe the stack or address its last byte.
+            f.write("""
+extern void take(char *);
+void huge(void) {
+    _Alignas(64) char a[3000000001ULL];
+    a[17] = 7;
+    a[3000000000ULL] = 9;
+    take(a);
+}
+void medium(void) { char a[3200000]; take(a); }
+""")
+        for target in ("x86_64-unknown-linux-gnu", "arm64-apple-darwin"):
+            for opt in ("-O0", "-O2"):
+                r = run_cmd([STOGIR_CC, "-target", target, "-ffreestanding", opt, "-c", src, "-o", obj])
+                if r.returncode:
+                    return False, f"FAIL limits {target} {opt} ({r.returncode})\n{r.stderr[:500]}"
+                if not 0 < os.stat(obj).st_size < 1024 * 1024:
+                    return False, f"FAIL limits {target} {opt} object size {os.stat(obj).st_size}"
+    return True, "PASS deep declarators, expressions, switch labels and large stack frames"
+
+
+def test_source_locations():
+    """Dates use a single wall clock or reproducible UTC, and #line is scoped to a file."""
+    with tempfile.TemporaryDirectory() as td:
+        header = os.path.join(td, "sub.h")
+        with open(header, "w") as f:
+            f.write('#line 333 "inner.c"\nINNER __FILE__ __LINE__ __INCLUDE_LEVEL__\n')
+        src = os.path.join(td, "probe.c")
+        with open(src, "w") as f:
+            f.write(r'''#define LOCATION __FILE__ __LINE__ __INCLUDE_LEVEL__
+#define NUMBER 017
+#line NUMBER "outer.c"
+BEFORE LOCATION
+#include "sub.h"
+AFTER LOCATION
+#line 64
+RESET LOCATION
+# 205 "marker.c" 2
+MARK LOCATION
+STAMP __DATE__ __TIME__
+''')
+        cmd = [STOGIR_CC, "-E", src]
+        for epoch, stamp in [("0", '"Jan  1 1970" "00:00:00"'),
+                             ("951827696", '"Feb 29 2000" "12:34:56"')]:
+            env = dict(ENV, SOURCE_DATE_EPOCH=epoch, TZ="GMT+8")
+            r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30)
+            lines = [s.strip() for s in r.stdout.splitlines() if s.strip()]
+            if r.returncode or lines != ['BEFORE "outer.c" 17 0', 'INNER "inner.c" 333 1',
+                                          'AFTER "outer.c" 19 0', 'RESET "outer.c" 64 0',
+                                          'MARK "marker.c" 205 0', 'STAMP ' + stamp]:
+                return False, f"FAIL preprocessor locations or time ({epoch})\n{r.stderr}{r.stdout}"
+        for epoch in ["-1", "1z", "253402300800"]:
+            r = subprocess.run(cmd, env=dict(ENV, SOURCE_DATE_EPOCH=epoch),
+                               capture_output=True, text=True, timeout=30)
+            if r.returncode == 0 or "SOURCE_DATE_EPOCH" not in r.stderr:
+                return False, f"FAIL accepted invalid SOURCE_DATE_EPOCH {epoch}"
+        with open(header, "w") as f:
+            f.write("__FILE__ __BASE_FILE__\n")
+        with open(src, "w") as f:
+            f.write('#include "sub.h"\n__FILE__ __BASE_FILE__\n')
+        dep = os.path.join(td, "deps.d")
+        r = run_cmd([STOGIR_CC, "-E", "-P", f"-Wp,-MMD,{dep}",
+                     f"-fmacro-prefix-map={td}/=", f"-ffile-prefix-map={header}=inc/unit.h", src])
+        base = os.path.basename(src)
+        if r.returncode or r.stdout.split() != ['"inc/unit.h"', f'"{base}"', f'"{base}"', f'"{base}"']:
+            return False, f"FAIL macro prefix maps\n{r.stderr}{r.stdout}"
+        if not os.path.exists(dep) or header not in open(dep).read():
+            return False, "FAIL source prefix map changed dependency paths"
+        if not run_cmd([STOGIR_CC, "-E", "-fmacro-prefix-map=missing", src]).returncode:
+            return False, "FAIL accepted malformed source prefix map"
+    return True, "PASS #line, prefix maps, linemarkers and SOURCE_DATE_EPOCH"
+
+
+def test_asm_preprocessor():
+    """Linux device trees contain properties whose names begin with #."""
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "tree.S")
+        with open(src, "w") as f:
+            f.write("""#if !defined(__ASSEMBLER__) || defined(__STDC_VERSION__) || defined(__GNUC__) || defined(__OPTIMIZE__)
+#error unexpected built-ins
+#endif
+#define CELLS (N + 1)
+#address-cells = <CELLS>;
+#if 0
+#size-cells = <0>;
+#else
+#size-cells = <N>;
+#endif
+""")
+        opts = [STOGIR_CC, "-E", "-P", "-undef", "-nostdinc", "-O2", "-DN=2"]
+        for flags in ([], ["-x", "assembler-with-cpp"]):
+            r = run_cmd([*opts, *flags, src])
+            if r.returncode or "".join(r.stdout.split()) != "#address-cells=<(2+1)>;#size-cells=<2>;":
+                return False, f"FAIL assembler directives {flags}\n{r.stderr}{r.stdout}"
+        with open(src, "w") as f:
+            f.write("__STDC__ __STDC_HOSTED__ __STDC_VERSION__ __GNUC__ N __ASSEMBLER__\n")
+        for flags, version in ((["-x", "c", "-std=c17"], "201710L"),
+                               (["-U__ASSEMBLER__"], "__STDC_VERSION__")):
+            r = run_cmd([*opts, "-ffreestanding", *flags, src])
+            if r.returncode or r.stdout.split() != ["1", "0", version, "__GNUC__", "2", "__ASSEMBLER__"]:
+                return False, f"FAIL -undef {flags}\n{r.stderr}{r.stdout}"
+    return True, "PASS assembler preprocessing, device tree properties and -undef"
 
 
 def test_assembly():
@@ -173,6 +502,36 @@ def test_assembly():
         c = run_cmd([STOGIR_CC, "-c", "-DANSWER=7", os.path.join(adir, "answer.S"), "-o", obj])
         if c.returncode != 0 or not os.path.exists(obj):
             return False, f"assembly -c: stogir-cc failed:\n{c.stderr}"
+        if sys.platform == "linux" and platform.machine() == "x86_64":
+            source = os.path.join(td, "value.in")
+            header = os.path.join(td, "value.h")
+            dep = os.path.join(td, "value.d")
+            with open(header, "w") as f:
+                f.write("#define VALUE 42\n#define OUT %eax\n")
+            with open(source, "w") as f:
+                f.write("""#include "value.h"
+#if !defined(__ASSEMBLER__) || __GNUC_MINOR__ != 97
+#error wrong preprocessor
+#endif
+#define EMPTY
+#define PAIR(a,b) movl a,b
+#define LOAD(reg) PAIR($VALUE, ##reg)
+.text
+.globl asm_answer
+asm_answer:
+    nop # EMPTY
+    EMPTY LOAD(
+       OUT)
+    ret
+.section .note.GNU-stack,"",@progbits
+""")
+            opts = [STOGIR_CC, "-fgnuc-version=13.97.0", "-x", "assembler-with-cpp"]
+            c = run_cmd([*opts, "-c", f"-Wp,-MMD,{dep}", "-Wa,--fatal-warnings", source, "-o", obj])
+            if c.returncode or not os.path.isfile(dep) or header not in open(dep).read():
+                return False, f"FAIL preprocessed assembly or dependencies\n{c.stderr}"
+            c = run_cmd([*opts, source, "-x", "none", os.path.join(adir, "main.c"), "-o", exe])
+            if c.returncode:
+                return False, f"FAIL mixed languages after -x none\n{c.stderr}"
         rr = run_cmd([exe])
         if rr.returncode != 0 or rr.stdout != "42\n":
             return False, f"assembly: got rc={rr.returncode} out={rr.stdout!r}, want '42\\n'"
@@ -305,6 +664,611 @@ def test_errors():
     return True, f"PASS errors ({len(files)} constraint violations rejected)"
 
 
+def test_i386():
+    """No multilib libc is needed. The entry point uses int 0x80."""
+    import shutil
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        return True, "SKIP i386 ABI (requires Linux x86-64)"
+    src = os.path.join(TESTS_DIR, "i386", "abi.c")
+    gcc = shutil.which("gcc")
+    with tempfile.TemporaryDirectory() as td:
+        binary = os.path.join(td, "test32")
+        asm16 = os.path.join(td, "realmode.o")
+        r = run_cmd([STOGIR_CC, "-m16", "-mregparm=3", "-ffreestanding", "-fno-pic",
+                     "-DPROVIDER", "-c", src, "-o", asm16])
+        if r.returncode:
+            return False, "FAIL .code16gcc\n" + r.stderr
+        with open(asm16, "rb") as f:
+            header = f.read(20)
+        if header[:5] != b"\x7fELF\x01" or header[18:20] != b"\x03\0":
+            return False, "FAIL .code16gcc did not produce an i386 ELF object"
+        cases = [(src, n, []) for n in range(4)]
+        cases.append((src, 3, ["-mpreferred-stack-boundary=2", "-mno-sse"]))
+        alignment = os.path.join(TESTS_DIR, "i386", "alignment.c")
+        cases.append((alignment, 3, ["-mpreferred-stack-boundary=2", "-mno-sse"]))
+        vectors = os.path.join(TESTS_DIR, "i386", "vectors.c")
+        cases.extend((vectors, n, [opt]) for n in (0, 3)
+                     for opt in ("-mno-sse", "-mmmx", "-msse2"))
+        for source, nregs, features in cases:
+            mode = f"{os.path.basename(source)} regparm={nregs} {' '.join(features)}".strip()
+            objects = []
+            for label, cc in [("stogir", STOGIR_CC)] + ([("gcc", gcc)] if gcc else []):
+                pair = []
+                for role, flags in [("caller", []), ("callee", ["-DPROVIDER"])]:
+                    obj = os.path.join(td, label + role + ".o")
+                    r = run_cmd([cc, "-m32", f"-mregparm={nregs}", "-ffreestanding",
+                                 "-fno-pic", "-O2", *features, "-c", source, *flags, "-o", obj])
+                    if r.returncode:
+                        return False, f"FAIL i386 {label} {role} {mode}\n{r.stderr}"
+                    pair.append(obj)
+                objects.append(pair)
+            for caller, _ in objects:
+                for _, callee in objects:
+                    r = run_cmd(["ld", "-m", "elf_i386", "-o", binary, caller, callee])
+                    if r.returncode:
+                        return False, "FAIL i386 link\n" + r.stderr
+                    try:
+                        r = run_cmd([binary])
+                    except OSError as exc:
+                        if exc.errno == 8:  # ENOEXEC, host kernel has no IA32_EMULATION
+                            return True, "SKIP i386 execution (host cannot run i386 ELF)"
+                        raise
+                    if r.returncode:
+                        return False, (f"FAIL i386 {mode} {os.path.basename(caller)} + "
+                                       f"{os.path.basename(callee)} rc={r.returncode}")
+    return True, "PASS .code16gcc, i386 ABI, regparm 0..3, MMX and SSE2 vectors" + (" cross-linked with GCC" if gcc else "")
+
+
+def check_shared_dispatch(td, path):
+    """Load both object and assembly output with text relocations forbidden."""
+    for option, suffix in (("-c", ".o"), ("-S", ".s")):
+        obj = os.path.join(td, "dispatch" + suffix)
+        so = obj + ".so"
+        compile_result = run_cmd([STOGIR_CC, "-O2", "-fPIC", option, path, "-o", obj])
+        if compile_result.returncode:
+            return False, f"FAIL dispatch {option}\n{compile_result.stderr}"
+        link = run_cmd([CLANG, "-shared", "-Wl,-z,text,-z,relro,-z,now,-z,defs",
+                        obj, "-o", so])
+        if link.returncode:
+            return False, f"FAIL dispatch {option} shared link\n{link.stderr}"
+        result = run_cmd([sys.executable, "-c",
+                          "import ctypes, sys\nsys.exit(ctypes.CDLL(sys.argv[1]).main())", so])
+        if result.returncode:
+            return False, f"FAIL dispatch {option} shared exit {result.returncode}\n{result.stderr}"
+    return True, "PASS shared dispatch"
+
+
+def test_gnu_functions(flags=()):
+    """Run self-checking cases for GNU extensions and link-time assertions."""
+    with tempfile.TemporaryDirectory() as td:
+        cases = [(name, ["-O0", "-O2"]) for name in (
+            "nested.c", "arg-pack.c", "variable-record.c", "vla-bounds.c", "powi.c", "context.c", "designators.c", "shuffle.c", "stack.c", "predicates.c")]
+        if sys.platform == "linux" and platform.machine() == "x86_64":
+            cases.append(("prefetch.c", ["-O0", "-O2"]))
+            cases.append(("checks.c", ["-O2"]))
+            cases.append(("padding.c", ["-O0", "-O2"]))
+            cases.append(("storage-order.c", ["-O0", "-O2"]))
+            cases.append(("operands.c", ["-O0", "-O2"]))
+            cases.append(("pairs.c", ["-O0", "-O2"]))
+            cases.append(("pure.c", ["-O2"]))
+            cases.append(("labels.c", ["-O0", "-O2"]))
+            cases.append(("entry.c", ["-O0", "-O2"]))
+            cases.append(("dispatch.c", ["-O0", "-O2"]))
+            cases.append(("field-offset.c", ["-O0", "-O2"]))
+            cases.append(("scope.c", ["-O0", "-O2"]))
+            cases.append(("range-init.c", ["-O0", "-O2"]))
+            cases.append(("predefines.c", ["-O2"]))
+            cases.append(("ms-layout.c", ["-O0", "-O2"]))
+            cases.append(("disabled.c", ["-Os", "-O2"]))
+            cases.append(("dead-branches.c", ["-O0", "-O2"]))
+            cases.append(("literal.c", ["-O0", "-O2"]))
+            cases.append(("c23.c", ["-O0", "-O2"]))
+            cases.append(("spelling.c", ["-O0", "-O2"]))
+            cases.append(("cpuid.c", ["-O0", "-O2"]))
+            cases.append(("atomic.c", ["-O0", "-O2"]))
+            cases.append(("division.c", ["-O0", "-O2"]))
+            cases.append(("decimal.c", ["-O0", "-O2"]))
+            cases.append(("floatn.c", ["-O0", "-O2"]))
+            cases.append(("half-math.c", ["-O0", "-O2"]))
+            cases.append(("registers.c", ["-O0", "-O2"]))
+            cases.append(("apply.c", ["-O0", "-O2"]))
+            cases.append(("instrument.c", ["-O0", "-O2"]))
+            cases.append(("autoinit.c", ["-O0", "-O2"]))
+            cases.append(("protector.c", ["-O0", "-O2"]))
+            # A captured callback uses the non-executable-stack trampoline
+            # helpers in recent libgcc. Check the target runtime, including
+            # multilib systems where only one ABI has these symbols.
+            probe = os.path.join(td, "runtime.c")
+            with open(probe, "w") as out:
+                out.write("extern void __gcc_nested_func_ptr_deleted(void);\n"
+                          "int main(void) { __gcc_nested_func_ptr_deleted(); }\n")
+            if not run_cmd([CLANG, *flags, probe, "-o", os.path.join(td, "runtime")]).returncode:
+                cases.append(("callbacks.c", ["-O0", "-O2"]))
+        mpfr = ctypes.util.find_library("mpfr") == "libmpfr.so.6"
+        for name, options in cases:
+            path = os.path.join(TESTS_DIR, "gnu", name)
+            variants = {
+                "half-math.c": [["-msse2", "-DFOLD"]] if mpfr else [["-msse2"]],
+                "prefetch.c": [["-msse2"]],
+                "entry.c": [["-fpatchable-function-entry=5,3", "-fcf-protection=" + mode]
+                            for mode in ("none", "branch", "return", "full")],
+                "dispatch.c": [["-fPIC"], ["-fno-jump-tables"]],
+                "field-offset.c": [[], ["-fPIC"], ["-DFILE_ASM"]],
+                "predefines.c": [["-fPIC", "-DWANT_PIC=2"], ["-fpie", "-DWANT_PIC=1", "-DWANT_PIE=1"],
+                                  ["-fPIE", "-fno-pie", "-fshort-wchar"]],
+                "ms-layout.c": [[], ["-mms-bitfields", "-DMS_DEFAULT"],
+                                ["-mms-bitfields", "-mno-ms-bitfields"]],
+                "instrument.c": [["-finstrument-functions"]],
+                "c23.c": [["-std=c23", "-fsignaling-nans"]],
+                "protector.c": [
+                    [mode, "-mstack-protector-guard=global", "-DCHECK_GLOBAL"]
+                    for mode in ("-fstack-protector", "-fstack-protector-all",
+                                 "-fstack-protector-strong", "-fstack-protector-explicit")
+                ] + [["-fstack-protector-all"], ["-fstack-protector", "-DCHECK_INLINE",
+                       "-mstack-protector-guard=global", "-DCHECK_GLOBAL"]],
+                "autoinit.c": [["-ftrivial-auto-var-init=zero", "-DFILL=0"],
+                               ["-ftrivial-auto-var-init=pattern", "-DFILL=254"]],
+            }.get(name, [[]])
+            for opt in options:
+                for extra in variants:
+                    exe = os.path.join(td, "gnu")
+                    label = " ".join([name, opt, *extra])
+                    cc = run_cmd([STOGIR_CC, *flags, "-std=gnu11", opt, *extra, path, *link_flags(path), "-o", exe])
+                    if cc.returncode:
+                        return False, f"FAIL {label} compile or link\n{cc.stderr}"
+                    if name == "prefetch.c":
+                        code = run_cmd(["objdump", "-d", "--disassemble=hints", exe]).stdout
+                        for hint in ("prefetchnta", "prefetcht2", "prefetcht1", "prefetcht0"):
+                            if code.count(hint) != 2:
+                                return False, f"FAIL {label} expected two {hint} instructions"
+                    result = run_cmd([exe])
+                    if result.returncode:
+                        return False, f"FAIL {label} exit {result.returncode}\n{result.stderr}"
+        if not flags and sys.platform == "linux" and platform.machine() == "x86_64":
+            ok, message = check_shared_dispatch(td, os.path.join(TESTS_DIR, "gnu", "dispatch.c"))
+            if not ok:
+                return False, message
+    return True, "PASS " + ", ".join(name for name, _ in cases)
+
+
+def test_sse(flags=()):
+    """Compare the 128-bit intrinsic headers on the host's supported ISA."""
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        return True, "SKIP x86 intrinsics (requires Linux x86-64)"
+    src = os.path.join(TESTS_DIR, "64_x86_intrinsics.c")
+    levels = ["-msse2"]
+    try:
+        with open("/proc/cpuinfo") as cpu:
+            features = [line.split() for line in cpu if line.startswith("flags")]
+        if features and all("sse4_2" in row for row in features):
+            levels.append("-msse4.2")
+    except OSError:
+        pass
+    for level in levels:
+        ok, msg = test_single(src, flags=[*flags, level])
+        if not ok:
+            return False, f"FAIL {level} {msg}"
+    return True, f"PASS x86 intrinsics ({', '.join(levels)})"
+
+
+def test_i386_hosted():
+    """Exercise ILP32 libc, TLS and libatomic if the host has multilib."""
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        return True, "SKIP i386 hosted (requires Linux x86-64)"
+    with tempfile.TemporaryDirectory() as td:
+        probe = os.path.join(td, "probe")
+        src = probe + ".c"
+        with open(src, "w") as f:
+            f.write("#include <stdio.h>\n#include <pthread.h>\nint main(void) { return 0; }\n")
+        flags = ["-m32"]
+        r = run_cmd([CLANG, *flags, src, "-o", probe, "-pthread", "-latomic"])
+        if r.returncode:
+            return True, "SKIP i386 hosted (requires multilib with libatomic)"
+        try:
+            r = run_cmd([probe])
+        except OSError:
+            return True, "SKIP i386 hosted (cannot run 32-bit binaries)"
+        if r.returncode:
+            return True, "SKIP i386 hosted (cannot run 32-bit binaries)"
+        for name in ("05_atomics_variadics_builtins.c", "11_realworld_regressions.c",
+                     "13_vla.c", "14_vla_scopes.c", "18_atomic_conversions.c", "19_stdint.c", "20_transparent_union.c",
+                     "29_gnu_vectors.c", "40_overflow.c", "42_byte_series.c",
+                     "46_fp_asm.c", "47_complex.c", "49_vector_sizes.c", "50_atomic_updates.c",
+                     "60_library_builtins.c", "61_bitfield_promotions.c",
+                     "62_bitfield_width.c", "63_packed.c", "65_narrow_return.c",
+                     "68_unsigned_streams.c"):
+            ok, msg = test_single(os.path.join(TESTS_DIR, name), flags=flags)
+            if not ok:
+                return False, "FAIL i386 " + msg
+        ok, msg = test_fp_comparisons(flags)
+        if not ok:
+            return False, "FAIL i386 " + msg
+        ok, msg = test_dynamic_sizes(flags)
+        if not ok:
+            return False, "FAIL i386 " + msg
+        ok, msg = test_half_abi((*flags, "-msse2"))
+        if not ok:
+            return False, "FAIL i386 " + msg
+        ok, msg = test_sse(flags)
+        if not ok:
+            return False, "FAIL i386 " + msg
+        ok, msg = test_gnu_functions(flags)
+        if not ok:
+            return False, "FAIL i386 " + msg
+        ok, msg = test_ifunc(flags)
+        if not ok:
+            return False, "FAIL i386 " + msg
+        ok, msg = test_elf_tls(flags)
+        if not ok:
+            return False, "FAIL i386 " + msg
+    return True, "PASS i386 hosted, mixed TLS and atomics"
+
+
+def test_flexible_sizes():
+    """Reading a missing zero sentinel can appear to work because of linker padding."""
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        return True, "SKIP ELF flexible member sizes (requires Linux x86-64)"
+    with tempfile.TemporaryDirectory() as td:
+        for bits in (32, 64):
+            obj = os.path.join(td, "flex.o")
+            r = run_cmd([STOGIR_CC, f"-m{bits}", "-O2", "-c", os.path.join(TESTS_DIR, "43_flexible.c"), "-o", obj])
+            if r.returncode:
+                return False, f"FAIL -m{bits} flexible array\n{r.stderr}"
+            word = bits // 8
+            sizes = {k: (1 + 3 * n) * word for k, n in
+                     (("pair", 2), ("single", 1), ("sparse", 4), ("partial", 1), ("none", 0), ("saved", 3))}
+            sizes["text"] = 2 * word + 10
+            actual = {}
+            for line in run_cmd(["nm", "-S", "--defined-only", obj]).stdout.splitlines():
+                fields = line.split()
+                if len(fields) != 4:
+                    continue
+                name = "saved" if "_saved_" in fields[3] else fields[3]
+                if name in sizes:
+                    actual[name] = int(fields[1], 16)
+            if actual != sizes:
+                return False, f"FAIL -m{bits} flexible array sizes: expected {sizes}, got {actual}"
+    return True, "PASS flexible array symbol sizes for -m32 and -m64"
+
+
+def test_unsigned_streams():
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        return True, "SKIP packed streams (requires Linux x86-64)"
+    src = os.path.join(TESTS_DIR, "68_unsigned_streams.c")
+    with tempfile.TemporaryDirectory() as td:
+        obj = os.path.join(td, "streams.o")
+        r = run_cmd([STOGIR_CC, "-O2", "-c", src, "-o", obj])
+        if r.returncode:
+            return False, f"FAIL unsigned streams\n{r.stderr}"
+        for name, opcode in (("scale", "mulps"), ("add", "addpd"),
+                             ("sum", "paddd"), ("count", "pcmpgtd")):
+            dis = run_cmd(["objdump", f"--disassemble={name}", obj])
+            if dis.returncode or opcode not in dis.stdout.split():
+                return False, f"FAIL unsigned streams, expected {opcode} in {name}\n{dis.stderr}"
+    return True, "PASS packed floating-point streams and unsigned reductions"
+
+
+def test_kernel_branches():
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        return True, "SKIP kernel jumps (requires Linux x86-64)"
+    src = os.path.join(TESTS_DIR, "coverage", "kernel_branches.c")
+    with tempfile.TemporaryDirectory() as td:
+        obj, exe = os.path.join(td, "branches.o"), os.path.join(td, "branches")
+        # Exercise direct ELF and assembly output. Inline tables in .text are
+        # decoded as instructions by objtool, even when the program runs.
+        for mode in ("-g0", "-g2", "-fno-jump-tables"):
+            r = run_cmd([STOGIR_CC, "-O2", "-mcmodel=kernel", "-fno-pic",
+                         "-fno-omit-frame-pointer", mode, "-c", src, "-o", obj])
+            if r.returncode:
+                return False, f"FAIL kernel jumps {mode}\n{r.stderr}"
+            relocs = run_cmd(["readelf", "-rW", obj]).stdout.splitlines()
+            table = any("R_X86_64_32S" in line and ".rodata " in line for line in relocs)
+            targets = sum("R_X86_64_64 " in line and ".text " in line for line in relocs)
+            if table != (mode != "-fno-jump-tables") or (table and targets < 16):
+                return False, f"FAIL kernel switch relocations {mode} ({table=}, {targets=})"
+            dis = run_cmd(["objdump", "--disassemble=wrapper", "--no-show-raw-insn", obj])
+            insns = [s.split() for s in dis.stdout.splitlines() if ":\t" in s]
+            if dis.returncode or not insns:
+                return False, f"FAIL disassembling kernel returns {mode}\n{dis.stderr}"
+            labels = {s[2] for s in insns if s[1].startswith("j") and len(s) > 2}
+            for prev, cur in zip(insns, insns[1:]):
+                if (prev[1] in ("jmp", "ret") and cur[1] == "ret"
+                        and cur[0][:-1] not in labels):
+                    return False, f"FAIL unreachable return {mode}\n{dis.stdout}"
+            r = run_cmd([CLANG, "-no-pie", obj, "-o", exe])
+            if r.returncode or run_cmd([exe]).returncode:
+                return False, f"FAIL running kernel jumps {mode}\n{r.stderr}"
+    return True, "PASS kernel jump tables and shared returns"
+
+
+def test_x86_kernel_flags():
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        return True, "SKIP x86 kernel flags (requires Linux x86-64)"
+    with tempfile.TemporaryDirectory() as td:
+        # Positive cc-option results select code paths that require
+        # the corresponding builtins and instrumentation.
+        for feature in ("-falloc-token-max=123", "-fsanitize=thread", "-mrecord-mcount",
+                        "-fsanitize-coverage-stack-depth-callback-min=1", "-finline-stringops=memset"):
+            r = run_cmd([STOGIR_CC, "-x", "c", "-c", "/dev/null", feature, "-o", os.devnull])
+            if not r.returncode or "unsupported option" not in r.stderr:
+                return False, f"FAIL unsupported feature probe {feature}"
+        ok, msg = test_single(os.path.join(TESTS_DIR, "coverage", "switch_trap.c"))
+        if not ok:
+            return False, msg
+        aligned = os.path.join(td, "aligned.c")
+        with open(aligned, "w") as f:
+            f.write("int first(void) { return 1; }\n"
+                    "int second(void) { return 2; }\n"
+                    "int third(void) __attribute__((aligned(256)));\n"
+                    "int third(void) { return 3; }\n")
+        for bits in ("-m32", "-m64"):
+            obj = os.path.join(td, "aligned.o")
+            r = run_cmd([STOGIR_CC, bits, "-fmin-function-alignment=64", "-falign-functions=8",
+                         "-c", aligned, "-o", obj])
+            if r.returncode:
+                return False, f"FAIL function alignment {bits}\n{r.stderr}"
+            r = run_cmd(["nm", "-n", obj])
+            symbols = {s: int(v, 16) for v, ty, s in map(str.split, r.stdout.splitlines()) if ty == "T"}
+            if r.returncode or symbols.get("second", -1) % 64 or symbols.get("third", -1) % 256:
+                return False, f"FAIL function alignment {bits}\n{r.stdout}{r.stderr}"
+        checks = os.path.join(td, "bounds.o")
+        r = run_cmd([STOGIR_CC, "-O2", "-c", os.path.join(TESTS_DIR, "coverage", "kernel_bounds.c"), "-o", checks])
+        if r.returncode:
+            return False, f"FAIL compiling static bounds checks\n{r.stderr}"
+        r = run_cmd(["nm", "-u", checks])
+        if r.returncode or " invalid" in r.stdout:
+            return False, f"FAIL unresolved static bounds checks\n{r.stderr}{r.stdout}"
+        missing = {"via_pointer", "truncated", "changed"} - set(r.stdout.split())
+        if missing:
+            return False, f"FAIL static bounds removed reachable checks {sorted(missing)}"
+        src, asm = os.path.join(td, "flags.c"), os.path.join(td, "out.s")
+        with open(src, "w") as f:
+            f.write("""
+int call_it(int (*fn)(int), int x) { return fn(x)+2; }
+__attribute__((indirect_branch("keep"), function_return("keep"), no_instrument_function))
+int raw(int (*fn)(int), int x) { return fn(x)+3; }
+extern int value;
+int get(void) { return value; }
+int *address(void) { return &value; }
+static const int ids[] = { 5, 9, 0 };
+static __typeof__(ids) local_ids __attribute__((used, alias("ids")));
+extern int absent __attribute__((visibility("hidden")));
+void *dead_asm(int x) {
+    void *p = 0;
+    if (__builtin_constant_p(x))
+        __asm__ ("leaq %c1(%%rip),%0" : "=r"(p) : "i"(&absent));
+    return p;
+}
+static void only_in_comment(void) { value = 52; }
+static void cpuid(void) { value = 42; }
+void order(void) {
+    __asm__ volatile("# only_in_comment");
+    __asm__ volatile("1: cpuid; cpuid" ::: "eax", "ebx", "ecx", "edx");
+    __asm__ volatile("" : : : "memory");
+    __atomic_signal_fence(5);
+}
+void thread(void) { __atomic_thread_fence(5); }
+""")
+        for level in ["-O0", "-O2"]:
+            for mode in ["thunk-extern", "thunk-inline"]:
+                r = run_cmd([STOGIR_CC, "-S", "-pg", "-mfentry", level, "-fno-pic",
+                             "-mcmodel=kernel", "-mindirect-branch-register",
+                             "-mindirect-branch=" + mode, "-mfunction-return=thunk-extern",
+                             src, "-o", asm])
+                if r.returncode:
+                    return False, f"FAIL x86 kernel flags {level}\n{r.stderr}"
+                with open(asm) as f:
+                    text = f.read()
+                def body(name):
+                    return text.split("\n" + name + ":\n", 1)[1].split(".size ", 1)[0]
+                fn, raw = body("call_it"), body("raw")
+                thunk = "call __x86_indirect_thunk_" if mode == "thunk-extern" else "pause\nlfence"
+                if thunk not in fn or "jmp __x86_return_thunk" not in fn or not fn.startswith("call __fentry__"):
+                    return False, f"FAIL {level} {mode} missing instrumentation\n{fn}"
+                if "__fentry__" in raw or "__x86_" in raw or "call *%" not in raw or "\nret\n" not in raw:
+                    return False, f"FAIL {level} {mode} ignored attributes\n{raw}"
+                if level == "-O2" and ("R_X86_64_32S" not in body("address") or
+                                       "value - ." not in body("get")):
+                    return False, "FAIL x86 kernel address and load relocations"
+                r = run_cmd(["as", "--64", "-o", os.path.join(td, "flags.o"), asm])
+                if r.returncode:
+                    return False, f"FAIL kernel flag assembly {level}\n{r.stderr}"
+                obj = os.path.join(td, "flags.o")
+                def disassembled(name):
+                    return run_cmd(["objdump", "-d", "--disassemble=" + name, obj]).stdout
+                if "mfence" in disassembled("order") or "mfence" not in disassembled("thread"):
+                    return False, f"FAIL {level} compiler and hardware fences"
+                symbols = run_cmd(["nm", obj]).stdout
+                if level == "-O2" and " absent" in symbols:
+                    return False, f"FAIL {level} undefined hidden symbol in dead asm"
+                ids = [line.split() for line in symbols.splitlines()
+                       if line.endswith((" ids", " local_ids"))]
+                if len(ids) != 2 or ids[0][:2] != ids[1][:2] or ids[0][1] != "r":
+                    return False, f"FAIL {level} alias must share local read-only storage {ids}"
+                if "only_in_comment" in symbols or " cpuid" in symbols:
+                    return False, f"FAIL {level} kept static symbol from a comment or mnemonic"
+        with open(src, "w") as f:
+            f.write("/* translation unit with everything configured out */\n")
+        r = run_cmd([STOGIR_CC, "-O2", "-mfunction-return=thunk-extern", "-c", src, "-o", obj])
+        if r.returncode or ".symtab" not in run_cmd(["readelf", "-S", obj]).stdout:
+            return False, f"FAIL empty assembly object needs a symbol table for objtool\n{r.stderr}"
+    return True, "PASS x86 kernel flags, function attributes, relocations and profiling"
+
+
+def test_dynamic_sizes(flags=()):
+    src = os.path.join(TESTS_DIR, "fortify", "dynamic.c")
+    with tempfile.TemporaryDirectory() as td:
+        exe = os.path.join(td, "dynamic")
+        r = run_cmd([STOGIR_CC, *flags, "-O2", src, "-o", exe])
+        if r.returncode:
+            return False, f"dynamic object size compile failed\n{r.stderr}"
+        r = run_cmd([exe])
+        if r.returncode:
+            return False, f"dynamic object size failed at line {r.returncode}\n{r.stderr}"
+    return True, "PASS dynamic object sizes"
+
+
+def test_fortify():
+    """Constant queries used by Linux fortify-string.h after inlining."""
+    ok, msg = test_dynamic_sizes()
+    if not ok:
+        return False, msg
+    src = os.path.join(TESTS_DIR, "fortify", "inline.c")
+    with tempfile.TemporaryDirectory() as td:
+        exe = os.path.join(td, "fortify")
+        for cc in (CLANG, STOGIR_CC):
+            r = run_cmd([cc, "-O2", src, "-o", exe])
+            if r.returncode:
+                return False, f"{cc} fortify compile failed\n{r.stderr}"
+            r = run_cmd([exe])
+            if r.returncode or r.stdout != "1 0 1 0 0\n0 0 0 1\n":
+                return False, f"{cc} fortify queries failed {r.returncode} {r.stdout!r}"
+        if sys.platform == "linux" and platform.machine() == "x86_64":
+            checks = os.path.join(TESTS_DIR, "fortify", "bounds.c")
+            for bits in (32, 64):
+                obj = os.path.join(td, "bounds.o")
+                r = run_cmd([STOGIR_CC, "-O2", f"-m{bits}", "-ffreestanding", "-c", checks, "-o", obj])
+                if r.returncode:
+                    return False, f"fortify -m{bits} compile failed\n{r.stderr}"
+                r = run_cmd(["objdump", "-r", obj])
+                if (r.returncode or "too_many" not in r.stdout or "too_long" not in r.stdout
+                        or "never_constant" in r.stdout or "should_fit" in r.stdout):
+                    return False, f"fortify -m{bits} unexpected calls\n{r.stdout}{r.stderr}"
+        if platform.libc_ver()[0] == "glibc":
+            libc = os.path.join(TESTS_DIR, "fortify", "libc.c")
+            for level in (2, 3):
+                flags = ["-O2", f"-D_FORTIFY_SOURCE={level}"]
+                for cmd in ([STOGIR_CC, *flags, libc, "-o", exe], [exe]):
+                    r = run_cmd(cmd)
+                    if r.returncode:
+                        return False, f"glibc fortify level {level} failed {r.returncode}\n{r.stderr}"
+                r = run_cmd(["nm", "-D", exe])
+                if r.returncode or "__memcpy_chk" not in r.stdout:
+                    return False, "glibc checked copy missing from executable"
+        hdr = os.path.join(td, "check.h")
+        dep = os.path.join(td, ".check.d")
+        with open(hdr, "w") as f:
+            f.write("typedef unsigned int value_t;\n")
+        r = run_cmd([STOGIR_CC, "-fsyntax-only", "-Wp,-MMD," + dep,
+                     "-include", hdr, "-x", "c", os.devnull])
+        if r.returncode or not os.path.isfile(dep) or hdr not in open(dep).read():
+            return False, f"missing -fsyntax-only header dependencies\n{r.stderr}"
+    return True, "PASS inlined object sizes, string lengths and syntax-only dependencies"
+
+
+def test_trace_pc():
+    src = os.path.join(TESTS_DIR, "coverage", "trace_pc.c")
+    with tempfile.TemporaryDirectory() as td:
+        exe = os.path.join(td, "trace")
+        for opt in ("-O0", "-O2"):
+            for flags in ([], ["-fno-sanitize-coverage=trace-pc", "-DDISABLED"]):
+                c = run_cmd([STOGIR_CC, opt, "-fsanitize-coverage=trace-pc", *flags, src, "-o", exe])
+                if c.returncode:
+                    return False, f"FAIL trace-pc {opt} {flags}\n{c.stderr}"
+                r = run_cmd([exe])
+                if r.returncode:
+                    return False, f"FAIL trace-pc {opt} {flags} exit {r.returncode}\n{r.stderr}"
+    return True, "PASS trace-pc coverage, exclusions and variadic arguments"
+
+
+def test_stdin_deps():
+    """Kbuild runs the preprocessor on stdin and feeds .d files to fixdep."""
+    with tempfile.TemporaryDirectory() as td:
+        depfile = os.path.join(td, "input.d")
+        header = "space #$ header.h"
+        with open(os.path.join(td, header), "w") as f:
+            f.write("#define FROM_STDIN 42\n")
+        r = subprocess.run([STOGIR_CC, "-x", "c", "-E", "-MD", "-MF", depfile,
+                            "-MT", "probe.o", "-I", td, "-"],
+                           input=f'#include "{header}"\nFROM_STDIN\n',
+                           env=ENV, capture_output=True, text=True, timeout=30)
+        if r.returncode or "42" not in r.stdout or not os.path.isfile(depfile):
+            return False, f"FAIL stdin dependency generation\n{r.stderr}"
+        with open(depfile) as f:
+            deps = f.read().strip()
+        if deps != "probe.o: " + os.path.join(td, r"space\ \#$$\ header.h"):
+            return False, f"FAIL stdin prerequisites {deps!r}"
+    return True, "PASS stdin dependency generation"
+
+
+def test_fp_comparisons(flags=()):
+    with tempfile.TemporaryDirectory() as td:
+        exe = os.path.join(td, "compare")
+        for name, modes in (("compare", ["-ftrapping-math"]), ("signaling", ["-fsignaling-nans"]),
+                            ("magnitude", [])):
+            src = os.path.join(TESTS_DIR, "fp", name + ".c")
+            for opt in ("-O0", "-O2"):
+                r = run_cmd([STOGIR_CC, *flags, opt, *modes, src, "-lm", "-o", exe])
+                if r.returncode:
+                    return False, f"FAIL fp/{name}.c {opt}\n{r.stderr}"
+                r = run_cmd([exe])
+                if r.returncode:
+                    return False, f"FAIL fp/{name}.c {opt} exit {r.returncode}\n{r.stderr}"
+    return True, "PASS quiet and signaling comparisons"
+
+
+def test_debug_info():
+    """Resolve optimized code labels and recover a caller with a large frame."""
+    import shutil
+    if not sys.platform.startswith("linux") or platform.machine() not in ("x86_64", "aarch64"):
+        return True, "SKIP DWARF (requires Linux x86-64 or AArch64)"
+    src = os.path.join(TESTS_DIR, "debug", "frames.c")
+    with open(src) as source:
+        line = next(i for i, text in enumerate(source, 1) if "/* inspect */" in text)
+    gdb = shutil.which("gdb")
+    with tempfile.TemporaryDirectory() as td:
+        exe = os.path.join(td, "frames")
+        for opt in ("-O0", "-O2"):
+            result = run_cmd([STOGIR_CC, opt, "-g", src, "-o", exe])
+            if result.returncode or run_cmd([exe]).returncode:
+                return False, f"DWARF {opt} build or execution failed\n{result.stderr}"
+            info = run_cmd(["readelf", "--debug-dump=decodedline", exe])
+            if info.returncode or "frames.c" not in info.stdout:
+                return False, f"DWARF {opt} missing line numbers\n{info.stderr}"
+            if gdb:
+                result = run_cmd([gdb, "-nx", "-q", "-batch",
+                                  "-ex", f"break frames.c:{line}", "-ex", "run",
+                                  "-ex", "info args", "-ex", "info locals",
+                                  "-ex", "print *node", "-ex", "print total",
+                                  "-ex", "backtrace", exe])
+                if "ptrace: Operation not permitted" in result.stderr:
+                    gdb = None
+                    continue
+                expected = ["x = 4", "flags = 30", "bits = -20", "kind = NEG",
+                            "$2 = 5", " in outer (", " in main ("]
+                if opt == "-O0":
+                    expected.append("y = 8")
+                if result.returncode or not all(word in result.stdout for word in expected):
+                    return False, f"DWARF {opt} debugger output\n{result.stdout}{result.stderr}"
+        for level, enabled in [("-g0", False), ("-g1", True)]:
+            result = run_cmd([STOGIR_CC, "-O2", "-g", level, "-c", src, "-o", exe])
+            sections = run_cmd(["readelf", "-SW", exe])
+            if result.returncode or sections.returncode or (".debug_line " in sections.stdout) != enabled:
+                return False, f"DWARF {level} section selection\n{result.stderr}{sections.stderr}"
+    if gdb:
+        return True, "PASS DWARF line tables, arguments, locals, types and stack walk"
+    return True, "PASS DWARF line tables (GDB unavailable)"
+
+
+def test_fenv():
+    if not (sys.platform.startswith("linux") and platform.machine() == "x86_64"):
+        return True, "SKIP x86-64 floating point environment"
+    src = os.path.join(TESTS_DIR, "fp", "rounding.c")
+    with tempfile.TemporaryDirectory() as td:
+        exe = os.path.join(td, "rounding")
+        for opt in ("-O0", "-O2"):
+            r = run_cmd([STOGIR_CC, opt, "-frounding-math", src, "-lm", "-o", exe])
+            if r.returncode:
+                return False, f"FAIL fenv {opt}\n{r.stderr}"
+            r = run_cmd([exe])
+            if r.returncode:
+                return False, f"FAIL fenv {opt} exit {r.returncode}\n{r.stderr}"
+    ok, msg = test_fp_comparisons()
+    if not ok:
+        return False, msg
+    return True, "PASS rounding modes, quiet and signaling comparisons and exception flags"
+
+
 def main():
     files = sorted(glob.glob(os.path.join(TESTS_DIR, "*.c")))
     if len(sys.argv) > 1:
@@ -320,7 +1284,15 @@ def main():
         else:
             failed += 1
     if len(sys.argv) <= 1:
-        for extra in (test_abi_crosslink, test_multi_tu, test_cmdline_macros, test_assembly, test_link_order, test_visibility, test_x64_elf_cross, test_errors):
+        for extra in (
+            test_abi_crosslink, test_half_abi, test_multi_tu, test_cmdline_macros, test_dialects,
+            test_builtin_flags, test_macro_dumps, test_large_macros, test_translation_limits,
+            test_source_locations, test_asm_preprocessor, test_assembly, test_link_order, test_visibility,
+            test_x64_elf_cross, test_ifunc, test_elf_tls, test_gnu_functions, test_i386, test_i386_hosted,
+            test_sse, test_flexible_sizes, test_unsigned_streams,
+            test_x86_kernel_flags, test_kernel_branches, test_trace_pc, test_fortify, test_stdin_deps, test_debug_info, test_fenv,
+            test_errors,
+        ):
             ok, msg = extra()
             print(msg)
             if ok:

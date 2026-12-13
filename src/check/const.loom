@@ -7,13 +7,17 @@ use c.types *;
 use c.conv *;
 use c.ast *;
 use c.x80 *;
+use c.decimal as dec;
+use c.pp as pp;
 use stogir_c.backend as be;
+use stogir_c.mpfr as mp;
 
 record ConstVal {
   ok: bool,
   is_float: bool,
   is_addr: bool,
   iv: i64,
+  hi: i64,   // high half of an __int128, zero for narrower values
   fv: f64,
   sym: Text,
   addend: i64,
@@ -23,13 +27,15 @@ record ConstVal {
   // A long double in the x87's format (x86-64), exactly; fv is then unused.
   is_ld: bool,
   ld: X80,
+  // For a complex constant the ordinary value fields hold the real part.
+  imag: Option[ConstVal],
 }
 
 fn cv_fail() -> ConstVal {
   ConstVal {
     ok: false, is_float: false, is_addr: false, iv: 0, fv: 0.0,
     sym: "", addend: 0, str_bytes: List[i64](), str_elem_size: 1, is_str: false,
-    is_ld: false, ld: x80_zero(false),
+    hi: 0, imag: None, is_ld: false, ld: x80_zero(false),
   }
 }
 
@@ -37,15 +43,97 @@ fn cv_int(v: i64) -> ConstVal {
   ConstVal {
     ok: true, is_float: false, is_addr: false, iv: v, fv: 0.0,
     sym: "", addend: 0, str_bytes: List[i64](), str_elem_size: 1, is_str: false,
-    is_ld: false, ld: x80_zero(false),
+    hi: 0, imag: None, is_ld: false, ld: x80_zero(false),
   }
 }
+
+fn cv_int128(lo: i64, hi: i64) -> ConstVal {
+  let v = cv_int(lo);
+  v.hi = hi;
+  v
+}
+
+fn neg128(v: ConstVal) -> ConstVal {
+  cv_int128(0 - v.iv, be::bit_not(v.hi) + (if v.iv == 0 { 1 } else { 0 }))
+}
+
+// The exact naturals used for floating constants also cover the
+// uncommon multiply and divide cases without any host __int128 ABI.
+fn mag128(v: ConstVal, neg: bool) -> List[i64] {
+  let x = if neg { neg128(v) } else { v };
+  big_add(big_shl(big_from_u64(x.hi), 64), big_from_u64(x.iv))
+}
+
+fn from_mag128(mag: List[i64], neg: bool) -> ConstVal {
+  let x = cv_int128(big_low_u64(mag), big_low_u64(big_shr(mag, 64)));
+  if neg { neg128(x) } else { x }
+}
+
+fn binary128_int(op: i64, x: ConstVal, y: ConstVal, uns: bool) -> ConstVal {
+  if op == BIN_BAND { return cv_int128(x.iv & y.iv, x.hi & y.hi); }
+  if op == BIN_BOR { return cv_int128(x.iv | y.iv, x.hi | y.hi); }
+  if op == BIN_BXOR { return cv_int128(x.iv ^ y.iv, x.hi ^ y.hi); }
+  if op == BIN_ADD or op == BIN_SUB {
+    let r = if op == BIN_SUB { neg128(y) } else { y };
+    let low = x.iv + r.iv;
+    return cv_int128(low, x.hi + r.hi + (if be::ult64(low, x.iv) { 1 } else { 0 }));
+  }
+  if op == BIN_SHL or op == BIN_SHR {
+    let n = y.iv;
+    if n == 0 { return x; }
+    if n < 0 or n >= 128 { return cv_fail(); }
+    if op == BIN_SHL {
+      if n >= 64 { return cv_int128(0, be::bit_shl(x.iv, n - 64)); }
+      return cv_int128(be::bit_shl(x.iv, n), be::bit_shl(x.hi, n) | be::bit_shr(x.iv, 64 - n));
+    }
+    if n >= 64 {
+      let low = if uns { be::bit_shr(x.hi, n - 64) } else { be::bit_sar(x.hi, n - 64) };
+      return cv_int128(low, if not uns and x.hi < 0 { -1 } else { 0 });
+    }
+    let high = if uns { be::bit_shr(x.hi, n) } else { be::bit_sar(x.hi, n) };
+    return cv_int128(be::bit_shr(x.iv, n) | be::bit_shl(x.hi, 64 - n), high);
+  }
+  if op >= BIN_EQ and op <= BIN_GE {
+    let eq = x.hi == y.hi and x.iv == y.iv;
+    let lt = if x.hi == y.hi { be::ult64(x.iv, y.iv) }
+             else if uns { be::ult64(x.hi, y.hi) } else { x.hi < y.hi };
+    let yes = match op { 6 => eq, 7 => not eq, 8 => lt, 9 => lt or eq, 10 => not lt and not eq, _ => not lt };
+    return cv_int(if yes { 1 } else { 0 });
+  }
+  let xn = not uns and x.hi < 0;
+  let yn = not uns and y.hi < 0;
+  let a = mag128(x, xn);
+  let b = mag128(y, yn);
+  if op == BIN_MUL { return from_mag128(big_mul(a, b), xn != yn); }
+  if len(b) == 0 { return cv_fail(); }
+  let quot = big_divmod(a, b).q;
+  if op == BIN_DIV { return from_mag128(quot, xn != yn); }
+  if op == BIN_MOD { return from_mag128(big_sub(a, big_mul(quot, b)), xn); }
+  cv_fail()
+}
+
+// The sign of a compiler-host 0.0/0.0 is platform-dependent. The GNU
+// nan builtins construct a positive quiet NaN, including in static data.
+fn nan_payload(value: i64, single: bool, signaling: bool) -> f64 {
+  var payload = if single { be::bit_shl(value & 0x3fffff, 29) } else { value & 0x7ffffffffffff };
+  if not signaling { payload = payload | 0x8000000000000; }
+  if payload == 0 { payload = 0x4000000000000; }
+  be::f64_from_bits(0x7ff0000000000000 | payload)
+}
+
+fn half_nan(value: i64, bf: bool, signaling: bool) -> f64 {
+  let bits = if bf { 7 } else { 10 };
+  let payload = (value & ((1 << (bits - 1)) - 1)) << (52 - bits);
+  nan_payload(payload, false, signaling)
+}
+
+fn quiet_nan() -> f64 { be::f64_from_bits(0x7ff8000000000000) }
 
 fn cv_float(v: f64) -> ConstVal {
   ConstVal {
     ok: true, is_float: true, is_addr: false, iv: 0, fv: v,
     sym: "", addend: 0, str_bytes: List[i64](), str_elem_size: 1, is_str: false,
-    is_ld: false, ld: x80_zero(false),
+    hi: 0, imag: None, is_ld: false, ld: x80_zero(false),
   }
 }
 
@@ -53,44 +141,67 @@ fn cv_ld(x: X80) -> ConstVal {
   ConstVal {
     ok: true, is_float: true, is_addr: false, iv: 0, fv: 0.0,
     sym: "", addend: 0, str_bytes: List[i64](), str_elem_size: 1, is_str: false,
-    is_ld: true, ld: x,
+    hi: 0, imag: None, is_ld: true, ld: x,
   }
 }
 
 // A constant arithmetic value of type `from` as an x87 long double: exactly,
 // as every double and every 64-bit integer is one.
-fn cv_to_x80(v: ConstVal, from: CType) -> X80 {
+fn cv_to_x80(env: TypeEnv, v: ConstVal, from: CType) -> X80 {
   if v.is_ld { return v.ld; }
   if v.is_float { return x80_from_f64(v.fv); }
-  x80_from_i64(v.iv, is_unsigned_int(from))
+  if is_int128(from) {
+    let neg = v.hi < 0 and not is_unsigned_int(unqual(from));
+    return wide_from_ratio(neg, mag128(v, neg), big_from_u64(1), 0, true);
+  }
+  x80_from_i64(v.iv, is_unsigned_int(integer_storage(env, from)))
 }
 
 fn cv_truth(v: ConstVal) -> bool {
+  if let Some(i) = v.imag { if cv_truth(i) { return true; } }
   if v.is_addr { return true; }
   if v.is_ld { return not x80_is_zero(v.ld); }
   if v.is_float { return v.fv != 0.0; }
-  v.iv != 0
+  v.iv != 0 or v.hi != 0
 }
 
 fn cv_addr(sym: Text, addend: i64) -> ConstVal {
   ConstVal {
     ok: true, is_float: false, is_addr: true, iv: 0, fv: 0.0,
     sym: sym, addend: addend, str_bytes: List[i64](), str_elem_size: 1, is_str: false,
-    is_ld: false, ld: x80_zero(false),
+    hi: 0, imag: None, is_ld: false, ld: x80_zero(false),
   }
+}
+
+// Like the literal pool, merge only whole strings of the same element
+// width, including any embedded nulls and the final terminator.
+fn same_base(a: ConstVal, b: ConstVal) -> bool {
+  if not a.is_str and not b.is_str { return a.sym == b.sym; }
+  if not a.is_str or not b.is_str or a.str_elem_size != b.str_elem_size
+      or len(a.str_bytes) != len(b.str_bytes) { return false; }
+  for i in 0..len(a.str_bytes) { if a.str_bytes[i] != b.str_bytes[i] { return false; } }
+  true
 }
 
 fn cv_str(bytes: List[i64], esz: i64, addend: i64) -> ConstVal {
   ConstVal {
     ok: true, is_float: false, is_addr: true, iv: 0, fv: 0.0,
     sym: "", addend: addend, str_bytes: bytes, str_elem_size: esz, is_str: true,
-    is_ld: false, ld: x80_zero(false),
+    hi: 0, imag: None, is_ld: false, ld: x80_zero(false),
   }
 }
 
 // Truncate/sign-extend an integer value to match target CType (LP64)
-fn trunc_to_ty(v: i64, t: CType) -> i64 {
-  match unqual(t) {
+fn trunc_to_ty(env: TypeEnv, v: i64, t: CType) -> i64 {
+  let ty = integer_storage(env, t);
+  if env.code_bits < 64 {
+    match ty {
+      TyLong => return trunc_to_ty(env, v, TyInt)
+      TyULong | TyPtr(_) => return v & 0xffffffff
+      _ => {}
+    }
+  }
+  match ty {
     TyBool => if v != 0 { 1 } else { 0 }
     TyChar | TySChar => {
       let b = v & 255;
@@ -102,7 +213,7 @@ fn trunc_to_ty(v: i64, t: CType) -> i64 {
       if s >= 32768 { s - 65536 } else { s }
     }
     TyUShort => v & 65535
-    TyInt | TyEnum(_) => {
+    TyInt => {
       let x = v & 0xffffffff;
       if x >= 0x80000000 { x - 0x100000000 } else { x }
     }
@@ -111,18 +222,730 @@ fn trunc_to_ty(v: i64, t: CType) -> i64 {
   }
 }
 
+// Retain the precision of each operation, including intermediate casts,
+// when a floating constant is stored in the evaluator's f64 container.
+// A host conversion to binary32 quiets a signaling NaN. Copy its
+// exponent and high payload bits for literal materialization instead.
+fn literal_f32_bits(v: f64) -> i64 {
+  let bits = be::f64_bits(v);
+  if (bits & 0x7fffffffffffffff) > 0x7ff0000000000000 {
+    let payload = be::bit_shr(bits & 0xfffffffffffff, 29);
+    return (if bits < 0 { 0x80000000 } else { 0 }) | 0x7f800000 | (if payload == 0 { 1 } else { payload });
+  }
+  be::f32_bits_of(v)
+}
+
+fn half_literal(s: Text, bf: bool) -> f64 {
+  x80_to_f64(read_number(s, false, if bf { 8 } else { 11 }), false)
+}
+
+// Convert binary64 to the two-byte IEEE format or bfloat16. Carry out
+// of the rounded significand goes directly into the biased exponent.
+fn half_bits(v: f64, ty: CType) -> i64 {
+  let bf = match unqual(ty) { TyHalf(b) => b, _ => false };
+  let bits = be::f64_bits(v);
+  let sign = if bits < 0 { 32768 } else { 0 };
+  let frac = bits & 0xfffffffffffff;
+  let exp = be::bit_shr(bits, 52) & 2047;
+  let f = if bf { 7 } else { 10 };
+  let bias = if bf { 127 } else { 15 };
+  let top = (bias * 2 + 1) << f;
+  if exp == 2047 and frac != 0 {
+    let payload = frac >> (52 - f);
+    return sign | top | (if payload == 0 { 1 } else { payload });
+  }
+  let e = exp - 1023 + bias;
+  if e > bias * 2 { return sign | top; }
+  if e < 0 - f { return sign; }
+  let shift = 52 - f + (if e <= 0 { 1 - e } else { 0 });
+  let m = frac | (1 << 52);
+  let rounded = (m + (1 << (shift - 1)) - 1 + ((m >> shift) & 1)) >> shift;
+  sign | ((if e <= 0 { 0 } else { (e - 1) << f }) + rounded)
+}
+
+fn rounded(v: f64, ty: CType) -> ConstVal {
+  if let TyHalf(bf) = unqual(ty) {
+    if (be::f64_bits(v) & 0x7fffffffffffffff) >= 0x7ff0000000000000 { return cv_float(v); }
+    return cv_float(x80_to_half(x80_from_f64(v), bf));
+  }
+  cv_float(match unqual(ty) { TyFloat | TyFloat32 => be::round_f32(v), _ => v })
+}
+
+// Floating-to-integer constant casts truncate toward zero. For values
+// outside the destination range follow GCC's constant-folding convention
+// without performing an out-of-range conversion on the host.
+fn fp_integer(env: TypeEnv, x: X80, t: CType) -> ConstVal {
+  let width = type_size(env, t) * 8;
+  if width < 1 or width > 64 { return cv_fail(); }
+  if x80_is_nan(x) { return cv_int(0); }
+  let unsigned = is_unsigned_int(integer_storage(env, t));
+  let sign = be::bit_shl(1, width - 1);
+  if unsigned and x.neg { return cv_int(0); }
+  if x.exp >= X80_BIAS + width - (if unsigned { 0 } else { 1 }) {
+    if unsigned { return cv_int(sign | (sign - 1)); }
+    return cv_int(if x.neg { 0 - sign } else { sign - 1 });
+  }
+  cv_int(trunc_to_ty(env, x80_to_i64(x), t))
+}
+
+// The BID bits are kept in iv. fv records truth for the common scalar
+// tests. Even the smallest decimal64 subnormal must survive a bool cast.
+fn cv_decimal(bits: i64, n: i64) -> ConstVal {
+  let a = dec::unpack(bits, n);
+  let v = cv_float(if a.coefficient == 0 and a.exponent < dec::INF { 0.0 } else { 1.0 });
+  v.iv = bits;
+  v
+}
+
+fn decimal_cast(env: TypeEnv, v: ConstVal, from: CType, to: CType) -> ConstVal {
+  if let TyDecimal(n) = unqual(to) {
+    if let TyDecimal(m) = unqual(from) {
+      if m == n { return v; }
+      return cv_decimal(dec::pack(dec::convert(dec::unpack(v.iv, m), n), n), n);
+    }
+    if is_int128(from) {
+      let neg = v.hi < 0 and not is_unsigned_int(from);
+      let d = dec::ratio(neg, mag128(v, neg), big_from_u64(1), 0, n);
+      return cv_decimal(dec::pack(d, n), n);
+    }
+    let a = dec::from_binary(cv_to_x80(env, v, from), n);
+    return cv_decimal(dec::pack(a, n), n);
+  }
+  let a = dec::unpack(v.iv, type_size(env, from));
+  if let TyBool = unqual(to) { return cv_int(if cv_truth(v) { 1 } else { 0 }); }
+  if is_quad_ty(to) or is_x87_ty(env, to) { return cv_ld(dec::to_binary(a, is_quad_ty(to))); }
+  if is_floating(to) { return cv_float(dec::to_double(a, type_size(env, to) == 4)); }
+  if not is_integer(to) or a.exponent >= dec::INF { return cv_fail(); }
+  let magnitude = if a.exponent < 0 {
+    big_divmod(big_from_u64(a.coefficient), big_pow10(0 - a.exponent)).q
+  } else { dec::scaled(a, 0) };
+  let integer = from_mag128(magnitude, a.negative);
+  if is_int128(to) { integer } else { cv_int(trunc_to_ty(env, integer.iv, to)) }
+}
+
+fn cv_cast(env: TypeEnv, v: ConstVal, from_ty: CType, to_ty: CType) -> ConstVal {
+  if not v.ok { return cv_fail(); }
+  if v.is_addr {
+    if (match unqual(to_ty) { TyBool => true, _ => false }) {
+      if v.is_str { return cv_int(1); }
+      return cv_fail();
+    }
+    if is_ptr_ty(to_ty) or is_integer(to_ty) { return v; }
+    return cv_fail();
+  }
+  if is_decimal(to_ty) or is_decimal(from_ty) { return decimal_cast(env, v, from_ty, to_ty); }
+  if is_int128(to_ty) {
+    if is_int128(from_ty) { return v; }
+    if v.is_float or v.is_ld {
+      let x = cv_to_x80(env, v, from_ty);
+      if x80_is_nan(x) or x80_is_inf(x) { return cv_fail(); }
+      let parts = x80_parts(x);
+      if big_bitlen(parts.m) + parts.e > 128 { return cv_fail(); }
+      return from_mag128(if parts.e < 0 { big_shr(parts.m, 0 - parts.e) } else { big_shl(parts.m, parts.e) }, x.neg);
+    }
+    let neg = v.iv < 0 and not is_unsigned_int(integer_storage(env, from_ty)) and not is_ptr_ty(from_ty);
+    return cv_int128(v.iv, if neg { -1 } else { 0 });
+  }
+  if is_quad_ty(to_ty) { return cv_ld(cv_to_x80(env, v, from_ty)); }
+  if is_x87_ty(env, to_ty) { return cv_ld(narrow_x80(cv_to_x80(env, v, from_ty))); }
+  let to_bool = match unqual(to_ty) { TyBool => true, _ => false };
+  // §6.3.1.2: any nonzero value, however small, converts to 1.
+  if to_bool and (v.is_float or v.is_ld or is_int128(from_ty)) { return cv_int(if cv_truth(v) { 1 } else { 0 }); }
+  if v.is_ld {
+    if let TyHalf(bf) = unqual(to_ty) { return cv_float(x80_to_half(v.ld, bf)); }
+    let as_float = match unqual(to_ty) { TyFloat | TyFloat32 => true, _ => false };
+    if is_floating(to_ty) { return cv_float(x80_to_f64(v.ld, as_float)); }
+    return fp_integer(env, v.ld, to_ty);
+  }
+  if is_floating(to_ty) {
+    if v.is_float { return rounded(v.fv, to_ty); }
+    if let TyHalf(bf) = unqual(to_ty) { return cv_float(x80_to_half(cv_to_x80(env, v, from_ty), bf)); }
+    let single = match unqual(to_ty) { TyFloat | TyFloat32 => true, _ => false };
+    if is_int128(from_ty) or (v.iv < 0 and is_unsigned_int(integer_storage(env, from_ty)))
+       or (single and (v.iv < -9007199254740992 or v.iv > 9007199254740992)) {
+      return cv_float(x80_to_f64(cv_to_x80(env, v, from_ty), single));
+    }
+    return rounded(v.iv as f64, to_ty);
+  }
+  if v.is_float {
+    return fp_integer(env, x80_from_f64(v.fv), to_ty);
+  }
+  cv_int(trunc_to_ty(env, v.iv, to_ty))
+}
+
+fn compared(op: i64, c: i64) -> ConstVal {
+  // -1 less, 0 equal, 1 greater, 2 unordered (§6.5.8p6, §6.5.9p3: a NaN is unequal).
+  let r = if op == BIN_EQ { c == 0 }
+          else if op == BIN_NE { c != 0 }
+          else if op == BIN_LT { c == -1 }
+          else if op == BIN_LE { c == -1 or c == 0 }
+          else if op == BIN_GT { c == 1 }
+          else if op == BIN_GE { c == 1 or c == 0 }
+          else { return cv_fail(); };
+  return cv_int(if r { 1 } else { 0 });
+}
+
+fn cv_bin(env: TypeEnv, op: i64, lv: ConstVal, rv: ConstVal, lty: CType, rty: CType, ty: CType) -> ConstVal {
+  if let TyDecimal(n) = unqual(lty) {
+    let a = dec::unpack(lv.iv, n);
+    let b = dec::unpack(rv.iv, n);
+    if op == BIN_ADD or op == BIN_SUB {
+      if op == BIN_SUB { b.negative = not b.negative; }
+      return cv_decimal(dec::pack(dec::add(a, b, n), n), n);
+    }
+    if op == BIN_MUL or op == BIN_DIV {
+      return cv_decimal(dec::pack(dec::product(a, b, op == BIN_DIV, n), n), n);
+    }
+    return compared(op, dec::compare(a, b));
+  }
+  if lv.is_ld or rv.is_ld {
+    let quad = is_quad_ty(lty) or is_quad_ty(rty);
+    let a = cv_to_x80(env, lv, lty);
+    let b = cv_to_x80(env, rv, rty);
+    if op == BIN_ADD { return cv_ld(x80_add(a, b, quad)); }
+    if op == BIN_SUB { return cv_ld(x80_sub(a, b, quad)); }
+    if op == BIN_MUL { return cv_ld(x80_mul(a, b, quad)); }
+    if op == BIN_DIV { return cv_ld(x80_div(a, b, quad)); }
+    return compared(op, x80_cmp(a, b));
+  }
+  if lv.is_float or rv.is_float {
+    let a = if lv.is_float { lv.fv } else { lv.iv as f64 };
+    let b = if rv.is_float { rv.fv } else { rv.iv as f64 };
+    return match op {
+      14 => rounded(a + b, ty)
+      15 => rounded(a - b, ty)
+      16 => rounded(a * b, ty)
+      17 => rounded(a / b, ty)
+      6 => cv_int(if a == b { 1 } else { 0 })
+      7 => cv_int(if a != b { 1 } else { 0 })
+      8 => cv_int(if a < b { 1 } else { 0 })
+      9 => cv_int(if a <= b { 1 } else { 0 })
+      10 => cv_int(if a > b { 1 } else { 0 })
+      11 => cv_int(if a >= b { 1 } else { 0 })
+      _ => cv_fail()
+    };
+  }
+
+  // Integer-valued pointer constants, as in &((T *)0)->array[i].
+  if (op == BIN_ADD or op == BIN_SUB) and is_ptr_ty(decay(lty)) and is_integer(rty) {
+    let stride = type_size(env, pointee_of(decay(lty)));
+    let delta = rv.iv * (if stride > 0 { stride } else { 1 });
+    return cv_int(if op == BIN_ADD { lv.iv + delta } else { lv.iv - delta });
+  }
+  if op == BIN_ADD and is_integer(lty) and is_ptr_ty(decay(rty)) {
+    let stride = type_size(env, pointee_of(decay(rty)));
+    return cv_int(rv.iv + lv.iv * (if stride > 0 { stride } else { 1 }));
+  }
+  if is_int128(lty) { return binary128_int(op, lv, rv, is_unsigned_int(unqual(lty))); }
+  let is_u = is_unsigned_int(integer_storage(env, lty)) or is_unsigned_int(integer_storage(env, rty));
+  let a = lv.iv;
+  let b = rv.iv;
+  // A machine shift masks its count. Such a result cannot prove that a
+  // C expression is constant for an out-of-range shift in an inline call.
+  if (op == BIN_SHL or op == BIN_SHR) and (b < 0 or b >= 8 * type_size(env, lty)) {
+    return cv_fail();
+  }
+  let res = match op {
+    3 => a | b
+    4 => a ^ b
+    5 => a & b
+    6 => if a == b { 1 } else { 0 }
+    7 => if a != b { 1 } else { 0 }
+    8 => if (if is_u { be::ult64(a, b) } else { a < b }) { 1 } else { 0 }
+    9 => if (if is_u { be::ule64(a, b) } else { a <= b }) { 1 } else { 0 }
+    10 => if (if is_u { be::ult64(b, a) } else { a > b }) { 1 } else { 0 }
+    11 => if (if is_u { be::ule64(b, a) } else { a >= b }) { 1 } else { 0 }
+    12 => be::bit_shl(a, b)
+    13 => if is_unsigned_int(integer_storage(env, lty)) { be::bit_shr(a, b) } else { be::bit_sar(a, b) }
+    14 => a + b
+    15 => a - b
+    16 => a * b
+    17 => if b == 0 { 0 } else if is_u { be::udiv64(a, b) } else { a / b }
+    18 => if b == 0 { 0 } else if is_u { be::urem64(a, b) } else { a % b }
+    _ => 0
+  };
+  cv_int(trunc_to_ty(env, res, ty))
+}
+
+fn cv_complex(re: ConstVal, im: ConstVal) -> ConstVal {
+  if not re.ok or not im.ok or re.is_addr or im.is_addr { return cv_fail(); }
+  re.imag = Some(im);
+  re
+}
+
+fn cv_neg(env: TypeEnv, x: ConstVal, t: CType) -> ConstVal {
+  if is_int128(t) { return neg128(x); }
+  if x.is_ld { return cv_ld(x80_neg(x.ld)); }
+  if x.is_float { return cv_float(x.fv * (0.0 - 1.0)); }
+  cv_int(trunc_to_ty(env, 0 - x.iv, t))
+}
+
+fn cv_part_op(env: TypeEnv, op: i64, a: ConstVal, b: ConstVal, t: CType) -> ConstVal {
+  cv_bin(env, op, a, b, t, t, t)
+}
+
+fn cv_complex_op(env: TypeEnv, op: i64, a: ConstVal, b: ConstVal, c: ConstVal, d: ConstVal, t: CType) -> ConstVal {
+  if op == BIN_EQ or op == BIN_NE {
+    let re = cv_part_op(env, BIN_EQ, a, c, t);
+    let im = cv_part_op(env, BIN_EQ, b, d, t);
+    if not re.ok or not im.ok { return cv_fail(); }
+    return cv_int(if (re.iv != 0 and im.iv != 0) == (op == BIN_EQ) { 1 } else { 0 });
+  }
+  if op == BIN_ADD or op == BIN_SUB {
+    return cv_complex(cv_part_op(env, op, a, c, t), cv_part_op(env, op, b, d, t));
+  }
+  let ac = cv_part_op(env, BIN_MUL, a, c, t);
+  let bd = cv_part_op(env, BIN_MUL, b, d, t);
+  let bc = cv_part_op(env, BIN_MUL, b, c, t);
+  let ad = cv_part_op(env, BIN_MUL, a, d, t);
+  if op == BIN_MUL {
+    return cv_complex(cv_part_op(env, BIN_SUB, ac, bd, t), cv_part_op(env, BIN_ADD, bc, ad, t));
+  }
+  if op != BIN_DIV { return cv_fail(); }
+  let scale = cv_part_op(env, BIN_ADD, cv_part_op(env, BIN_MUL, c, c, t), cv_part_op(env, BIN_MUL, d, d, t), t);
+  let re = cv_part_op(env, BIN_ADD, ac, bd, t);
+  let im = cv_part_op(env, BIN_SUB, bc, ad, t);
+  cv_complex(cv_part_op(env, BIN_DIV, re, scale, t), cv_part_op(env, BIN_DIV, im, scale, t))
+}
+
+// Byte reads and string builtins can inspect a function-name array
+// without losing its identity in address expressions and relocations.
+fn string_contents(env: TypeEnv, addr: ConstVal) -> ConstVal {
+  if addr.ok and addr.is_addr and not addr.is_str {
+    if let Some(bytes) = env.function_strings.find(addr.sym) { return cv_str(bytes, 1, addr.addend); }
+  }
+  addr
+}
+
+// A literal subscript may determine a static initializer. All current
+// targets are little-endian, including for wide character literals.
+// Bit-fields can start after another field in the same byte. Even a
+// 64-bit value then touches a ninth byte, so place one byte at a time.
+fn init_bitfield(buf: List[i64], it: InitItem, value: i64, high: i64) {
+  let bytes = (it.bit_offset % 8 + it.bit_width + 7) / 8;
+  let first = if it.reverse { bytes * 8 - it.bit_offset % 8 - it.bit_width } else { it.bit_offset % 8 };
+  let end = first + it.bit_width;
+  for i in 0..bytes {
+    let pos = it.offset + it.bit_offset / 8 + (if it.reverse { bytes - 1 - i } else { i });
+    if pos < 0 or pos >= len(buf) { continue; }
+    let shift = first - i * 8;
+    let start = if shift > 0 { shift } else { 0 };
+    let stop = if end - i * 8 < 8 { end - i * 8 } else { 8 };
+    let mask = be::bit_shl(1, stop) - be::bit_shl(1, start);
+    let bits = if shift >= 0 { be::bit_shl(value, shift) }
+               else if shift <= -64 { be::bit_shr(high, 0 - shift - 64) }
+               else if shift < -56 { be::bit_shr(value, 0 - shift) | be::bit_shl(high, 64 + shift) }
+               else { be::bit_shr(value, 0 - shift) };
+    buf[pos] = (buf[pos] & be::bit_not(mask)) | (bits & mask);
+  }
+}
+
+// Read through a cast of the address of a freshly initialized object.
+// A nonconstant initializer, even for a disjoint field, may have effects.
+// Keep layout identical to static initialization, including overlapping
+// bit-fields. Only materialize small objects.
+fn literal_load(env: TypeEnv, p: Expr, off: i64, ty: CType) -> ConstVal {
+  match p {
+    ECast(x, t, _) if is_ptr_ty(t) and is_ptr_ty(expr_ty(x)) => literal_load(env, x, off, ty)
+    EBin(14, base, idx, _, _) if is_ptr_ty(expr_ty(base)) => {
+      let step = match unqual(expr_ty(base)) { TyPtr(elem) => type_size(env, elem), _ => 0 };
+      let n = eval_const(env, idx);
+      if not n.ok or n.is_addr or n.is_float or step <= 0 or step > 4096 or n.iv < 0 or n.iv > 4096 { return cv_fail(); }
+      literal_load(env, base, off + n.iv * step, ty)
+    }
+    EAddr(ECompoundLit(items, size, t, _), _, _) => {
+      let n = type_size(env, ty);
+      if n <= 0 or n > 8 or size > 4096 or off < 0 or off > size - n or is_volatile_ty(t)
+          or is_atomic_object_ty(t) or is_volatile_ty(ty) or is_atomic_object_ty(ty) { return cv_fail(); }
+      let buf = List[i64]();
+      for i in 0..size { buf.push(0); }
+      for item in items {
+        if item.reverse or not is_integer(item.ty) or is_volatile_ty(item.ty) or is_atomic_object_ty(item.ty) { return cv_fail(); }
+        let v = eval_const(env, item.expr);
+        if not v.ok or v.is_addr or v.is_float { return cv_fail(); }
+        if item.is_bitfield {
+          init_bitfield(buf, item, v.iv, v.hi);
+        } else {
+          let bytes = type_size(env, item.ty);
+          if bytes > 8 or item.offset < 0 or item.offset > size - bytes { return cv_fail(); }
+          let x = trunc_to_ty(env, v.iv, item.ty);
+          for b in 0..bytes { buf[item.offset + b] = be::bit_shr(x, b * 8) & 255; }
+        }
+      }
+      var raw = 0;
+      for i in 0..n { raw = raw * 256 + buf[off + n - 1 - i]; }
+      cv_int(trunc_to_ty(env, raw, ty))
+    }
+    _ => cv_fail()
+  }
+}
+
+fn read_string(env: TypeEnv, base: ConstVal, off: i64, t: CType) -> ConstVal {
+  let addr = string_contents(env, base);
+  if not addr.ok or not addr.is_str or not is_integer(t) or is_volatile_ty(t)
+      or is_atomic_object_ty(t) { return cv_fail(); }
+  let size = type_size(env, t);
+  let pos = addr.addend + off;
+  if size < 1 or size > 8 or pos < 0 or pos > len(addr.str_bytes) - size { return cv_fail(); }
+  var value = 0;
+  for i in 0..size { value = value * 256 + addr.str_bytes[pos + size - 1 - i]; }
+  cv_int(trunc_to_ty(env, value, t))
+}
+
+fn string_query(name: Text) -> bool {
+  name == "strlen" or name == "strnlen" or name == "strcmp" or name == "strncmp" or name == "memcmp"
+}
+
+// Classification uses the exponent in the operand's own format.
+// Performing the comparison at the compiler host's precision would
+// classify a subnormal binary32 as normal after conversion to binary64.
+fn fp_class(env: TypeEnv, op: i64, args: List[Expr]) -> ConstVal {
+  let x = eval_const(env, args[0]);
+  if not x.ok or not x.is_float { return cv_fail(); }
+  let t = expr_ty(args[0]);
+  let neg = if x.is_ld { x.ld.neg } else { be::f64_bits(x.fv) < 0 };
+  if op == BI_COPYSIGN or op == BI_FABS {
+    var other = false;
+    if op == BI_COPYSIGN {
+      let y = eval_const(env, args[1]);
+      if not y.ok or not y.is_float { return cv_fail(); }
+      other = if y.is_ld { y.ld.neg } else { be::f64_bits(y.fv) < 0 };
+    }
+    if neg == other { return x; }
+    if x.is_ld { return cv_ld(x80_neg(x.ld)); }
+    return cv_float(be::f64_from_bits(be::f64_bits(x.fv) ^ be::bit_shl(1, 63)));
+  }
+  if op == BI_SIGNBIT { return cv_int(if neg { 1 } else { 0 }); }
+  let value = cv_to_x80(env, x, t);
+  let finite = not x80_is_nan(value) and not x80_is_inf(value);
+  let yes = if op == BI_ISSIGNALING { x80_is_nan(value) and (value.mant & 0x4000000000000000) == 0 }
+      else if op == BI_ISNAN { x80_is_nan(value) } else if op == BI_ISFINITE { finite }
+      else if op == BI_ISNORMAL {
+        let nonzero = if x.is_ld { x.ld.exp != 0 } else if is_half(t) {
+          let mask = match unqual(t) { TyHalf(true) => 0x7f80, _ => 0x7c00 };
+          (half_bits(x.fv, t) & mask) != 0
+        } else if type_size(env, t) == 4 {
+          (be::f32_bits_of(x.fv) & 0x7f800000) != 0
+        } else { (be::f64_bits(x.fv) & 0x7ff0000000000000) != 0 };
+        finite and nonzero
+      } else { x80_is_inf(value) };
+  cv_int(if not yes { 0 } else if op == BI_ISINF_SIGN and neg { -1 } else { 1 })
+}
+
+// GCC's overflow predicates compute in infinite precision. Compare unsigned
+// magnitudes, tracking the sign separately so that INT64_MIN, UINT64_MAX
+// and a subtraction with an unsigned right operand all remain representable.
+// Return -1 for run-time expressions or operands wider than ConstVal.
+fn constant_overflow(env: TypeEnv, op: i64, a: Expr, b: Expr, target: CType, width: i64) -> i64 {
+  if type_size(env, expr_ty(a)) > 8 or type_size(env, expr_ty(b)) > 8 { return -1; }
+  let av = eval_const(env, a);
+  let bv = eval_const(env, b);
+  if not av.ok or not bv.ok or av.is_addr or bv.is_addr { return -1; }
+  let ax = av.iv < 0 and not is_unsigned_int(integer_storage(env, expr_ty(a)));
+  let bx = bv.iv < 0 and not is_unsigned_int(integer_storage(env, expr_ty(b)));
+  let x = if ax { 0 - av.iv } else { av.iv };
+  let y = if bx { 0 - bv.iv } else { bv.iv };
+  let second = if op == BI_SUBO { not bx } else { bx };
+  var negative = false;
+  var mag = 0;
+  var carry = false;
+  if op == BI_MULO {
+    negative = ax != bx;
+    mag = x * y;
+    carry = y != 0 and be::ult64(be::udiv64(-1, y), x);
+  } else if ax == second {
+    negative = ax;
+    mag = x + y;
+    carry = be::ult64(mag, x);
+  } else if be::ult64(x, y) {
+    negative = second;
+    mag = y - x;
+  } else {
+    negative = ax;
+    mag = x - y;
+  }
+  if mag == 0 and not carry { return 0; }
+  let unsigned = is_unsigned_int(integer_storage(env, target));
+  if negative and unsigned { return 1; }
+  if width > 64 {
+    if not carry or (width == 128 and (unsigned or op != BI_MULO or negative)) { return 0; }
+    return -1;
+  }
+  if carry { return 1; }
+  let bits = if unsigned { width } else { width - 1 };
+  let limit = if bits == 64 { -1 } else { be::bit_shl(1, bits) - (if negative { 0 } else { 1 }) };
+  if be::ult64(limit, mag) { 1 } else { 0 }
+}
+
+fn swap_bytes(x: i64, bytes: i64) -> i64 {
+  var value = 0;
+  for i in 0..bytes {
+    value = be::bit_shl(value, 8) | (be::bit_shr(x, i * 8) & 255);
+  }
+  value
+}
+
+// Keep both conversion directions independent of host long double. The
+// significand is an integer in base two, followed by a power of two.
+fn math_argument(x: X80) -> Text {
+  if x80_is_zero(x) { return if x.neg { "-0" } else { "0" }; }
+  let v = x80_parts(x);
+  let b = loom::text_builder();
+  if x.neg { loom::add_text(b, "-"); }
+  var i = big_bitlen(v.m);
+  while i > 0 {
+    i -= 1;
+    loom::add_byte(b, (if big_bit(v.m, i) { 49 } else { 48 }) as u8);
+  }
+  loom::add_text(b, "@");
+  loom::add_int(b, v.e);
+  loom::finish_text(b)
+}
+
+fn math_result(env: TypeEnv, s: Text, ty: CType) -> ConstVal {
+  if len(s) == 0 { return cv_fail(); }
+  let neg = s[0] == '-';
+  let start = if neg { 1 } else { 0 };
+  var i = start;
+  let digits = List[i64]();
+  while i < len(s) and (s[i] == '0' or s[i] == '1') {
+    big_digit(digits, 2, (s[i] as i64) - 48);
+    i += 1;
+  }
+  if i == start or i >= len(s) or s[i] != '@' { return cv_fail(); }
+  let n = i - start;
+  i += 1;
+  let negative = i < len(s) and s[i] == '-';
+  if negative { i += 1; }
+  var exp = 0;
+  while i < len(s) {
+    if s[i] < '0' or s[i] > '9' or exp > 20000 { return cv_fail(); }
+    exp = 10 * exp + (s[i] as i64) - 48;
+    i += 1;
+  }
+  if negative { exp = -exp; }
+  // MPFR wrote 0.<digits> * 2^exp with guard and sticky bits. For
+  // narrower targets all those bits fit exactly in the intermediate.
+  if exp < -20000 or exp > 20000 { return cv_fail(); }
+  let x = wide_from_ratio(neg, digits, big_from_u64(1), exp - n, is_quad_ty(ty));
+  if x80_is_inf(x) { return cv_fail(); }
+  if is_integer(ty) {
+    if exp > 8 * type_size(env, ty) - 1 and not (neg and exp == 8 * type_size(env, ty)
+        and x.mant == be::bit_shl(1, 63) and x.extra == 0) { return cv_fail(); }
+    return fp_integer(env, x, ty);
+  }
+  if is_quad_ty(ty) or is_x87_ty(env, ty) { return cv_ld(x); }
+  let v = if let TyHalf(bf) = unqual(ty) { x80_to_half(x, bf) } else { x80_to_f64(x, type_size(env, ty) == 4) };
+  if x80_is_inf(x80_from_f64(v)) { return cv_fail(); }
+  cv_float(v)
+}
+
+// Only explicit builtins can reach this path. Select the MPFR entry point
+// and its C prototype together, never by looking up a user-supplied symbol.
+fn math_constant(env: TypeEnv, stem: Text, args: List[Expr], ty: CType) -> ConstVal {
+  if stem == "" or len(args) == 0 or len(args) > 3 or not is_floating(expr_ty(args[0])) { return cv_fail(); }
+  let value = eval_const(env, args[0]);
+  if not value.ok or not value.is_float { return cv_fail(); }
+  if stem == "powi" and len(args) == 2 {
+    let exponent = eval_const(env, args[1]);
+    if not exponent.ok or exponent.is_addr or exponent.is_float { return cv_fail(); }
+    // The exponent has type int. Widening before negation covers INT_MIN.
+    var n = if exponent.iv < 0 { -exponent.iv } else { exponent.iv };
+    let one = cv_cast(env, cv_int(1), TyInt, ty);
+    var base = value;
+    var result = if (n & 1) != 0 { base } else { one };
+    while n > 1 {
+      n = n >> 1;
+      base = cv_part_op(env, BIN_MUL, base, base, ty);
+      if (n & 1) != 0 { result = cv_part_op(env, BIN_MUL, result, base, ty); }
+    }
+    return if exponent.iv < 0 { cv_part_op(env, BIN_DIV, one, result, ty) } else { result };
+  }
+  let x = cv_to_x80(env, value, expr_ty(args[0]));
+  if x80_is_nan(x) or x80_is_inf(x) { return cv_fail(); }
+  if stem == "ilogb" or stem == "logb" {
+    if len(args) != 1 or x80_is_zero(x) { return cv_fail(); }
+    let parts = x80_parts(x);
+    return cv_cast(env, cv_int(big_bitlen(parts.m) + parts.e - 1), TyInt, ty);
+  }
+  // rint, nearbyint and lrint depend on the active rounding mode.
+  // The pointer-output functions and lgamma have visible side effects.
+  if stem == "rint" or stem == "nearbyint" or stem == "lgamma" { return cv_fail(); }
+  let scale = stem == "ldexp" or stem == "scalbn" or stem == "scalbln";
+  let integer = stem == "lround" or stem == "llround";
+  let kind = if stem == "ceil" or stem == "floor" or stem == "trunc" or stem == "round" or integer { 0 }
+      else if pp::unary_math(stem) or stem == "sqrt" { 1 }
+      else if pp::binary_math(stem) { 2 }
+      else if stem == "fma" { 3 }
+      else if scale { 4 } else { return cv_fail(); };
+  if len(args) != (if scale { 2 } else if kind == 0 { 1 } else { kind }) { return cv_fail(); }
+  var b = "";
+  var c = "";
+  var exponent = 0;
+  if len(args) > 1 {
+    let second = eval_const(env, args[1]);
+    if not second.ok or second.is_addr { return cv_fail(); }
+    if scale {
+      if second.is_float or second.iv < -40000 or second.iv > 40000 { return cv_fail(); }
+      exponent = second.iv;
+    } else {
+      if not second.is_float { return cv_fail(); }
+      let y = cv_to_x80(env, second, expr_ty(args[1]));
+      if x80_is_nan(y) or x80_is_inf(y) { return cv_fail(); }
+      if stem == "nextafter" {
+        if x80_cmp(x, y) == 0 { return second; }
+        return cv_fail();
+      }
+      b = math_argument(y);
+    }
+  }
+  if kind == 3 {
+    let third = eval_const(env, args[2]);
+    if not third.ok or not third.is_float { return cv_fail(); }
+    let z = cv_to_x80(env, third, expr_ty(args[2]));
+    if x80_is_nan(z) or x80_is_inf(z) { return cv_fail(); }
+    c = math_argument(z);
+  }
+  let op = if scale { "mul_2si" } else if integer { "round" } else if stem == "tgamma" { "gamma" }
+        else if stem == "fdim" { "dim" } else if stem == "fmax" { "max" } else if stem == "fmin" { "min" }
+        else { stem };
+  let bits = match unqual(ty) {
+    TyHalf(bf) => if bf { 8 } else { 11 }
+    _ => if is_quad_ty(ty) { 113 } else if integer or is_x87_ty(env, ty) { 64 }
+         else if type_size(env, ty) == 4 { 24 } else { 53 }
+  };
+  math_result(env, mp::evaluate("mpfr_{op}", kind, bits, math_argument(x), b, c, exponent), ty)
+}
+
 fn eval_const(env: TypeEnv, e: Expr) -> ConstVal {
   match e {
-    EInt(v, ty, _) => cv_int(trunc_to_ty(v, ty))
+    // Explicit string builtins can appear in static assertions. Respect
+    // the first embedded NUL, literal pointer offsets and strnlen's bound.
+    ECall(EVar(name, id, true, true, false, _, _), args, _, _)
+        if id == -2 and ((name == "strlen" and len(args) == 1) or (name == "strnlen" and len(args) == 2)) => {
+      let ptr = string_contents(env, eval_const(env, args[0]));
+      if not ptr.ok or not ptr.is_str or ptr.addend < 0 or ptr.addend >= len(ptr.str_bytes) { return cv_fail(); }
+      var limit = -1;
+      if len(args) == 2 {
+        let n = eval_const(env, args[1]);
+        if not n.ok or n.is_float or n.is_addr { return cv_fail(); }
+        limit = n.iv;
+      }
+      for i in ptr.addend..len(ptr.str_bytes) {
+        if i - ptr.addend == limit or ptr.str_bytes[i] == 0 { return cv_int(i - ptr.addend); }
+      }
+      cv_fail()
+    }
+    ECall(EVar(name, id, true, true, false, _, _), args, _, _)
+        if id == -2 and ((name == "strcmp" and len(args) == 2) or
+          ((name == "strncmp" or name == "memcmp") and len(args) == 3)) => {
+      let a = string_contents(env, eval_const(env, args[0]));
+      let b = string_contents(env, eval_const(env, args[1]));
+      if not a.ok or not b.ok or not a.is_str or not b.is_str or a.addend < 0 or b.addend < 0
+          or a.addend > len(a.str_bytes) or b.addend > len(b.str_bytes) { return cv_fail(); }
+      var limit = -1;
+      if len(args) == 3 {
+        let n = eval_const(env, args[2]);
+        if not n.ok or n.is_float or n.is_addr { return cv_fail(); }
+        limit = n.iv;
+      }
+      var i = 0;
+      while i != limit {
+        if a.addend + i >= len(a.str_bytes) or b.addend + i >= len(b.str_bytes) { return cv_fail(); }
+        let x = a.str_bytes[a.addend + i] & 255;
+        let y = b.str_bytes[b.addend + i] & 255;
+        if x != y { return cv_int(if x < y { -1 } else { 1 }); }
+        if x == 0 and name != "memcmp" { break; }
+        i += 1;
+      }
+      cv_int(0)
+    }
+    ECall(EVar(name, id, true, true, false, _, _), args, ty, _)
+        if id == -2 and (is_floating(ty) or is_integer(ty)) => math_constant(env, pp::math_stem(name), args, ty)
+    EBuiltin(op, args, ty, _) if op == BI_SQRT => math_constant(env, "sqrt", args, ty)
+    // A query unresolved during parsing is false in integer constant
+    // expressions. In function code, wait for the inliner's bindings.
+    EBuiltin(op, args, ty, _) if op == BI_FIELD_VALUE => {
+      let v = eval_const(env, args[0]);
+      if not v.ok or v.is_addr or v.is_float { return cv_fail(); }
+      let shift = 64 - eval_const(env, args[1]).iv;
+      let high = be::bit_shl(v.iv, shift);
+      cv_int(if is_unsigned_int(integer_storage(env, ty)) { be::bit_shr(high, shift) }
+             else { be::bit_sar(high, shift) })
+    }
+    EBuiltin(op, args, ty, _) if op == BI_ABS => {
+      let v = eval_const(env, args[0]);
+      if not v.ok or v.is_addr or v.is_float { return cv_fail(); }
+      let x = trunc_to_ty(env, v.iv, ty);
+      cv_int(trunc_to_ty(env, if x < 0 { -x } else { x }, ty))
+    }
+    EBuiltin(19, _, _, _) => if env.lowering { cv_fail() } else { cv_int(0) }
+    EBuiltin(op, args, _, _) if (op >= BI_SIGNBIT and op <= BI_COPYSIGN) or op == BI_ISSIGNALING or op == BI_FABS => fp_class(env, op, args)
+    EBuiltin(op, args, _, _) if op == BI_UNORDERED or op == BI_LESSGREATER or op == BI_ISGREATER or op == BI_ISGREATEREQUAL => {
+      let x = eval_const(env, args[0]);
+      let y = eval_const(env, args[1]);
+      if not x.ok or not y.ok or not x.is_float or not y.is_float { return cv_fail(); }
+      let cmp = x80_cmp(cv_to_x80(env, x, expr_ty(args[0])), cv_to_x80(env, y, expr_ty(args[1])));
+      cv_int(if op == BI_UNORDERED { if cmp == 2 { 1 } else { 0 } }
+             else if cmp == 1 or (op == BI_LESSGREATER and cmp == -1)
+                  or (op == BI_ISGREATEREQUAL and cmp == 0) { 1 } else { 0 })
+    }
+    EBuiltin(21, args, ty, _) => {
+      if env.lowering { return cv_fail(); }
+      let mode = eval_const(env, args[1]).iv;
+      if (mode & 4) != 0 { return cv_fail(); }
+      cv_int(trunc_to_ty(env, size_result(-1, mode), ty))
+    }
+    EBuiltin(op, args, ty, _) if op == BI_CLRSB or op == BI_BSWAP or op == BI_FFS or op == BI_CLZ or op == BI_CTZ or op == BI_POPCNT => {
+      let x = eval_const(env, args[0]);
+      if not x.ok or x.is_float or x.is_addr { return cv_fail(); }
+      let bytes = type_size(env, expr_ty(args[0]));
+      if op == BI_CLRSB {
+        let top = bytes * 8 - 1;
+        let sign = be::bit_shr(x.iv, top) & 1;
+        for i in 0..top {
+          if (be::bit_shr(x.iv, top - i - 1) & 1) != sign { return cv_int(i); }
+        }
+        return cv_int(top);
+      }
+      if op != BI_BSWAP {
+        var count = 0;
+        for i in 0..bytes * 8 {
+          let bit = if op == BI_CLZ { bytes * 8 - i - 1 } else { i };
+          if (be::bit_shr(x.iv, bit) & 1) != 0 {
+            if op == BI_FFS { return cv_int(i + 1); }
+            if op == BI_CTZ or op == BI_CLZ { return cv_int(i); }
+            count += 1;
+          }
+        }
+        if op == BI_CTZ or op == BI_CLZ { return cv_fail(); }
+        return cv_int(count);
+      }
+      if bytes == 16 { return cv_int128(swap_bytes(x.hi, 8), swap_bytes(x.iv, 8)); }
+      cv_int(swap_bytes(x.iv, bytes))
+    }
+    EInt(v, TyI128, _) if v < 0 => cv_int128(v, -1)
+    EInt(v, ty, _) => cv_int(trunc_to_ty(env, v, ty))
     EFloat(v, text, ty, _) => {
-      if is_x87_ty(env, ty) {
-        return cv_ld(if text != "" { x80_from_text(text) } else { x80_from_f64(v) });
+      if let TyDecimal(n) = ty { return cv_decimal(dec::literal(text, n), n); }
+      if is_x87_ty(env, ty) or is_quad_ty(ty) {
+        return cv_ld(if text != "" { wide_from_text(text, is_quad_ty(ty)) } else { x80_from_f64(v) });
       }
       cv_float(v)
     }
-    EZero(ty, _) => if is_x87_ty(env, ty) { cv_ld(x80_zero(false)) } else if is_floating(ty) { cv_float(0.0) } else { cv_int(0) }
+    EZero(TyDecimal(n), _) => cv_decimal(0, n)
+    EZero(ty, _) if is_complex_ty(ty) => {
+      let elem = real_type(ty);
+      cv_complex(cv_cast(env, cv_int(0), TyInt, elem), cv_cast(env, cv_int(0), TyInt, elem))
+    }
+    EZero(ty, _) => if is_x87_ty(env, ty) or is_quad_ty(ty) { cv_ld(x80_zero(false)) } else if is_floating(ty) { cv_float(0.0) } else { cv_int(0) }
     EStr(bytes, esz, _, _) => cv_str(bytes, esz, 0)
-    EVar(name, _, is_global, is_func, _, ty, _) => {
+    EVar(name, id, is_global, is_func, _, ty, _) => {
+      if env.reading_constants and is_const_ty(ty) and not is_volatile_ty(ty) {
+        if is_global {
+          if let Some(v) = env.init_constants.find(name) { return cv_int(v); }
+        } else if let Some(v) = env.local_constants.find(id) { return cv_int(v); }
+      }
       if is_global or is_func {
         if is_array_ty(ty) or is_func_ty(ty) {
           return cv_addr(name, 0);
@@ -130,46 +953,58 @@ fn eval_const(env: TypeEnv, e: Expr) -> ConstVal {
       }
       cv_fail()
     }
-    EMember(_, _, _, _, _, _, ty, _) => {
+    EMember(base, false, off, _, _, _, _, _, _, _) if is_complex_ty(expr_ty(base)) => {
+      let v = eval_const(env, base);
+      if off == 0 { v.imag = None; return v; }
+      match v.imag { Some(i) => i, None => cv_fail() }
+    }
+    EMember(_, _, _, _, _, _, _, _, ty, _) => {
       if is_array_ty(ty) { eval_addr_of(env, e) } else { cv_fail() }
     }
     EDeref(p, ty, _) => {
-      if is_array_ty(ty) { eval_const(env, p) } else { cv_fail() }
+      if is_array_ty(ty) { eval_const(env, p) }
+      else if is_integer(ty) {
+        let addr = eval_const(env, p);
+        if addr.ok { read_string(env, addr, 0, ty) }
+        else { literal_load(env, p, 0, ty) }
+      }
+      else { cv_fail() }
     }
     EAddr(x, _, _) => eval_addr_of(env, x)
-    ELabelAddr(_, lid, _, _) => cv_int(lid)
+    ELabelAddr(_, entry, _, _) => cv_int(entry.id)
     ECast(x, to_ty, _) => {
       let v = eval_const(env, x);
-      if not v.ok { return cv_fail(); }
-      if v.is_addr {
-        if is_ptr_ty(to_ty) or is_integer(to_ty) { return v; }
-        return cv_fail();
+      if not v.ok { return v; }
+      let from = real_type(expr_ty(x));
+      if is_complex_ty(to_ty) {
+        let elem = real_type(to_ty);
+        let im = match v.imag { Some(i) => i, None => cv_int(0) };
+        return cv_complex(cv_cast(env, v, from, elem), cv_cast(env, im, from, elem));
       }
-      if is_x87_ty(env, to_ty) { return cv_ld(cv_to_x80(v, expr_ty(x))); }
-      let to_bool = match unqual(to_ty) { TyBool => true, _ => false };
-      // §6.3.1.2: any nonzero value, however small, converts to 1.
-      if to_bool and (v.is_float or v.is_ld) { return cv_int(if cv_truth(v) { 1 } else { 0 }); }
-      if v.is_ld {
-        let as_float = match unqual(to_ty) { TyFloat => true, _ => false };
-        if is_floating(to_ty) { return cv_float(x80_to_f64(v.ld, as_float)); }
-        return cv_int(trunc_to_ty(x80_to_i64(v.ld), to_ty));
-      }
-      if is_floating(to_ty) {
-        if v.is_float { return cv_float(v.fv); }
-        let fv = v.iv as f64;
-        return cv_float(fv);
-      }
-      if v.is_float {
-        // From 2^63 a 64-bit unsigned value is past i64: convert it less 2^63.
-        if is_unsigned_int(to_ty) and type_size(env, to_ty) == 8 and v.fv >= 9223372036854775808.0 {
-          return cv_int(((v.fv - 9223372036854775808.0) as i64) | be::bit_shl(1, 63));
-        }
-        return cv_int(trunc_to_ty(v.fv as i64, to_ty));
-      }
-      cv_int(trunc_to_ty(v.iv, to_ty))
+      cv_cast(env, v, from, to_ty)
     }
     EUnary(op, x, ty, _) => {
       let v = eval_const(env, x);
+      if let Some(im) = v.imag {
+        let elem = real_type(expr_ty(x));
+        if op == UN_NOT { return cv_int(if cv_truth(v) { 0 } else { 1 }); }
+        if op == UN_NEG { return cv_complex(cv_neg(env, v, elem), cv_neg(env, im, elem)); }
+        if op == UN_BITNOT { return cv_complex(v, cv_neg(env, im, elem)); }
+        return v;
+      }
+      if v.ok and is_decimal(expr_ty(x)) {
+        if op == UN_NOT { return cv_int(if cv_truth(v) { 0 } else { 1 }); }
+        let n = type_size(env, expr_ty(x));
+        if op == UN_NEG { return cv_decimal(v.iv ^ dec::sign(n), n); }
+        return v;
+      }
+      if v.ok and is_int128(expr_ty(x)) and not v.is_addr {
+        if op == UN_NOT { return cv_int(if cv_truth(v) { 0 } else { 1 }); }
+        if op == UN_NEG { return neg128(v); }
+        if op == UN_BITNOT { return cv_int128(be::bit_not(v.iv), be::bit_not(v.hi)); }
+        return v;
+      }
+      if v.ok and v.is_str and op == UN_NOT { return cv_int(0); }
       if not v.ok or v.is_addr { return cv_fail(); }
       if v.is_ld {
         return match op {
@@ -189,17 +1024,33 @@ fn eval_const(env: TypeEnv, e: Expr) -> ConstVal {
         }
       } else {
         match op {
-          1 => cv_int(trunc_to_ty(v.iv, ty))
-          2 => cv_int(trunc_to_ty(0 - v.iv, ty))
+          1 => cv_int(trunc_to_ty(env, v.iv, ty))
+          2 => cv_int(trunc_to_ty(env, 0 - v.iv, ty))
           3 => cv_int(if v.iv == 0 { 1 } else { 0 })
-          4 => cv_int(trunc_to_ty(be::bit_not(v.iv), ty))
+          4 => cv_int(trunc_to_ty(env, be::bit_not(v.iv), ty))
           _ => cv_fail()
         }
       }
     }
     ECond(c, y, n, ty, _) => {
       let cv = eval_const(env, c);
-      if not cv.ok { return cv_fail(); }
+      if not cv.ok {
+        // GNU initializers sometimes compare a function designator against a
+        // typed null to check its prototype. Even a weak function's address
+        // is constant when both arms name the very same symbol. Require
+        // constant operands so an effectful test can never be discarded.
+        match c {
+          EBin(op, l, r, _, _) if (op == BIN_EQ or op == BIN_NE)
+              and eval_const(env, l).ok and eval_const(env, r).ok => {
+            let a = eval_const(env, y);
+            let b = eval_const(env, n);
+            if a.ok and b.ok and a.is_addr and b.is_addr and not a.is_str and not b.is_str
+                and a.sym == b.sym and a.addend == b.addend { return a; }
+          }
+          _ => {}
+        }
+        return cv_fail();
+      }
       if cv_truth(cv) { eval_const(env, y) } else { eval_const(env, n) }
     }
     EComma(lhs, rhs, _, _) => {
@@ -261,8 +1112,17 @@ fn eval_const(env: TypeEnv, e: Expr) -> ConstVal {
         if rv.is_str { return cv_str(rv.str_bytes, rv.str_elem_size, rv.addend + lv.iv * scale); }
         return cv_addr(rv.sym, rv.addend + lv.iv * scale);
       }
+      // The unknown link address cancels for offsets into one object.
+      if lv.is_addr and rv.is_addr and not lv.is_str and not rv.is_str and lv.sym == rv.sym {
+        if op == BIN_LT { return cv_int(if lv.addend < rv.addend { 1 } else { 0 }); }
+        if op == BIN_GT { return cv_int(if lv.addend > rv.addend { 1 } else { 0 }); }
+        if op == BIN_LE { return cv_int(if lv.addend <= rv.addend { 1 } else { 0 }); }
+        if op == BIN_GE { return cv_int(if lv.addend >= rv.addend { 1 } else { 0 }); }
+        if op == BIN_EQ { return cv_int(if lv.addend == rv.addend { 1 } else { 0 }); }
+        if op == BIN_NE { return cv_int(if lv.addend != rv.addend { 1 } else { 0 }); }
+      }
       // Pointer difference of two offsets into the same global symbol
-      if lv.is_addr and rv.is_addr and op == BIN_SUB and not lv.is_str and not rv.is_str and lv.sym == rv.sym {
+      if lv.is_addr and rv.is_addr and op == BIN_SUB and same_base(lv, rv) {
         let lpty = unqual(expr_ty(lhs));
         let scale = match lpty {
           TyPtr(to) => type_size(env, to)
@@ -274,67 +1134,12 @@ fn eval_const(env: TypeEnv, e: Expr) -> ConstVal {
       }
       if lv.is_addr or rv.is_addr { return cv_fail(); }
 
-      if lv.is_ld or rv.is_ld {
-        let a = cv_to_x80(lv, expr_ty(lhs));
-        let b = cv_to_x80(rv, expr_ty(rhs));
-        if op == BIN_ADD { return cv_ld(x80_add(a, b)); }
-        if op == BIN_SUB { return cv_ld(x80_sub(a, b)); }
-        if op == BIN_MUL { return cv_ld(x80_mul(a, b)); }
-        if op == BIN_DIV { return cv_ld(x80_div(a, b)); }
-        // -1 less, 0 equal, 1 greater, 2 unordered (§6.5.8p6, §6.5.9p3: a NaN is unequal).
-        let c = x80_cmp(a, b);
-        let r = if op == BIN_EQ { c == 0 }
-                else if op == BIN_NE { c != 0 }
-                else if op == BIN_LT { c == -1 }
-                else if op == BIN_LE { c == -1 or c == 0 }
-                else if op == BIN_GT { c == 1 }
-                else if op == BIN_GE { c == 1 or c == 0 }
-                else { return cv_fail(); };
-        return cv_int(if r { 1 } else { 0 });
+      if op == BIN_COMPLEX { return cv_complex(lv, rv); }
+      if let Some(b) = lv.imag {
+        let d = match rv.imag { Some(i) => i, None => return cv_fail() };
+        return cv_complex_op(env, op, lv, b, rv, d, real_type(expr_ty(lhs)));
       }
-      if lv.is_float or rv.is_float {
-        let a = if lv.is_float { lv.fv } else { lv.iv as f64 };
-        let b = if rv.is_float { rv.fv } else { rv.iv as f64 };
-        return match op {
-          14 => cv_float(a + b)
-          15 => cv_float(a - b)
-          16 => cv_float(a * b)
-          17 => cv_float(a / b)
-          6 => cv_int(if a == b { 1 } else { 0 })
-          7 => cv_int(if a != b { 1 } else { 0 })
-          8 => cv_int(if a < b { 1 } else { 0 })
-          9 => cv_int(if a <= b { 1 } else { 0 })
-          10 => cv_int(if a > b { 1 } else { 0 })
-          11 => cv_int(if a >= b { 1 } else { 0 })
-          _ => cv_fail()
-        };
-      }
-
-      let lty = expr_ty(lhs);
-      let rty = expr_ty(rhs);
-      let is_u = is_unsigned_int(lty) or is_unsigned_int(rty);
-      let a = lv.iv;
-      let b = rv.iv;
-      let res = match op {
-        3 => a | b
-        4 => a ^ b
-        5 => a & b
-        6 => if a == b { 1 } else { 0 }
-        7 => if a != b { 1 } else { 0 }
-        8 => if (if is_u { be::ult64(a, b) } else { a < b }) { 1 } else { 0 }
-        9 => if (if is_u { be::ule64(a, b) } else { a <= b }) { 1 } else { 0 }
-        10 => if (if is_u { be::ult64(b, a) } else { a > b }) { 1 } else { 0 }
-        11 => if (if is_u { be::ule64(b, a) } else { a >= b }) { 1 } else { 0 }
-        12 => be::bit_shl(a, b)
-        13 => if is_unsigned_int(lty) { be::bit_shr(a, b) } else { be::bit_sar(a, b) }
-        14 => a + b
-        15 => a - b
-        16 => a * b
-        17 => if b == 0 { 0 } else if is_u { be::udiv64(a, b) } else { a / b }
-        18 => if b == 0 { 0 } else if is_u { be::urem64(a, b) } else { a % b }
-        _ => 0
-      };
-      cv_int(trunc_to_ty(res, ty))
+      cv_bin(env, op, lv, rv, expr_ty(lhs), expr_ty(rhs), ty)
     }
     _ => cv_fail()
   }
@@ -342,17 +1147,392 @@ fn eval_const(env: TypeEnv, e: Expr) -> ConstVal {
 
 fn eval_addr_of(env: TypeEnv, x: Expr) -> ConstVal {
   match x {
-    EVar(name, _, is_global, is_func, _, _, _) => {
-      if is_global or is_func { cv_addr(name, 0) } else { cv_fail() }
+    EVar(name, _, is_global, is_func, tls, _, _) => {
+      if (is_global or is_func) and not tls { cv_addr(name, 0) } else { cv_fail() }
     }
     EStr(bytes, esz, _, _) => cv_str(bytes, esz, 0)
     EDeref(p, _, _) => eval_const(env, p)
-    EMember(base, is_arrow, offset, _, _, _, _, _) => {
+    EMember(base, is_arrow, offset, _, _, _, _, _, _, _) => {
       let bv = if is_arrow { eval_const(env, base) } else { eval_addr_of(env, base) };
-      if not bv.ok or not bv.is_addr { return cv_fail(); }
+      if not bv.ok or bv.is_float { return cv_fail(); }
+      if not bv.is_addr { return cv_int(bv.iv + offset); }
       if bv.is_str { cv_str(bv.str_bytes, bv.str_elem_size, bv.addend + offset) }
       else { cv_addr(bv.sym, bv.addend + offset) }
     }
     _ => cv_fail()
   }
+}
+
+
+// Remaining bytes from a pointer to the end of the enclosing object
+// (mode 0/2) or closest subobject (mode 1/3). Unknown is represented by
+// -1 internally, then mapped to the minimum/maximum convention by the caller.
+fn size_result(bytes: i64, mode: i64) -> i64 {
+  if bytes >= 0 { bytes } else if (mode & 2) != 0 { 0 } else { -1 }
+}
+
+// The low two bits are the public object-size modes. Keep a dynamic
+// choice unresolved until lowering, and allow a pointer to acquire
+// a more precise bound at the call site.
+const SIZE_DYNAMIC: i64 = 4;
+const SIZE_DEFER: i64 = 8;
+
+fn size_effects(e: Expr) -> bool {
+  match e {
+    EInt(_, _, _) | EFloat(_, _, _, _) | EStr(_, _, _, _) | EZero(_, _) => false
+    EVar(_, _, _, _, _, t, _) => is_volatile_ty(t) or is_atomic_object_ty(t)
+    ECast(x, _, _) | EUnary(_, x, _, _) | EAddr(x, _, _) | EDeref(x, _, _) => size_effects(x)
+    EMember(x, _, _, _, _, _, _, _, _, _) => size_effects(x)
+    EBin(_, x, y, _, _) | EComma(x, y, _, _) => size_effects(x) or size_effects(y)
+    ECond(c, x, y, _, _) => size_effects(c) or size_effects(x) or size_effects(y)
+    ECompoundLit(items, _, _, _) => {
+      for item in items { if size_effects(item.expr) { return true; } }
+      false
+    }
+    _ => true
+  }
+}
+
+fn returns_destination(env: TypeEnv, name: Text, id: i64, n: i64) -> bool {
+  if id != -2 and (not env.library_builtins or env.disabled_builtins.has?(name)) { return false; }
+  if n == 3 { return name == "memcpy" or name == "memmove" or name == "memset" or name == "strncpy" or name == "strncat"; }
+  n == 2 and (name == "strcpy" or name == "strcat")
+}
+
+fn allocation_name(name: Text) -> bool {
+  name == "strdup" or name == "strndup" or name == "malloc" or name == "alloca" or name == "calloc" or name == "realloc" or name == "aligned_alloc"
+}
+
+// Only describe a call whose result was saved. Asking about a call
+// directly must never execute it to discover its size.
+fn allocation_size(env: TypeEnv, e: Expr) -> Option[Expr] {
+  match e {
+    EBuiltin(op, args, _, _) if op == BI_ALLOCA => Some(args[0])
+    ECall(EVar(name, id, _, true, _, _, _), args, _, l) => {
+      if let Some(shape) = env.allocation_sizes.find(name) {
+        if shape.count > len(args) or shape.width > len(args) { return None; }
+        let ty = size_type(env);
+        let n = ECast(args[shape.count - 1], ty, l);
+        if shape.width == 0 { return Some(n); }
+        return Some(EBin(BIN_MUL, n, ECast(args[shape.width - 1], ty, l), ty, l));
+      }
+      if id != -2 and (not env.library_builtins or env.disabled_builtins.has?(name)) { return None; }
+      if len(args) == 1 and (name == "malloc" or name == "alloca") { return Some(args[0]); }
+      if len(args) != 2 { return None; }
+      if name == "calloc" { return Some(EBin(BIN_MUL, args[0], args[1], size_type(env), l)); }
+      if name == "realloc" or name == "aligned_alloc" { Some(args[1]) } else { None }
+    }
+    _ => None
+  }
+}
+
+// A duplicated literal ends at the first NUL, including when the
+// original pointer is partway into it. An unknown string contributes
+// at least the terminator. For strndup the bound also limits the largest
+// possible allocation.
+fn duplicate_size(env: TypeEnv, args: List[Expr], mode: i64) -> i64 {
+  let ptr = string_contents(env, eval_const(env, args[0]));
+  var cap = -1;
+  if len(args) == 2 {
+    let bound = eval_const(env, args[1]);
+    if bound.ok and not bound.is_float and not bound.is_addr and bound.iv >= 0 { cap = bound.iv; }
+  }
+  if ptr.ok and ptr.is_str and ptr.addend >= 0 {
+    for i in ptr.addend..len(ptr.str_bytes) {
+      if i - ptr.addend == cap or ptr.str_bytes[i] == 0 {
+        if len(args) == 2 and cap < 0 and i > ptr.addend {
+          if (mode & SIZE_DYNAMIC) != 0 { return -1; }
+          if (mode & 2) != 0 { return 1; }
+        }
+        return i - ptr.addend + 1;
+      }
+    }
+  }
+  if (mode & SIZE_DYNAMIC) != 0 { return -1; }
+  if (mode & 2) != 0 { return 1; }
+  if len(args) != 2 { return -1; }
+  let size = object_measure(env, args[0], mode & -2);
+  if cap < 0 or (size >= 0 and size <= cap) { size } else { cap + 1 }
+}
+
+fn object_bytes(env: TypeEnv, e: Expr, sub: bool) -> i64 {
+  object_measure(env, e, if sub { 1 } else { 0 })
+}
+
+// Upper bound for a pointer which can move backwards in its allocation.
+// A subobject query may only move as far back as the array member.
+fn capacity(env: TypeEnv, e: Expr, mode: i64) -> i64 {
+  match e {
+    ECast(x, t, _) if is_ptr_ty(t) => capacity(env, x, mode)
+    EAddr(EDeref(x, _, _), _, _) => capacity(env, x, mode)
+    EBin(op, x, _, _, _) if op == BIN_ADD or op == BIN_SUB => capacity(env, x, mode)
+    EDeref(x, t, _) if is_array_ty(t) and (mode & 1) == 0 => capacity(env, x, mode)
+    EMember(_, _, _, _, _, _, _, _, t, l) if is_array_ty(t) and (mode & 1) == 0 =>
+      capacity(env, EAddr(e, TyPtr(t), l), mode)
+    EAddr(EMember(base, arrow, _, _, _, _, _, _, _, _), _, l) if (mode & 1) == 0 => {
+      capacity(env, if arrow { base } else { EAddr(base, TyPtr(expr_ty(base)), l) }, mode)
+    }
+    ECond(_, y, n, _, _) => {
+      let a = capacity(env, y, mode);
+      let b = capacity(env, n, mode);
+      if a < 0 or b < 0 { -1 } else if a > b { a } else { b }
+    }
+    EBuiltin(op, _, _, _) if op == BI_EXTENT_RANGE => -1
+    _ => object_measure(env, e, mode)
+  }
+}
+
+// A loop can take zero iterations. Merge the entry value with every
+// independent assignment in the body. For an advancing induction pointer
+// its initial remaining size is an upper bound and the minimum is zero.
+fn loop_measure(env: TypeEnv, args: List[Expr], mode: i64, skip: i64) -> i64 {
+  if (mode & (SIZE_DYNAMIC | SIZE_DEFER)) != 0 { return -1; }
+  let direction = eval_const(env, args[0]).iv;
+  let minimum = (mode & 2) != 0;
+  if direction != 0 and minimum { return 0; }
+  var result = -1;
+  for i in 1..len(args) {
+    var n = -1;
+    if direction == 2 or (direction == 1 and skip < 0) {
+      n = capacity(env, args[i], mode);
+      if n >= 0 and skip > 0 { n = if n < skip { 0 } else { n - skip }; }
+    } else { n = offset_measure(env, args[i], mode, skip); }
+    if n < 0 { return -1; }
+    if result < 0 or ((n < result) == minimum) { result = n; }
+  }
+  result
+}
+
+// Combine successive byte offsets before clamping. Subtracting from a
+// pointer partway into an object can increase its remaining extent.
+fn offset_measure(env: TypeEnv, e: Expr, mode: i64, skip: i64) -> i64 {
+  match e {
+    EBuiltin(op, args, _, _) if op == BI_EXTENT_RANGE => loop_measure(env, args, mode, skip)
+    ECast(x, t, _) if is_ptr_ty(t) => offset_measure(env, x, mode, skip)
+    EAddr(EDeref(x, _, _), _, _) => offset_measure(env, x, mode, skip)
+    // In whole-object mode an offset can move back across a member
+    // boundary. Accumulate the member offsets before testing the range.
+    EMember(_, _, _, _, _, _, _, _, t, l) if is_array_ty(t) and (mode & 1) == 0 =>
+      offset_measure(env, EAddr(e, TyPtr(t), l), mode, skip)
+    EAddr(EMember(base, arrow, off, _, _, _, _, _, _, _), _, l) if (mode & 1) == 0 => {
+      let ptr = if arrow { base } else { EAddr(base, TyPtr(expr_ty(base)), l) };
+      offset_measure(env, ptr, mode, skip + off)
+    }
+    EDeref(x, t, _) if is_array_ty(t) and (mode & 1) == 0 => offset_measure(env, x, mode, skip)
+    ECall(EVar(name, id, _, true, _, _, _), args, _, _) if returns_destination(env, name, id, len(args)) =>
+      offset_measure(env, args[0], mode, skip)
+    EBuiltin(op, args, _, _) if op == BI_MEMCPY or op == BI_MEMMOVE or op == BI_MEMSET =>
+      offset_measure(env, args[0], mode, skip)
+    EBin(op, base, n, _, _) if op == BIN_ADD or op == BIN_SUB => {
+      let c = eval_const(env, n);
+      if not c.ok or c.is_float or c.is_addr { return -1; }
+      let elem = pointee_of(decay(expr_ty(base)));
+      if has_runtime_size(env, elem) { return -1; }
+      let off = (if op == BIN_ADD { c.iv } else { 0 - c.iv }) * type_size(env, elem);
+      offset_measure(env, base, mode, skip + off)
+    }
+    ECond(c, a, b, _, _) => {
+      let cv = eval_const(env, c);
+      if cv.ok { return offset_measure(env, if cv_truth(cv) { a } else { b }, mode, skip); }
+      let n = offset_measure(env, a, mode, skip);
+      let m = offset_measure(env, b, mode, skip);
+      if n == m { return n; }
+      if n < 0 or m < 0 or (mode & (SIZE_DYNAMIC | SIZE_DEFER)) != 0 { return -1; }
+      if (n < m) == ((mode & 2) != 0) { n } else { m }
+    }
+    _ => {
+      let bytes = object_measure(env, e, mode);
+      if bytes < 0 { -1 } else if skip < 0 or skip > bytes { 0 } else { bytes - skip }
+    }
+  }
+}
+
+fn object_measure(env: TypeEnv, e: Expr, mode: i64) -> i64 {
+  match e {
+    EBuiltin(op, args, _, _) if op == BI_EXTENT_RANGE => loop_measure(env, args, mode, 0)
+    ECast(x, _, _) => object_measure(env, x, mode)
+    EAddr(x, _, _) => lvalue_bytes(env, x, mode)
+    EBin(op, _, _, _, _) if op == BIN_ADD or op == BIN_SUB => offset_measure(env, e, mode, 0)
+    ECond(_, _, _, _, _) => offset_measure(env, e, mode, 0)
+    EStr(bytes, _, _, _) => len(bytes)
+    // The decay of a row of a multidimensional array has that row as
+    // its subobject. Taking the address of the row instead preserves
+    // the bound of the enclosing array (handled in lvalue_bytes).
+    EDeref(x, t, _) if is_array_ty(t) and (mode & 1) != 0 and is_complete_ty(env, t) and not has_runtime_size(env, t) => {
+      let n = object_measure(env, x, mode);
+      let row = type_size(env, t);
+      if n >= 0 and n < row { n } else { row }
+    }
+    EComma(_, x, _, _) => object_measure(env, x, mode)
+    ECall(EVar(name, id, _, true, _, _, _), args, _, _) if returns_destination(env, name, id, len(args)) =>
+      object_measure(env, args[0], mode)
+    EBuiltin(op, args, _, _) if op == BI_MEMCPY or op == BI_MEMMOVE or op == BI_MEMSET =>
+      object_measure(env, args[0], mode)
+    ECall(EVar(name, id, _, true, _, _, _), args, _, _)
+        if ((name == "strdup" and len(args) == 1) or (name == "strndup" and len(args) == 2)) and
+           (id == -2 or (env.library_builtins and not env.disabled_builtins.has?(name))) and (mode & SIZE_DEFER) == 0 =>
+      duplicate_size(env, args, mode)
+    ECall(_, _, _, _) | EBuiltin(_, _, _, _) => {
+      if (mode & SIZE_DEFER) != 0 { return -1; }
+      let n = match allocation_size(env, e) { Some(x) => x, None => return -1 };
+      let v = eval_const(env, n);
+      if v.ok and not v.is_float and not v.is_addr and v.iv >= 0 { v.iv } else { -1 }
+    }
+    _ => if is_array_ty(expr_ty(e)) { lvalue_bytes(env, e, mode) } else { -1 }
+  }
+}
+
+// An array can extend into storage after the record only if all of
+// its enclosing members are trailing members. At the root all alternatives
+// of a union overlay the allocation. Embedded records are subobjects.
+fn trailing_member(env: TypeEnv, base: Expr, arrow: bool, off: i64, ty: CType) -> bool {
+  let owner = if arrow { pointee_of(decay(expr_ty(base))) } else { expr_ty(base) };
+  match unqual(owner) {
+    TyUnion(_) if arrow => true
+    TyStruct(id) | TyUnion(id) => {
+      let fields = env.tags[id].fields;
+      if len(fields) == 0 { return false; }
+      let last = fields[len(fields) - 1];
+      if last.offset != off or not types_compat(env, last.ty, ty) { return false; }
+      if arrow { return true; }
+      // A struct embedded by value (including an array element) has
+      // its own fixed size. An alternative of a union reached through
+      // a pointer can itself occupy the entire allocation.
+      if let TyStruct(_) = unqual(owner) {
+        match base {
+          EMember(root, true, _, _, _, _, _, _, _, _) => {
+            if let TyUnion(_) = unqual(pointee_of(decay(expr_ty(root)))) { return true; }
+            return false;
+          }
+          EDeref(x, _, _) => {
+            if let EBin(_, _, _, _, _) = x { return false; }
+            return true;
+          }
+          _ => return false
+        }
+      }
+      match base {
+        EMember(parent, indirect, start, _, _, _, _, _, _, _) => trailing_member(env, parent, indirect, start, owner)
+        _ => true
+      }
+    }
+    _ => false
+  }
+}
+
+fn declared_storage(env: TypeEnv, e: Expr, arrow: bool) -> bool {
+  if arrow { return refers_to_record(env, e, pointee_of(decay(expr_ty(e)))); }
+  match e {
+    EMember(parent, indirect, _, _, _, _, _, _, _, _) => declared_storage(env, parent, indirect)
+    EDeref(ptr, _, _) => declared_storage(env, ptr, true)
+    _ => true
+  }
+}
+
+fn refers_to_record(env: TypeEnv, e: Expr, owner: CType) -> bool {
+  match e {
+    ECast(x, _, _) => refers_to_record(env, x, owner)
+    EAddr(x, _, _) => types_compat(env, expr_ty(x), owner)
+    _ => is_array_ty(expr_ty(e)) and types_compat(env, pointee_of(decay(expr_ty(e))), owner)
+  }
+}
+
+// An element of an incomplete external array might not exist. A
+// field type alone does not establish a bound in that storage.
+fn incomplete_array_base(env: TypeEnv, e: Expr) -> bool {
+  match e {
+    ECast(x, _, _) | EDeref(x, _, _) | EAddr(x, _, _) | EMember(x, _, _, _, _, _, _, _, _, _) => incomplete_array_base(env, x)
+    EBin(op, x, _, _, _) if op == BIN_ADD or op == BIN_SUB => incomplete_array_base(env, x)
+    EVar(name, _, true, _, _, t, _) => is_array_ty(t) and not is_complete_ty(env, t) and not env.completed_arrays.has?(name)
+    _ => false
+  }
+}
+
+// A trailing array may extend to the end of an allocation. A declared
+// record keeps the member's own bound, excluding trailing padding.
+fn member_limit(env: TypeEnv, base: Expr, arrow: bool, off: i64, ty: CType) -> i64 {
+  if not is_complete_ty(env, ty) or has_runtime_size(env, ty) { return -1; }
+  let limit = type_size(env, ty);
+  if is_array_ty(ty) and trailing_member(env, base, arrow, off, ty)
+      and (limit == 0 or not declared_storage(env, base, arrow)) { return -1; }
+  limit
+}
+
+fn lvalue_bytes(env: TypeEnv, e: Expr, mode: i64) -> i64 {
+  let ty = expr_ty(e);
+  if has_runtime_size(env, ty) or is_func_ty(ty) { return -1; }
+  let complete = is_complete_ty(env, ty);
+  if not complete and not is_array_ty(ty) { return -1; }
+  match e {
+    EDeref(x, _, _) => object_measure(env, x, mode)
+    EMember(base, arrow, off, _, _, _, _, _, _, _) => {
+      let outer = mode & -2;
+      let bytes = if arrow { object_measure(env, base, outer) } else { lvalue_bytes(env, base, outer) };
+      let size = if bytes < 0 { -1 } else if bytes < off { 0 } else { bytes - off };
+      if (mode & 1) == 0 or not complete { return size; }
+      let limit = member_limit(env, base, arrow, off, ty);
+      if limit < 0 { return size; }
+      if size < 0 and (incomplete_array_base(env, base) or (mode & SIZE_DYNAMIC) != 0
+          or (arrow and (mode & SIZE_DEFER) != 0)) { return -1; }
+      if size >= 0 and size < limit { size } else { limit }
+    }
+    EVar(name, _, true, _, _, _, _) if is_array_ty(ty) and not complete => {
+      match env.completed_arrays.find(name) { Some(n) => n, None => -1 }
+    }
+    EVar(name, _, true, _, _, _, _) if is_record_ty(ty) => {
+      let offset = flex_offset(env, ty);
+      let bytes = type_size(env, ty);
+      if offset < 0 { return bytes; }
+      // An external declaration alone does not specify the tail size.
+      match env.flex_sizes.find(name) {
+        Some(n) => if offset + n > bytes { offset + n } else { bytes }
+        None => -1
+      }
+    }
+    ECompoundLit(_, n, _, _) => {
+      let bytes = type_size(env, ty);
+      if n <= bytes { return bytes; }
+      let end = flex_offset(env, ty) + (n - bytes);
+      if end > bytes { end } else { bytes }
+    }
+    EVar(_, _, _, _, _, _, _) | EStr(_, _, _, _) => if complete { type_size(env, ty) } else { -1 }
+    _ => -1
+  }
+}
+
+// An asm immediate can be known even when evaluating it reads variables.
+// Track the bits left visible by a mask through bitwise operators and
+// conditionals. The caller must still evaluate the original expression.
+record AsmBits { ones: i64, possible: i64 }
+
+fn asm_bits(env: TypeEnv, e: Expr) -> AsmBits {
+  let ty = expr_ty(e);
+  let unknown = AsmBits { ones: 0, possible: -1 };
+  if not is_integer(ty) or is_int128(ty) { return unknown; }
+  match e {
+    ECond(_, y, n, _, _) => {
+      let a = asm_bits(env, y);
+      let b = asm_bits(env, n);
+      return AsmBits { ones: a.ones & b.ones, possible: a.possible | b.possible };
+    }
+    ECast(x, _, _) if is_integer(expr_ty(x)) and not is_int128(expr_ty(x)) => {
+      let v = asm_bits(env, x);
+      return AsmBits { ones: trunc_to_ty(env, v.ones, ty), possible: trunc_to_ty(env, v.possible, ty) };
+    }
+    EBin(op, x, y, _, _) if op >= BIN_BOR => {
+      let a = asm_bits(env, x);
+      let b = asm_bits(env, y);
+      if op == BIN_BAND { return AsmBits { ones: a.ones & b.ones, possible: a.possible & b.possible }; }
+      if op == BIN_BOR { return AsmBits { ones: a.ones | b.ones, possible: a.possible | b.possible }; }
+      if a.ones != a.possible or b.ones != b.possible { return unknown; }
+      if (op == BIN_DIV or op == BIN_MOD) and b.ones == 0 { return unknown; }
+      let v = cv_bin(env, op, cv_int(a.ones), cv_int(b.ones), expr_ty(x), expr_ty(y), ty);
+      if v.ok { return AsmBits { ones: v.iv, possible: v.iv }; }
+      return unknown;
+    }
+    _ => {}
+  }
+  let v = eval_const(env, e);
+  if not v.ok or v.is_addr or v.is_float { return unknown; }
+  AsmBits { ones: v.iv, possible: v.iv }
 }

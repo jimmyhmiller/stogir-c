@@ -1,0 +1,50 @@
+/* Each inline expansion owns its local labels. A static initializer
+   retains the identities in the original function. */
+static void *first, *second;
+
+static inline void remember(void **slot, int on)
+{
+    if (on) {
+    point:
+        *slot = &&point;
+    }
+}
+
+__attribute__((noinline)) static void left(int n) { remember(&first, n); }
+__attribute__((noinline)) static void right(int n) { remember(&second, n); }
+
+static inline int go(int which)
+{
+    void *dest = which ? &&yes : &&no;
+    __asm__ volatile ("" : "+r"(dest));
+    goto *dest;
+yes:
+    return 15;
+no:
+    return 24;
+}
+
+static inline int fixed(int which)
+{
+    static void *const table[] = { &&a, &&b };
+    void *dest = table[which];
+    __asm__ volatile ("" : "+r"(dest));
+    goto *dest;
+a:
+    return 3;
+b:
+    return 7;
+}
+
+int main(void)
+{
+    left(1);
+    right(1);
+    if (!first || !second) return 1;
+#ifdef __OPTIMIZE__
+    if (first == second) return 2;
+#endif
+    if (go(1) != 15 || go(0) != 24) return 3;
+    if (fixed(0) != 3 || fixed(1) != 7) return 4;
+    return 0;
+}

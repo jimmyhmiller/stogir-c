@@ -28,20 +28,34 @@ relation is_integer(t: CType) -> bool otherwise false {
   yield true when int_rank(t) > 0;
 }
 
+// The binary floating operations cannot be used on decimal encodings.
+relation is_decimal(t: CType) -> bool otherwise false {
+  yield true when TyDecimal(_) = unqual(t);
+}
+
 relation is_floating(t: CType) -> bool otherwise false {
+  yield true when TyHalf(_) = unqual(t);
   yield true when TyFloat = unqual(t);
   yield true when TyDouble = unqual(t);
   yield true when TyLDouble = unqual(t);
+  yield true when TyFloat32 = unqual(t);
+  yield true when TyFloat32x = unqual(t);
+  yield true when TyFloat64 = unqual(t);
+  yield true when TyFloat64x = unqual(t);
+  yield true when TyFloat128 = unqual(t);
 }
 
 relation is_arithmetic(t: CType) -> bool otherwise false {
   yield true when is_integer(t);
   yield true when is_floating(t);
+  yield true when is_decimal(t);
+  yield true when TyComplex(_) = unqual(t);
 }
 
 relation is_scalar(t: CType) -> bool otherwise false {
   yield true when is_arithmetic(t);
   yield true when TyPtr(_) = unqual(t);
+  yield true when TyNullptr = unqual(t);
   yield true when TyVaList = unqual(t);
 }
 
@@ -89,19 +103,39 @@ relation int_bits(t: CType) -> i64 otherwise 64 {
 }
 
 // C11 §6.3.1.8: Usual arithmetic conversions
-relation usual_arith(a: CType, b: CType) -> CType otherwise a {
-  // 1. Floating-point dominance: long double > double > float
+relation usual_arith(env: TypeEnv, a: CType, b: CType) -> CType otherwise a {
+  yield TyComplex(usual_arith(env, ea, real_type(b))) when TyComplex(ea) = unqual(a);
+  yield TyComplex(usual_arith(env, real_type(a), eb)) when TyComplex(eb) = unqual(b);
+  // Floating types, from widest to narrowest.
+  yield TyDecimal(8) when TyDecimal(8) = unqual(a);
+  yield TyDecimal(8) when TyDecimal(8) = unqual(b);
+  yield TyDecimal(4) when TyDecimal(4) = unqual(a);
+  yield TyDecimal(4) when TyDecimal(4) = unqual(b);
+  // At equal precision, _FloatN takes precedence over the standard
+  // type, which in turn takes precedence over _FloatNx.
+  yield TyFloat128 when TyFloat128 = unqual(a);
+  yield TyFloat128 when TyFloat128 = unqual(b);
   yield TyLDouble when TyLDouble = unqual(a);
   yield TyLDouble when TyLDouble = unqual(b);
+  yield TyFloat64x when TyFloat64x = unqual(a);
+  yield TyFloat64x when TyFloat64x = unqual(b);
+  yield TyFloat64 when TyFloat64 = unqual(a);
+  yield TyFloat64 when TyFloat64 = unqual(b);
   yield TyDouble when TyDouble = unqual(a);
   yield TyDouble when TyDouble = unqual(b);
+  yield TyFloat32x when TyFloat32x = unqual(a);
+  yield TyFloat32x when TyFloat32x = unqual(b);
+  yield TyFloat32 when TyFloat32 = unqual(a);
+  yield TyFloat32 when TyFloat32 = unqual(b);
   yield TyFloat when TyFloat = unqual(a);
   yield TyFloat when TyFloat = unqual(b);
+  yield TyHalf(bf) when TyHalf(bf) = unqual(a);
+  yield TyHalf(bf) when TyHalf(bf) = unqual(b);
   // 2. Integer promotions on both operands, then rank + signedness rules
-  yield usual_int(integer_promote(a), integer_promote(b)) when true;
+  yield usual_int(env, integer_promote(a), integer_promote(b)) when true;
 }
 
-relation usual_int(a: CType, b: CType) -> CType otherwise a {
+relation usual_int(env: TypeEnv, a: CType, b: CType) -> CType otherwise a {
   // Same type
   yield a when int_rank(a) == int_rank(b), is_unsigned_int(a) == is_unsigned_int(b);
   // Both signed or both unsigned: higher rank wins
@@ -111,8 +145,8 @@ relation usual_int(a: CType, b: CType) -> CType otherwise a {
   yield a when is_unsigned_int(a), not is_unsigned_int(b), int_rank(a) >= int_rank(b);
   yield b when is_unsigned_int(b), not is_unsigned_int(a), int_rank(b) >= int_rank(a);
   // Signed has strictly higher rank and strictly more bits (e.g. long vs unsigned int on LP64) -> signed wins
-  yield a when not is_unsigned_int(a), is_unsigned_int(b), int_bits(a) > int_bits(b);
-  yield b when not is_unsigned_int(b), is_unsigned_int(a), int_bits(b) > int_bits(a);
+  yield a when not is_unsigned_int(a), is_unsigned_int(b), type_size(env, a) > type_size(env, b);
+  yield b when not is_unsigned_int(b), is_unsigned_int(a), type_size(env, b) > type_size(env, a);
   // Otherwise (e.g. long long vs unsigned long on LP64, both 64 bits) -> unsigned of the signed type
   yield unsigned_of(a) when not is_unsigned_int(a);
   yield unsigned_of(b) when not is_unsigned_int(b);
@@ -121,11 +155,11 @@ relation usual_int(a: CType, b: CType) -> CType otherwise a {
 // C11 §6.3.2.1: Lvalue / array / function decay
 relation decay(t: CType) -> CType otherwise unqual(t) {
   yield TyPtr(elem) when TyArray(elem, _, _, _, _) = unqual(t);
-  yield TyPtr(unqual(t)) when TyFunc(_, _, _, _) = unqual(t);
+  yield TyPtr(unqual(t)) when TyFunc(_, _, _, _, _) = unqual(t);
 }
 
 // C11 §6.2.7: Type compatibility (used for _Generic selection, redeclarations, checks)
-relation types_compat(a: CType, b: CType) -> bool otherwise false {
+relation types_compat(env: TypeEnv, a: CType, b: CType) -> bool otherwise false {
   yield true when TyVoid = a, TyVoid = b;
   yield true when TyBool = a, TyBool = b;
   yield true when TyChar = a, TyChar = b;
@@ -141,22 +175,34 @@ relation types_compat(a: CType, b: CType) -> bool otherwise false {
   yield true when TyULLong = a, TyULLong = b;
   yield true when TyI128 = a, TyI128 = b;
   yield true when TyU128 = a, TyU128 = b;
+  yield true when TyHalf(x) = a, TyHalf(y) = b, x == y;
   yield true when TyFloat = a, TyFloat = b;
   yield true when TyDouble = a, TyDouble = b;
   yield true when TyLDouble = a, TyLDouble = b;
+  yield true when TyFloat32 = a, TyFloat32 = b;
+  yield true when TyFloat32x = a, TyFloat32x = b;
+  yield true when TyFloat64 = a, TyFloat64 = b;
+  yield true when TyFloat64x = a, TyFloat64x = b;
+  yield true when TyFloat128 = a, TyFloat128 = b;
+  yield true when TyDecimal(n) = a, TyDecimal(m) = b, n == m;
+  yield true when TyNullptr = a, TyNullptr = b;
   yield true when TyVaList = a, TyVaList = b;
   yield true when TyStruct(ia) = a, TyStruct(ib) = b, ia == ib;
   yield true when TyUnion(ia) = a, TyUnion(ib) = b, ia == ib;
   yield true when TyEnum(ia) = a, TyEnum(ib) = b, ia == ib;
-  // C11 §6.7.2.2p4: enumerated type is compatible with int
-  yield true when TyEnum(_) = a, TyInt = b;
-  yield true when TyInt = a, TyEnum(_) = b;
-  yield true when TyQual(ia, ca, va, ra, aa) = a, TyQual(ib, cb, vb, rb, ab) = b,
-                  ca == cb, va == vb, ra == rb, aa == ab, types_compat(ia, ib);
-  yield true when TyPtr(pa) = a, TyPtr(pb) = b, types_compat(pa, pb);
+  // §6.7.2.2p4. Distinct enumerations remain distinct even with the same base.
+  yield true when TyEnum(i) = a, not is_enum_ty(b), types_compat(env, integer_storage(env, a), b);
+  yield true when TyEnum(i) = b, not is_enum_ty(a), types_compat(env, a, integer_storage(env, b));
+  yield true when TyQual(ia, ca, va, ra, aa, _) = a, not ca, not va, not ra, not aa, types_compat(env, ia, b);
+  yield true when TyQual(ib, cb, vb, rb, ab, _) = b, not cb, not vb, not rb, not ab, types_compat(env, a, ib);
+  yield true when TyQual(ia, ca, va, ra, aa, _) = a, TyQual(ib, cb, vb, rb, ab, _) = b,
+                  ca == cb, va == vb, ra == rb, aa == ab, types_compat(env, ia, ib);
+  yield true when TyComplex(ea) = a, TyComplex(eb) = b, types_compat(env, ea, eb);
+  yield true when TyVector(ea, na) = a, TyVector(eb, nb) = b, na == nb, types_compat(env, ea, eb);
+  yield true when TyPtr(pa) = a, TyPtr(pb) = b, types_compat(env, pa, pb);
   yield true when TyArray(ea, ca, ha, _, _) = a, TyArray(eb, cb, hb, _, _) = b,
-                  types_compat(ea, eb), not ha or not hb or ca == cb;
-  yield true when TyFunc(ra, pa, va, oa) = a, TyFunc(rb, pb, vb, ob) = b,
-                  types_compat(ra, rb),
+                  types_compat(env, ea, eb), not ha or not hb or ca == cb;
+  yield true when TyFunc(ra, pa, va, oa, ma) = a, TyFunc(rb, pb, vb, ob, mb) = b, ma == mb,
+                  types_compat(env, ra, rb),
                   oa or ob or (va == vb and len(pa) == len(pb));
 }

@@ -23,32 +23,51 @@ data AbiClass {
   AbiX87,
 }
 
-// Check if a record is a Homogeneous Floating-point Aggregate (AAPCS64 §4.3.5.1)
-// Returns elem_bytes (4 or 8) if all leaf fields have identical float type, else 0.
-relation hfa_elem_bytes(env: TypeEnv, t: CType) -> i64 otherwise 0 {
+// AAPCS64 homogeneous aggregates of up to four floats or short vectors.
+// Vector members with the same total width have the same fundamental
+// type for this test, but a double and an 8-byte vector are different.
+// Keep a separate vector bit while traversing nested fields.
+relation homogeneous_kind(env: TypeEnv, t: CType) -> i64 otherwise 0 {
+  yield homogeneous_kind(env, elem) when TyComplex(elem) = unqual(t);
+  yield w + 32 when TyVector(_, w) = unqual(t), w == 8 or w == 16;
+  yield 16 when TyFloat128 = unqual(t);
+  yield 2 when TyHalf(bf) = unqual(t), not bf;
+  yield 66 when TyHalf(bf) = unqual(t), bf;
   yield 4 when TyFloat = unqual(t);
+  yield 4 when TyFloat32 = unqual(t);
   yield 8 when TyDouble = unqual(t);
+  yield 8 when TyFloat64 = unqual(t);
+  yield 8 when TyFloat32x = unqual(t);
   yield 8 when TyLDouble = unqual(t);
+  yield 8 when TyFloat64x = unqual(t);
   yield eb when TyArray(elem, cnt, true, _, _) = unqual(t), cnt > 0, cnt <= 4,
-                eb = hfa_elem_bytes(env, elem), eb > 0;
+                eb = homogeneous_kind(env, elem), eb > 0;
   yield eb when TyStruct(id) = unqual(t), d = env.tags[id], len(d.fields) > 0,
-                eb = hfa_elem_bytes(env, d.fields[0].ty), eb > 0,
+                eb = homogeneous_kind(env, d.fields[0].ty), eb > 0,
                 every f in d.fields satisfies {
                   not f.is_bitfield,
-                  hfa_elem_bytes(env, f.ty) == eb
+                  homogeneous_kind(env, f.ty) == eb
                 };
   yield eb when TyUnion(id) = unqual(t), d = env.tags[id], len(d.fields) > 0,
-                eb = hfa_elem_bytes(env, d.fields[0].ty), eb > 0,
+                eb = homogeneous_kind(env, d.fields[0].ty), eb > 0,
                 every f in d.fields satisfies {
                   not f.is_bitfield,
-                  hfa_elem_bytes(env, f.ty) == eb
+                  homogeneous_kind(env, f.ty) == eb
                 };
 }
 
 relation hfa_leaf_count(env: TypeEnv, t: CType) -> i64 otherwise 0 {
+  yield 1 when TyVector(_, _) = unqual(t);
+  yield 2 when TyComplex(_) = unqual(t);
+  yield 1 when TyFloat128 = unqual(t);
+  yield 1 when TyHalf(_) = unqual(t);
   yield 1 when TyFloat = unqual(t);
+  yield 1 when TyFloat32 = unqual(t);
   yield 1 when TyDouble = unqual(t);
+  yield 1 when TyFloat64 = unqual(t);
+  yield 1 when TyFloat32x = unqual(t);
   yield 1 when TyLDouble = unqual(t);
+  yield 1 when TyFloat64x = unqual(t);
   yield cnt * hfa_leaf_count(env, elem) when TyArray(elem, cnt, true, _, _) = unqual(t);
   yield total when TyStruct(id) = unqual(t), d = env.tags[id],
                    total = sum hfa_leaf_count(env, f.ty) for f in d.fields;
@@ -62,10 +81,18 @@ relation hfa_leaf_count(env: TypeEnv, t: CType) -> i64 otherwise 0 {
 relation sysv_slice(env: TypeEnv, t: CType, base: i64, lo: i64, hi: i64) -> i64 otherwise 0 {
   yield 0 when base >= hi;
   yield 0 when base + type_size(env, t) <= lo;
+  yield sysv_array_slice(env, elem, type_size(env, elem), 2, base, lo, hi) when TyComplex(elem) = unqual(t);
+  yield 2 when TyHalf(_) = unqual(t);
   yield 2 when TyFloat = unqual(t);
+  yield 2 when TyFloat32 = unqual(t);
   yield 2 when TyDouble = unqual(t);
+  yield 2 when TyFloat64 = unqual(t);
+  yield 2 when TyFloat32x = unqual(t);
+  yield 2 when TyDecimal(_) = unqual(t);
   yield 3 when TyLDouble = unqual(t);
+  yield 3 when TyFloat64x = unqual(t);
   yield 1 when is_integer(t);
+  yield 1 when TyNullptr = unqual(t);
   yield 1 when TyPtr(_) = unqual(t);
   yield sysv_array_slice(env, elem, type_size(env, elem), cnt, base, lo, hi)
     when TyArray(elem, cnt, true, _, _) = unqual(t);
@@ -94,25 +121,35 @@ relation sysv_record_slice(env: TypeEnv, fields: List[FieldInfo], base: i64, lo:
   yield 3 when f in fields, not f.is_bitfield, sysv_slice(env, f.ty, base + f.offset, lo, hi) == 3;
 }
 
-// Top-level AArch64 (Apple AAPCS64) classification
+// Top-level AArch64 classification
 relation a64_abi_class(env: TypeEnv, t: CType) -> AbiClass otherwise AbiIndirect(type_size(env, t), type_align(env, t)) {
   yield AbiVoid when TyVoid = unqual(t);
   yield AbiWide when TyI128 = unqual(t);
   yield AbiWide when TyU128 = unqual(t);
+  yield AbiFloat(w) when TyVector(_, w) = unqual(t), w == 8 or w == 16;
+  yield AbiInt(w, false) when TyVector(_, w) = unqual(t), w < 8;
+  yield AbiFloat(16) when TyFloat128 = unqual(t);
+  yield AbiFloat(2) when TyHalf(_) = unqual(t);
   yield AbiFloat(4) when TyFloat = unqual(t);
+  yield AbiFloat(4) when TyFloat32 = unqual(t);
   yield AbiFloat(8) when TyDouble = unqual(t);
+  yield AbiFloat(8) when TyFloat64 = unqual(t);
+  yield AbiFloat(8) when TyFloat32x = unqual(t);
+  yield AbiFloat(w) when TyDecimal(w) = unqual(t);
   yield AbiFloat(8) when TyLDouble = unqual(t);
+  yield AbiFloat(8) when TyFloat64x = unqual(t);
   yield AbiInt(8, false) when TyPtr(_) = unqual(t);
+  yield AbiInt(8, false) when TyNullptr = unqual(t);
   yield AbiInt(8, false) when TyVaList = unqual(t);
-  yield AbiInt(type_size(env, t), not is_unsigned_int(t)) when is_integer(t);
+  yield AbiInt(type_size(env, t), not is_unsigned_int(integer_storage(env, t))) when is_integer(t);
   yield AbiHfa(cnt, eb)
-    when is_record_ty(t), sz = type_size(env, t), sz > 0,
-         eb = hfa_elem_bytes(env, t), eb > 0,
+    when aggregate_storage(t), sz = type_size(env, t), sz > 0,
+         kind = homogeneous_kind(env, t), kind > 0, eb = kind % 32,
          cnt = hfa_leaf_count(env, t), cnt >= 1, cnt <= 4,
          sz == cnt * eb;
-  yield AbiVoid when is_record_ty(t), type_size(env, t) == 0;
-  yield AbiWord(sz) when is_record_ty(t), sz = type_size(env, t), sz <= 8;
-  yield AbiPair(sz) when is_record_ty(t), sz = type_size(env, t), sz <= 16;
+  yield AbiVoid when aggregate_storage(t), type_size(env, t) == 0;
+  yield AbiWord(sz) when aggregate_storage(t), sz = type_size(env, t), sz <= 8;
+  yield AbiPair(sz) when aggregate_storage(t), sz = type_size(env, t), sz <= 16;
 }
 
 // Top-level x86-64 (System V AMD64) classification
@@ -120,26 +157,36 @@ relation x64_abi_class(env: TypeEnv, t: CType) -> AbiClass otherwise AbiIndirect
   yield AbiVoid when TyVoid = unqual(t);
   yield AbiWide when TyI128 = unqual(t);
   yield AbiWide when TyU128 = unqual(t);
+  yield AbiFloat(w) when TyVector(_, w) = unqual(t), w == 8 or w == 16;
+  yield AbiInt(w, false) when TyVector(_, w) = unqual(t), w < 8;
+  yield AbiFloat(16) when TyFloat128 = unqual(t);
+  yield AbiFloat(2) when TyHalf(_) = unqual(t);
   yield AbiFloat(4) when TyFloat = unqual(t);
+  yield AbiFloat(4) when TyFloat32 = unqual(t);
   yield AbiFloat(8) when TyDouble = unqual(t);
+  yield AbiFloat(8) when TyFloat64 = unqual(t);
+  yield AbiFloat(8) when TyFloat32x = unqual(t);
+  yield AbiFloat(w) when TyDecimal(w) = unqual(t);
   yield AbiX87 when TyLDouble = unqual(t);
+  yield AbiX87 when TyFloat64x = unqual(t);
   yield AbiInt(8, false) when TyPtr(_) = unqual(t);
+  yield AbiInt(8, false) when TyNullptr = unqual(t);
   yield AbiInt(8, false) when TyVaList = unqual(t);
-  yield AbiInt(type_size(env, t), not is_unsigned_int(t)) when is_integer(t);
-  yield AbiVoid when is_record_ty(t), type_size(env, t) == 0;
-  yield AbiIndirect(sz, type_align(env, t)) when is_record_ty(t), sz = type_size(env, t), sz > 16;
+  yield AbiInt(type_size(env, t), not is_unsigned_int(integer_storage(env, t))) when is_integer(t);
+  yield AbiVoid when aggregate_storage(t), type_size(env, t) == 0;
+  yield AbiIndirect(sz, type_align(env, t)) when aggregate_storage(t), sz = type_size(env, t), sz > 16;
   // A slice of class MEMORY, or X87 and X87UP but not as one long double: memory.
   yield AbiIndirect(sz, type_align(env, t))
-    when is_record_ty(t), sz = type_size(env, t),
+    when aggregate_storage(t), sz = type_size(env, t),
          lo = sysv_slice(env, t, 0, 0, 8), hi = sysv_slice(env, t, 0, 8, 16),
          lo == 4 or hi == 4 or (lo == 3 and hi != 3) or (hi == 3 and lo != 3);
   yield AbiX87
-    when is_record_ty(t), sysv_slice(env, t, 0, 0, 8) == 3, sysv_slice(env, t, 0, 8, 16) == 3;
+    when aggregate_storage(t), sysv_slice(env, t, 0, 0, 8) == 3, sysv_slice(env, t, 0, 8, 16) == 3;
   yield AbiEightbytes(if lo == 0 { 1 } else { lo }, 0, sz)
-    when is_record_ty(t), sz = type_size(env, t), sz <= 8,
+    when aggregate_storage(t), sz = type_size(env, t), sz <= 8,
          lo = sysv_slice(env, t, 0, 0, 8);
   yield AbiEightbytes(if lo == 0 { 1 } else { lo }, hi, sz)
-    when is_record_ty(t), sz = type_size(env, t), sz <= 16,
+    when aggregate_storage(t), sz = type_size(env, t), sz <= 16,
          lo = sysv_slice(env, t, 0, 0, 8),
          hi = sysv_slice(env, t, 0, 8, 16);
 }

@@ -49,6 +49,10 @@ typedef _Atomic intptr_t atomic_intptr_t;
 typedef _Atomic uintptr_t atomic_uintptr_t;
 typedef _Atomic intmax_t atomic_intmax_t;
 typedef _Atomic uintmax_t atomic_uintmax_t;
+#ifdef __CHAR8_TYPE__
+#define ATOMIC_CHAR8_T_LOCK_FREE ATOMIC_CHAR_LOCK_FREE
+typedef _Atomic __CHAR8_TYPE__ atomic_char8_t;
+#endif
 typedef _Atomic uint_least16_t atomic_char16_t;
 typedef _Atomic uint_least32_t atomic_char32_t;
 typedef _Atomic __WCHAR_TYPE__ atomic_wchar_t;
@@ -71,8 +75,14 @@ typedef _Atomic uint_fast64_t atomic_uint_fast64_t;
 
 typedef struct { _Atomic unsigned char _val; } atomic_flag;
 
+static inline void atomic_thread_fence(memory_order order) {
+  __c11_atomic_thread_fence(order);
+}
+static inline void atomic_signal_fence(memory_order order) {
+  __c11_atomic_signal_fence(order);
+}
 #define atomic_thread_fence(order) __c11_atomic_thread_fence(order)
-#define atomic_signal_fence(order) __c11_atomic_thread_fence(order)
+#define atomic_signal_fence(order) __c11_atomic_signal_fence(order)
 #define atomic_is_lock_free(obj) __atomic_is_lock_free(sizeof(*(obj)), (obj))
 
 #define atomic_store_explicit(obj, val, order) __c11_atomic_store(obj, val, order)

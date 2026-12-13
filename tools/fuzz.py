@@ -28,7 +28,7 @@ import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-STOGIR = os.path.join(ROOT, "out", "bin", "stogir-cc")
+STOGIR = os.getenv("STOGIR_CC", os.path.join(ROOT, "out", "bin", "stogir-cc"))
 CLANG = os.environ.get("CLANG", "clang")
 
 ENV = os.environ.copy()
@@ -779,14 +779,22 @@ class CGen:
                         bv = self.fresh("bv")
                         out.append(f"  uint64_t {bv} = ({self.safe_u64_expr(lvars, 2)}) | 1ULL;")
                         out.append(f"  uint32_t {bv}_32 = (uint32_t){bv} | 1u;")
+                        out.append("#ifdef __SIZEOF_INT128__")
                         out.append(f"  unsigned __int128 {bv}_128 = ((unsigned __int128){bv} * 0x123456789abcdef1ULL) + (unsigned __int128)__builtin_bswap64({bv});")
-                        out.append(f"  g_tls ^= (uint64_t)({bv}_128 >> 64) ^ (uint64_t){bv}_128 ^ (uint64_t)__builtin_clz({bv}_32) ^ (uint64_t)__builtin_ctzll({bv}) ^ (uint64_t)__builtin_popcountll({bv}) ^ (uint64_t)__builtin_bswap32({bv}_32) ^ (uint64_t)__builtin_bswap16((uint16_t){bv});")
+                        out.append(f"  g_tls ^= (uint64_t)({bv}_128 >> 64) ^ (uint64_t){bv}_128;")
+                        out.append("#else")
+                        out.append(f"  g_tls ^= {bv} * 0x123456789abcdef1ULL + __builtin_bswap64({bv});")
+                        out.append("#endif")
+                        out.append(f"  g_tls ^= (uint64_t)__builtin_clz({bv}_32) ^ (uint64_t)__builtin_ctzll({bv}) ^ (uint64_t)__builtin_popcountll({bv}) ^ (uint64_t)__builtin_bswap32({bv}_32) ^ (uint64_t)__builtin_bswap16((uint16_t){bv});")
                     elif sub == 6:
                         # VLA + pointer arithmetic + pre/post ++/--
                         vn = self.fresh("vn")
                         va = self.fresh("va")
                         vp = self.fresh("vp")
                         vi = self.fresh("vi")
+                        # Scope the VLA so that indirect goto targets elsewhere
+                        # in the function are outside its lifetime.
+                        out.append("  {")
                         out.append(f"  int {vn} = 2 + (int)(({self.safe_u64_expr(lvars, 2)}) % 7ULL);")
                         out.append(f"  uint32_t {va}[{vn}];")
                         out.append(f"  for (int {vi} = 0; {vi} < {vn}; {vi}++) {va}[{vi}] = (uint32_t)({vi} * 37 + {vn});")
@@ -794,6 +802,7 @@ class CGen:
                         out.append(f"  uint64_t {va}_s = 0;")
                         out.append(f"  while ({vp} < {va} + {vn}) {{ {va}_s += (uint64_t)(*{vp}++); }}")
                         out.append(f"  g_tls += {va}_s;")
+                        out.append("  }")
                     elif sub == 7:
                         # Anonymous struct/union + C11/GNU atomics
                         av = self.fresh("av")
@@ -823,7 +832,9 @@ class CGen:
                     if fi > 0 and r.random() < 0.7:
                         cf, cret, cparams = r.choice(func_sigs[:-1])
                         cargs = ", ".join(self.expr_of_type(pt, lvars) for _, pt in cparams)
-                        out.append(f"  g_u.u ^= (uint64_t){cf}({cargs});")
+                        # A worker can itself change g_u. Sequence that call
+                        # before reading g_u for the compound assignment.
+                        out.append(f"  {{ uint64_t called = (uint64_t){cf}({cargs}); g_u.u ^= called; }}")
                     else:
                         lbl = self.fresh("lbl")
                         out.append(f"  if ((({self.safe_u64_expr(lvars, 2)}) & 1ULL) != 0ULL) goto {lbl};")
@@ -896,7 +907,8 @@ class CGen:
         return "\n".join(out) + "\n"
 
 
-def test_seed(seed: int, fail_dir: str, use_ubsan: bool):
+def test_seed(seed: int, fail_dir: str, use_ubsan: bool, compile_timeout=30, m32=False):
+    arch = ["-m32"] if m32 else []
     src = CGen(seed).gen_program()
     with tempfile.TemporaryDirectory(prefix=f"fuzz_{seed}_") as tmp:
         cpath = os.path.join(tmp, f"fuzz_{seed}.c")
@@ -907,11 +919,14 @@ def test_seed(seed: int, fail_dir: str, use_ubsan: bool):
         s0_bin = os.path.join(tmp, "s0")
         s2_bin = os.path.join(tmp, "s2")
 
-        # 1. Compile & run Clang reference (strict -ffp-contract=off + UBSan to prove zero UB!)
-        cl_cmd = [CLANG, "-O1", "-ffp-contract=off", "-std=c11", cpath, "-lm", "-o", cl_bin]
+        # 1. Compile & run Clang reference (strict -ffp-contract=off + optional UBSan checks)
+        cl_cmd = [CLANG, "-O1", *arch, "-ffp-contract=off", "-std=c11", cpath, "-lm", "-o", cl_bin]
         if use_ubsan:
             cl_cmd[2:2] = ["-fsanitize=undefined", "-fno-sanitize-recover=all"]
-        r = subprocess.run(cl_cmd, env=ENV, capture_output=True, text=True, timeout=15)
+        try:
+            r = subprocess.run(cl_cmd, env=ENV, capture_output=True, text=True, timeout=compile_timeout)
+        except subprocess.TimeoutExpired:
+            return (seed, "GEN_CLANG_TIMEOUT", "reference compilation timed out", src)
         if r.returncode != 0:
             return (seed, "GEN_CLANG_FAIL", r.stderr[:400], src)
 
@@ -926,10 +941,16 @@ def test_seed(seed: int, fail_dir: str, use_ubsan: bool):
 
         # 2. Compile & run stogir-cc -O0 and -O2
         for opt, out_bin in [("-O0", s0_bin), ("-O2", s2_bin)]:
-            r_cc = subprocess.run(
-                [STOGIR, opt, cpath, "-lm", "-o", out_bin],
-                env=ENV, capture_output=True, text=True, timeout=15,
-            )
+            try:
+                r_cc = subprocess.run(
+                    [STOGIR, opt, *arch, cpath, "-lm", "-o", out_bin],
+                    env=ENV, capture_output=True, text=True, timeout=compile_timeout,
+                )
+            except subprocess.TimeoutExpired:
+                if fail_dir:
+                    os.makedirs(fail_dir, exist_ok=True)
+                    shutil.copyfile(cpath, os.path.join(fail_dir, f"fail_{seed}_{opt[1:]}.c"))
+                return (seed, f"STOGIR_{opt}_COMPILE_TIMEOUT", "compilation timed out", src)
             if r_cc.returncode != 0:
                 if fail_dir:
                     os.makedirs(fail_dir, exist_ok=True)
@@ -956,9 +977,14 @@ def test_seed(seed: int, fail_dir: str, use_ubsan: bool):
                 if opt == "-O2":
                     if ref_fma is None:
                         cl_fma = os.path.join(tmp, "cl_fma")
-                        subprocess.run([CLANG, "-O2", "-ffp-contract=on", "-std=c11", cpath, "-lm", "-o", cl_fma],
-                                       env=ENV, capture_output=True, text=True, timeout=15)
-                        ref_fma = subprocess.run([cl_fma], env=ENV, capture_output=True, text=True, timeout=5).stdout.strip()
+                        try:
+                            subprocess.run([CLANG, "-O2", *arch, "-ffp-contract=on", "-std=c11", cpath, "-lm", "-o", cl_fma],
+                                           env=ENV, capture_output=True, text=True, timeout=compile_timeout, check=True)
+                            ref_fma = subprocess.run([cl_fma], env=ENV, capture_output=True, text=True,
+                                                     timeout=5, check=True).stdout.strip()
+                        except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
+                            # Keep the original mismatch if the second reference failed.
+                            ref_fma = None
                     if got == ref_fma:
                         continue
                 if fail_dir:
@@ -974,9 +1000,14 @@ def main():
     ap.add_argument("-n", "--count", type=int, default=200, help="number of random C programs")
     ap.add_argument("-s", "--start-seed", type=int, default=1, help="starting seed")
     ap.add_argument("-j", "--jobs", type=int, default=8, help="parallel workers")
+    ap.add_argument("--m32", action="store_true", help="build and run both compilers for i386")
     ap.add_argument("--no-ubsan", action="store_true", help="disable Clang UBSan check")
     ap.add_argument("--fail-dir", default="/tmp/stogir-fuzz-fails", help="directory to save failing .c files")
+    ap.add_argument("--compile-timeout", type=int, default=30, help="seconds per compiler invocation")
+    ap.add_argument("--progress", type=int, default=0, help="report progress every N completed cases")
     args = ap.parse_args()
+    if args.compile_timeout < 1 or args.progress < 0 or args.jobs < 1 or args.count < 1:
+        ap.error("expected positive count, jobs and timeout, and nonnegative progress interval")
 
     t0 = time.perf_counter()
     passed = 0
@@ -985,10 +1016,10 @@ def main():
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
         futs = [
-            ex.submit(test_seed, args.start_seed + i, args.fail_dir, not args.no_ubsan)
+            ex.submit(test_seed, args.start_seed + i, args.fail_dir, not args.no_ubsan, args.compile_timeout, args.m32)
             for i in range(args.count)
         ]
-        for fut in concurrent.futures.as_completed(futs):
+        for done, fut in enumerate(concurrent.futures.as_completed(futs), 1):
             seed, status, detail, _ = fut.result()
             if status == "PASS":
                 passed += 1
@@ -998,6 +1029,10 @@ def main():
             else:
                 fails.append((seed, status, detail))
                 print(f"[FAIL]    seed={seed} {status}: {detail}", flush=True)
+
+            if args.progress and done % args.progress == 0:
+                print(f"{done}/{args.count} complete, {passed} passed, {len(fails)} failures, "
+                      f"{gen_errs} reference errors", flush=True)
 
     dt = time.perf_counter() - t0
     rate = args.count / dt if dt > 0 else 0

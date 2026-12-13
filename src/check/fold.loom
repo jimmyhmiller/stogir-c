@@ -1,0 +1,426 @@
+// Bounded evaluation of integer helpers and reads of static const objects.
+// This is an optimization, never a way to accept an invalid C initializer.
+// Unknown input, side effects or exhausted work leave the original code intact.
+use c.ast *;
+use c.types *;
+use c.conv *;
+use c.const as k;
+use c.x80 *;
+
+record Functions {
+  defs: Map[Text, FuncDef],
+  tu: TransUnit,
+}
+
+record Frame {
+  functions: Option[Functions],
+  env: TypeEnv,
+  globals: Map[Text, GlobalVar],
+  values: List[Option[Expr]],
+  budget: i64,
+  result: k::ConstVal,
+}
+
+fn small(env: TypeEnv, t: CType) -> bool {
+  is_integer(t) and not is_volatile_ty(t) and type_size(env, t) <= 8
+}
+
+// Only look through exact, non-interposable initializers. The caller
+// still evaluates both operands, including any side effects of the other.
+fn fp_operand(env: TypeEnv, globals: Map[Text, GlobalVar], e: Expr) -> k::ConstVal {
+  match e {
+    EVar(name, _, true, false, false, t, _) if not is_volatile_ty(t) and not is_atomic_object_ty(t) => {
+      if let Some(g) = globals.find(name) {
+        if len(g.items) == 1 and is_floating(g.ty) and not is_volatile_ty(g.ty) and not is_atomic_object_ty(g.ty) {
+          return k::eval_const(env, g.items[0].expr);
+        }
+      }
+      k::cv_fail()
+    }
+    ECast(x, ty, _) if is_floating(expr_ty(x)) and type_size(env, expr_ty(x)) == type_size(env, ty)
+        and is_quad_ty(expr_ty(x)) == is_quad_ty(ty) => fp_operand(env, globals, x)
+    _ => k::eval_const(env, e)
+  }
+}
+
+fn fp_comparison(env: TypeEnv, globals: Map[Text, GlobalVar], op: i64, l: Expr, r: Expr) -> i64 {
+  if env.strict_fp { return -1; }
+  for i in 0..2 {
+    let e = if i == 0 { l } else { r };
+    let v = fp_operand(env, globals, e);
+    if v.ok and v.is_float {
+      let x = k::cv_to_x80(env, v, expr_ty(e));
+      if x80_is_nan(x) { return if op == BIN_NE { 1 } else { 0 }; }
+      if x80_is_inf(x) {
+        // No number is above +infinity or below -infinity. NaNs
+        // satisfy neither relation.
+        if (if x.neg == (i == 0) { op == BIN_GT } else { op == BIN_LT }) { return 0; }
+      }
+    }
+  }
+  -1
+}
+
+fn read(env: TypeEnv, globals: Map[Text, GlobalVar], addr: k::ConstVal, off: i64, t: CType) -> k::ConstVal {
+  if not addr.ok or not addr.is_addr or is_volatile_ty(t) or is_atomic_object_ty(t)
+      or not (small(env, t) or is_ptr_ty(t)) { return k::cv_fail(); }
+  let pos = addr.addend + off;
+  let size = type_size(env, t);
+  if addr.is_str { return k::read_string(env, addr, off, t); }
+  let g = match globals.find(addr.sym) { Some(x) => x, None => return k::cv_fail() };
+  if not g.is_const_sec or g.is_tls { return k::cv_fail(); }
+  // Later designators override earlier ones. Do not read across
+  // overlapping fields or reinterpret a partial initializer.
+  if pos < 0 or pos > storage_bytes(env, g.sym_name, g.ty) - size { return k::cv_fail(); }
+  for i in 0..len(g.items) {
+    let item = g.items[len(g.items) - 1 - i];
+    let n = type_size(env, item.ty);
+    if item.offset >= pos + size or item.offset + n <= pos { continue; }
+    if item.offset != pos or item.reverse or item.is_bitfield or n != size { return k::cv_fail(); }
+    let v = k::eval_const(env, item.expr);
+    if is_ptr_ty(t) and is_ptr_ty(item.ty) and v.ok and not v.is_float { return v; }
+    if small(env, t) and small(env, item.ty) and v.ok and not v.is_addr and not v.is_float {
+      return k::cv_int(k::trunc_to_ty(env, v.iv, t));
+    }
+    return k::cv_fail();
+  }
+  k::cv_fail()
+}
+
+// A known byte string, starting at the argument's offset. For an
+// initialized array at most one byte per initializer can be nonzero.
+// This also bounds the work for large, sparsely initialized arrays.
+fn string_length(env: TypeEnv, globals: Map[Text, GlobalVar], addr: k::ConstVal) -> i64 {
+  if not addr.ok or not addr.is_addr or addr.addend < 0 { return -1; }
+  if addr.is_str {
+    for i in addr.addend..len(addr.str_bytes) {
+      if addr.str_bytes[i] == 0 { return i - addr.addend; }
+    }
+    return -1;
+  }
+  let g = match globals.find(addr.sym) { Some(x) => x, None => return -1 };
+  match unqual(g.ty) {
+    TyArray(elem, _, _, _, _) if type_size(env, elem) == 1 and not is_volatile_ty(elem) => {}
+    _ => return -1
+  }
+  let bytes = storage_bytes(env, g.sym_name, g.ty) - addr.addend;
+  if bytes <= 0 { return -1; }
+  let bound = if bytes <= len(g.items) { bytes } else { len(g.items) + 1 };
+  let chars = List[i64]();
+  for _ in 0..bound { chars.push(0); }
+  for item in g.items {
+    if item.is_bitfield or type_size(env, item.ty) != 1 { return -1; }
+    let at = item.offset - addr.addend;
+    if at < 0 or at >= bound { continue; }
+    let v = k::eval_const(env, item.expr);
+    if not v.ok or v.is_addr or v.is_float { return -1; }
+    chars[at] = v.iv & 255;
+  }
+  for i in 0..bound { if chars[i] == 0 { return i; } }
+  -1
+}
+
+// Replace the known inputs of an expression. Leave the actual arithmetic,
+// casts and pointer scaling to the same evaluator as integer constant expressions.
+fn subst(f: Frame, e: Expr) -> Expr {
+  match e {
+    EVar(_, id, false, false, false, _, _) if id >= 0 and id < len(f.values) => {
+      match f.values[id] { Some(x) => x, None => e }
+    }
+    EVar(n, _, true, false, false, t, l) if small(f.env, t) => {
+      let cv = read(f.env, f.globals, k::cv_addr(n, 0), 0, t);
+      if cv.ok { EInt(cv.iv, t, l) } else { e }
+    }
+    EBuiltin(op, args, t, l) if op == BI_FFS or op == BI_POPCNT or op == BI_CTZ or op == BI_CLZ or op == BI_BSWAP =>
+      EBuiltin(op, [subst(f, args[0])], t, l)
+    EBuiltin(19, args, ty, line) => {
+      let v = k::eval_const(f.env, subst(f, args[0]));
+      if v.ok and (not v.is_addr or v.is_str) { EInt(1, ty, line) } else { e }
+    }
+    EBuiltin(21, args, _, _) if len(args) == 3 => subst(f, args[2])
+    EBuiltin(21, args, ty, line) => {
+      let mode = k::eval_const(f.env, args[1]).iv;
+      let n = k::object_measure(f.env, subst(f, args[0]), mode);
+      if n >= 0 { EInt(n, ty, line) } else { e }
+    }
+    ECall(EVar(name, id, true, true, false, _, _), args, t, line) if small(f.env, t) => {
+      if id == -2 and name == "strlen" and len(args) == 1 {
+        let n = string_length(f.env, f.globals, k::eval_const(f.env, subst(f, args[0])));
+        if n >= 0 { return EInt(n, t, line); }
+      }
+      if id == -2 or f.budget <= 0 { return e; }
+      if let Some(program) = f.functions {
+        if let Some(d) = program.defs.find(name) {
+          let values = List[Expr]();
+          for arg in args { values.push(subst(f, arg)); }
+          let v = inline_value(f, d, values);
+          if v.ok and not v.is_addr and not v.is_float { return EInt(k::trunc_to_ty(f.env, v.iv, t), t, line); }
+        }
+      }
+      e
+    }
+    ECast(x, t, line) => ECast(subst(f, x), t, line)
+    EUnary(op, x, t, line) => EUnary(op, subst(f, x), t, line)
+    EBin(op, x, y, t, line) => EBin(op, subst(f, x), subst(f, y), t, line)
+    ECond(c, x, y, t, line) => ECond(subst(f, c), subst(f, x), subst(f, y), t, line)
+    EAddr(EDeref(p, _, _), _, _) => subst(f, p)
+    EMember(base, arrow, off, false, _, _, _, false, t, line) if small(f.env, t) => {
+      let obj = match base {
+        EDeref(p, ty, l) => EDeref(subst(f, p), ty, l)
+        _ => if arrow { subst(f, base) } else { base }
+      };
+      let addr = if arrow { k::eval_const(f.env, obj) } else { k::eval_addr_of(f.env, obj) };
+      let v = read(f.env, f.globals, addr, off, t);
+      if v.ok { EInt(v.iv, t, line) } else { e }
+    }
+    EDeref(p, t, line) if small(f.env, t) => {
+      let cv = read(f.env, f.globals, k::eval_const(f.env, subst(f, p)), 0, t);
+      if cv.ok { EInt(cv.iv, t, line) } else { e }
+    }
+    _ => e
+  }
+}
+
+fn assign(f: Frame, id: i64, t: CType, e: Expr) -> bool {
+  if id < 0 or id >= len(f.values) or is_volatile_ty(t) or is_atomic_object_ty(t) { return false; }
+  let rhs = match e {
+    EStmtExpr(ss, Some(last), _, _) => {
+      for s in ss { if not run(f, s) or f.result.ok { return false; } }
+      last
+    }
+    _ => e
+  };
+  let x = subst(f, rhs);
+  let value = k::eval_const(f.env, x);
+  if is_ptr_ty(t) and value.ok and value.is_addr {
+    f.values[id] = Some(ECast(x, t, expr_line(e)));
+    return true;
+  }
+  if not small(f.env, t) { return false; }
+  if not value.ok or value.is_float or value.is_addr { return false; }
+  f.values[id] = Some(EInt(k::trunc_to_ty(f.env, value.iv, t), t, expr_line(e)));
+  true
+}
+
+fn update(f: Frame, e: Expr) -> bool {
+  match e {
+    EAssign(EVar(_, id, false, false, false, t, _), rhs, _, _) => assign(f, id, t, rhs)
+    ECompoundAssign(op, x, y, opt, _, line) => {
+      match x {
+        EVar(_, id, false, false, false, t, _) if small(f.env, opt) =>
+          assign(f, id, t, EBin(op, ECast(x, opt, line), ECast(y, opt, line), opt, line))
+        _ => false
+      }
+    }
+    EIncDec(x, inc, _, _, line) => {
+      match x {
+        EVar(_, id, false, false, false, t, _) =>
+          assign(f, id, t, EBin(if inc { BIN_ADD } else { BIN_SUB }, x, EInt(1, TyInt, line), t, line))
+        _ => false
+      }
+    }
+    _ => false
+  }
+}
+
+fn run(f: Frame, s: Stmt) -> bool {
+  f.budget -= 1;
+  if f.budget <= 0 { return false; }
+  match s {
+    SEmpty(_) => true
+    SBlock(ss, _) => {
+      for x in ss {
+        if not run(f, x) { return false; }
+        if f.result.ok { break; }
+      }
+      true
+    }
+    SLocalInit(id, t, items, init, _) if small(f.env, t) or is_ptr_ty(t) => {
+      f.values[id] = None;
+      not init or (len(items) == 1 and assign(f, id, t, items[0].expr))
+    }
+    SExpr(ECall(EVar(name, id, true, true, false, _, _), args, _, _), _) if id != -2 => {
+      let program = match f.functions { Some(x) => x, None => return false };
+      let d = match program.defs.find(name) { Some(x) => x, None => return false };
+      let values = List[Expr]();
+      for arg in args { values.push(subst(f, arg)); }
+      inline_value(f, d, values).ok
+    }
+    // A discarded statement expression can end in a simple read of
+    // its status variable. All preceding statements must still fold.
+    SExpr(EStmtExpr(body, Some(last), _, _), _) => {
+      for part in body {
+        if not run(f, part) { return false; }
+        if f.result.ok { return true; }
+      }
+      k::eval_const(f.env, subst(f, last)).ok
+    }
+    SExpr(e, _) => update(f, e)
+    // A returned entry copied from a constant table can be inspected
+    // by its caller. Keep its address solely as the source of the copy.
+    SReturn(Some(EDeref(p, t, _)), _) if is_record_ty(t) => {
+      let src = k::eval_const(f.env, subst(f, p));
+      if not src.ok or not src.is_addr or src.is_str { return false; }
+      let g = match f.globals.find(src.sym) { Some(x) => x, None => return false };
+      if not g.is_const_sec or g.is_tls or is_volatile_ty(t) { return false; }
+      f.result = src;
+      true
+    }
+    SReturn(Some(e), _) => {
+      f.result = k::eval_const(f.env, subst(f, e));
+      f.result.ok
+    }
+    SIf(c, y, n, _) => {
+      let cond = k::eval_const(f.env, subst(f, c));
+      if not cond.ok or cond.is_addr { return false; }
+      if k::cv_truth(cond) { run(f, y) }
+      else { match n { Some(no) => run(f, no), None => true } }
+    }
+    SSwitch(test, body, cases, has_default, default_id, _) => {
+      // Only predict an arm with a known return. Fallthrough, break
+      // and embedded labels outside the direct cases stay in the code.
+      let v = k::eval_const(f.env, subst(f, test));
+      if not v.ok or v.is_addr or v.is_float { return false; }
+      let t = expr_ty(test);
+      var target = -1;
+      for c in cases {
+        let lo = k::trunc_to_ty(f.env, c.lo, t);
+        let hi = k::trunc_to_ty(f.env, c.hi, t);
+        if (lo == hi and v.iv == lo) or (lo < hi and lo <= v.iv and v.iv <= hi) {
+          target = c.case_id;
+          break;
+        }
+        if lo > hi { return false; }
+      }
+      if target < 0 and not has_default { return true; }
+      let ss = match body { SBlock(xs, _) => xs, _ => return false };
+      for x in ss {
+        var part = x;
+        var chosen = false;
+        loop {
+          match part {
+            SCase(id, inner, _) => { if target >= 0 and id == target { chosen = true; } part = inner; }
+            SDefault(id, inner, _) => { if target < 0 and id == default_id { chosen = true; } part = inner; }
+            _ => break
+          }
+        }
+        if chosen { return run(f, part) and f.result.ok; }
+      }
+      false
+    }
+    SDoWhile(body, c, _) => {
+      loop {
+        if not run(f, body) { return false; }
+        if f.result.ok { break; }
+        let cond = k::eval_const(f.env, subst(f, c));
+        if not cond.ok or cond.is_addr { return false; }
+        if not k::cv_truth(cond) { break; }
+      }
+      true
+    }
+    SFor(init, Some(c), Some(step), body, _) => {
+      if let Some(i) = init { if not run(f, i) { return false; } }
+      loop {
+        let cond = k::eval_const(f.env, subst(f, c));
+        if not cond.ok or cond.is_addr { return false; }
+        if not k::cv_truth(cond) { break; }
+        if not run(f, body) { return false; }
+        if f.result.ok { break; }
+        if not update(f, step) { return false; }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+// Follow a chain of inline wrappers with a single statement budget and
+// separate local bindings. Only a prediction is returned. The real call
+// and argument evaluation remain in the program.
+fn inline_value(parent: Frame, d: FuncDef, args: List[Expr]) -> k::ConstVal {
+  if parent.budget <= 1 or not d.has_body or not d.is_inline or (not small(parent.env, d.ret_ty) and not is_void_ty(d.ret_ty) and not is_record_ty(d.ret_ty))
+      or d.is_variadic or d.returns_twice or len(args) != len(d.params)
+      or len(d.locals) > 128 or len(d.used_statics) != 0 { return k::cv_fail(); }
+  let program = match parent.functions { Some(a) => a, None => return k::cv_fail() };
+  if let Some(a) = program.tu.symbol_attrs.find(d.name) {
+    if a.weak or a.noinline { return k::cv_fail(); }
+  }
+  let values = List[Option[Expr]]();
+  for _ in d.locals { values.push(None); }
+  let frame = Frame { functions: parent.functions, env: parent.env, globals: parent.globals,
+    values: values, budget: parent.budget - 1, result: k::cv_fail() };
+  for i in 0..len(args) {
+    let p = d.params[i];
+    let v = k::eval_const(frame.env, args[i]);
+    if not v.ok or v.is_float or is_volatile_ty(p.ty) or is_atomic_object_ty(p.ty) { return k::cv_fail(); }
+    if is_ptr_ty(p.ty) and v.is_addr {
+      values[p.id] = Some(ECast(args[i], p.ty, 0));
+    } else if (small(frame.env, p.ty) or is_ptr_ty(p.ty)) and not v.is_addr {
+      values[p.id] = Some(EInt(k::trunc_to_ty(frame.env, v.iv, p.ty), p.ty, 0));
+    } else { return k::cv_fail(); }
+  }
+  let ok = run(frame, d.body);
+  parent.budget = frame.budget;
+  if ok and is_record_ty(d.ret_ty) {
+    if frame.result.ok and frame.result.is_addr { return frame.result; }
+    return k::cv_fail();
+  }
+  if ok and is_void_ty(d.ret_ty) { return k::cv_int(0); }
+  if ok and frame.result.ok and not frame.result.is_addr and not frame.result.is_float {
+    return k::cv_int(k::trunc_to_ty(parent.env, frame.result.iv, d.ret_ty));
+  }
+  if ok { frame.result } else { k::cv_fail() }
+}
+
+fn inline_query(env: TypeEnv, globals: Map[Text, GlobalVar], defs: Map[Text, FuncDef],
+                tu: TransUnit, d: FuncDef, args: List[Expr]) -> k::ConstVal {
+  let root = Frame { functions: Some(Functions { defs: defs, tu: tu }), env: env,
+    globals: globals, values: List[Option[Expr]](), budget: 96, result: k::cv_fail() };
+  inline_value(root, d, args)
+}
+
+fn call(env: TypeEnv, globals: Map[Text, GlobalVar], fn_def: FuncDef, args: List[Expr]) -> k::ConstVal {
+  evaluate_call(env, globals, fn_def, args, false)
+}
+
+// A branch prediction may retain argument evaluation and use an unknown
+// value for an unused argument. Eliminating the call itself requires all
+// arguments to be known and side-effect-free.
+fn evaluate_call(env: TypeEnv, globals: Map[Text, GlobalVar], fn_def: FuncDef,
+                 args: List[Expr], partial: bool) -> k::ConstVal {
+  if not fn_def.is_static or fn_def.is_variadic or len(fn_def.params) != len(args)
+    or fn_def.returns_twice or len(fn_def.addr_labels) > 0 or len(fn_def.used_statics) != 0 or len(fn_def.locals) > 24 {
+    return k::cv_fail();
+  }
+  let values = List[Option[Expr]]();
+  for _ in fn_def.locals { values.push(None); }
+  for i in 0..len(args) {
+    let param = fn_def.params[i];
+    let t = param.ty;
+    let v = k::eval_const(env, args[i]);
+    if v.ok and not v.is_addr and not v.is_float and (small(env, t) or (is_ptr_ty(t) and not is_volatile_ty(t))) {
+      values[param.id] = Some(EInt(k::trunc_to_ty(env, v.iv, t), t, 0));
+    } else if not partial { return k::cv_fail(); }
+  }
+  let frame = Frame {
+    functions: None, env: env, globals: globals, values: values, budget: 96, result: k::cv_fail(),
+  };
+  if run(frame, fn_def.body) { frame.result } else { k::cv_fail() }
+}
+
+// Evaluate a bounded GNU statement expression without leaking any
+// assignments into the enclosing function. The caller still emits the
+// original statements and uses this result only as a fact about their value.
+fn statement_value(env: TypeEnv, globals: Map[Text, GlobalVar], count: i64,
+                   body: List[Stmt], result: Expr) -> k::ConstVal {
+  if count > 8192 or len(body) > 64 { return k::cv_fail(); }
+  let values = List[Option[Expr]]();
+  for i in 0..count { values.push(None); }
+  let frame = Frame {
+    functions: None, env: env, globals: globals, values: values, budget: 96, result: k::cv_fail(),
+  };
+  for s in body {
+    if not run(frame, s) or frame.result.ok { return k::cv_fail(); }
+  }
+  k::eval_const(env, subst(frame, result))
+}

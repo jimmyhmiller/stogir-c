@@ -5,22 +5,28 @@
 //   long double=8, __int128=16, _Bool=1.
 
 record FieldInfo {
+  align: i64,         // effective alignment after packing and attributes
   name: Text,         // "" for anonymous struct/union or unnamed bitfield
   ty: CType,
-  offset: i64,        // byte offset within enclosing record
+  offset: i64,        // constant part of the byte offset
+  offset_var: i64,    // saved offset after a variable-sized field, or -1
   is_bitfield: bool,
   bit_offset: i64,    // bit offset within storage unit (0..width*8-1)
   bit_width: i64,     // width in bits (0 for zero-width alignment boundary)
 }
 
 record TagDef {
+  reverse: bool,      // GNU scalar_storage_order on this record only
   id: i64,
   name: Text,
   is_union: bool,
   is_enum: bool,
-  enum_unsigned: bool,
+  enum_base: CType,
+  enum_fixed: bool,
   is_complete: bool,
   size: i64,
+  owner: i64,         // lexical function depth of a runtime layout
+  size_var: i64,      // saved size of a GNU variable-sized record, or -1
   align: i64,
   packed: bool,
   pack_max: i64,      // 0 = natural, else #pragma pack(N)
@@ -55,43 +61,223 @@ data CType {
   TyFloat,
   TyDouble,
   TyLDouble,
+  // IEC 60559 types retain their identity in _Generic and variadic
+  // calls even when their object representation matches a C type.
+  TyHalf(bfloat: bool),
+  TyFloat32,
+  TyFloat32x,
+  TyFloat64,
+  TyFloat64x,
+  TyFloat128,
+  TyDecimal(bytes: i64),  // GNU decimal floating point, storage in bytes
+  TyComplex(elem: CType),
+  // GNU 128-bit vector, with an integer or floating point element type.
+  TyVector(elem: CType, bytes: i64),
   TyPtr(to: CType),
   // A variable length array (is_vla) has no compile-time count. Its len_var is the
   // id of the hidden function local holding the element count, evaluated when the
   // declaration or type name is reached; -1 when the bound is unspecified (`[*]`,
   // or a parameter of a prototype that is not a definition). -1 for other arrays.
   TyArray(elem: CType, count: i64, has_len: bool, is_vla: bool, len_var: i64),
-  TyFunc(ret: CType, params: List[ParamType], is_variadic: bool, is_oldstyle: bool),
+  TyFunc(ret: CType, params: List[ParamType], is_variadic: bool, is_oldstyle: bool, ms_abi: bool),
   TyStruct(id: i64),
   TyUnion(id: i64),
   TyEnum(id: i64),
-  TyQual(inner: CType, is_const: bool, is_volatile: bool, is_restrict: bool, is_atomic: bool),
+  TyQual(inner: CType, is_const: bool, is_volatile: bool, is_restrict: bool, is_atomic: bool, alignment: i64),
+  TyNullptr,
   TyVaList,
 }
 
+// The mode numbers are also the values of GCC's __SSP*__ macros.
+record StackProtection {
+  mode: i64, // off, basic, all, strong, explicit
+  threshold: i64,
+  use_global: bool,
+  segment: Text,
+  symbol: Text,
+  offset: i64,
+  offset_set: bool,
+}
+
+fn stack_protection() -> StackProtection {
+  StackProtection {
+    mode: 0, threshold: 8, use_global: false, segment: "", symbol: "", offset: 0, offset_set: false,
+  }
+}
+
+// Argument positions in the GNU alloc_size attribute, starting at one.
+// A zero second position denotes a single byte count.
+record AllocationSize {
+  count: i64,
+  width: i64,
+}
+
+// The size argument of access counts elements of a pointer parameter.
+record AccessSize {
+  pointer: i64,
+  count: i64,
+}
+
+record Enumerator {
+  name: Text,
+  value: i64,
+}
+
 record TypeEnv {
+  debug_enums: Map[i64, List[Enumerator]],
+  debug_level: i64,
+  debug_source: Text,
+  debug_files: Map[Text, Text],
+  debug_typedefs: List[ParamType],
+  access_sizes: Map[Text, List[AccessSize]],
+  allocation_sizes: Map[Text, AllocationSize],
+  size_queries: Map[Text, bool],
   tags: List[TagDef],
   is_x64: bool,
+  arm_linux: bool,
+  code_bits: i64,
+  regparm: i64,
+  i386_stack_align: i64,
+  fixed_registers: i64,  // physical registers reserved throughout the translation unit
+  branch_thunk: i64,
+  no_jump_tables: bool,
+  return_thunk: bool,
+  function_alignment: i64,
+  entry_nops: i64,
+  entry_before: i64,
+  cf_protection: i64,
+  arm_pac: i64,
+  arm_target: Text,
+  assembler_flags: List[Text],
+  profiling: i64,
+  instrument_functions: bool,
+  trace_pc: bool,
+  c23: bool,
+  strict_fp: bool,
+  signaling_nans: bool,
+  protection: StackProtection,
+  auto_fill: i64,
+  optimized: bool,
+  library_builtins: bool,
+  disabled_builtins: Map[Text, bool],
+  dynamic_tls: bool,
+  bound_copies: Map[Text, i64],
+  gnu_mode: bool,
+  implicit_funcs: bool,
+  allow_int_conversion: bool,
+  lax_vectors: bool,
+  gnu_inline: bool,
+  pre_c99: bool,
+  ms_bitfields: bool,
+  no_x87: bool,
+  no_sse: bool,
+  omit_frame: bool,
+  i386_sse: i64,
+  i386_mmx: bool,
+  short_wchar: bool,
   char_signed: bool,
+  lowering: bool,
+  // The initialized tail of a GNU flexible array belongs to a
+  // particular object. It never changes the type or sizeof.
+  flex_sizes: Map[Text, i64],
+  completed_arrays: Map[Text, i64],
+  // GNU static initializers can use previously initialized const integers.
+  // These are not integer constant expressions in other contexts.
+  init_constants: Map[Text, i64],
+  function_strings: Map[Text, List[i64]],
+  local_constants: Map[i64, i64],
+  reading_constants: bool,
+}
+
+// Physical register numbers in the x86 backend. Reserve all uses of
+// the register, including the upper half of a variable declared as int.
+fn global_gpr(name: Text) -> i64 {
+  match name {
+    "%rbx" | "%ebx" => 3
+    "%r12" | "%r12d" => 12
+    "%r13" | "%r13d" => 13
+    "%r14" | "%r14d" => 14
+    "%r15" | "%r15d" => 15
+    _ => -1
+  }
 }
 
 fn new_type_env(is_x64: bool, char_signed: bool) -> TypeEnv {
   TypeEnv {
+    debug_enums: Map[i64, List[Enumerator]](),
+    debug_level: 0,
+    debug_source: "",
+    debug_files: Map[Text, Text](),
+    debug_typedefs: List[ParamType](),
+    access_sizes: Map[Text, List[AccessSize]](),
+    allocation_sizes: Map[Text, AllocationSize](),
+    size_queries: Map[Text, bool](),
     tags: List[TagDef](),
     is_x64: is_x64,
+    arm_linux: false,
+    code_bits: 64,
+    regparm: 0,
+    i386_stack_align: 16,
+    fixed_registers: 0,
+    branch_thunk: 0,
+    no_jump_tables: false,
+    return_thunk: false,
+    function_alignment: 0,
+    entry_nops: 0,
+    entry_before: 0,
+    cf_protection: 0,
+    arm_pac: 0,
+    arm_target: "",
+    assembler_flags: List[Text](),
+    profiling: 0,
+    instrument_functions: false,
+    trace_pc: false,
+    c23: false,
+    strict_fp: false,
+    signaling_nans: false,
+    protection: stack_protection(),
+    auto_fill: -1,
+    optimized: false,
+    library_builtins: true,
+    disabled_builtins: Map[Text, bool](),
+    dynamic_tls: false,
+    bound_copies: Map[Text, i64](),
+    gnu_mode: false,
+    implicit_funcs: false,
+    allow_int_conversion: false,
+    lax_vectors: false,
+    gnu_inline: false,
+    pre_c99: false,
+    ms_bitfields: false,
+    no_x87: false,
+    no_sse: false,
+    omit_frame: false,
+    i386_sse: 0,
+    i386_mmx: false,
+    short_wchar: false,
     char_signed: char_signed,
+    lowering: false,
+    flex_sizes: Map[Text, i64](),
+    completed_arrays: Map[Text, i64](),
+    init_constants: Map[Text, i64](),
+    function_strings: Map[Text, List[i64]](),
+    local_constants: Map[i64, i64](),
+    reading_constants: false,
   }
 }
 
 fn new_tag(env: TypeEnv, name: Text, is_union: bool, is_enum: bool) -> i64 {
   let id = len(env.tags);
   env.tags.push(TagDef {
+    reverse: false,
     id: id,
     name: name,
     is_union: is_union,
     is_enum: is_enum,
-    enum_unsigned: is_enum,
+    enum_base: TyUInt,
+    enum_fixed: false,
     is_complete: is_enum,
+    owner: 0, size_var: -1,
     size: if is_enum { 4 } else { 0 },
     align: if is_enum { 4 } else { 1 },
     packed: false,
@@ -105,21 +291,21 @@ fn new_tag(env: TypeEnv, name: Text, is_union: bool, is_enum: bool) -> i64 {
 
 fn unqual(t: CType) -> CType {
   match t {
-    TyQual(inner, _, _, _, _) => unqual(inner)
+    TyQual(inner, _, _, _, _, _) => unqual(inner)
     _ => t
   }
 }
 
 fn is_volatile_ty(t: CType) -> bool {
   match t {
-    TyQual(inner, _, v, _, a) => v or a or is_volatile_ty(inner)
+    TyQual(inner, _, v, _, a, _) => v or a or is_volatile_ty(inner)
     _ => false
   }
 }
 
 fn is_atomic_ty(t: CType) -> bool {
   match t {
-    TyQual(inner, _, _, _, a) => a or is_atomic_ty(inner)
+    TyQual(inner, _, _, _, a, _) => a or is_atomic_ty(inner)
     _ => false
   }
 }
@@ -128,9 +314,9 @@ fn is_atomic_ty(t: CType) -> bool {
 // writes that are not atomic accesses, such as initialization (§7.17.2.2p2).
 fn without_atomic(t: CType) -> CType {
   match t {
-    TyQual(inner, c, v, r, _) => {
+    TyQual(inner, c, v, r, _, al) => {
       let i = without_atomic(inner);
-      if c or v or r { TyQual(i, c, v, r, false) } else { i }
+      if c or v or r or al > 0 { TyQual(i, c, v, r, false, al) } else { i }
     }
     _ => t
   }
@@ -138,7 +324,7 @@ fn without_atomic(t: CType) -> CType {
 
 fn is_const_ty(t: CType) -> bool {
   match t {
-    TyQual(inner, c, _, _, _) => c or is_const_ty(inner)
+    TyQual(inner, c, _, _, _, _) => c or is_const_ty(inner)
     _ => false
   }
 }
@@ -146,8 +332,8 @@ fn is_const_ty(t: CType) -> bool {
 fn add_quals(t: CType, c: bool, v: bool, r: bool, a: bool) -> CType {
   if not c and not v and not r and not a { return t; }
   match t {
-    TyQual(inner, ic, iv, ir, ia) => TyQual(inner, ic or c, iv or v, ir or r, ia or a)
-    _ => TyQual(t, c, v, r, a)
+    TyQual(inner, ic, iv, ir, ia, al) => TyQual(inner, ic or c, iv or v, ir or r, ia or a, al)
+    _ => TyQual(t, c, v, r, a, 0)
   }
 }
 
@@ -155,16 +341,49 @@ fn add_quals(t: CType, c: bool, v: bool, r: bool, a: bool) -> CType {
 fn is_x87_ty(env: TypeEnv, t: CType) -> bool {
   if not env.is_x64 { return false; }
   match unqual(t) {
-    TyLDouble => true
+    TyLDouble | TyFloat64x => true
     _ => false
   }
 }
+
+fn is_half(t: CType) -> bool { match unqual(t) { TyHalf(_) => true, _ => false } }
 
 fn is_record_ty(t: CType) -> bool {
   match unqual(t) {
     TyStruct(_) | TyUnion(_) => true
     _ => false
   }
+}
+
+fn is_complex_ty(t: CType) -> bool {
+  match unqual(t) { TyComplex(_) => true, _ => false }
+}
+
+fn real_type(t: CType) -> CType {
+  match unqual(t) { TyComplex(elem) => elem, _ => unqual(t) }
+}
+
+// Complex values are arithmetic scalars, represented like a pair of
+// adjacent reals for the ABI, storage, argument and result paths.
+fn aggregate_storage(t: CType) -> bool {
+  match unqual(t) {
+    TyStruct(_) | TyUnion(_) | TyComplex(_) => true
+    // Without AVX the System V ABI passes wide vectors in memory.
+    TyVector(_, bytes) => bytes > 16
+    _ => false
+  }
+}
+
+fn is_int128(t: CType) -> bool {
+  match unqual(t) { TyI128 | TyU128 => true, _ => false }
+}
+
+fn is_quad_ty(t: CType) -> bool {
+  match unqual(t) { TyFloat128 => true, _ => false }
+}
+
+fn is_vector_ty(t: CType) -> bool {
+  match unqual(t) { TyVector(_, _) => true, _ => false }
 }
 
 fn is_array_ty(t: CType) -> bool {
@@ -176,15 +395,29 @@ fn is_array_ty(t: CType) -> bool {
 
 fn is_func_ty(t: CType) -> bool {
   match unqual(t) {
-    TyFunc(_, _, _, _) => true
+    TyFunc(_, _, _, _, _) => true
     _ => false
   }
+}
+
+fn is_nullptr_ty(t: CType) -> bool {
+  match unqual(t) { TyNullptr => true, _ => false }
 }
 
 fn is_ptr_ty(t: CType) -> bool {
   match unqual(t) {
     TyPtr(_) => true
     _ => false
+  }
+}
+
+// The order of an array's scalar elements follows its containing
+// record. Pointers, vectors and nested records have their own layout.
+fn ordered_scalar(t: CType) -> bool {
+  match unqual(t) {
+    TyArray(el, _, _, _, _) => ordered_scalar(el)
+    TyPtr(_) | TyNullptr | TyVector(_, _) | TyStruct(_) | TyUnion(_) => false
+    _ => true
   }
 }
 
@@ -233,7 +466,16 @@ fn atomic_align(env: TypeEnv, inner: CType) -> i64 {
   }
 }
 
-// Size and alignment of any C11 type under LP64
+fn size_type(env: TypeEnv) -> CType {
+  if env.code_bits < 64 { TyUInt } else { TyULong }
+}
+
+fn int64_type(env: TypeEnv, unsigned: bool) -> CType {
+  if env.code_bits < 64 { if unsigned { TyULLong } else { TyLLong } }
+  else if unsigned { TyULong } else { TyLong }
+}
+
+// Size and alignment of any C11 type under LP64 or ILP32
 fn type_size(env: TypeEnv, t: CType) -> i64 {
   if is_atomic_object_ty(t) { return atomic_size(env, unqual(t)); }
   match unqual(t) {
@@ -241,55 +483,102 @@ fn type_size(env: TypeEnv, t: CType) -> i64 {
     TyBool => 1
     TyChar | TySChar | TyUChar => 1
     TyShort | TyUShort => 2
-    TyInt | TyUInt | TyEnum(_) => 4
-    TyLong | TyULong | TyLLong | TyULLong => 8
-    TyI128 | TyU128 => 16
-    TyFloat => 4
-    TyDouble => 8
+    TyInt | TyUInt => 4
+    TyLong | TyULong => if env.code_bits < 64 { 4 } else { 8 }
+    TyLLong | TyULLong => 8
+    TyI128 | TyU128 | TyFloat128 => 16
+    TyVector(_, n) => n
+    TyComplex(elem) => 2 * type_size(env, elem)
+    TyHalf(_) => 2
+    TyFloat | TyFloat32 | TyDecimal(4) => 4
+    TyDouble | TyFloat64 | TyFloat32x | TyDecimal(8) => 8
     // x86-64: the x87's 80 bits, padded to 16 (SysV AMD64 §3.1.2); AArch64 macOS: double.
-    TyLDouble => if env.is_x64 { 16 } else { 8 }
-    TyPtr(_) => 8
-    TyFunc(_, _, _, _) => 1
+    TyLDouble | TyFloat64x => if env.code_bits < 64 { 12 } else if env.is_x64 or env.arm_linux { 16 } else { 8 }
+    TyPtr(_) | TyNullptr => if env.code_bits < 64 { 4 } else { 8 }
+    TyFunc(_, _, _, _, _) => 1
     TyArray(elem, count, has_len, _, _) => if has_len { type_size(env, elem) * count } else { 0 }
-    TyStruct(id) | TyUnion(id) => env.tags[id].size
-    TyVaList => if env.is_x64 { 24 } else { 8 }
-    TyQual(inner, _, _, _, _) => type_size(env, inner)
+    TyStruct(id) | TyUnion(id) | TyEnum(id) => env.tags[id].size
+    TyVaList => if env.code_bits < 64 { 4 } else if env.is_x64 { 24 } else { 8 }
+    TyQual(inner, _, _, _, _, _) => type_size(env, inner)
+  }
+}
+
+// GNU aligned on a typedef changes the ABI alignment in either direction
+// without changing the size or the compatibility of the underlying type.
+fn typedef_align(t: CType, al: i64) -> CType {
+  if al <= 0 { return t; }
+  match t {
+    TyQual(inner, c, v, r, a, _) => TyQual(inner, c, v, r, a, al)
+    _ => TyQual(t, false, false, false, false, al)
   }
 }
 
 fn type_align(env: TypeEnv, t: CType) -> i64 {
+  match t {
+    TyQual(_, _, _, _, _, al) if al > 0 => return al
+    _ => {}
+  }
   if is_atomic_object_ty(t) { return atomic_align(env, unqual(t)); }
   match unqual(t) {
     TyVoid => 1
     TyBool | TyChar | TySChar | TyUChar => 1
     TyShort | TyUShort => 2
-    TyInt | TyUInt | TyEnum(_) => 4
-    TyLong | TyULong | TyLLong | TyULLong => 8
-    TyI128 | TyU128 => 16
-    TyFloat => 4
-    TyDouble => 8
-    TyLDouble => if env.is_x64 { 16 } else { 8 }
-    TyPtr(_) => 8
-    TyFunc(_, _, _, _) => 1
+    TyInt | TyUInt => 4
+    TyLong | TyULong | TyLLong | TyULLong => if env.code_bits < 64 { 4 } else { 8 }
+    TyI128 | TyU128 | TyFloat128 => 16
+    TyVector(_, n) => n
+    TyComplex(elem) => type_align(env, elem)
+    TyHalf(_) => 2
+    TyFloat | TyFloat32 | TyDecimal(4) => 4
+    TyDouble | TyFloat64 | TyFloat32x => if env.code_bits < 64 { 4 } else { 8 }
+    TyDecimal(8) => 8
+    TyLDouble | TyFloat64x => if env.code_bits < 64 { 4 } else if env.is_x64 or env.arm_linux { 16 } else { 8 }
+    TyPtr(_) | TyNullptr => if env.code_bits < 64 { 4 } else { 8 }
+    TyFunc(_, _, _, _, _) => 1
     TyArray(elem, _, _, _, _) => type_align(env, elem)
-    TyStruct(id) | TyUnion(id) => env.tags[id].align
-    TyVaList => 8
-    TyQual(inner, _, _, _, _) => type_align(env, inner)
+    TyStruct(id) | TyUnion(id) | TyEnum(id) => env.tags[id].align
+    TyVaList => if env.code_bits < 64 { 4 } else { 8 }
+    TyQual(inner, _, _, _, _, _) => type_align(env, inner)
   }
 }
 
-fn is_enum_unsigned(env: TypeEnv, t: CType) -> bool {
-  match unqual(t) {
-    TyEnum(id) => env.tags[id].enum_unsigned
-    _ => false
+// The i386 ABI lays out double and long long members at four-byte
+// boundaries. GNU __alignof__ on a type (and standalone objects) uses
+// their preferred eight-byte alignment. C11 _Alignof uses the ABI value.
+fn preferred_align(env: TypeEnv, t: CType) -> i64 {
+  if env.code_bits < 64 {
+    match t {
+      TyQual(_, _, _, _, _, al) if al > 0 => return al
+      _ => {}
+    }
+    match unqual(t) {
+      TyDouble | TyFloat64 | TyFloat32x | TyLLong | TyULLong => return 8
+      TyArray(el, _, _, _, _) | TyComplex(el) => return preferred_align(env, el)
+      _ => {}
+    }
   }
+  type_align(env, t)
+}
+
+// Use the target's signedness for plain char, and the representation selected
+// at the enum definition. Keep their source types distinct for _Generic.
+fn integer_storage(env: TypeEnv, t: CType) -> CType {
+  match unqual(t) {
+    TyChar => if env.char_signed { TySChar } else { TyUChar }
+    TyEnum(id) => env.tags[id].enum_base
+    _ => unqual(t)
+  }
+}
+
+fn is_enum_ty(t: CType) -> bool {
+  match t { TyEnum(_) => true, _ => false }
 }
 
 fn is_complete_ty(env: TypeEnv, t: CType) -> bool {
   match unqual(t) {
     TyVoid => false
     TyArray(elem, _, has_len, is_vla, _) => (has_len or is_vla) and is_complete_ty(env, elem)
-    TyStruct(id) | TyUnion(id) => env.tags[id].is_complete
+    TyStruct(id) | TyUnion(id) | TyEnum(id) => env.tags[id].is_complete
     _ => true
   }
 }
@@ -334,10 +623,20 @@ fn base_type_text(env: TypeEnv, t: CType) -> Text {
     TyU128 => "unsigned __int128"
     TyFloat => "float"
     TyDouble => "double"
+    TyDecimal(n) => if n == 4 { "_Decimal32" } else { "_Decimal64" }
     TyLDouble => "long double"
+    TyHalf(bf) => if bf { "__bf16" } else { "_Float16" }
+    TyFloat32 => "_Float32"
+    TyFloat32x => "_Float32x"
+    TyFloat64 => "_Float64"
+    TyFloat64x => "_Float64x"
+    TyFloat128 => "_Float128"
     TyStruct(id) => tag_spelling(env, "struct", id)
     TyUnion(id) => tag_spelling(env, "union", id)
     TyEnum(id) => tag_spelling(env, "enum", id)
+    TyComplex(elem) => "{type_name(env, elem)} _Complex"
+    TyVector(elem, n) => "{type_name(env, elem)} __attribute__((vector_size({n})))"
+    TyNullptr => "nullptr_t"
     TyVaList => "va_list"
     _ => "?"
   }
@@ -347,7 +646,7 @@ fn base_type_text(env: TypeEnv, t: CType) -> Text {
 fn spell_type(env: TypeEnv, t: CType, decl: Text) -> Text {
   match t {
     TyPtr(to) => spell_pointer(env, to, "", decl)
-    TyQual(inner, c, v, r, a) => {
+    TyQual(inner, c, v, r, a, _) => {
       match inner {
         // Qualifiers of the pointer itself follow its `*`.
         TyPtr(to) => spell_pointer(env, to, quals_text(c, v, r, a), decl)
@@ -358,7 +657,7 @@ fn spell_type(env: TypeEnv, t: CType, decl: Text) -> Text {
       let dim = if has_len { "[{count}]" } else if is_vla { "[*]" } else { "[]" };
       spell_type(env, elem, "{decl}{dim}")
     }
-    TyFunc(ret, params, is_variadic, is_oldstyle) => {
+    TyFunc(ret, params, is_variadic, is_oldstyle, _) => {
       let b = loom::text_builder();
       loom::add_text(b, decl);
       loom::add_text(b, "(");
@@ -390,26 +689,93 @@ fn spell_type(env: TypeEnv, t: CType, decl: Text) -> Text {
 fn spell_pointer(env: TypeEnv, to: CType, quals: Text, decl: Text) -> Text {
   let star = if quals == "" { "*{decl}" } else if decl == "" { "*{quals}" } else { "*{quals} {decl}" };
   match unqual(to) {
-    TyArray(_, _, _, _, _) | TyFunc(_, _, _, _) => spell_type(env, to, "({star})")
+    TyArray(_, _, _, _, _) | TyFunc(_, _, _, _, _) => spell_type(env, to, "({star})")
     _ => spell_type(env, to, star)
   }
 }
 
-// True when the type's size is known only at run time: it is a variable length
-// array, or an array of one (§6.7.6.2p4).
-fn has_runtime_size(t: CType) -> bool {
+// Variable length arrays, GNU records containing them and arrays of either.
+fn has_runtime_size(env: TypeEnv, t: CType) -> bool {
   match unqual(t) {
-    TyArray(elem, _, _, is_vla, _) => is_vla or has_runtime_size(elem)
+    TyStruct(id) | TyUnion(id) => env.tags[id].size_var >= 0
+    TyArray(elem, _, _, is_vla, _) => is_vla or has_runtime_size(env, elem)
     _ => false
   }
 }
 
 // §6.7.6p3: a variably modified type has a variable length array somewhere in
 // its derivation (an array of one, a pointer to one, ...).
-fn is_vm_ty(t: CType) -> bool {
+fn is_vm_ty(env: TypeEnv, t: CType) -> bool {
   match unqual(t) {
-    TyArray(elem, _, _, is_vla, _) => is_vla or is_vm_ty(elem)
-    TyPtr(to) => is_vm_ty(to)
+    TyStruct(id) | TyUnion(id) => env.tags[id].size_var >= 0
+    TyArray(elem, _, _, is_vla, _) => is_vla or is_vm_ty(env, elem)
+    TyPtr(to) => is_vm_ty(env, to)
     _ => false
   }
+}
+
+// A nested function uses its own saved copy of the enclosing bound.
+fn size_local(env: TypeEnv, tag: i64, symbol: Text) -> i64 {
+  let d = env.tags[tag];
+  if d.size_var >= 0 {
+    if let Some(id) = env.bound_copies.find("{symbol}:{d.owner}:{d.size_var}") { return id; }
+  }
+  d.size_var
+}
+
+fn is_ms_func(t: CType) -> bool {
+  match unqual(t) { TyFunc(_, _, _, _, ms) => ms, _ => false }
+}
+
+fn with_ms_abi(t: CType) -> CType {
+  match t {
+    TyFunc(r, ps, v, old, _) => TyFunc(r, ps, v, old, true)
+    TyPtr(el) => TyPtr(with_ms_abi(el))
+    TyQual(el, c, v, r, a, al) => TyQual(with_ms_abi(el), c, v, r, a, al)
+    _ => t
+  }
+}
+
+// A flexible member starts at its field offset, which can be smaller
+// than sizeof(struct) when the structure contains trailing padding.
+fn flex_offset(env: TypeEnv, t: CType) -> i64 {
+  match unqual(t) {
+    TyStruct(id) => {
+      let fields = env.tags[id].fields;
+      if len(fields) == 0 { return -1; }
+      let last = fields[len(fields) - 1];
+      match unqual(last.ty) {
+        TyArray(_, _, false, false, _) => last.offset
+        _ => -1
+      }
+    }
+    _ => -1
+  }
+}
+
+// GCC reserves the initialized tail in addition to the base record,
+// including any padding already counted in the record's sizeof.
+fn storage_bytes(env: TypeEnv, name: Text, t: CType) -> i64 {
+  let bytes = type_size(env, t);
+  if not is_record_ty(t) { return bytes; }
+  match env.flex_sizes.find(name) { Some(extra) => bytes + extra, None => bytes }
+}
+
+// Stage B passes a copy of an over-aligned aggregate using its natural
+// alignment. An explicit alignment on the aggregate alone does not force
+// the start of a pair into an even register.
+fn aligned_pair(env: TypeEnv, ty: CType) -> bool {
+  if type_align(env, ty) < 16 { return false; }
+  if env.arm_linux {
+    match unqual(ty) {
+      TyStruct(id) | TyUnion(id) => {
+        for member in env.tags[id].fields {
+          if type_align(env, member.ty) >= 16 { return true; }
+        }
+        return false;
+      }
+      _ => {}
+    }
+  }
+  true
 }

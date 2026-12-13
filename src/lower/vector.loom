@@ -1,0 +1,273 @@
+// Legality checks for independent, unit-stride vector operations. Start
+// from typed expressions so the scalar fallback retains all C conversions.
+use c.ast *;
+use c.types *;
+use c.conv *;
+use c.const as k;
+
+record Plan {
+  index: i64,
+  bound: Expr,
+  inclusive: bool,
+  bytes: i64,            // element size, 1 for byte-count reductions
+  dest: i64,             // pointer or accumulator local
+  expression: Expr,
+  sources: List[i64],    // read streams to test for loop-carried dependencies
+  invert: bool,
+  word_sum: bool,
+  threshold: i64,        // -1 for a plain sum, otherwise count values below it
+}
+
+fn local(e: Expr, taken: List[bool]) -> i64 {
+  match e {
+    EVar(_, id, false, false, false, t, _) if id >= 0 and id < len(taken) and not taken[id] and not is_volatile_ty(t) and not is_atomic_object_ty(t) => id
+    _ => -1
+  }
+}
+
+fn stream(e: Expr, idx: i64, taken: List[bool]) -> i64 {
+  match e {
+    EDeref(EBin(14, base, off, _, _), ty, _) if not is_volatile_ty(ty) and not is_atomic_object_ty(ty)
+        and is_ptr_ty(expr_ty(base)) and local(off, taken) == idx => local(base, taken)
+    _ => -1
+  }
+}
+
+fn fp_bytes(t: CType) -> i64 {
+  match unqual(t) { TyFloat | TyFloat32 => 4, TyDouble | TyFloat64 | TyFloat32x => 8, _ => 0 }
+}
+
+fn fp_expr(p: Plan, e: Expr, taken: List[bool]) -> bool {
+  if fp_bytes(expr_ty(e)) != p.bytes or is_volatile_ty(expr_ty(e)) { return false; }
+  match e {
+    EBin(op, x, y, _, _) if op >= BIN_ADD and op <= BIN_DIV =>
+      fp_expr(p, x, taken) and fp_expr(p, y, taken)
+    EFloat(_, _, _, _) => true
+    EVar(_, _, _, _, _, _, _) => local(e, taken) >= 0
+    EDeref(_, _, _) => {
+      let id = stream(e, p.index, taken);
+      if id < 0 { return false; }
+      if id != p.dest {
+        for src in p.sources { if src == id { return true; } }
+        p.sources.push(id);
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+fn single(s: Stmt) -> Stmt {
+  match s {
+    SBlock(stmts, _) if len(stmts) == 1 => single(stmts[0])
+    _ => s
+  }
+}
+
+fn byte_count(p: Plan, lhs: Expr, test: Expr, taken: List[bool], condition: bool) -> bool {
+  match unqual(expr_ty(lhs)) {
+    TyInt | TyUInt => {}
+    _ => return false
+  }
+  p.dest = local(lhs, taken);
+  if p.dest < 0 or p.dest == p.index or p.dest == local(p.bound, taken) { return false; }
+  let operand = match test {
+    EUnary(3, x, _, _) => x
+    EBin(op, x, EInt(0, _, _), _, _) if op == BIN_EQ or op == BIN_NE => {
+      p.invert = op == BIN_NE;
+      x
+    }
+    EDeref(_, _, _) if condition => { p.invert = true; test }
+    _ => return false
+  };
+  let mem = match operand {
+    ECast(x, TyInt, _) => x
+    _ => operand
+  };
+  match unqual(expr_ty(mem)) {
+    TyUChar | TySChar | TyChar => {}
+    _ => return false
+  }
+  let id = stream(mem, p.index, taken);
+  if id < 0 { return false; }
+  p.sources.push(id);
+  p.bytes = 1;
+  true
+}
+
+// Addition modulo 2^32 can be regrouped into independent lanes. Require
+// an unaliased local accumulator, a single plain load, and no conversions
+// on the input. The comparison result is always zero or one.
+fn word_reduction(p: Plan, lhs: Expr, rhs: Expr, taken: List[bool]) -> bool {
+  match unqual(expr_ty(lhs)) { TyUInt => {}, _ => return false }
+  let dest = local(lhs, taken);
+  if dest < 0 or dest == p.index or dest == local(p.bound, taken) { return false; }
+  let mem = match rhs {
+    EBin(op, x, EInt(n, ty, _), _, _) if op == BIN_LT and n >= 0 and n <= 4294967295 => {
+      match unqual(ty) { TyInt | TyUInt => {}, _ => return false }
+      p.threshold = n;
+      x
+    }
+    _ => rhs
+  };
+  match unqual(expr_ty(mem)) { TyUInt => {}, _ => return false }
+  let id = stream(mem, p.index, taken);
+  if id < 0 { return false; }
+  p.sources.push(id);
+  p.dest = dest;
+  p.bytes = 4;
+  p.word_sum = true;
+  true
+}
+
+// The scalar unroller assumes a widened signed int. A unit-stride vector
+// stream can also use a full-width unsigned counter and exclusive bound.
+fn unsigned_index(env: TypeEnv, step: Option[Expr], taken: List[bool]) -> i64 {
+  let inc = match step { Some(x) => x, None => return -1 };
+  let counter = match inc {
+    EIncDec(x, true, _, _, _) => x
+    ECompoundAssign(14, x, EInt(1, _, _), _, _, _) => x
+    _ => return -1
+  };
+  let ty = expr_ty(counter);
+  match unqual(ty) {
+    TyULong | TyULLong if type_size(env, ty) == 8 => local(counter, taken)
+    _ => -1
+  }
+}
+
+fn analyze(env: TypeEnv, idx: i64, unsigned: bool, cond: Expr, body: Stmt, taken: List[bool]) -> Option[Plan] {
+  let bound = match cond {
+    EBin(op, l, r, _, _) if (op == BIN_LT or (not unsigned and op == BIN_LE)) and local(l, taken) == idx => r
+    _ => return None
+  };
+  match bound {
+    EInt(n, TyInt, _) if n < 2147483647 => {}
+    EVar(_, _, _, _, _, _, _) if local(bound, taken) >= 0 and local(bound, taken) != idx => {
+      match unqual(expr_ty(bound)) {
+        TyInt if not unsigned => {}
+        TyULong | TyULLong if unsigned and type_size(env, expr_ty(bound)) == 8 => {}
+        _ => return None
+      }
+    }
+    _ => return None
+  }
+  let p = Plan {
+    index: idx, bound: bound, inclusive: match cond { EBin(9, _, _, _, _) => true, _ => false },
+    bytes: 0, dest: -1, expression: bound, sources: List[i64](), invert: false,
+    word_sum: false, threshold: -1,
+  };
+  match single(body) {
+    SIf(c, yes, None, _) if not unsigned => {
+      let lhs = match single(yes) {
+        SExpr(EIncDec(x, true, _, _, _), _) => x
+        SExpr(ECompoundAssign(14, x, EInt(1, _, _), _, _, _), _) => x
+        _ => return None
+      };
+      if byte_count(p, lhs, c, taken, true) { return Some(p); }
+      return None;
+    }
+    SExpr(ECompoundAssign(op, lhs, rhs, opty, ty, ln), _) if op >= BIN_ADD and op <= BIN_DIV => {
+      if not unsigned and op == BIN_ADD and byte_count(p, lhs, rhs, taken, false) { return Some(p); }
+      if op == BIN_ADD and word_reduction(p, lhs, rhs, taken) { return Some(p); }
+      p.dest = stream(lhs, idx, taken);
+      p.bytes = fp_bytes(opty);
+      if fp_bytes(ty) != p.bytes { return None; }
+      p.expression = EBin(op, lhs, rhs, opty, ln);
+    }
+    SExpr(EAssign(lhs, rhs, ty, _), _) => {
+      p.dest = stream(lhs, idx, taken);
+      p.bytes = fp_bytes(ty);
+      p.expression = rhs;
+    }
+    _ => return None
+  }
+  if p.dest < 0 or p.bytes == 0 or not fp_expr(p, p.expression, taken) { return None; }
+  Some(p)
+}
+
+// Integer addition, subtraction and multiplication commute with taking
+// the low byte. A cast to _Bool does not, and a load or side effect
+// cannot be replaced by a vector induction variable.
+record Series { first: i64, delta: i64 }
+
+fn series(first: i64, delta: i64) -> Option[Series] {
+  Some(Series { first: first & 255, delta: delta & 255 })
+}
+
+fn low_byte(e: Expr, idx: i64) -> Option[Series] {
+  let t = expr_ty(e);
+  if not is_integer(t) or is_volatile_ty(t) or is_atomic_object_ty(t) { return None; }
+  match unqual(t) { TyBool => return None, _ => {} }
+  match e {
+    EInt(n, _, _) => series(n, 0)
+    EVar(_, id, false, false, false, _, _) if id == idx => series(0, 1)
+    ECast(x, _, _) => low_byte(x, idx)
+    EUnary(op, x, _, _) if op == UN_NEG or op == UN_BITNOT => {
+      let a = match low_byte(x, idx) { Some(v) => v, None => return None };
+      series((if op == UN_NEG { 0 } else { -1 }) - a.first, 0 - a.delta)
+    }
+    EBin(op, x, y, _, _) if op == BIN_ADD or op == BIN_SUB or op == BIN_MUL or op == BIN_BAND => {
+      let a = match low_byte(x, idx) { Some(v) => v, None => return None };
+      let b = match low_byte(y, idx) { Some(v) => v, None => return None };
+      if op == BIN_ADD { return series(a.first + b.first, a.delta + b.delta); }
+      if op == BIN_SUB { return series(a.first - b.first, a.delta - b.delta); }
+      if op == BIN_MUL and (a.delta == 0 or b.delta == 0) {
+        return series(a.first * b.first, a.delta * b.first + b.delta * a.first);
+      }
+      if op == BIN_BAND {
+        if a.delta == 0 and a.first == 255 { return Some(b); }
+        if b.delta == 0 and b.first == 255 { return Some(a); }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+record ByteStore { index: i64, dest: i64, bound: Expr, pattern: Series }
+
+fn byte_store(env: TypeEnv, init: Option[Stmt], cond: Expr, step: Option[Expr], body: Stmt, taken: List[bool]) -> Option[ByteStore] {
+  let assignment = match single(body) { SExpr(e, _) => e, _ => return None };
+  let lhs = match assignment { EAssign(l, _, _, _) => l, _ => return None };
+  match unqual(expr_ty(lhs)) { TyChar | TyUChar | TySChar => {}, _ => return None }
+  if is_atomic_object_ty(expr_ty(lhs)) { return None; }
+  let inc = match step { Some(e) => e, None => return None };
+  let index = match inc {
+    EIncDec(x, true, _, _, _) => local(x, taken)
+    ECompoundAssign(14, x, EInt(1, _, _), _, _, _) => local(x, taken)
+    _ => return None
+  };
+  if index < 0 { return None; }
+  let dest = stream(lhs, index, taken);
+  if dest < 0 { return None; }
+  let bound = match cond {
+    EBin(8, a, b, _, _) if local(a, taken) == index => {
+      let t = expr_ty(a);
+      let size = type_size(env, t);
+      if not is_integer(t) or (size != 4 and size != 8) or not is_integer(expr_ty(b))
+        or type_size(env, expr_ty(b)) != size
+        or is_unsigned_int(integer_storage(env, t)) != is_unsigned_int(integer_storage(env, expr_ty(b))) {
+        return None;
+      }
+      b
+    }
+    _ => return None
+  };
+  match bound {
+    EInt(_, _, _) => {}
+    _ if local(bound, taken) >= 0 and local(bound, taken) != index => {}
+    _ => return None
+  }
+  let start = match init { Some(s) => single(s), None => return None };
+  let value = match start {
+    SLocalInit(id, _, xs, true, _) if id == index and len(xs) == 1 => xs[0].expr
+    SExpr(EAssign(varname, x, _, _), _) if local(varname, taken) == index => x
+    _ => return None
+  };
+  let v = k::eval_const(env, value);
+  if not v.ok or v.is_addr or v.is_float or v.iv != 0 { return None; }
+  let rhs = match assignment { EAssign(_, x, _, _) => x, _ => return None };
+  let pattern = match low_byte(rhs, index) { Some(v) => v, None => return None };
+  Some(ByteStore { index: index, dest: dest, bound: bound, pattern: pattern })
+}

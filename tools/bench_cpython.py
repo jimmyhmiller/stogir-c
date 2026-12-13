@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Apples-to-apples CPython 3.12.8 runtime benchmark: stogir-cc -O2 vs Clang -O2 vs GCC 15.2 -O2."""
+"""Apples-to-apples CPython 3.12.8 runtime benchmark: stogir-cc -O2 vs Clang -O2 vs GCC -O2."""
+import argparse
 import os
 import statistics
 import subprocess
@@ -8,7 +9,7 @@ import tempfile
 import time
 
 PAYLOAD = r"""
-import ast, collections, re, sys, time
+import ast, collections, os, re, sys, time
 
 def b_fib():
     def fib(n):
@@ -48,11 +49,8 @@ def b_str_re():
     return tot
 
 def b_parse_compile():
-    paths = [
-        "/tmp/cpython/Lib/argparse.py",
-        "/tmp/cpython/Lib/inspect.py",
-        "/tmp/cpython/Lib/difflib.py",
-    ]
+    lib = os.path.dirname(ast.__file__)
+    paths = [os.path.join(lib, name + ".py") for name in ("argparse", "inspect", "difflib")]
     srcs = [open(p, "r").read() for p in paths]
     tot = 0
     for _ in range(3):
@@ -120,53 +118,73 @@ for name, fn in TESTS:
         times.append((time.perf_counter() - t0) * 1000.0)
         assert c == chk
     times.sort()
-    med = times[len(times) // 2]
+    med = (times[(len(times) - 1) // 2] + times[len(times) // 2]) / 2
     print(f"{name}\t{med:.2f}\t{chk}")
 """
 
 def main():
-    candidates = [
-        ("stogir -O0", "/tmp/cpython-build/python.exe"),
-        ("stogir -O2", "/tmp/cpython-o2/python.exe"),
-        ("clang -O2",  "/tmp/cpython-clang/python.exe"),
-        ("gcc15 -O2",  "/tmp/cpython-gcc/python.exe"),
-    ]
-    avail = [(lbl, path) for lbl, path in candidates if os.path.exists(path)]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stogir", help="CPython executable built with Stogir -O2")
+    parser.add_argument("--clang", help="CPython executable built with Clang -O2")
+    parser.add_argument("--gcc", help="optional GCC -O2 executable")
+    parser.add_argument("--repeat", type=int, default=5)
+    parser.add_argument("--rounds", type=int, default=1, help="alternate compiler order between rounds")
+    args = parser.parse_args()
+    if args.repeat < 1 or args.rounds < 1:
+        parser.error("repeat and rounds must be positive")
+    if any((args.stogir, args.clang, args.gcc)):
+        if not args.stogir or not (args.clang or args.gcc):
+            parser.error("supply --stogir and at least one of --clang or --gcc")
+        avail = [(label, os.path.abspath(path)) for label, path in (
+            ("stogir -O2", args.stogir), ("clang -O2", args.clang), ("gcc -O2", args.gcc)
+        ) if path]
+    else:
+        candidates = [
+            ("stogir -O0", "/tmp/cpython-build/python.exe"),
+            ("stogir -O2", "/tmp/cpython-o2/python.exe"),
+            ("clang -O2",  "/tmp/cpython-clang/python.exe"),
+            ("gcc -O2",  "/tmp/cpython-gcc/python.exe"),
+        ]
+        avail = [(lbl, path) for lbl, path in candidates if os.path.exists(path)]
+        if not any(label == "stogir -O2" for label, _ in avail):
+            parser.error("supply --stogir and --clang")
+    versions = set()
+    for label, exe in avail:
+        version = subprocess.check_output([exe, "-V"], text=True).strip()
+        print(label, version, exe)
+        versions.add(version)
+    if len(versions) != 1:
+        parser.error("CPython versions differ")
+    env = dict(os.environ, PYTHONHASHSEED="1")
     with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
         tf.write(PAYLOAD)
         script = tf.name
     try:
-        results = {}
+        samples = {label: {} for label, _ in avail}
         checks = {}
-        bench_names = []
-        for lbl, exe in avail:
-            r = subprocess.run([exe, script, "5"], capture_output=True, text=True, check=True)
-            results[lbl] = {}
-            for line in r.stdout.strip().splitlines():
-                name, ms, chk = line.split("\t")
-                if name not in bench_names:
-                    bench_names.append(name)
-                results[lbl][name] = float(ms)
-                if name in checks and checks[name] != chk:
-                    raise RuntimeError(f"Checksum mismatch on {name} for {lbl}: {chk} != {checks[name]}")
-                checks[name] = chk
-
-        # Also measure cold startup (median of 9)
-        bench_names.append("startup_cold")
-        for lbl, exe in avail:
-            samples = []
-            for _ in range(9):
+        for i in range(args.rounds):
+            for label, exe in (avail if i % 2 == 0 else reversed(avail)):
+                result = subprocess.check_output([exe, script, str(args.repeat)], env=env, text=True)
+                for line in result.strip().splitlines():
+                    name, ms, chk = line.split("\t")
+                    samples[label].setdefault(name, []).append(float(ms))
+                    if name in checks and checks[name] != chk:
+                        raise RuntimeError(f"Checksum mismatch on {name} for {label}: {chk} != {checks[name]}")
+                    checks[name] = chk
+        for i in range(9):
+            for label, exe in (avail if i % 2 == 0 else reversed(avail)):
                 t0 = time.perf_counter()
-                subprocess.run([exe, "-c", "import ast, collections, re"], check=True)
-                samples.append((time.perf_counter() - t0) * 1000.0)
-            results[lbl]["startup_cold"] = statistics.median(samples)
-
+                subprocess.run([exe, "-c", "import ast, collections, re"], check=True, env=env)
+                samples[label].setdefault("startup", []).append((time.perf_counter() - t0) * 1000.0)
+        bench_names = [*checks, "startup"]
+        results = {label: {name: statistics.median(times) for name, times in measurements.items()}
+                   for label, measurements in samples.items()}
         cols = [lbl for lbl, _ in avail]
         header = f"{'Workload':<16} | " + " | ".join(f"{c:>10}" for c in cols)
         if "clang -O2" in results:
             header += " | stogir/clang"
-        if "gcc15 -O2" in results:
-            header += " | stogir/gcc15"
+        if "gcc -O2" in results:
+            header += " | stogir/gcc"
         print(header)
         print("-" * len(header))
         r_clang, r_gcc = [], []
@@ -176,8 +194,8 @@ def main():
                 rc = results["stogir -O2"][b] / results["clang -O2"][b]
                 r_clang.append(rc)
                 row += f" | {rc:>11.2f}x"
-            if "gcc15 -O2" in results:
-                rg = results["stogir -O2"][b] / results["gcc15 -O2"][b]
+            if "gcc -O2" in results:
+                rg = results["stogir -O2"][b] / results["gcc -O2"][b]
                 r_gcc.append(rg)
                 row += f" | {rg:>11.2f}x"
             print(row)
@@ -192,7 +210,7 @@ def main():
             gm = 1.0
             for x in r_gcc: gm *= x
             gm **= (1.0 / len(r_gcc))
-            parts.append(f"Geomean stogir-O2 / gcc15-O2 = {gm:.2f}x")
+            parts.append(f"Geomean stogir-O2 / gcc-O2 = {gm:.2f}x")
         print("   |   ".join(parts))
     finally:
         os.unlink(script)

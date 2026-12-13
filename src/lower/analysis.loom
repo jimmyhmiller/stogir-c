@@ -1,0 +1,510 @@
+// Shared AST analyses for lowering both x86 data models and AArch64.
+use c.types *;
+use c.conv *;
+use c.ast *;
+use c.const as kconst;
+use c.inline_asm as ia;
+
+// Basic protection covers char buffers, including those nested in
+// records. Strong protection also covers other arrays and taking the
+// address of a local. Both include variable-size stack allocation.
+fn protected_buffer(env: TypeEnv, t: CType, strong: bool) -> bool {
+  match unqual(t) {
+    TyArray(el, n, _, dyn, _) => {
+      if strong or dyn { return true; }
+      match unqual(el) {
+        TyChar | TySChar | TyUChar => n >= env.protection.threshold
+        _ => protected_buffer(env, el, strong)
+      }
+    }
+    TyStruct(id) | TyUnion(id) => {
+      for field in env.tags[id].fields {
+        if protected_buffer(env, field.ty, strong) { return true; }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+fn protect_frame(tu: TransUnit, f: FuncDef, taken: List[bool]) -> bool {
+  let mode = tu.env.protection.mode;
+  if mode == 0 { return false; }
+  if let Some(a) = tu.symbol_attrs.find(f.name) {
+    if a.protect != 0 { return a.protect > 0; }
+  }
+  if mode == 4 { return false; }
+  if mode == 2 or f.has_alloca or tu.guard_inlined.has?(f.name) { return true; }
+  for lv in f.locals {
+    if lv.is_vla or (mode == 3 and taken[lv.id]) { return true; }
+    if not lv.is_param and protected_buffer(tu.env, lv.ty, mode == 3) { return true; }
+  }
+  false
+}
+
+// The prologue precedes inlining. Propagate requirements along direct
+// calls eligible for substitution, including through wrappers. A call
+// folded away later can leave a redundant check, which is conservative.
+fn inherit_guards(tu: TransUnit, defs: Map[Text, FuncDef]) {
+  let mode = tu.env.protection.mode;
+  if mode != 1 and mode != 3 { return; }
+  let pending = List[FuncDef]();
+  let stack = List[Text]();
+  for f in tu.funcs {
+    if not f.has_body or not tu.guard_callers.has?(f.name) { continue; }
+    if f.pack_start < 0 and ((tu.env.code_bits == 64 and not tu.env.optimized and not force_inline(tu, f)) or not can_inline_func(tu, stack, f, len(f.params))) { continue; }
+    let taken = List[bool]();
+    if mode == 3 {
+      let written = List[bool]();
+      for _ in f.locals { taken.push(false); written.push(false); }
+      mark_addr_stmt(f.body, taken, written);
+    }
+    if protect_frame(tu, f, taken) { pending.push(f); }
+  }
+  var i = 0;
+  while i < len(pending) {
+    let f = pending[i];
+    i += 1;
+    if let Some(xs) = tu.guard_callers.find(f.name) {
+      for name in xs {
+        if tu.guard_inlined.has?(name) { continue; }
+        if let Some(caller) = defs.find(name) {
+          tu.guard_inlined.put(name, true);
+          if tu.guard_callers.has?(name) and (caller.pack_start >= 0 or can_inline_func(tu, stack, caller, len(caller.params))) {
+            pending.push(caller);
+          }
+        }
+      }
+    }
+  }
+}
+
+// An immediate constraint may use a known initializer only while the
+// object is never reassigned and its address cannot have escaped.
+fn mark_written(e: Expr, written: List[bool]) {
+  match e {
+    EVar(_, id, false, false, _, _, _) => {
+      if id >= 0 and id < len(written) { written[id] = true; }
+    }
+    EMember(base, false, _, _, _, _, _, _, _, _) => mark_written(base, written)
+    _ => {}
+  }
+}
+
+fn mark_addr_expr(e: Expr, taken: List[bool], written: List[bool]) {
+  // Using the value of a local array lets its address escape, except
+  // for a direct write to one element. Still visit the index and value.
+  match e {
+    EAssign(EDeref(EBin(14, EVar(_, _, false, false, false, ty, _), idx, _, _), _, _), value, _, _)
+        if is_array_ty(ty) => {
+      mark_addr_expr(idx, taken, written);
+      mark_addr_expr(value, taken, written);
+      return;
+    }
+    EVar(_, id, false, false, false, ty, _) if id >= 0 and id < len(taken) and is_array_ty(ty) => {
+      taken[id] = true;
+      return;
+    }
+    _ => {}
+  }
+  match e {
+    EAssign(x, _, _, _) | ECompoundAssign(_, x, _, _, _, _) | EIncDec(x, _, _, _, _) | EAddr(x, _, _) => {
+      mark_written(x, written);
+    }
+    _ => {}
+  }
+  match e {
+    EAddr(x, _, _) => {
+      match x {
+        EVar(_, vid, false, false, _, _, _) => {
+          if vid >= 0 and vid < len(taken) { taken[vid] = true; }
+        }
+        _ => {
+          // Taking the address of a member exposes its containing object.
+          mark_written(x, taken);
+          mark_addr_expr(x, taken, written);
+        }
+      }
+    }
+    EUnary(_, x, _, _) | ECast(x, _, _) | EDeref(x, _, _) | EIncDec(x, _, _, _, _) => mark_addr_expr(x, taken, written)
+    EBin(_, l, r, _, _) | EAssign(l, r, _, _) | ECompoundAssign(_, l, r, _, _, _) | EComma(l, r, _, _) => {
+      mark_addr_expr(l, taken, written);
+      mark_addr_expr(r, taken, written);
+    }
+    ECond(c, y, n, _, _) => { mark_addr_expr(c, taken, written); mark_addr_expr(y, taken, written); mark_addr_expr(n, taken, written); }
+    ECall(c, args, _, _) => { mark_addr_expr(c, taken, written); for a in args { mark_addr_expr(a, taken, written); } }
+    EMember(b, _, _, _, _, _, _, _, _, _) => mark_addr_expr(b, taken, written)
+    ECompoundLit(its, _, _, _) => { for it in its { mark_addr_expr(it.expr, taken, written); } }
+    EStmtExpr(ss, res, _, _) => {
+      for s in ss { mark_addr_stmt(s, taken, written); }
+      if let Some(re) = res { mark_addr_expr(re, taken, written); }
+    }
+    EVaStart(ap, _, _, _) | EVaEnd(ap, _, _) | EVaArg(ap, _, _, _) => mark_addr_expr(ap, taken, written)
+    EVaCopy(d, s, _, _) => { mark_addr_expr(d, taken, written); mark_addr_expr(s, taken, written); }
+    EAtomic(_, args, _, _, _) | EBuiltin(_, args, _, _) => { for a in args { mark_addr_expr(a, taken, written); } }
+    _ => {}
+  }
+}
+
+fn mark_addr_stmt(s: Stmt, taken: List[bool], written: List[bool]) {
+  match s {
+    SBlock(ss, _) | SVlaScope(ss, _) => { for x in ss { mark_addr_stmt(x, taken, written); } }
+    SCleanup(call, body, _) => {
+      mark_addr_expr(call, taken, written);
+      for x in body { mark_addr_stmt(x, taken, written); }
+    }
+    SAsm(a) => {
+      for i in 0..len(a.args) {
+        let e = a.args[i];
+        if i < a.outputs or ia::contains(a.constraints[i], 'm') or ia::contains(a.constraints[i], 'o') {
+          mark_addr_expr(EAddr(e, TyPtr(expr_ty(e)), a.line), taken, written);
+        } else { mark_addr_expr(e, taken, written); }
+      }
+    }
+    SExpr(e, _) | SGotoExpr(e, _) => mark_addr_expr(e, taken, written)
+    SIf(c, y, n, _) => {
+      mark_addr_expr(c, taken, written);
+      mark_addr_stmt(y, taken, written);
+      if let Some(ns) = n { mark_addr_stmt(ns, taken, written); }
+    }
+    SWhile(c, b, _) | SDoWhile(b, c, _) => { mark_addr_expr(c, taken, written); mark_addr_stmt(b, taken, written); }
+    SFor(init, cond, step, b, _) => {
+      if let Some(si) = init { mark_addr_stmt(si, taken, written); }
+      if let Some(sc) = cond { mark_addr_expr(sc, taken, written); }
+      if let Some(ss) = step { mark_addr_expr(ss, taken, written); }
+      mark_addr_stmt(b, taken, written);
+    }
+    SSwitch(e, b, _, _, _, _) => { mark_addr_expr(e, taken, written); mark_addr_stmt(b, taken, written); }
+    SCase(_, b, _) | SDefault(_, b, _) | SLabel(_, b, _) => mark_addr_stmt(b, taken, written)
+    SReturn(opt_e, _) => { if let Some(e) = opt_e { mark_addr_expr(e, taken, written); } }
+    SLocalInit(_, _, items, _, _) => {
+      for it in items { mark_addr_expr(it.expr, taken, written); }
+    }
+    _ => {}
+  }
+}
+
+fn stmt_cost(s: Stmt) -> i64 {
+  match s {
+    SEmpty(_) | SBreak(_) | SContinue(_) | SGoto(_, _) => 1
+    SBlock(ss, _) | SVlaScope(ss, _) => {
+      var c = 0;
+      for x in ss { c += stmt_cost(x); if c > 180 { return c; } }
+      c
+    }
+    SCleanup(_, _, _) => 100
+    SAsm(_) => 3
+    SExpr(_, _) | SReturn(_, _) | SLocalInit(_, _, _, _, _) => 2
+    SIf(_, y, n, _) => 3 + stmt_cost(y) + match n { Some(ns) => stmt_cost(ns), None => 0 }
+    SWhile(_, b, _) | SDoWhile(b, _, _) => 10 + stmt_cost(b)
+    SFor(_, _, _, b, _) => 10 + stmt_cost(b)
+    SLabel(_, b, _) | SCase(_, b, _) | SDefault(_, b, _) => 1 + stmt_cost(b)
+    SSwitch(_, b, _, _, _, _) => 15 + stmt_cost(b)
+    SGotoExpr(_, _) => 100
+  }
+}
+
+// Use the ordinary inline parameter machinery for each actual unnamed
+// argument. It evaluates expressions once in the caller, including when
+// a wrapper forwards the same pack twice or on only one branch.
+fn with_pack(env: TypeEnv, f: FuncDef, args: List[Expr]) -> FuncDef {
+  if f.pack_start < 0 or len(args) < f.pack_start { return f; }
+  let params = List[LocalVar]();
+  let locals = List[LocalVar]();
+  for v in f.params { params.push(v); }
+  for v in f.locals { locals.push(v); }
+  for i in f.pack_start..len(args) {
+    let t = decay(expr_ty(args[i]));
+    let v = LocalVar {
+      auto_fill: -1, referenced: true, id: len(locals), name: ".pack.{i}", ty: t,
+      align: type_align(env, t), is_param: true, param_idx: i, is_vla: false, block: 0,
+    };
+    locals.push(v);
+    params.push(v);
+  }
+  FuncDef {
+    apply_id: f.apply_id, pack_start: f.pack_start, references: f.references, callers: f.callers,
+    label_table: f.label_table, used_statics: f.used_statics, direct_calls: f.direct_calls,
+    name: f.name, ty: f.ty, ret_ty: f.ret_ty, params: params, locals: locals,
+    is_static: f.is_static, is_inline: true, is_gnu_inline: f.is_gnu_inline,
+    inline_only: true, has_ext_decl: f.has_ext_decl, is_variadic: false,
+    has_body: f.has_body, has_alloca: f.has_alloca, returns_twice: f.returns_twice, addr_labels: f.addr_labels, local_static_data: f.local_static_data,
+    label_vla_depth: f.label_vla_depth, body: f.body, blocks: f.blocks,
+  }
+}
+
+fn expand_args(f: FuncDef, args: List[Expr]) -> List[Expr] {
+  if f.pack_start < 0 or len(args) == 0 { return args; }
+  if let EBuiltin(37, _, _, ln) = args[len(args) - 1] {
+    let out = List[Expr]();
+    for i in 0..len(args)-1 { out.push(args[i]); }
+    for i in f.pack_start..len(f.params) {
+      let v = f.params[i];
+      out.push(EVar(v.name, v.id, false, false, false, v.ty, ln));
+    }
+    return out;
+  }
+  args
+}
+
+// Expressions and computed jumps refer to the same label entry. A
+// nonrecursive inline expansion gets its own set of identities. Restore
+// the original ones before emitting another definition.
+fn inline_labels(tu: TransUnit, f: FuncDef, entering: bool) {
+  for label in f.addr_labels {
+    if entering {
+      tu.next_label_id += 1;
+      label.id = tu.next_label_id;
+    } else { label.id = label.original; }
+  }
+}
+
+// GNU always_inline also applies to direct calls at -O0. In C99 an
+// inline definition alone may provide no out-of-line symbol to call.
+fn force_inline(tu: TransUnit, f: FuncDef) -> bool {
+  match tu.symbol_attrs.find(f.name) { Some(a) => a.always_inline, None => false }
+}
+
+fn can_inline_func(tu: TransUnit, stack: List[Text], f: FuncDef, nargs: i64) -> bool {
+  if f.apply_id >= 0 or has_runtime_size(tu.env, f.ret_ty) { return false; }
+  // Static local data can contain the original label identities.
+  if len(f.addr_labels) > 0 {
+    if f.local_static_data or not f.is_inline { return false; }
+    if let Some(_) = f.label_table { return false; }
+  }
+  if f.pack_start >= 0 {
+    if f.is_variadic or len(stack) >= 24 or nargs != len(f.params) or f.returns_twice { return false; }
+    for name in stack { if f.name == name { return false; } }
+    return true;
+  }
+  let force = match tu.symbol_attrs.find(f.name) {
+    Some(a) => {
+      if a.noinline or a.weak { return false; }
+      a.always_inline
+    }
+    None => false
+  };
+  if len(stack) >= (if force { 24 } else { 4 }) {
+    if force or len(stack) >= 12 or not f.is_inline or stmt_cost(f.body) > 36 { return false; }
+  }
+  if not f.has_body or f.is_variadic or f.returns_twice { return false; }
+  if not (f.is_static or f.is_inline) { return false; }
+  if nargs != len(f.params) { return false; }
+  if aggregate_storage(f.ret_ty) and (not force or type_size(tu.env, f.ret_ty) <= 0 or type_size(tu.env, f.ret_ty) > 512) { return false; }
+  for nm in stack {
+    if nm == f.name { return false; }
+  }
+  let once = f.is_static and f.direct_calls == 1 and len(stack) == 1;
+  // A function called once can still inflate every other call path
+  // through its caller. On i386 the fixed frame includes scalar homes
+  // as well as aggregates. Keep large, optional callees out of it.
+  let limit_frame = once and tu.env.code_bits == 32 and not force and not f.is_inline;
+  var local_bytes = 0;
+  for lv in f.locals {
+    if limit_frame {
+      let size = type_size(tu.env, lv.ty);
+      local_bytes += if size < 4 { 4 } else { size };
+      if local_bytes > 64 { return false; }
+    }
+    if lv.is_vla { return false; }
+    if aggregate_storage(lv.ty) or is_array_ty(lv.ty) {
+      let sz = type_size(tu.env, lv.ty);
+      if lv.is_param {
+        if not aggregate_storage(lv.ty) or sz > (if force { 512 } else { 16 }) or is_volatile_ty(lv.ty) { return false; }
+      } else if not (force or once) or sz > 512 { return false; }
+    }
+  }
+  // Avoid duplicating a sizeable out-of-line body at every call site.
+  // In particular, macro-generated callers can contain hundreds of calls.
+  let many = not f.is_inline and f.direct_calls > 4;
+  force or stmt_cost(f.body) <= (if once { 180 } else if many { 14 } else { 40 })
+}
+
+// Object-size queries do not evaluate the pointer. Substitute the
+// caller's expression before choosing the unknown-size sentinel.
+fn inline_size(env: TypeEnv, bindings: Map[i64, Expr], args: List[Expr]) -> i64 {
+  let arg = bound_expr(env, bindings, args[0]);
+  let mode = kconst::eval_const(env, args[1]).iv;
+  let bytes = kconst::object_measure(env, arg, mode);
+  kconst::size_result(bytes, mode)
+}
+
+// Preserve type conversions when evaluating immediate constraints in
+// inlined helpers. Runtime code continues to use its normal local slots.
+fn bound_expr(env: TypeEnv, bindings: Map[i64, Expr], e: Expr) -> Expr {
+  substitute(env, bindings, true, e)
+}
+
+// Before call-site bindings are available, an unresolved constant or
+// object-size query must survive even in a branch that looks unreachable.
+fn substitute(env: TypeEnv, bindings: Map[i64, Expr], queries: bool, e: Expr) -> Expr {
+  match e {
+    EVar(_, id, false, false, _, _, _) => match bindings.find(id) { Some(x) => x, None => e }
+    ECall(c, args, t, l) => match c {
+      EVar(name, id, _, true, _, _, _) if (id == -2 and kconst::string_query(name)) or kconst::allocation_name(name)
+          or env.allocation_sizes.has?(name) or kconst::returns_destination(env, name, id, len(args)) => {
+        let actual = List[Expr]();
+        for arg in args { actual.push(substitute(env, bindings, queries, arg)); }
+        ECall(c, actual, t, l)
+      }
+      _ => e
+    }
+    // Preserve the call, including every effectful argument. Only the
+    // object-size analysis can use the destination as the result.
+    EBuiltin(op, args, ty, l) if op == BI_ALLOCA or op == BI_MEMCPY or op == BI_MEMMOVE or op == BI_MEMSET => {
+      let actual = List[Expr]();
+      for arg in args { actual.push(substitute(env, bindings, queries, arg)); }
+      EBuiltin(op, actual, ty, l)
+    }
+    EBuiltin(21, args, _, _) if queries and len(args) == 3 => substitute(env, bindings, true, args[2])
+    EBuiltin(21, args, ty, l) if queries => EInt(inline_size(env, bindings, args), ty, l)
+    EBuiltin(19, args, _, l) if queries => {
+      let x = substitute(env, bindings, queries, args[0]);
+      let cv = kconst::eval_const(env, x);
+      // i386 can prove range comparisons after applying the bindings.
+      if not cv.ok and env.code_bits < 64 { return EBuiltin(BI_CONSTANT, [x], TyInt, l); }
+      EInt(if cv.ok and (not cv.is_addr or cv.is_str) { 1 } else { 0 }, TyInt, l)
+    }
+    EBuiltin(op, args, t, l) if op == BI_FFS or op == BI_POPCNT or op == BI_CTZ or op == BI_CLZ or op == BI_BSWAP =>
+      EBuiltin(op, [substitute(env, bindings, queries, args[0])], t, l)
+    ECast(x, t, l) => ECast(substitute(env, bindings, queries, x), t, l)
+    EUnary(op, x, t, l) => EUnary(op, substitute(env, bindings, queries, x), t, l)
+    EBin(op, x, y, t, l) => EBin(op, substitute(env, bindings, queries, x), substitute(env, bindings, queries, y), t, l)
+    EAddr(x, t, l) => EAddr(substitute(env, bindings, queries, x), t, l)
+    EDeref(x, t, l) => EDeref(substitute(env, bindings, queries, x), t, l)
+    EMember(x, arrow, off, bit, pos, width, al, rev, t, l) =>
+      EMember(substitute(env, bindings, queries, x), arrow, off, bit, pos, width, al, rev, t, l)
+    ECond(c, x, y, t, l) => ECond(substitute(env, bindings, queries, c), substitute(env, bindings, queries, x), substitute(env, bindings, queries, y), t, l)
+    _ => e
+  }
+}
+
+// Overflow builtins operate on the mathematical input values, before
+// conversion to the type pointed to by the destination argument.
+fn fits_input(env: TypeEnv, src: CType, dest: CType) -> bool {
+  let a = type_size(env, src);
+  let b = type_size(env, dest);
+  let u = is_unsigned_int(integer_storage(env, src));
+  let v = is_unsigned_int(integer_storage(env, dest));
+  if u == v { a <= b } else { u and a < b }
+}
+
+// The type a parameter is passed as: a GNU transparent union's is its first
+// member's, which is how its callers pass it (parse.loom, convert_argument).
+fn param_abi_ty(env: TypeEnv, t: CType) -> CType {
+  match unqual(t) {
+    TyUnion(id) if env.tags[id].transparent and len(env.tags[id].fields) > 0 => env.tags[id].fields[0].ty
+    _ => t
+  }
+}
+
+// Replace simple hosted printf calls only where the character count
+// is discarded. Keep argument evaluation, including va_list operands.
+// Any conversion other than a single %s or %c keeps the full formatter.
+fn print_literal(e: Expr) -> Option[List[i64]] {
+  match e {
+    ECast(x, TyPtr(_), _) => print_literal(x)
+    EStr(bytes, 1, _, _) => Some(bytes)
+    _ => None
+  }
+}
+
+// Both GNU attributes permit dropping an unused result. A pure function
+// can still read the caller's memory, so retain the calls on value paths.
+fn declared_pure(tu: TransUnit, name: Text) -> bool {
+  if let Some(a) = tu.symbol_attrs.find(name) { return a.pure and not a.noreturn; }
+  false
+}
+
+fn discarded(tu: TransUnit, defs: Map[Text, FuncDef], e: Expr) -> Expr {
+  if not tu.env.optimized { return e; }
+  let call = match e { ECast(x, TyVoid, _) => x, _ => e };
+  if let ECall(EVar(name, _, true, true, false, _, _), args, t, line) = call {
+    if not tu.env.strict_fp and (is_integer(t) or is_ptr_ty(t) or is_floating(t)) and declared_pure(tu, name) {
+      var result = EInt(0, TyInt, line);
+      var i = len(args);
+      while i > 0 {
+        i -= 1;
+        let a = expr_ty(args[i]);
+        if not (is_integer(a) or is_ptr_ty(a) or is_floating(a)) { return e; }
+        result = EComma(args[i], result, TyInt, line);
+      }
+      return result;
+    }
+  }
+  simple_output(tu.env, defs, e)
+}
+
+fn simple_output(env: TypeEnv, defs: Map[Text, FuncDef], e: Expr) -> Expr {
+  if not env.optimized { return e; }
+  match e {
+    ECall(EVar(name, id, true, true, false, _, _), args, TyInt, line) => {
+      let stream = name == "fprintf" or name == "vfprintf" or name == "__fprintf_chk" or name == "__vfprintf_chk";
+      if not stream and name != "printf" and name != "vprintf" and name != "__printf_chk" and name != "__vprintf_chk" { return e; }
+      if id != -2 {
+        if not env.library_builtins or env.disabled_builtins.has?(name) { return e; }
+        if let Some(d) = defs.find(name) { if d.is_static { return e; } }
+      }
+      let checked = name == "__printf_chk" or name == "__vprintf_chk" or name == "__fprintf_chk" or name == "__vfprintf_chk";
+      let va = name == "vprintf" or name == "vfprintf" or name == "__vprintf_chk" or name == "__vfprintf_chk";
+      let flag = if stream { 1 } else { 0 };
+      let fmt = if checked { flag + 1 } else { flag };
+      if len(args) <= fmt or (stream and not is_ptr_ty(decay(expr_ty(args[0])))) { return e; }
+      if checked and not (match args[flag] { EInt(_, _, _) => true, _ => false }) { return e; }
+      let text = match print_literal(args[fmt]) { Some(s) => s, None => return e };
+      var n = 0;
+      while n < len(text) and text[n] != 0 { n += 1; }
+      var arg = args[fmt];
+      var character = false;
+      var literal = true;
+      var bytes = text;
+      if not va and len(args) == fmt + 2 and n >= 2 and text[0] == 37 {
+        arg = args[fmt + 1];
+        if n == 2 and text[1] == 99 and types_compat(env, expr_ty(arg), TyInt) {
+          character = true;
+          literal = false;
+        } else if text[1] == 115 and is_ptr_ty(decay(expr_ty(arg))) {
+          if n == 2 and not stream {
+            bytes = match print_literal(arg) { Some(s) => s, None => return e };
+            n = 0;
+            while n < len(bytes) and bytes[n] != 0 { n += 1; }
+          } else if (stream and n == 2) or (not stream and n == 3 and text[2] == 10) {
+            literal = false;
+          } else { return e; }
+        } else { return e; }
+      } else {
+        if len(args) != fmt + (if va { 2 } else { 1 }) { return e; }
+        for i in 0..n { if text[i] == 37 { return e; } }
+      }
+      if literal and n == 1 {
+        arg = EInt(bytes[0], TyInt, line);
+        character = true;
+      } else if literal and not stream and n > 1 {
+        // puts appends a newline. Do not mutate the original literal.
+        if bytes[n-1] != 10 { return e; }
+        let copy = List[i64]();
+        for i in 0..(n-1) { copy.push(bytes[i]); }
+        copy.push(0);
+        arg = EStr(copy, 1, TyArray(TyChar, n, true, false, -1), line);
+      }
+      var result = EInt(0, TyInt, line);
+      if stream or not literal or n != 0 {
+        let out = if stream { if character { "fputc" } else { "fputs" } }
+                  else { if character { "putchar" } else { "puts" } };
+        if let Some(d) = defs.find(out) { if d.is_static { return e; } }
+        if env.disabled_builtins.has?(out) { return e; }
+        let ps = [ParamType { name: "", ty: if character { TyInt } else { TyPtr(TyChar) } }];
+        let actual = [arg];
+        if stream {
+          ps.push(ParamType { name: "", ty: decay(expr_ty(args[0])) });
+          actual.push(args[0]);
+        }
+        let callee = EVar(out, -2, true, true, false, TyFunc(TyInt, ps, false, false, false), line);
+        result = ECall(callee, actual, TyInt, line);
+      }
+      if va { return EComma(args[fmt + 1], result, TyInt, line); }
+      return result;
+    }
+    _ => e
+  }
+}

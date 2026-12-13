@@ -1,0 +1,367 @@
+// DWARF 4 for Linux ELF. Record code offsets before the next function
+// reuses the backend's buffers. GAS resolves the labels after expanding
+// inline assembly, branch thunks, and function entry instrumentation.
+use c.types *;
+use c.conv *;
+use c.ast *;
+use stogir_c.backend as be;
+
+record Row {
+  at: i64,
+  line: i64,
+}
+
+record Function {
+  id: i64,
+  def: FuncDef,
+  file: i64,
+  rows: List[Row],
+  offsets: List[i64],
+}
+
+record Info {
+  files: List[Text],
+  file_ids: Map[Text, i64],
+  funcs: List[Function],
+  labels: Map[i64, bool],
+}
+
+fn new_info() -> Info {
+  Info { files: List[Text](), file_ids: Map[Text, i64](),
+         funcs: List[Function](), labels: Map[i64, bool]() }
+}
+
+fn line(s: Stmt) -> i64 {
+  match s {
+    SAsm(a) => a.line
+    SEmpty(n) | SBreak(n) | SContinue(n) => n
+    SBlock(_, n) | SVlaScope(_, n) | SExpr(_, n) | SReturn(_, n)
+    | SGoto(_, n) | SGotoExpr(_, n) => n
+    SCleanup(_, _, n) | SWhile(_, _, n) | SDoWhile(_, _, n)
+    | SCase(_, _, n) | SDefault(_, _, n) | SLabel(_, _, n) => n
+    SIf(_, _, _, n) | SFor(_, _, _, _, n) | SSwitch(_, _, _, _, _, n)
+    | SLocalInit(_, _, _, _, n) => n
+  }
+}
+
+fn file_id(d: Info, path: Text) -> i64 {
+  if let Some(i) = d.file_ids.find(path) { return i; }
+  d.files.push(path);
+  let i = len(d.files);
+  d.file_ids.put(path, i);
+  i
+}
+
+fn capture(d: Info, env: TypeEnv, u: i64, f: FuncDef, id: i64, slots: List[i64]) {
+  if len(d.files) == 0 { file_id(d, env.debug_source); }
+  let file = match env.debug_files.find(f.name) {
+    Some(name) if name != "" => file_id(d, name)
+    _ => 1
+  };
+  let offsets = List[i64]();
+  let rows = List[Row]();
+  if env.debug_level >= 2 {
+    for slot in slots { offsets.push(be::debug_offset(u, slot)); }
+  }
+  let start = be::symbol_offset(u, id);
+  let end = start + be::symbol_size(u, id);
+  for i in 0..be::debug_row_count(u) {
+    let at = be::debug_row(u, 2 * i);
+    let n = be::debug_row(u, 2 * i + 1);
+    if at < start or at >= end or n <= 0 { continue; }
+    if len(rows) > 0 and rows[len(rows) - 1].line == n { continue; }
+    d.labels.put(at, true);
+    rows.push(Row { at: at, line: n });
+  }
+  d.funcs.push(Function { id: id, def: f, file: file, rows: rows, offsets: offsets });
+}
+
+// Quote arbitrary paths for .asciz, including names from #line directives.
+fn asciz(s: Text) -> Text {
+  let b = loom::text_builder();
+  loom::add_text(b, ".asciz \"");
+  for i in 0..len(s) {
+    let c = s[i] as i64;
+    if c < 32 or c >= 127 {
+      loom::add_text(b, "\\{(c >> 6) & 7}{(c >> 3) & 7}{c & 7}");
+    } else {
+      if c == 34 or c == 92 { loom::add_byte(b, 92 as u8); }
+      loom::add_byte(b, c as u8);
+    }
+  }
+  loom::add_text(b, "\"\n");
+  loom::finish_text(b)
+}
+
+// GAS associates .loc with the next instruction, which can skip our raw
+// .byte encodings. Emit a separate line sequence for each code range.
+fn lines(d: Info) -> Text {
+  let b = loom::text_builder();
+  loom::add_text(b, ".section .debug_line,\"\",@progbits\n.Lsc_line:\n.long .Lsc_line_end-.Lsc_line_v\n.Lsc_line_v:\n.short 4\n.long .Lsc_prog-.Lsc_header\n.Lsc_header:\n");
+  loom::add_text(b, ".byte 1,1,1,-5,14,13\n.byte 0,1,1,1,1,0,0,0,1,0,0,1\n.byte 0\n");
+  for file in d.files {
+    loom::add_text(b, asciz(file));
+    loom::add_text(b, ".byte 0,0,0\n");
+  }
+  loom::add_text(b, ".byte 0\n.Lsc_prog:\n");
+  for fnc in d.funcs {
+    var last = ".Lstogir_start{fnc.id}";
+    var n = line(fnc.def.body);
+    if n < 1 { n = 1; }
+    loom::add_text(b, ".byte 0,9,2\n.quad {last}\n.byte 4\n.uleb128 {fnc.file}\n.byte 3\n.sleb128 {n - 1}\n.byte 1\n");
+    var entry = true;
+    for row in fnc.rows {
+      if n == row.line { continue; }
+      let here = ".Lstogir_b{row.at}";
+      loom::add_text(b, ".byte 2\n.uleb128 {here}-{last}\n.byte 3\n.sleb128 {row.line - n}\n");
+      if entry { loom::add_text(b, ".byte 10\n"); entry = false; }
+      loom::add_text(b, ".byte 1\n");
+      last = here;
+      n = row.line;
+    }
+    loom::add_text(b, ".byte 2\n.uleb128 .Lstogir_end{fnc.id}-{last}\n.byte 0,1,1\n");
+  }
+  loom::add_text(b, ".Lsc_line_end:\n");
+  loom::finish_text(b)
+}
+
+// Each abbreviation is a code, a tag, a child flag, then attribute/form
+// pairs terminated by 0,0. All of these fit in one ULEB128 byte.
+fn abbreviations() -> Text {
+  let b = loom::text_builder();
+  loom::add_text(b, ".section .debug_abbrev,\"\",@progbits\n.Lsc_abbrev:\n");
+  // Compilation unit, subprogram, formal parameters and variables.
+  loom::add_text(b, ".byte 1,17,1,3,8,27,8,37,8,19,5,16,23,85,23,0,0\n");
+  loom::add_text(b, ".byte 2,46,1,3,8,73,19,17,1,18,6,58,15,59,15,64,24,63,12,0,0\n");
+  loom::add_text(b, ".byte 3,5,0,3,8,73,19,2,24,0,0\n.byte 4,5,0,3,8,73,19,0,0\n");
+  loom::add_text(b, ".byte 5,52,0,3,8,73,19,2,24,0,0\n.byte 6,52,0,3,8,73,19,0,0\n");
+  loom::add_text(b, ".byte 7,52,0,3,8,73,19,63,12,2,24,0,0\n");
+  // Base, unspecified and pointer types.
+  loom::add_text(b, ".byte 8,36,0,3,8,11,15,62,11,0,0\n.byte 9,59,0,3,8,0,0\n.byte 10,15,0,11,11,73,19,0,0\n");
+  // Records and members, including DW_AT_data_bit_offset in bits.
+  loom::add_text(b, ".byte 11,19,1,3,8,11,15,0,0\n.byte 12,23,1,3,8,11,15,0,0\n");
+  loom::add_text(b, ".byte 13,13,0,3,8,73,19,56,15,0,0\n.byte 14,13,0,3,8,73,19,107,15,13,15,0,0\n");
+  // Arrays, subranges, typedefs, function types and qualifiers.
+  loom::add_text(b, ".byte 15,1,1,73,19,0,0\n.byte 16,33,0,55,15,0,0\n.byte 17,22,0,3,8,73,19,0,0\n");
+  loom::add_text(b, ".byte 18,21,1,73,19,0,0\n.byte 19,5,0,73,19,0,0\n.byte 20,24,0,0,0\n");
+  loom::add_text(b, ".byte 21,38,0,73,19,0,0\n.byte 22,53,0,73,19,0,0\n.byte 23,55,0,73,19,0,0\n");
+  // Enumeration, enumerator, forward declarations and incomplete arrays.
+  loom::add_text(b, ".byte 24,4,1,3,8,11,15,73,19,0,0\n.byte 25,40,0,3,8,28,13,0,0\n");
+  loom::add_text(b, ".byte 26,19,0,3,8,60,25,0,0\n.byte 27,23,0,3,8,60,25,0,0\n");
+  loom::add_text(b, ".byte 28,33,0,0,0\n.byte 29,13,0,73,19,56,15,0,0\n");
+  loom::add_text(b, ".byte 30,21,0,73,19,0,0\n.byte 31,46,0,3,8,73,19,17,1,18,6,58,15,59,15,64,24,63,12,0,0\n");
+  loom::add_text(b, ".byte 32,17,0,3,8,27,8,37,8,19,5,16,23,85,23,0,0\n");
+  loom::add_text(b, ".byte 33,19,0,3,8,11,15,0,0\n.byte 34,23,0,3,8,11,15,0,0\n.byte 35,4,0,3,8,11,15,73,19,0,0\n.byte 0\n");
+  loom::finish_text(b)
+}
+
+// Give each distinct type a compilation-unit-relative reference. Queue
+// members when emitting their containing type, so recursive records refer
+// to an already assigned number. Tags use identity even in nested scopes.
+record Types {
+  env: TypeEnv,
+  ids: Map[Text, i64],
+  pending: List[CType],
+  aliases: Map[i64, i64],
+}
+
+fn type_id(t: Types, ty: CType) -> i64 {
+  let key = match ty {
+    TyStruct(id) | TyUnion(id) | TyEnum(id) => "tag{id}"
+    TyPtr(to) => "p{type_id(t, to)}"
+    TyArray(elem, n, known, vla, _) => {
+      let count = if known and not vla { n } else { -1 };
+      "a{type_id(t, elem)}x{count}"
+    }
+    TyQual(inner, c, v, r, _, _) => {
+      let id = type_id(t, inner);
+      if not c and not v and not r { return id; }
+      "q{c}{v}{r}{id}"
+    }
+    TyFunc(ret, params, variadic, _, _) => {
+      let b = loom::text_builder();
+      loom::add_text(b, "f{type_id(t, ret)}");
+      for p in params { loom::add_text(b, ",{type_id(t, p.ty)}"); }
+      if variadic { loom::add_text(b, ",..."); }
+      loom::finish_text(b)
+    }
+    _ => type_name(t.env, ty)
+  };
+  if let Some(id) = t.ids.find(key) { return id; }
+  let id = len(t.pending);
+  t.pending.push(ty);
+  t.ids.put(key, id);
+  id
+}
+
+fn type_ref(t: Types, ty: CType) -> Text {
+  let id = type_id(t, ty);
+  if let Some(i) = t.aliases.find(id) { return ".long .Lsc_alias{i}-.Lsc_cu\n"; }
+  ".long .Lsc_type{id}-.Lsc_cu\n"
+}
+
+fn encoding(env: TypeEnv, ty: CType) -> i64 {
+  match ty {
+    TyBool => 2
+    TyComplex(_) => 3
+    TyChar => if env.char_signed { 6 } else { 8 }
+    TySChar => 6
+    TyUChar => 8
+    TyDecimal(_) => 15
+    _ => if is_floating(ty) { 4 } else if is_unsigned_int(ty) { 7 } else { 5 }
+  }
+}
+
+fn record_type(t: Types, tag: TagDef) -> Text {
+  let b = loom::text_builder();
+  if not tag.is_complete {
+    let code = if tag.is_union { 27 } else { 26 };
+    return ".byte {code}\n{asciz(tag.name)}";
+  }
+  var members = false;
+  for field in tag.fields {
+    if field.offset_var < 0 and (not field.is_bitfield or (field.bit_width > 0 and field.name != "")) {
+      members = true;
+      break;
+    }
+  }
+  if not members {
+    let code = if tag.is_union { 34 } else { 33 };
+    return ".byte {code}\n{asciz(tag.name)}.uleb128 {tag.size}\n";
+  }
+  let code = if tag.is_union { 12 } else { 11 };
+  loom::add_text(b, ".byte {code}\n{asciz(tag.name)}.uleb128 {tag.size}\n");
+  for field in tag.fields {
+    if field.offset_var >= 0 { continue; }
+    if field.is_bitfield {
+      if field.bit_width == 0 or field.name == "" { continue; }
+      loom::add_text(b, ".byte 14\n{asciz(field.name)}{type_ref(t, field.ty)}");
+      loom::add_text(b, ".uleb128 {8 * field.offset + field.bit_offset}\n.uleb128 {field.bit_width}\n");
+    } else {
+      if field.name == "" { loom::add_text(b, ".byte 29\n"); }
+      else { loom::add_text(b, ".byte 13\n{asciz(field.name)}"); }
+      loom::add_text(b, "{type_ref(t, field.ty)}.uleb128 {field.offset}\n");
+    }
+  }
+  loom::add_text(b, ".byte 0\n");
+  loom::finish_text(b)
+}
+
+fn describe(t: Types, ty: CType) -> Text {
+  match ty {
+    TyVoid => ".byte 9\n.asciz \"void\"\n"
+    TyPtr(to) => ".byte 10,8\n{type_ref(t, to)}"
+    TyQual(inner, c, v, r, _, _) => {
+      if c { return ".byte 21\n{type_ref(t, TyQual(inner, false, v, r, false, 0))}"; }
+      if v { return ".byte 22\n{type_ref(t, TyQual(inner, false, false, r, false, 0))}"; }
+      ".byte 23\n{type_ref(t, inner)}"
+    }
+    TyArray(elem, n, known, vla, _) => {
+      let bound = if known and not vla and n >= 0 { ".byte 16\n.uleb128 {n}\n" } else { ".byte 28\n" };
+      ".byte 15\n{type_ref(t, elem)}{bound}.byte 0\n"
+    }
+    TyVector(elem, bytes) => describe(t, TyArray(elem, bytes / type_size(t.env, elem), true, false, -1))
+    TyStruct(id) | TyUnion(id) => record_type(t, t.env.tags[id])
+    TyEnum(id) => {
+      let b = loom::text_builder();
+      let tag = t.env.tags[id];
+      if not t.env.debug_enums.has?(id) {
+        return ".byte 35\n{asciz(tag.name)}.uleb128 {tag.size}\n{type_ref(t, tag.enum_base)}";
+      }
+      loom::add_text(b, ".byte 24\n{asciz(tag.name)}.uleb128 {tag.size}\n{type_ref(t, tag.enum_base)}");
+      if let Some(values) = t.env.debug_enums.find(id) {
+        for e in values { loom::add_text(b, ".byte 25\n{asciz(e.name)}.sleb128 {e.value}\n"); }
+      }
+      loom::add_text(b, ".byte 0\n");
+      loom::finish_text(b)
+    }
+    TyFunc(ret, params, variadic, _, _) => {
+      if len(params) == 0 and not variadic { return ".byte 30\n{type_ref(t, ret)}"; }
+      let b = loom::text_builder();
+      loom::add_text(b, ".byte 18\n{type_ref(t, ret)}");
+      for p in params { loom::add_text(b, ".byte 19\n{type_ref(t, p.ty)}"); }
+      if variadic { loom::add_text(b, ".byte 20\n"); }
+      loom::add_text(b, ".byte 0\n");
+      loom::finish_text(b)
+    }
+    _ => ".byte 8\n{asciz(type_name(t.env, ty))}.uleb128 {type_size(t.env, ty)}\n.byte {encoding(t.env, ty)}\n"
+  }
+}
+
+fn subprogram(t: Types, f: Function) -> Text {
+  let b = loom::text_builder();
+  let name = f.def.name;
+  let frame = if t.env.is_x64 { 86 } else { 109 }; // DW_OP_reg6 (rbp), DW_OP_reg29 (x29)
+  let external = if f.def.is_static { 0 } else { 1 };
+  var children = false;
+  for lv in f.def.locals {
+    if lv.name != "" and lv.id >= 0 and lv.id < len(f.offsets) { children = true; break; }
+  }
+  let sub_code = if children { 2 } else { 31 };
+  loom::add_text(b, ".byte {sub_code}\n{asciz(name)}{type_ref(t, f.def.ret_ty)}.quad .Lstogir_start{f.id}\n.long .Lstogir_end{f.id}-.Lstogir_start{f.id}\n");
+  loom::add_text(b, ".uleb128 {f.file}\n.uleb128 {line(f.def.body)}\n.byte 1,{frame},{external}\n");
+  for lv in f.def.locals {
+    if lv.name == "" or lv.id < 0 or lv.id >= len(f.offsets) { continue; }
+    let offset = if lv.is_vla { 0 } else { f.offsets[lv.id] };
+    let code = if lv.is_param { 3 } else { 5 };
+    let missing = if offset == 0 { 1 } else { 0 };
+    loom::add_text(b, ".byte {code + missing}\n{asciz(lv.name)}{type_ref(t, lv.ty)}");
+    if offset != 0 {
+      // DW_OP_fbreg takes a signed LEB128. Compute its size from the labels.
+      loom::add_text(b, ".uleb128 2f-1f\n1:\n.byte 145\n.sleb128 {offset}\n2:\n");
+    }
+  }
+  if children { loom::add_text(b, ".byte 0\n"); }
+  loom::finish_text(b)
+}
+
+fn render(d: Info, tu: TransUnit, u: i64) -> Text {
+  let b = loom::text_builder();
+  let env = tu.env;
+  let t = Types { env: env, ids: Map[Text, i64](), pending: List[CType](), aliases: Map[i64, i64]() };
+  loom::add_text(b, lines(d));
+  loom::add_text(b, abbreviations());
+  loom::add_text(b, ".section .debug_ranges,\"\",@progbits\n.Lsc_ranges:\n");
+  for f in d.funcs { loom::add_text(b, ".quad .Lstogir_start{f.id},.Lstogir_end{f.id}\n"); }
+  loom::add_text(b, ".quad 0,0\n.section .debug_info,\"\",@progbits\n.Lsc_cu:\n.long .Lsc_end-.Lsc_version\n.Lsc_version:\n.short 4\n.long .Lsc_abbrev\n.byte 8\n");
+  let full = env.debug_level >= 2 and (len(d.funcs) > 0 or len(tu.globals) > 0 or len(env.debug_typedefs) > 0);
+  loom::add_text(b, if full { ".byte 1\n" } else { ".byte 32\n" });
+  loom::add_text(b, asciz(env.debug_source));
+  loom::add_text(b, asciz(be::working_directory()));
+  loom::add_text(b, ".asciz \"stogir-cc\"\n.short 29\n.long .Lsc_line,.Lsc_ranges\n");
+  if full {
+    // Keep the C name of a typedef'd record on pointers to that record.
+    let seen = Map[Text, bool]();
+    for i in 0..len(env.debug_typedefs) {
+      let alias = env.debug_typedefs[i];
+      if seen.has?(alias.name) { continue; }
+      seen.put(alias.name, true);
+      let id = type_id(t, alias.ty);
+      match alias.ty {
+        TyStruct(_) | TyUnion(_) | TyEnum(_) => {
+          if not t.aliases.has?(id) { t.aliases.put(id, i); }
+        }
+        _ => {}
+      }
+      loom::add_text(b, ".Lsc_alias{i}:\n.byte 17\n{asciz(alias.name)}.long .Lsc_type{id}-.Lsc_cu\n");
+    }
+    for f in d.funcs { loom::add_text(b, subprogram(t, f)); }
+    let defined = Map[Text, bool]();
+    for i in 0..be::symbol_count(u) {
+      if be::symbol_section(u, i) > 0 { defined.put(be::symbol_name(u, i), true); }
+    }
+    for g in tu.globals {
+      if g.is_tls or not defined.has?(g.sym_name) { continue; }
+      let external = if g.is_static { 0 } else { 1 };
+      loom::add_text(b, ".byte 7\n{asciz(g.name)}{type_ref(t, g.ty)}.byte {external},9,3\n.quad {g.sym_name}\n");
+    }
+    var i = 0;
+    while i < len(t.pending) {
+      loom::add_text(b, ".Lsc_type{i}:\n{describe(t, t.pending[i])}");
+      i += 1;
+    }
+    loom::add_text(b, ".byte 0\n");
+  }
+  loom::add_text(b, ".Lsc_end:\n");
+  loom::finish_text(b)
+}

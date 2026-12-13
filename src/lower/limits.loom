@@ -1,0 +1,257 @@
+// Nonnegative upper bounds for integer comparisons. A negative result
+// always means unknown. Only conversions that preserve the whole interval
+// [0, upper] propagate a bound.
+use c.analysis *;
+use c.bounds as bounds;
+use c.ast *;
+use c.types *;
+use c.conv *;
+use c.const as k;
+use c.gas as gas;
+use stogir_c.backend as be;
+
+record Program {
+  tu: TransUnit,
+  defs: Map[Text, FuncDef],
+  source_asm: i64,
+  scanned: bool,
+  opaque: Map[Text, bool],
+  bounds: Map[Text, Map[i64, i64]],
+  written: Map[Text, List[bool]],
+  locals: Map[Text, bounds::LocalBits],
+}
+
+record Scope {
+  program: Program,
+  locals: Map[i64, i64],
+}
+
+fn program(tu: TransUnit, defs: Map[Text, FuncDef]) -> Program {
+  Program {
+    tu: tu, defs: defs, source_asm: len(tu.file_asm), scanned: false, opaque: Map[Text, bool](),
+    bounds: Map[Text, Map[i64, i64]](), written: Map[Text, List[bool]](),
+    locals: Map[Text, bounds::LocalBits](),
+  }
+}
+
+fn scope(p: Program) -> Scope {
+  Scope { program: p, locals: Map[i64, i64]() }
+}
+
+fn other_references(p: Program) {
+  if p.scanned { return; }
+  p.scanned = true;
+  for name in p.tu.attributed {
+    if let Some(a) = p.tu.symbol_attrs.find(name) {
+      if a.alias != "" { p.opaque.put(a.alias, true); }
+      if a.weak or a.used or a.constructor_priority >= 0 or a.destructor_priority >= 0 {
+        p.opaque.put(name, true);
+      }
+    }
+  }
+  let assembly = gas::new_assembly();
+  // The i386 emitter appends generated functions to this list. Their
+  // direct calls have already been counted. Only user assembly can add
+  // opaque references that are invisible to the parser.
+  for i in 0..p.source_asm { gas::record_refs(assembly, p.tu.file_asm[i]); }
+  for s in p.tu.asm_templates { gas::record_refs(assembly, s); }
+  for name in assembly.refs { p.opaque.put(name, true); }
+}
+
+fn writes(p: Program, f: FuncDef) -> List[bool] {
+  if let Some(xs) = p.written.find(f.name) { return xs; }
+  let xs = List[bool]();
+  for _ in f.locals { xs.push(false); }
+  mark_addr_stmt(f.body, xs, xs);
+  p.written.put(f.name, xs);
+  xs
+}
+
+// Every reference to the internal definition must be one of the direct
+// calls we saw. A cycle, an unknown caller or an escaping function pointer
+// prevents using the result. Memoization bounds work on tall call graphs.
+fn parameter(p: Program, f: FuncDef, id: i64, depth: i64) -> i64 {
+  if not f.is_static or f.is_variadic or not f.has_body or f.references != f.direct_calls
+      or f.direct_calls == 0 or f.direct_calls != len(f.callers) or id < 0 or id >= len(f.params)
+      or f.params[id].id != id or depth >= 6 { return -1; }
+  other_references(p);
+  if p.opaque.has?(f.name) { return -1; }
+  let cache = match p.bounds.find(f.name) {
+    Some(c) => c
+    None => {
+      let c = Map[i64, i64]();
+      p.bounds.put(f.name, c);
+      c
+    }
+  };
+  if let Some(m) = cache.find(id) { return m; }
+  cache.put(id, -1);
+  var largest = 0;
+  for call in f.callers {
+    if id >= len(call.args) { return -1; }
+    let owner = match p.defs.find(call.owner) { Some(d) => d, None => return -1 };
+    let value = find_limit(scope(p), owner, writes(p, owner), call.args[id], depth+1);
+    if value < 0 or k::trunc_to_ty(p.tu.env, value, f.params[id].ty) != value { return -1; }
+    if value > largest { largest = value; }
+  }
+  cache.put(id, largest);
+  largest
+}
+
+// A wrapper may assign a local from several constant-returning helpers
+// before passing it on. Require a bound for every assignment, irrespective
+// of order. Address escapes, indirect writes and cycles are unknown.
+fn local_limit(s: Scope, f: FuncDef, written: List[bool], id: i64, depth: i64) -> i64 {
+  let p = s.program;
+  if depth >= 6 or f.locals[id].is_param { return -1; }
+  let info = match p.locals.find(f.name) {
+    Some(x) => x
+    None => {
+      let x = bounds::analyze(p.tu.env, f, written);
+      p.locals.put(f.name, x);
+      x
+    }
+  };
+  if info.taken[id] or info.unknown[id] or not info.seen[id] { return -1; }
+  var largest = -1;
+  for a in info.assignments {
+    if a.id != id { continue; }
+    let x = match a.value { Some(v) => v, None => return -1 };
+    let v = find_limit(s, f, written, x, depth + 1);
+    if v < 0 or k::trunc_to_ty(p.tu.env, v, f.locals[id].ty) != v { return -1; }
+    if v > largest { largest = v; }
+  }
+  largest
+}
+
+fn constant_return(p: Program, name: Text) -> i64 {
+  let f = match p.defs.find(name) { Some(d) => d, None => return -1 };
+  if not f.is_static or not f.has_body or not is_integer(f.ret_ty) { return -1; }
+  let stmt = match f.body {
+    SBlock(xs, _) if len(xs) == 1 => xs[0]
+    _ => return -1
+  };
+  let expr = match stmt { SReturn(Some(x), _) => x, _ => return -1 };
+  let v = k::eval_const(p.tu.env, expr);
+  if not v.ok or v.is_addr or v.is_float { return -1; }
+  k::trunc_to_ty(p.tu.env, v.iv, f.ret_ty)
+}
+
+fn find_limit(s: Scope, f: FuncDef, written: List[bool], e: Expr, depth: i64) -> i64 {
+  let t = expr_ty(e);
+  let env = s.program.tu.env;
+  if not is_integer(t) or is_atomic_object_ty(t) or is_volatile_ty(t) or type_size(env, t) > 8 { return -1; }
+  let v = k::eval_const(env, e);
+  if v.ok and not v.is_addr and not v.is_float { return v.iv; }
+  let limit = match e {
+    EVar(_, id, false, false, false, _, _) if id >= 0 and id < len(written) => {
+      if let Some(m) = s.locals.find(id) { return m; }
+      if depth > 0 and not f.locals[id].is_param { local_limit(s, f, written, id, depth) }
+      else if written[id] { -1 } else { parameter(s.program, f, id, depth) }
+    }
+    ECall(EVar(name, _, true, true, false, _, _), _, _, _) if depth > 0 => constant_return(s.program, name)
+    ECast(x, _, _) => find_limit(s, f, written, x, depth)
+    EBin(op, l, r, _, _) if op == BIN_ADD or op == BIN_SUB => {
+      let a = find_limit(s, f, written, l, depth);
+      let b = find_limit(s, f, written, r, depth);
+      if a < 0 or b < 0 { return -1; }
+      if op == BIN_ADD { a + b }
+      else {
+        let base = k::eval_const(env, l);
+        if base.ok and not base.is_float and not base.is_addr and a >= b { a } else { -1 }
+      }
+    }
+    _ => -1
+  };
+  if limit >= 0 and k::trunc_to_ty(env, limit, t) == limit { return limit; }
+  if is_unsigned_int(integer_storage(env, t)) and type_size(env, t) < 8 {
+    return be::bit_shr(-1, 64 - type_size(env, t) * 8);
+  }
+  -1
+}
+
+fn known(s: Scope, f: FuncDef, written: List[bool], e: Expr) -> i64 {
+  find_limit(s, f, written, e, 0)
+}
+
+fn initialize(s: Scope, f: FuncDef, written: List[bool], id: i64, t: CType, e: Expr) {
+  let m = known(s, f, written, e);
+  if m >= 0 and k::trunc_to_ty(s.program.tu.env, m, t) == m {
+    s.locals.put(id, m);
+  }
+}
+
+// Recognize a checked, unsigned field subsequently copied into a
+// nonescaping local. Only independent local copies can intervene.
+// The caller limits the fact to the next statement, excluding writes
+// to the copy and statements with alternate entry points.
+fn copy_source(x: Expr) -> Expr {
+  match x { ECast(y, _, _) => y, _ => x }
+}
+
+fn match_guard(env: TypeEnv, c: Expr, src: Expr, t: CType) -> i64 {
+  match c {
+    EBin(op, lhs, rhs, _, _) if op == BIN_GE or op == BIN_GT => {
+      let v = k::eval_const(env, rhs);
+      if not v.ok or v.is_float or v.is_addr or v.iv <= 0 { return -1; }
+      let m = if op == BIN_GE { v.iv - 1 } else { v.iv };
+      if k::trunc_to_ty(env, m, t) != m { return -1; }
+      match lhs {
+        EMember(EVar(_, id, false, false, false, _, _), false, off, false, _, _, _, false, lt, _)
+            if is_unsigned_int(integer_storage(env, lt)) and not is_volatile_ty(lt) and not is_atomic_object_ty(lt) => {
+          match copy_source(src) {
+            EMember(EVar(_, same, false, false, false, _, _), false, at, false, _, _, _, false, rt, _)
+                if same == id and at == off and types_compat(env, lt, rt)
+                  and k::trunc_to_ty(env, m, expr_ty(src)) == m => m
+            _ => -1
+          }
+        }
+        _ => -1
+      }
+    }
+    _ => -1
+  }
+}
+
+fn intervening_copy(taken: List[bool], s: Stmt) -> bool {
+  match s {
+    SExpr(EAssign(EVar(_, id, false, false, false, t, _), rhs, _, _), _)
+        if id >= 0 and not taken[id] and is_integer(t) and not is_volatile_ty(t) and not is_atomic_object_ty(t) =>
+      match copy_source(rhs) {
+        EVar(_, _, false, false, false, _, _) | EInt(_, _, _) => true
+        EMember(EVar(_, _, false, false, false, _, _), false, _, _, _, _, _, _, _, _) => true
+        _ => false
+      }
+    _ => false
+  }
+}
+
+fn checked_copy(s: Scope, taken: List[bool], ss: List[Stmt], i: i64) -> i64 {
+  if i < 2 { return -1; }
+  match ss[i-1] {
+    SExpr(EAssign(EVar(_, id, false, false, false, t, _), src, _, _), _)
+        if id >= 0 and not taken[id] and not s.locals.has?(id) and is_integer(t)
+           and not is_volatile_ty(t) and not is_atomic_object_ty(t) => {
+      match copy_source(src) { EMember(_, false, _, false, _, _, _, false, _, _) => {}, _ => return -1 }
+      var j = i-1;
+      while j > 0 and j >= i-8 {
+        j -= 1;
+        match ss[j] {
+          SIf(c, SReturn(_, _), None, _) => {
+            let m = match_guard(s.program.tu.env, c, src, t);
+            if m < 0 { return -1; }
+            let changes = List[bool]();
+            for _ in taken { changes.push(false); }
+            mark_addr_stmt(ss[i], changes, changes);
+            if changes[id] { return -1; }
+            s.locals.put(id, m);
+            return id;
+          }
+          _ => if not intervening_copy(taken, ss[j]) { return -1; }
+        }
+      }
+    }
+    _ => {}
+  }
+  -1
+}

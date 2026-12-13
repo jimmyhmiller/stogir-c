@@ -2,6 +2,24 @@
 #include <stdio.h>
 #include <stdint.h>
 
+#if defined(__linux__) && defined(__x86_64__)
+#include "aligned.h"
+
+static void check_alignment(int n) {
+  struct A32 a = {{10, 20, 30, 40}};
+  struct A64 b = {{1, 2, 3, 4, 5, 6, 7, 8}};
+  long first = take_aligned(a, b, 12);
+#ifdef TEST_DYNAMIC_FRAME
+  volatile char pad[n];
+#else
+  volatile char pad[96];
+#endif
+  pad[n-1] = 9;
+  long second = take_variadic(6, 1, 2, 3, 4, 5, 6, a, b, 123L);
+  printf("aligned=%ld,%ld,%d\n", first, second, pad[n-1]);
+}
+#endif
+
 struct Small { int a; short b; char c; };
 struct Pair { long a; long b; };
 struct Big { long a; long b; long c; long d; };
@@ -45,5 +63,15 @@ int main(void) {
   AnyArg whole = { .count = &cnt };
   printf("any=%ld,%ld,%ld,%ld\n", take_any(0, &nm, 2.0), take_any(1, "A", 1.0), take_any(2, &cnt, 0.5),
          take_any(2, whole, 3.0));
+#if defined(__linux__) && defined(__x86_64__)
+  extern __float128 mix128(double, __float128, long, __float128);
+  __float128 q = mix128(2.0, 1.0Q + 0x1p-112Q, 1, 3.0Q);
+  printf("quad=%a\n", (double)q);
+  __float128 wide = 1.0Q + 0x1p-112Q;
+  quad_int v = {3, 5, 7, 11};
+  if (!take_wide(2.5, 5, wide, v, wide, v, wide, v, wide, v, wide, v)) return 1;
+  volatile int size = 17;
+  for (int i = 0; i < 4; ++i) check_alignment(size + 16 * i);
+#endif
   return 0;
 }

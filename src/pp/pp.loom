@@ -1,6 +1,6 @@
 // ISO C11/C17 Translation Phase 4 Preprocessor:
 //   - Predefined target macros from c.spec + dynamic __FILE__/__LINE__/__COUNTER__
-//   - Object-like & function-like macros (variadic ..., named GNU args..., ,##__VA_ARGS__)
+//   - Object-like & function-like macros (variadic ..., __VA_OPT__, named GNU args..., ,##__VA_ARGS__)
 //   - Prosser hide-set ("blue paint") recursion prevention (C11 6.10.3.4)
 //   - # stringification & ## token pasting
 //   - #include, #include_next, #pragma once, computed #include
@@ -16,6 +16,11 @@ record Macro {
   name: Text,
   is_func: bool,
   has_paste: bool,
+  // Built on first use. Each entry is a parameter index, -1 for a
+  // literal token or -2 for __VA_OPT__. A shared singleton is the usual initial hide set.
+  slots: List[i64],
+  id: i64,
+  singleton: List[i64],
   params: List[Text],
   is_variadic: bool,
   va_name: Text,
@@ -29,18 +34,50 @@ record CondFrame {
   seen_else: bool,
 }
 
+record PrefixMap {
+  before: Text,
+  after: Text,
+}
+
 record PpConfig {
+  lex: LexMode,
+  assembler_input: bool,
+  no_predefs: bool,
+  freestanding: bool,
+  c90: bool,
+  stdc_version: Text,
+  code_bits: i64,
+  char_signed: bool,
+  prefix_maps: List[PrefixMap],
   target: Text,
   include_dirs: List[Text],     // -I dirs
   sys_include_dirs: List[Text], // builtin include/ + -isystem + SDK /usr/include
   cmdline_macros: List[Text],   // -D and -U as "#define ..." and "#undef ..." lines, in order
+  first_user_macro: i64,        // target options can override the built-in defaults
+  warnings_as_errors: bool,
   force_includes: List[Text],   // -include files
+  macro_includes: List[Text],   // -imacros files
+  dump_macros: i64,             // 1: final definitions (-dM), 2: directives in order (-dD)
+}
+
+record HidePair {
+  left: List[i64],
+  right: List[i64],
+  result: List[i64],
 }
 
 record PpState {
+  unions: List[HidePair],
+  deps: List[Text],
   cfg: PpConfig,
   search_dirs: List[Text],
   macros: Map[Text, Macro],
+  macro_ids: Map[Text, i64],
+  macro_bits: List[i64],
+  next_macro: i64,
+  saved_macros: Map[Text, List[Option[Macro]]],
+  macro_names: List[Text],
+  output: List[Token],
   pragma_once: Map[Text, bool],
   include_guards: Map[Text, Text], // file_path -> guard macro name (MI optimization)
   file_toks: Map[Text, List[Token]], // file_path -> cached lexed token stream
@@ -50,6 +87,9 @@ record PpState {
   errors: List[Text],
   cur_file: Text,
   line_offset: i64,
+  line_file: Text,
+  calendar: Text,
+  scratch: bool,
   do_time: bool,
   io_us: i64,
   lex_us: i64,
@@ -73,47 +113,187 @@ fn join_dir(dir: Text, rel: Text) -> Text {
   if dir[len(dir) - 1] == '/' { "{dir}{rel}" } else { "{dir}/{rel}" }
 }
 
-fn hide_contains(h: List[Text], name: Text) -> bool {
-  if len(h) == 0 { return false; }
-  for s in h { if s == name { return true; } }
+// Sorted immutable sets. A forwarded argument may already carry most of
+// the caller's names. Walk both lists once, sharing a superset if possible.
+fn hide_contains(h: List[i64], id: i64) -> bool {
+  for s in h {
+    if s == id { return true; }
+    if s > id { return false; }
+  }
   false
 }
 
-fn hide_union(a: List[Text], b: List[Text]) -> List[Text] {
+// Expanding a long argument often alternates between a small number of
+// hide sets. Cache immutable pairs by identity, checking both operands
+// on a hit. Each scratch batch gets a separate cache with the same lifetime.
+fn cached_union(st: PpState, a: List[i64], b: List[i64]) -> List[i64] {
   if len(a) == 0 { return b; }
-  if len(b) == 0 { return a; }
-  let out = List[Text]();
-  for s in a { out.push(s); }
-  for s in b {
-    if not hide_contains(out, s) { out.push(s); }
+  if len(b) == 0 or loom::same?(a, b) { return a; }
+  let slot = ((loom::handle(a) >> 3) ^ (loom::handle(b) >> 5)) & 511;
+  let table = st.unions;
+  if slot < len(table) {
+    let old = table[slot];
+    if loom::same?(old.left, a) and loom::same?(old.right, b) { return old.result; }
   }
+  let value = hide_union(a, b);
+  let pair = HidePair { left: a, right: b, result: value };
+  while slot >= len(table) { table.push(pair); }
+  table[slot] = pair;
+  value
+}
+
+fn hide_union(a: List[i64], b: List[i64]) -> List[i64] {
+  if len(a) == 0 { return b; }
+  if len(b) == 0 or loom::same?(a, b) { return a; }
+  let big = if len(a) >= len(b) { a } else { b };
+  let small = if len(a) >= len(b) { b } else { a };
+  var i = 0;
+  var j = 0;
+  while j < len(small) {
+    while i < len(big) and big[i] < small[j] { i += 1; }
+    if i == len(big) or big[i] != small[j] { break; }
+    i += 1;
+    j += 1;
+  }
+  if j == len(small) { return big; }
+  let out = List[i64]();
+  loom::reserve(out, len(big) + len(small) - j);
+  for k in 0..i { out.push(big[k]); }
+  while j < len(small) {
+    let elem = small[j];
+    while i < len(big) and big[i] < elem { out.push(big[i]); i += 1; }
+    out.push(elem);
+    if i < len(big) and big[i] == elem { i += 1; }
+    j += 1;
+  }
+  while i < len(big) { out.push(big[i]); i += 1; }
   out
 }
 
-fn hide_add(a: List[Text], name: Text) -> List[Text] {
+fn hide_macro(st: PpState, a: List[i64], m: Macro) -> List[i64] {
   if len(a) == 0 {
-    let out = List[Text]();
-    out.push(name);
-    return out;
+    if len(m.singleton) == 0 {
+      let temp = if st.scratch { loom::heap_arena_leave!() } else { 0 };
+      m.singleton.push(m.id);
+      if temp != 0 { loom::heap_arena_return!(temp); }
+    }
+    return m.singleton;
   }
-  let out = List[Text]();
-  for s in a { out.push(s); }
-  if not hide_contains(out, name) { out.push(name); }
+  var i = 0;
+  while i < len(a) and a[i] < m.id { i += 1; }
+  if i < len(a) and a[i] == m.id { return a; }
+  let out = List[i64]();
+  loom::reserve(out, len(a) + 1);
+  for j in 0..i { out.push(a[j]); }
+  out.push(m.id);
+  for j in i..len(a) { out.push(a[j]); }
   out
 }
 
-fn hide_intersect(a: List[Text], b: List[Text]) -> List[Text] {
-  if len(a) == 0 { return a; }
+fn hide_intersect(a: List[i64], b: List[i64]) -> List[i64] {
+  if len(a) == 0 or loom::same?(a, b) { return a; }
   if len(b) == 0 { return b; }
-  let out = List[Text]();
-  for s in a {
-    if hide_contains(b, s) { out.push(s); }
+  let small = if len(a) <= len(b) { a } else { b };
+  let big = if len(a) <= len(b) { b } else { a };
+  var i = 0;
+  var j = 0;
+  while j < len(small) {
+    while i < len(big) and big[i] < small[j] { i += 1; }
+    if i == len(big) or big[i] != small[j] { break; }
+    i += 1;
+    j += 1;
+  }
+  if j == len(small) { return small; }
+  let out = List[i64]();
+  loom::reserve(out, len(small) - 1);
+  for k in 0..j { out.push(small[k]); }
+  while i < len(big) and j < len(small) {
+    if big[i] < small[j] { i += 1; }
+    else {
+      if big[i] == small[j] { out.push(small[j]); i += 1; }
+      j += 1;
+    }
   }
   out
+}
+
+// C11 6.10.3 allows identical redefinitions. Whitespace between tokens
+// counts, but its amount and the locations of the tokens do not.
+fn same_definition(a: Macro, b: Macro) -> bool {
+  if a.is_func != b.is_func or a.is_variadic != b.is_variadic or a.va_name != b.va_name
+     or len(a.params) != len(b.params) or len(a.body) != len(b.body) { return false; }
+  for i in 0..len(a.params) {
+    if a.params[i] != b.params[i] { return false; }
+  }
+  for i in 0..len(a.body) {
+    if a.body[i].text != b.body[i].text or (i > 0 and a.body[i].has_space != b.body[i].has_space) {
+      return false;
+    }
+  }
+  true
+}
+
+// Macro dumps preserve replacement lists, including function signatures
+// and token boundaries. They must not expand references to other macros.
+fn dump_definition(m: Macro) -> Token {
+  let b = loom::text_builder();
+  loom::add_text(b, "#define {m.name}");
+  if m.is_func {
+    loom::add_byte(b, '(');
+    for i in 0..len(m.params) {
+      if i != 0 { loom::add_byte(b, ','); }
+      loom::add_text(b, m.params[i]);
+    }
+    if m.is_variadic {
+      if len(m.params) != 0 { loom::add_byte(b, ','); }
+      if m.va_name != "__VA_ARGS__" { loom::add_text(b, m.va_name); }
+      loom::add_text(b, "...");
+    }
+    loom::add_byte(b, ')');
+  }
+  for i in 0..len(m.body) {
+    if i == 0 or m.body[i].has_space { loom::add_byte(b, ' '); }
+    loom::add_text(b, m.body[i].text);
+  }
+  mk_tok(TkDirective, loom::finish_text(b), "", 0, false, false)
+}
+
+// Most identifiers in ordinary C text are not macro names. Keep a small
+// filter of all spellings ever defined in this translation unit, including
+// those saved by push_macro. Only negative results can skip a full lookup.
+fn macro_bit(name: Text) -> i64 {
+  let n = len(name);
+  if n == 0 { return 0; }
+  let h = n * 19391 + (name[0] as i64) * 761 + (name[n - 1] as i64) * 5437
+    + (name[n >> 1] as i64) * 271 + (name[n >> 2] as i64) * 1153;
+  h & 131071
+}
+
+fn macro_for(st: PpState, name: Text) -> Option[Macro] {
+  let b = macro_bit(name);
+  if (st.macro_bits[b >> 6] & (1 << (b & 63))) == 0 { return None; }
+  st.macros.find(name)
+}
+
+fn install_macro(st: PpState, m: Macro) {
+  // A hide set suppresses the name even across #undef, redefinition and
+  // push_macro/pop_macro. Keep one small integer per spelling for this TU.
+  if let Some(id) = st.macro_ids.find(m.name) {
+    m.id = id;
+  } else {
+    m.id = st.next_macro;
+    st.next_macro += 1;
+    st.macro_ids.put(m.name, m.id);
+    let b = macro_bit(m.name);
+    st.macro_bits[b >> 6] = st.macro_bits[b >> 6] | (1 << (b & 63));
+  }
+  st.macros.put(m.name, m);
+  if st.cfg.dump_macros == 1 { st.macro_names.push(m.name); }
+  if st.cfg.dump_macros == 2 { st.output.push(dump_definition(m)); }
 }
 
 fn define_simple(st: PpState, name: Text, value: Text) {
-  let raw = tokenize(value, "<built-in>");
+  let raw = tokenize(value, "<built-in>", st.cfg.lex, false);
   let body = List[Token]();
   for t in raw {
     match t.kind {
@@ -124,10 +304,10 @@ fn define_simple(st: PpState, name: Text, value: Text) {
       }
     }
   }
-  st.macros.put(name, Macro {
+  install_macro(st, Macro {
     name: name,
     is_func: false,
-    has_paste: false,
+    has_paste: false, slots: List[i64](), id: 0, singleton: List[i64](),
     params: List[Text](),
     is_variadic: false,
     va_name: "__VA_ARGS__",
@@ -137,12 +317,23 @@ fn define_simple(st: PpState, name: Text, value: Text) {
 
 fn pp_init(cfg: PpConfig) -> PpState {
   let sdirs = List[Text]();
+  let bits = List[i64]();
+  loom::reserve(bits, 2048);
+  for i in 0..2048 { bits.push(0); }
   for d in cfg.include_dirs { sdirs.push(d); }
   for d in cfg.sys_include_dirs { sdirs.push(d); }
   let st = PpState {
+    unions: List[HidePair](),
+    deps: List[Text](),
     cfg: cfg,
     search_dirs: sdirs,
     macros: Map[Text, Macro](),
+    macro_ids: Map[Text, i64](),
+    macro_bits: bits,
+    next_macro: 1,
+    saved_macros: Map[Text, List[Option[Macro]]](),
+    macro_names: List[Text](),
+    output: List[Token](),
     pragma_once: Map[Text, bool](),
     include_guards: Map[Text, Text](),
     file_toks: Map[Text, List[Token]](),
@@ -152,6 +343,9 @@ fn pp_init(cfg: PpConfig) -> PpState {
     errors: List[Text](),
     cur_file: "<stdin>",
     line_offset: 0,
+    line_file: "",
+    calendar: "",
+    scratch: false,
     do_time: be::env_get("STOGIR_TIME") != "",
     io_us: 0,
     lex_us: 0,
@@ -163,14 +357,29 @@ fn pp_init(cfg: PpConfig) -> PpState {
   let pnames = spec::target_predef_names(cfg.target);
   let pvals = spec::target_predef_vals(cfg.target);
   for i in 0..len(pnames) {
-    define_simple(st, pnames[i], pvals[i]);
+    let name = pnames[i];
+    var value = pvals[i];
+    if name == "__STDC_HOSTED__" {
+      if cfg.freestanding { value = "0"; }
+    } else if name == "__STDC_VERSION__" {
+      if cfg.assembler_input or cfg.c90 { continue; }
+      if cfg.stdc_version != "" { value = cfg.stdc_version; }
+    } else if name == "__STDC_UTF_16__" or name == "__STDC_UTF_32__" {
+      if cfg.assembler_input { continue; }
+    } else if name != "__STDC__" {
+      if cfg.no_predefs or (cfg.assembler_input and name == "__STDC_NO_THREADS__") { continue; }
+    }
+    define_simple(st, name, value);
   }
-  define_simple(st, "__VERSION__", "\"stogir-cc 0.1.0\"");
+  if cfg.assembler_input { define_simple(st, "__ASSEMBLER__", "1"); }
+  if not cfg.no_predefs { define_simple(st, "__VERSION__", "\"stogir-cc 0.1.0\""); }
   st
 }
 
 fn pp_error(st: PpState, file: Text, line: i64, msg: Text) {
+  let temp = if st.scratch { loom::heap_arena_leave!() } else { 0 };
   st.errors.push("{file}:{line}: error: {msg}");
+  if temp != 0 { loom::heap_arena_return!(temp); }
 }
 
 // ============================================================================
@@ -272,40 +481,74 @@ fn stringify_tokens(toks: List[Token], file: Text, line: i64, has_space: bool) -
     if i > 0 and t.has_space { loom::add_byte(b, ' '); }
     match t.kind {
       TkStr | TkChar => loom::add_text(b, escape_for_c_str(t.text))
-      _ => loom::add_text(b, t.text)
+      _ => loom::add_text(b, spelling(t))
     }
   }
   loom::add_byte(b, '"');
   mk_tok(TkStr, loom::finish_text(b), file, line, false, has_space)
 }
 
-fn paste_tokens(a: Token, b: Token) -> Token {
-  let combined = "{a.text}{b.text}";
-  let lexed = tokenize(combined, a.file);
-  if len(lexed) > 0 {
-    match lexed[0].kind {
-      TkEof => {
-        let t = clone_tok(a);
-        t.text = combined;
-        t.hide = hide_intersect(a.hide, b.hide);
-        return t;
-      }
-      _ => {
-        let t = lexed[0];
-        t.line = a.line;
-        t.bol = a.bol;
-        t.has_space = a.has_space;
-        t.hide = hide_intersect(a.hide, b.hide);
-        return t;
-      }
-    }
-  }
-  clone_tok(a)
+fn paste_tokens(cfg: PpConfig, a: Token, b: Token) -> Option[Token] {
+  let combined = "{spelling(a)}{spelling(b)}";
+  let lexed = tokenize(combined, a.file, cfg.lex, false);
+  // GAS permits pastes such as , ## arg and $ ## constant. A paste
+  // which is not a C token leaves both operands available for rescan,
+  // with no intervening space. A comma must still separate arguments.
+  if cfg.assembler_input and len(lexed) != 2 { return None; }
+  let t = if len(lexed) > 1 { lexed[0] } else { clone_tok(a) };
+  if len(lexed) != 2 { t.text = combined; }
+  t.line = a.line;
+  t.bol = a.bol;
+  t.has_space = a.has_space;
+  t.hide = hide_intersect(a.hide, b.hide);
+  Some(t)
 }
 
 // ============================================================================
 // Macro Expansion (Prosser hide-set algorithm, C11 6.10.3)
 // ============================================================================
+
+// Read the wall clock at most once per translation unit, and only on
+// demand. SOURCE_DATE_EPOCH gives a reproducible UTC date and time.
+fn calendar(st: PpState, t: Token) -> Text {
+  if st.calendar != "" { return st.calendar; }
+  let text = be::env_get("SOURCE_DATE_EPOCH");
+  var epoch = -1;
+  if len(text) > 0 {
+    epoch = 0;
+    for c in text {
+      if c < '0' or c > '9' { epoch = -1; break; }
+      epoch = epoch * 10 + (c as i64) - 48;
+      if epoch > 253402300799 { epoch = -1; break; }
+    }
+    if epoch < 0 {
+      pp_error(st, t.file, t.line, "SOURCE_DATE_EPOCH must be an integer between 0 and 253402300799");
+    }
+  }
+  let temp = if st.scratch { loom::heap_arena_leave!() } else { 0 };
+  st.calendar = be::calendar_time(epoch);
+  if temp != 0 { loom::heap_arena_return!(temp); }
+  if st.calendar == "" {
+    pp_error(st, t.file, t.line, "could not read calendar time");
+    st.calendar = "??? ?? ???? ??:??:??";
+  }
+  st.calendar
+}
+
+// Apply only to the strings emitted by path macros. Header lookup,
+// dependency files, line numbers and diagnostics use the original name.
+fn macro_path(cfg: PpConfig, path: Text) -> Text {
+  var i = len(cfg.prefix_maps);
+  while i > 0 {
+    i -= 1;
+    let m = cfg.prefix_maps[i];
+    let n = len(m.before);
+    if n <= len(path) and loom::slice_text(path, 0, n) == m.before {
+      return "{m.after}{loom::slice_text(path, n, len(path))}";
+    }
+  }
+  path
+}
 
 fn builtin_macro_expand(st: PpState, t: Token) -> Option[Token] {
   match t.text {
@@ -314,11 +557,11 @@ fn builtin_macro_expand(st: PpState, t: Token) -> Option[Token] {
       Some(mk_tok(TkNum, "{ln}", t.file, t.line, t.bol, t.has_space))
     }
     "__FILE__" => {
-      let esc = escape_for_c_str(t.file);
+      let esc = escape_for_c_str(macro_path(st.cfg, if st.line_file != "" { st.line_file } else { t.file }));
       Some(mk_tok(TkStr, "\"{esc}\"", t.file, t.line, t.bol, t.has_space))
     }
     "__BASE_FILE__" => {
-      let esc = escape_for_c_str(st.cur_file);
+      let esc = escape_for_c_str(macro_path(st.cfg, st.cur_file));
       Some(mk_tok(TkStr, "\"{esc}\"", t.file, t.line, t.bol, t.has_space))
     }
     "__COUNTER__" => {
@@ -330,8 +573,14 @@ fn builtin_macro_expand(st: PpState, t: Token) -> Option[Token] {
       let d = st.include_depth;
       Some(mk_tok(TkNum, "{d}", t.file, t.line, t.bol, t.has_space))
     }
-    "__DATE__" => Some(mk_tok(TkStr, "\"Dec 10 2026\"", t.file, t.line, t.bol, t.has_space))
-    "__TIME__" => Some(mk_tok(TkStr, "\"00:00:00\"", t.file, t.line, t.bol, t.has_space))
+    "__DATE__" => {
+      let date = loom::slice_text(calendar(st, t), 0, 11);
+      Some(mk_tok(TkStr, "\"{date}\"", t.file, t.line, t.bol, t.has_space))
+    }
+    "__TIME__" => {
+      let time = loom::slice_text(calendar(st, t), 12, 20);
+      Some(mk_tok(TkStr, "\"{time}\"", t.file, t.line, t.bol, t.has_space))
+    }
     _ => None
   }
 }
@@ -341,29 +590,135 @@ fn find_param_idx(m: Macro, name: Text) -> i64 {
     if m.params[i] == name { return i; }
   }
   if m.is_variadic and name == m.va_name { return len(m.params); }
+  if m.is_variadic and name == "__VA_OPT__" { return -2; }
   -1
 }
 
-fn substitute_macro(st: PpState, m: Macro, args: List[List[Token]], call_tok: Token, close_hide: List[Text]) -> List[Token] {
-  let new_hide = hide_add(hide_intersect(call_tok.hide, close_hide), m.name);
+// A parameter or replacement list can end in an empty macro preceded
+// by whitespace. The gap matters when the enclosing expansion is later
+// stringified, but it is never itself a token (not even for __VA_OPT__).
+record Expansion {
+  tokens: List[Token],
+  trailing: bool,
+}
+
+// Expand a parameter once per invocation. In particular, repeated uses must
+// see the same __COUNTER__. Stringified, pasted and unused arguments stay raw.
+fn expanded_arg(st: PpState, cache: List[Option[Expansion]], slot: i64, raw: List[Token], hide: List[i64]) -> Expansion {
+  while len(cache) <= slot { cache.push(None); }
+  if let Some(ts) = cache[slot] { return ts; }
+  // Clone only once, even when a parameter occurs several times in a
+  // large expansion. Adjacent tokens commonly have the same hide set.
+  let ts = List[Token]();
+  loom::reserve(ts, len(raw));
+  let trailing = expand_into(st, raw, 0, len(raw), ts, List[Token](), 0) == -2;
+  var prior = hide;
+  var combined = hide;
+  for k in 0..len(ts) {
+    let tok = ts[k];
+    if not loom::same?(prior, tok.hide) {
+      prior = tok.hide;
+      combined = cached_union(st, prior, hide);
+    }
+    if not loom::same?(combined, prior) {
+      let at = clone_tok(tok);
+      at.hide = combined;
+      ts[k] = at;
+    }
+  }
+  let arg = Expansion { tokens: ts, trailing: trailing };
+  cache[slot] = Some(arg);
+  arg
+}
+
+fn substitute_macro(st: PpState, m: Macro, args: List[List[Token]], call_tok: Token, close_hide: List[i64]) -> Expansion {
+  let new_hide = hide_macro(st, hide_intersect(call_tok.hide, close_hide), m);
   let body = m.body;
   let nb = len(body);
+  if len(m.slots) == 0 {
+    let temp = if st.scratch { loom::heap_arena_leave!() } else { 0 };
+    loom::reserve(m.slots, nb);
+    for t in body {
+      m.slots.push(match t.kind { TkIdent => find_param_idx(m, t.text), _ => -1 });
+    }
+    if temp != 0 { loom::heap_arena_return!(temp); }
+  }
+  let cache = List[Option[Expansion]]();
+  let repl = substitute_range(st, m, args, call_tok, new_hide, cache, 0, nb);
+  let out = repl.tokens;
+  if len(out) > 0 {
+    out[0].has_space = call_tok.has_space or out[0].has_space;
+    out[0].bol = call_tok.bol;
+  }
+  repl
+}
+
+// Return the index just past the balanced operand. Validate once at
+// definition time, including operands that will never be selected.
+fn va_opt_end(body: List[Token], start: i64) -> i64 {
+  if start + 1 >= len(body) or body[start + 1].text != "(" { return -1; }
+  var depth = 1;
+  for k in (start + 2)..len(body) {
+    let t = body[k].text;
+    if t == "__VA_OPT__" { return -1; }
+    if t == "(" { depth += 1; }
+    if t == ")" {
+      depth -= 1;
+      if depth == 0 {
+        if body[start + 2].text == "##" or body[k - 1].text == "##" { return -1; }
+        return k + 1;
+      }
+    }
+  }
+  -1
+}
+
+// C23 tests the expanded argument for emptiness. The substitution inside
+// the parentheses shares the caller's cache but forms a separate operand
+// for # and ##, including an empty placemarker when the test fails.
+fn va_opt(st: PpState, m: Macro, args: List[List[Token]], call_tok: Token, hide: List[i64],
+          cache: List[Option[Expansion]], start: i64, end: i64) -> List[Token] {
+  let va = len(m.params);
+  if va >= len(args) or len(expanded_arg(st, cache, va, args[va], hide).tokens) == 0 {
+    return List[Token]();
+  }
+  substitute_range(st, m, args, call_tok, hide, cache, start + 2, end - 1).tokens
+}
+
+fn substitute_range(st: PpState, m: Macro, args: List[List[Token]], call_tok: Token, new_hide: List[i64],
+                    cache: List[Option[Expansion]], start: i64, nb: i64) -> Expansion {
+  let body = m.body;
   let out = List[Token]();
-  var i = 0;
+  var i = start;
+  loom::reserve(out, nb - start);
+  var placemarker = false;
+  var gap = false;
   while i < nb {
-    let t = body[i];
+    let t = spaced(body[i], gap);
+    gap = false;
     // # param stringification
     if m.is_func and t.text == "#" and i + 1 < nb {
-      let nxt = body[i + 1];
-      let pi = match nxt.kind { TkIdent => find_param_idx(m, nxt.text), _ => -1 };
-      if pi >= 0 {
-        let arg = if pi < len(args) { args[pi] } else { List[Token]() };
+      let pi = m.slots[i + 1];
+      if pi != -1 {
+        let after = if pi == -2 { va_opt_end(body, i + 1) } else { i + 2 };
+        let arg = if pi == -2 { va_opt(st, m, args, call_tok, new_hide, cache, i + 1, after) }
+                  else if pi < len(args) { args[pi] } else { List[Token]() };
         let st_tok = stringify_tokens(arg, call_tok.file, call_tok.line, t.has_space);
         st_tok.hide = new_hide;
         out.push(st_tok);
-        i += 2;
+        i = after;
         continue;
       }
+    }
+
+    if m.slots[i] == -2 {
+      let after = va_opt_end(body, i);
+      let part = va_opt(st, m, args, call_tok, new_hide, cache, i, after);
+      placemarker = len(part) == 0 and after < nb and body[after].text == "##";
+      if len(part) > 0 { part[0].has_space = t.has_space; }
+      for x in part { out.push(x); }
+      i = after;
+      continue;
     }
 
     // GNU comma elision: `, ## __VA_ARGS__`
@@ -371,7 +726,7 @@ fn substitute_macro(st: PpState, m: Macro, args: List[List[Token]], call_tok: To
        and body[i + 1].text == "##" and body[i + 2].text == m.va_name {
       let va_idx = len(m.params);
       let va_arg = if va_idx < len(args) { args[va_idx] } else { List[Token]() };
-      if len(va_arg) == 0 {
+      if va_idx >= len(args) {
         i += 3;
         continue;
       } else {
@@ -380,6 +735,8 @@ fn substitute_macro(st: PpState, m: Macro, args: List[List[Token]], call_tok: To
         ct.line = call_tok.line;
         ct.hide = hide_union(ct.hide, new_hide);
         out.push(ct);
+        // Like any paste operand these tokens remain raw until rescan.
+        // A nested macro may paste them again before they expand.
         for k in 0..len(va_arg) {
           let at = clone_tok(va_arg[k]);
           at.hide = hide_union(at.hide, new_hide);
@@ -392,11 +749,14 @@ fn substitute_macro(st: PpState, m: Macro, args: List[List[Token]], call_tok: To
 
     // Check if followed by `##` (do NOT pre-expand operand of ##)
     let next_is_paste = i + 1 < nb and body[i + 1].text == "##";
-    let pi = if m.is_func { match t.kind { TkIdent => find_param_idx(m, t.text), _ => -1 } } else { -1 };
+    let pi = m.slots[i];
 
     if pi >= 0 {
       let raw_arg = if pi < len(args) { args[pi] } else { List[Token]() };
       if next_is_paste {
+        // An empty operand of ## is a placemarker, so it cannot accidentally
+        // paste the previous, unrelated token into the next operand.
+        placemarker = len(raw_arg) == 0;
         if len(raw_arg) > 0 {
           for k in 0..len(raw_arg) {
             let at = clone_tok(raw_arg[k]);
@@ -408,12 +768,19 @@ fn substitute_macro(st: PpState, m: Macro, args: List[List[Token]], call_tok: To
         continue;
       } else {
         // C11 6.10.3.1: Argument is completely macro-expanded BEFORE substitution
-        let exp_arg = expand_tokens(st, raw_arg, 0);
+        let arg = expanded_arg(st, cache, pi, raw_arg, new_hide);
+        let exp_arg = arg.tokens;
+        gap = arg.trailing or (len(exp_arg) == 0 and t.has_space);
         for k in 0..len(exp_arg) {
-          let at = clone_tok(exp_arg[k]);
-          if k == 0 { at.has_space = t.has_space; }
-          at.hide = hide_union(at.hide, new_hide);
-          out.push(at);
+          // The first token is the only one whose whitespace or BOL
+          // may be overwritten by the enclosing expansion.
+          if k == 0 and (len(out) == 0 or (t.has_space and not exp_arg[k].has_space)) {
+            let at = clone_tok(exp_arg[k]);
+            at.has_space = t.has_space or at.has_space;
+            out.push(at);
+          } else {
+            out.push(exp_arg[k]);
+          }
         }
         i += 1;
         continue;
@@ -423,23 +790,32 @@ fn substitute_macro(st: PpState, m: Macro, args: List[List[Token]], call_tok: To
     // Handle `##` pasting
     if t.text == "##" and i + 1 < nb {
       let rhs_raw = body[i + 1];
-      let rpi = if m.is_func { match rhs_raw.kind { TkIdent => find_param_idx(m, rhs_raw.text), _ => -1 } } else { -1 };
-      let rhs_toks = List[Token]();
+      let rpi = m.slots[i + 1];
+      let after = if rpi == -2 { va_opt_end(body, i + 1) } else { i + 2 };
+      let rhs_toks = if rpi == -2 { va_opt(st, m, args, call_tok, new_hide, cache, i + 1, after) }
+                     else { List[Token]() };
       if rpi >= 0 {
         let ra = if rpi < len(args) { args[rpi] } else { List[Token]() };
         for x in ra { rhs_toks.push(clone_tok(x)); }
-      } else {
+      } else if rpi != -2 {
         let rt = clone_tok(rhs_raw);
         rt.file = call_tok.file;
         rt.line = call_tok.line;
         rhs_toks.push(rt);
       }
-      if len(out) > 0 and len(rhs_toks) > 0 {
+      if not placemarker and len(out) > 0 and len(rhs_toks) > 0 {
         let lhs = out[len(out) - 1];
         out.pop();
-        let pasted = paste_tokens(lhs, rhs_toks[0]);
-        pasted.hide = hide_union(pasted.hide, new_hide);
-        out.push(pasted);
+        if let Some(pasted) = paste_tokens(st.cfg, lhs, rhs_toks[0]) {
+          pasted.hide = hide_union(pasted.hide, new_hide);
+          out.push(pasted);
+        } else {
+          lhs.hide = hide_union(lhs.hide, new_hide);
+          out.push(lhs);
+          rhs_toks[0].has_space = false;
+          rhs_toks[0].hide = hide_union(rhs_toks[0].hide, new_hide);
+          out.push(rhs_toks[0]);
+        }
         for k in 1..len(rhs_toks) {
           let rt = rhs_toks[k];
           rt.hide = hide_union(rt.hide, new_hide);
@@ -451,22 +827,15 @@ fn substitute_macro(st: PpState, m: Macro, args: List[List[Token]], call_tok: To
           out.push(rt);
         }
       }
-      i += 2;
+      placemarker = placemarker and len(rhs_toks) == 0 and after < nb and body[after].text == "##";
+      i = after;
       continue;
     }
 
-    let ct = clone_tok(t);
-    ct.file = call_tok.file;
-    ct.line = call_tok.line;
-    ct.hide = hide_union(ct.hide, new_hide);
-    out.push(ct);
+    out.push(mk_tok_h(t.kind, t.text, call_tok.file, call_tok.line, false, t.has_space, new_hide));
     i += 1;
   }
-  if len(out) > 0 {
-    out[0].has_space = call_tok.has_space;
-    out[0].bol = call_tok.bol;
-  }
-  out
+  Expansion { tokens: out, trailing: gap }
 }
 
 record ArgsParse {
@@ -474,7 +843,7 @@ record ArgsParse {
   args: List[List[Token]],
   new_pend_len: i64,
   new_pos: i64,
-  close_hide: List[Text],
+  close_hide: List[i64],
 }
 
 // O(arg_tokens) non-destructive stream macro argument scanner reading from `pend` (LIFO) then `input[pos..end]`.
@@ -491,17 +860,17 @@ fn parse_macro_args_stream(pend: List[Token], input: List[Token], pos: i64, end:
     i_idx += 1;
     x
   } else {
-    return ArgsParse { ok: false, args: List[List[Token]](), new_pend_len: len(pend), new_pos: pos, close_hide: List[Text]() };
+    return ArgsParse { ok: false, args: List[List[Token]](), new_pend_len: len(pend), new_pos: pos, close_hide: List[i64]() };
   };
   if first.text != "(" {
-    return ArgsParse { ok: false, args: List[List[Token]](), new_pend_len: len(pend), new_pos: pos, close_hide: List[Text]() };
+    return ArgsParse { ok: false, args: List[List[Token]](), new_pend_len: len(pend), new_pos: pos, close_hide: List[i64]() };
   }
   let raw_args = List[List[Token]]();
   var cur = List[Token]();
   var depth = 0;
   var saw_any = false;
   while p_idx >= 0 or i_idx < end {
-    let t = if p_idx >= 0 {
+    let raw = if p_idx >= 0 {
       let x = pend[p_idx];
       p_idx -= 1;
       x
@@ -510,6 +879,14 @@ fn parse_macro_args_stream(pend: List[Token], input: List[Token], pos: i64, end:
       i_idx += 1;
       x
     };
+    // A newline inside an argument contributes whitespace, not the
+    // start of another output line or assembler instruction.
+    let t = if raw.bol {
+      let plain = clone_tok(raw);
+      plain.bol = false;
+      plain.has_space = true;
+      plain
+    } else { raw };
     if t.text == "(" {
       depth += 1;
       cur.push(t);
@@ -519,9 +896,12 @@ fn parse_macro_args_stream(pend: List[Token], input: List[Token], pos: i64, end:
         if saw_any or len(m.params) > 0 or m.is_variadic {
           raw_args.push(cur);
         }
-        let final_args = List[List[Token]]();
         let nfixed = len(m.params);
-        if m.is_variadic {
+        if not m.is_variadic or (saw_any and len(raw_args) == nfixed + 1) {
+          return ArgsParse { ok: true, args: raw_args, new_pend_len: p_idx + 1, new_pos: i_idx, close_hide: t.hide };
+        }
+        let final_args = List[List[Token]]();
+        {
           for k in 0..nfixed {
             if k < len(raw_args) { final_args.push(raw_args[k]); }
             else { final_args.push(List[Token]()); }
@@ -533,9 +913,8 @@ fn parse_macro_args_stream(pend: List[Token], input: List[Token], pos: i64, end:
             }
             for x in raw_args[k] { va.push(x); }
           }
-          final_args.push(va);
-        } else {
-          for a in raw_args { final_args.push(a); }
+          // GNU comma elision distinguishes omitted from explicitly empty.
+          if saw_any and len(raw_args) > nfixed { final_args.push(va); }
         }
         return ArgsParse { ok: true, args: final_args, new_pend_len: p_idx + 1, new_pos: i_idx, close_hide: t.hide };
       }
@@ -550,48 +929,95 @@ fn parse_macro_args_stream(pend: List[Token], input: List[Token], pos: i64, end:
       saw_any = true;
     }
   }
-  ArgsParse { ok: false, args: List[List[Token]](), new_pend_len: len(pend), new_pos: pos, close_hide: List[Text]() }
+  ArgsParse { ok: false, args: List[List[Token]](), new_pend_len: len(pend), new_pos: pos, close_hide: List[i64]() }
 }
 
-fn expand_into(st: PpState, input: List[Token], start: i64, end: i64, out: List[Token], pend: List[Token], depth: i64) {
+// Source, replacement and argument tokens may all be shared.
+fn spaced(t: Token, gap: bool) -> Token {
+  if not gap or t.has_space { return t; }
+  let copy = clone_tok(t);
+  copy.has_space = true;
+  copy
+}
+
+// A nonnegative return resumes a batch. Negative results indicate
+// completion, with -2 preserving a final whitespace gap for the caller.
+fn expand_into(st: PpState, input: List[Token], start: i64, end: i64, out: List[Token], pend: List[Token], depth: i64) -> i64 {
   if depth > 64 {
     for k in start..end { out.push(input[k]); }
-    return;
+    return -1;
   }
   // Forward cursor `pos` over `input[start..end]`, plus reusable LIFO `pend` stack only when macros expand.
-  let base_pend = len(pend);
+  let base_pend = 0;
   var pos = start;
+  var gap = false;
+  var begin = false;
+  var trailing = false;
+  let limit = if depth < 0 { len(out) + 131072 } else { 9223372036854775807 };
   while len(pend) > base_pend or pos < end {
-    let t = if len(pend) > base_pend {
+    if not gap and not begin and len(out) >= limit and len(pend) < 8192 { return pos; }
+    let next = if len(pend) > base_pend {
       let x = pend[len(pend) - 1];
       pend.pop();
       x
     } else {
       let x = input[pos];
       pos += 1;
-      x
+      // Whitespace before the first raw argument token belongs to
+      // the invocation. Internal gaps created on rescan are retained.
+      if depth >= 0 and pos == start + 1 and x.has_space {
+        let first = clone_tok(x);
+        first.has_space = false;
+        first
+      } else { x }
     };
+    let t = if begin and not next.bol {
+      let first = clone_tok(next);
+      first.bol = true;
+      first.has_space = first.has_space or gap;
+      first
+    } else { spaced(next, gap) };
+    gap = false;
+    begin = false;
     match t.kind {
       TkIdent => {
         let nm = t.text;
         // Fast gate: only check _Pragma and builtin __* macros when identifier starts with '_'
         if len(nm) >= 7 and nm[0] == '_' {
+          // Feature queries can occur after macro expansion and in ordinary
+          // C expressions as well as in preprocessing conditionals.
+          if query_macro(nm) and not st.macros.has?(nm) {
+            let m = Macro { name: nm, is_func: true, has_paste: false, slots: List[i64](), id: 0, singleton: List[i64](), params: ["name"],
+              is_variadic: false, va_name: "", body: List[Token]() };
+            let args = parse_macro_args_stream(pend, input, pos, end, m);
+            if args.ok and len(args.args) == 1 and len(args.args[0]) > 0 {
+              while len(pend) > args.new_pend_len { pend.pop(); }
+              pos = args.new_pos;
+              let ok = query_result(st, nm, args.args[0][0].text);
+              out.push(mk_tok(TkNum, if ok { "1" } else { "0" }, t.file, t.line, false, t.has_space));
+              continue;
+            }
+          }
           // C99/C11 _Pragma("...") operator
           if nm == "_Pragma" {
-            let nxt_is_lp = if len(pend) > base_pend { pend[len(pend) - 1].text == "(" }
-                            else if pos < end { input[pos].text == "(" }
-                            else { false };
-            if nxt_is_lp and ((len(pend) - base_pend) + (end - pos)) >= 3 {
-              if len(pend) > base_pend { pend.pop(); } else { pos += 1; } // '('
-              let str_tok = if len(pend) > base_pend { let s = pend[len(pend) - 1]; pend.pop(); s }
-                            else { let s = input[pos]; pos += 1; s };
-              if len(pend) > base_pend and pend[len(pend) - 1].text == ")" { pend.pop(); }
-              else if len(pend) == base_pend and pos < end and input[pos].text == ")" { pos += 1; }
-              let lit = decode_string_parts([str_tok.text]);
+            // Its operand may itself be an invocation, e.g. _Pragma(STR(...)).
+            let pragma = Macro { name: nm, is_func: true, has_paste: false, slots: List[i64](), id: 0, singleton: List[i64](), params: ["s"],
+              is_variadic: false, va_name: "", body: List[Token]() };
+            let ap = parse_macro_args_stream(pend, input, pos, end, pragma);
+            if ap.ok {
+              while len(pend) > ap.new_pend_len { pend.pop(); }
+              pos = ap.new_pos;
+              let arg = expand_tokens(st, ap.args[0], depth + 1);
+              if len(ap.args) != 1 or len(arg) != 1 or not (match arg[0].kind { TkStr => true, _ => false }) {
+                pp_error(st, t.file, t.line, "_Pragma requires a string literal");
+                continue;
+              }
+              let lit = decode_string_parts([arg[0].text]);
               let pb = loom::text_builder();
               for k in 0..len(lit.bytes) - 1 { loom::add_byte(pb, lit.bytes[k] as u8); }
               let ptxt = loom::finish_text(pb);
-              let ptoks = tokenize(ptxt, t.file);
+              let ptoks = tokenize(ptxt, t.file, st.cfg.lex, false);
+              pragma_macro(st, ptoks, 0, len(ptoks));
               let maybe_pack = check_pragma_pack(ptoks, t.file, t.line);
               if let Some(pt) = maybe_pack { out.push(pt); }
               if let Some(vt) = check_pragma_visibility(ptoks, t.file, t.line) { out.push(vt); }
@@ -605,18 +1031,18 @@ fn expand_into(st: PpState, input: List[Token], start: i64, end: i64, out: List[
             }
           }
         }
-        if len(t.hide) > 0 and hide_contains(t.hide, nm) {
-          out.push(t);
-          continue;
-        }
-        if let Some(m) = st.macros.find(nm) {
+        if let Some(m) = macro_for(st, nm) {
+          if len(t.hide) > 0 and hide_contains(t.hide, m.id) {
+            out.push(t);
+            continue;
+          }
           if not m.is_func {
             let body = m.body;
             let nb = len(body);
-            if nb == 0 { continue; }
+            if nb == 0 { gap = t.has_space; begin = t.bol; continue; }
             if not m.has_paste {
               // Fast path for object-like macros without `##`: push directly onto `pend` with zero intermediate lists!
-              let new_hide = hide_add(t.hide, m.name);
+              let new_hide = hide_macro(st, t.hide, m);
               var r = nb - 1;
               while r >= 0 {
                 let bt = body[r];
@@ -628,14 +1054,14 @@ fn expand_into(st: PpState, input: List[Token], start: i64, end: i64, out: List[
                   bol: if r == 0 { t.bol } else { false },
                   has_space: if r == 0 { t.has_space } else { bt.has_space },
                   hide: hide_union(bt.hide, new_hide),
-                  pragma_arg: bt.pragma_arg,
                 };
                 pend.push(ct);
                 r -= 1;
               }
               continue;
             }
-            let repl = substitute_macro(st, m, List[List[Token]](), t, t.hide);
+            let repl = substitute_macro(st, m, List[List[Token]](), t, t.hide).tokens;
+            if len(repl) == 0 { gap = t.has_space; begin = t.bol; continue; }
             var r = len(repl) - 1;
             while r >= 0 { pend.push(repl[r]); r -= 1; }
             continue;
@@ -649,11 +1075,33 @@ fn expand_into(st: PpState, input: List[Token], start: i64, end: i64, out: List[
               if ap.ok {
                 while len(pend) > ap.new_pend_len { pend.pop(); }
                 pos = ap.new_pos;
-                if len(m.body) == 0 { continue; }
-                let repl = substitute_macro(st, m, ap.args, t, ap.close_hide);
+                if len(m.body) == 0 { gap = t.has_space; begin = t.bol; continue; }
+                let expansion = substitute_macro(st, m, ap.args, t, ap.close_hide);
+                let repl = expansion.tokens;
+                if len(repl) == 0 { gap = t.has_space or expansion.trailing; begin = t.bol; continue; }
+                if expansion.trailing {
+                  // Put the gap on the next token before pushing the
+                  // replacement. A following '(' must still be visible.
+                  if len(pend) > 0 {
+                    pend[len(pend) - 1] = spaced(pend[len(pend) - 1], true);
+                  } else if pos < end {
+                    pend.push(spaced(input[pos], true));
+                    pos += 1;
+                  } else { trailing = true; }
+                }
                 var r = len(repl) - 1;
                 while r >= 0 { pend.push(repl[r]); r -= 1; }
                 continue;
+              } else if depth < 0 {
+                // A directive can split an invocation. Retain only the open
+                // invocation in reverse order and resume at the next chunk.
+                let rest = List[Token]();
+                while len(pend) > 0 { rest.push(pend[len(pend) - 1]); pend.pop(); }
+                var k = end;
+                while k > pos { k -= 1; pend.push(input[k]); }
+                while len(rest) > 0 { pend.push(rest[len(rest) - 1]); rest.pop(); }
+                pend.push(t);
+                return -1;
               }
             }
           }
@@ -663,11 +1111,98 @@ fn expand_into(st: PpState, input: List[Token], start: i64, end: i64, out: List[
       _ => out.push(t)
     }
   }
+  if trailing or gap { -2 } else { -1 }
+}
+
+// A single macro invocation can expand to millions of tokens. Once a
+// run crosses the limit above, release intermediate arguments, rescans
+// and hide sets in batches. Only final tokens and the rescan stack live
+// across batches. Lazy macro metadata, diagnostics and the calendar
+// cache allocate in the enclosing translation unit even during a batch.
+record Keep {
+  strings: Map[Text, Text],
+  lo: i64,
+  hi: i64,
+  ident: TokKind,
+  number: TokKind,
+  punct: TokKind,
+  str: TokKind,
+  chr: TokKind,
+}
+
+fn keep_text(keep: Keep, s: Text) -> Text {
+  // Nearly all text is still a slice of a source file. Only generated
+  // spellings (pastes, stringification, builtins) can belong to this batch.
+  if len(s) == 0 { return ""; }
+  if not loom::text_in_range?(s, keep.lo, keep.hi) { return s; }
+  if let Some(x) = keep.strings.find(s) { return x; }
+  let b = loom::text_builder();
+  loom::add_text(b, s);
+  let x = loom::finish_text(b);
+  keep.strings.put(x, x);
+  x
+}
+
+fn keep_token(keep: Keep, t: Token, hide: List[i64]) -> Token {
+  let kind = match t.kind {
+    TkIdent => keep.ident
+    TkNum => keep.number
+    TkPunct => keep.punct
+    TkDigraph(x) => TkDigraph(keep_text(keep, x))
+    TkStr => keep.str
+    TkChar => keep.chr
+    TkDirective => TkDirective
+    TkEof => TkEof
+    TkPragmaPack(x) => TkPragmaPack(keep_text(keep, x))
+    TkPragmaVis(x) => TkPragmaVis(keep_text(keep, x))
+  };
+  mk_tok_h(kind, keep_text(keep, t.text), keep_text(keep, t.file), t.line, t.bol, t.has_space, hide)
+}
+
+fn expand_run(st: PpState, input: List[Token], start: i64, end: i64, out: List[Token], pend: List[Token]) {
+  var pos = expand_into(st, input, start, end, out, pend, -1);
+  if pos < 0 { return; }
+  let keep = Keep {
+    strings: Map[Text, Text](), lo: 0, hi: 0,
+    ident: TkIdent, number: TkNum, punct: TkPunct, str: TkStr, chr: TkChar,
+  };
+  let empty = List[i64]();
+  while pos >= 0 {
+    let parent = st.unions;
+    let before = loom::heap_arena_open!();
+    st.unions = List[HidePair]();
+    st.scratch = true;
+    let batch = List[Token]();
+    let stack = List[Token]();
+    loom::reserve(batch, 131072);
+    for t in pend { stack.push(t); }
+    pos = expand_into(st, input, pos, end, batch, stack, -1);
+    st.scratch = false;
+    st.unions = parent;
+    let temp = loom::heap_arena_close!(before);
+    keep.lo = loom::heap_arena_bound(temp, false);
+    keep.hi = loom::heap_arena_bound(temp, true);
+    for t in batch { out.push(keep_token(keep, t, empty)); }
+    while len(pend) > 0 { pend.pop(); }
+    var prior = empty;
+    var saved = empty;
+    for t in stack {
+      if not loom::same?(prior, t.hide) {
+        prior = t.hide;
+        saved = List[i64]();
+        loom::reserve(saved, len(t.hide));
+        for id in t.hide { saved.push(id); }
+      }
+      pend.push(keep_token(keep, t, saved));
+    }
+    loom::heap_arena_free!(temp);
+  }
 }
 
 fn expand_tokens(st: PpState, input: List[Token], depth: i64) -> List[Token] {
   let out = List[Token]();
   let pend = List[Token]();
+  loom::reserve(out, len(input));
   expand_into(st, input, 0, len(input), out, pend, depth);
   out
 }
@@ -675,6 +1210,48 @@ fn expand_tokens(st: PpState, input: List[Token], depth: i64) -> List[Token] {
 // ============================================================================
 // #pragma pack(...) recognition
 // ============================================================================
+
+// push_macro records even an absent definition. Stacks for different
+// names may be interleaved, and an unmatched pop has no effect.
+fn pragma_macro(st: PpState, toks: List[Token], pos: i64, end: i64) {
+  if pos + 4 > end { return; }
+  let op = toks[pos].text;
+  if op != "push_macro" and op != "pop_macro" { return; }
+  if toks[pos + 1].text != "(" or toks[pos + 3].text != ")" { return; }
+  let arg = toks[pos + 2];
+  match arg.kind { TkStr => {} _ => return }
+  // _Pragma can run in a temporary macro expansion arena. The name and
+  // the saved definitions have to survive the rest of this translation.
+  let temp = if st.scratch { loom::heap_arena_leave!() } else { 0 };
+  let lit = decode_string_parts([arg.text]);
+  let b = loom::text_builder();
+  for i in 0..len(lit.bytes) - 1 { loom::add_byte(b, lit.bytes[i] as u8); }
+  let name = loom::finish_text(b);
+  if op == "push_macro" {
+    let stack = match st.saved_macros.find(name) {
+      Some(xs) => xs
+      None => {
+        let xs = List[Option[Macro]]();
+        st.saved_macros.put(name, xs);
+        xs
+      }
+    };
+    stack.push(st.macros.find(name));
+  } else if let Some(stack) = st.saved_macros.find(name) {
+    if len(stack) > 0 {
+      let prev = stack[len(stack) - 1];
+      stack.pop();
+      if st.cfg.dump_macros == 2 and st.macros.has?(name) {
+        st.output.push(mk_tok(TkDirective, "#undef {name}", "", 0, false, false));
+      }
+      match prev {
+        Some(m) => { st.macros.put(name, m); }
+        None => { loom::remove(st.macros, name); }
+      }
+    }
+  }
+  if temp != 0 { loom::heap_arena_return!(temp); }
+}
 
 fn check_pragma_pack(toks: List[Token], file: Text, line: i64) -> Option[Token] {
   // Recognizes: pack(), pack(N), pack(push), pack(push, N), pack(pop)
@@ -696,9 +1273,7 @@ fn check_pragma_pack(toks: List[Token], file: Text, line: i64) -> Option[Token] 
     }
     i += 1;
   }
-  let pt = mk_tok(TkPragmaPack, "#pragma_pack", file, line, false, false);
-  pt.pragma_arg = loom::finish_text(b);
-  Some(pt)
+  Some(mk_tok(TkPragmaPack(loom::finish_text(b)), "#pragma_pack", file, line, false, false))
 }
 
 // `#pragma GCC visibility push(V)` and `pop`: a synthetic token carrying V, or
@@ -713,15 +1288,12 @@ fn check_pragma_visibility(toks: List[Token], file: Text, line: i64) -> Option[T
     }
   }
   if n < 3 or toks[0].text != "GCC" or toks[1].text != "visibility" { return None; }
-  let pt = mk_tok(TkPragmaVis, "#pragma_visibility", file, line, false, false);
-  if toks[2].text == "pop" and n == 3 {
-    pt.pragma_arg = "";
+  let arg = if toks[2].text == "pop" and n == 3 {
+    ""
   } else if toks[2].text == "push" and n == 6 and toks[3].text == "(" and toks[5].text == ")" {
-    pt.pragma_arg = toks[4].text;
-  } else {
-    pt.pragma_arg = "?";
-  }
-  Some(pt)
+    toks[4].text
+  } else { "?" };
+  Some(mk_tok(TkPragmaVis(arg), "#pragma_visibility", file, line, false, false))
 }
 
 // ============================================================================
@@ -734,6 +1306,7 @@ record PpVal {
 }
 
 record PpEval {
+  char_signed: bool,
   toks: List[Token],
   pos: i64,
 }
@@ -753,8 +1326,8 @@ fn pe_match(e: PpEval, s: Text) -> bool {
   if pe_peek(e).text == s { e.pos += 1; true } else { false }
 }
 
-fn eval_pp_expr(toks: List[Token]) -> i64 {
-  let e = PpEval { toks: toks, pos: 0 };
+fn eval_pp_expr(toks: List[Token], char_signed: bool) -> i64 {
+  let e = PpEval { toks: toks, pos: 0, char_signed: char_signed };
   pe_ternary(e).v
 }
 
@@ -948,7 +1521,7 @@ fn pe_primary(e: PpEval) -> PpVal {
       let il = decode_int(t.text);
       PpVal { v: il.value, is_u: il.is_unsigned }
     }
-    TkChar => PpVal { v: decode_char(t.text), is_u: false }
+    TkChar => PpVal { v: decode_char(t.text, e.char_signed), is_u: false }
     TkIdent => {
       if t.text == "true" { PpVal { v: 1, is_u: false } }
       else { PpVal { v: 0, is_u: false } }
@@ -961,11 +1534,160 @@ fn pe_primary(e: PpEval) -> PpVal {
 // Directive Processing & #if Pre-expansion (handling `defined` & `__has_*`)
 // ============================================================================
 
+fn checked_builtin(name: Text) -> bool {
+  name == "__builtin___memcpy_chk" or name == "__builtin___memmove_chk"
+  or name == "__builtin___memset_chk" or name == "__builtin___mempcpy_chk"
+  or name == "__builtin___strcpy_chk" or name == "__builtin___stpcpy_chk"
+  or name == "__builtin___strncpy_chk" or name == "__builtin___stpncpy_chk"
+  or name == "__builtin___strcat_chk" or name == "__builtin___strncat_chk"
+  or name == "__builtin___sprintf_chk" or name == "__builtin___snprintf_chk"
+  or name == "__builtin___vsprintf_chk" or name == "__builtin___vsnprintf_chk"
+  or name == "__builtin___printf_chk" or name == "__builtin___vprintf_chk"
+  or name == "__builtin___fprintf_chk" or name == "__builtin___vfprintf_chk"
+}
+
+// The fixed-width overflow family uses the usual function conversions
+// before doing the arithmetic. The generic family accepts mixed operands.
+fn typed_overflow(name: Text) -> bool {
+  if len(name) < 23 or len(name) > 25 or (name[10] != 's' and name[10] != 'u')
+      or loom::slice_text(name, 0, 10) != "__builtin_" { return false; }
+  let op = loom::slice_text(name, 11, 14);
+  if op != "add" and op != "sub" and op != "mul" { return false; }
+  let end = loom::slice_text(name, 14, len(name));
+  end == "_overflow" or end == "l_overflow" or end == "ll_overflow"
+}
+
+// Functions with a single real argument and the same result type.
+// Exclude suffixes from the stem check so ceil and ceill remain distinct.
+fn unary_math(name: Text) -> bool {
+  name == "ceil" or name == "floor" or name == "round" or name == "trunc"
+  or name == "rint" or name == "nearbyint" or name == "cbrt"
+  or name == "sin" or name == "cos" or name == "tan" or name == "asin" or name == "acos" or name == "atan"
+  or name == "sinh" or name == "cosh" or name == "tanh" or name == "asinh" or name == "acosh" or name == "atanh"
+  or name == "exp" or name == "exp2" or name == "expm1" or name == "log"
+  or name == "log1p" or name == "log2" or name == "log10" or name == "logb"
+  or name == "erf" or name == "erfc" or name == "tgamma" or name == "lgamma"
+}
+
+fn binary_math(name: Text) -> bool {
+  name == "pow" or name == "atan2" or name == "fmod" or name == "remainder"
+  or name == "hypot" or name == "fdim" or name == "nextafter"
+  or name == "fmin" or name == "fmax"
+}
+
+fn complex_math(name: Text) -> bool {
+  name == "cabs" or name == "carg" or name == "creal" or name == "cimag"
+  or name == "conj" or name == "cproj" or name == "csqrt" or name == "cpow"
+  or name == "cexp" or name == "clog" or name == "clog10"
+  or name == "ccos" or name == "csin" or name == "ctan"
+  or name == "cacos" or name == "casin" or name == "catan"
+  or name == "ccosh" or name == "csinh" or name == "ctanh"
+  or name == "cacosh" or name == "casinh" or name == "catanh"
+}
+
+fn math_function(name: Text) -> bool {
+  unary_math(name) or binary_math(name) or name == "fma" or complex_math(name)
+  or name == "ilogb" or name == "lround" or name == "llround" or name == "lrint" or name == "llrint"
+  or name == "frexp" or name == "ldexp" or name == "modf" or name == "remquo"
+  or name == "scalbn" or name == "scalbln"
+}
+
+fn math_stem(name: Text) -> Text {
+  if name == "powi" or name == "powif" or name == "powil" { return "powi"; }
+  if name == "__powisf2" or name == "__powidf2" or name == "__powixf2" or name == "__powitf2" { return "powi"; }
+  if len(name) < 3 or len(name) > 13 { return ""; }
+  if math_function(name) { return name; }
+  // Recognize the IEC 60559 type suffix only after a valid function name.
+  // Plain fabs, copysign and sqrt already have dedicated parser intrinsics.
+  if len(name) >= 6 and (name[len(name)-1] == 'x' or (name[len(name)-1] >= '0' and name[len(name)-1] <= '9')) {
+    for size in 3..5 {
+      let s = loom::slice_text(name, len(name) - size, len(name));
+      if s == "f16" or s == "f32" or s == "f64" or s == "f32x" or s == "f64x" or s == "f128" {
+        let stem = loom::slice_text(name, 0, len(name) - size);
+        if math_function(stem) or stem == "fabs" or stem == "copysign" or stem == "sqrt" { return stem; }
+      }
+    }
+    return "";
+  }
+  if len(name) > 1 and (name[len(name)-1] == 'f' or name[len(name)-1] == 'l') {
+    let stem = loom::slice_text(name, 0, len(name) - 1);
+    if math_function(stem) { return stem; }
+  }
+  ""
+}
+
+fn string_builtin(name: Text) -> bool {
+  name == "__builtin_memcmp" or name == "__builtin_strlen" or name == "__builtin_strnlen"
+  or name == "__builtin_strcmp" or name == "__builtin_strncmp" or name == "__builtin_strncpy"
+  or name == "__builtin_strncat" or name == "__builtin_strcat" or name == "__builtin_strcpy"
+  or name == "__builtin_memchr" or name == "__builtin_strchr" or name == "__builtin_strrchr"
+  or name == "__builtin_strspn" or name == "__builtin_strcspn" or name == "__builtin_strpbrk"
+  or name == "__builtin_strcasecmp" or name == "__builtin_strncasecmp"
+  or name == "__builtin_strdup" or name == "__builtin_strndup" or name == "__builtin_memcmp_eq"
+  or name == "__builtin_strstr" or name == "__builtin_stpcpy" or name == "__builtin_stpncpy" or name == "__builtin_mempcpy"
+}
+
+fn library_builtin(name: Text) -> bool {
+  string_builtin(name) or name == "__builtin_abort" or name == "__builtin_exit" or name == "__builtin__Exit"
+  or name == "__builtin_malloc" or name == "__builtin_calloc" or name == "__builtin_realloc"
+  or name == "__builtin_aligned_alloc" or name == "__builtin_free"
+  or name == "__builtin_printf" or name == "__builtin_fprintf" or name == "__builtin_sprintf"
+  or name == "__builtin_snprintf" or name == "__builtin_vprintf" or name == "__builtin_vfprintf"
+  or name == "__builtin_vsprintf" or name == "__builtin_vsnprintf"
+  or name == "__builtin_puts" or name == "__builtin_fputs" or name == "__builtin_putchar"
+  or name == "__builtin_fputc" or name == "__builtin_bcopy" or name == "__builtin_bcmp"
+  or name == "__builtin_abs" or name == "__builtin_labs" or name == "__builtin_llabs"
+  or (len(name) > 10 and loom::slice_text(name, 0, 10) == "__builtin_"
+      and name[10] != '_' and math_stem(loom::slice_text(name, 10, len(name))) != "")
+}
+
+fn fp_class_builtin(name: Text) -> bool {
+  name == "__builtin_signbit" or name == "__builtin_signbitf" or name == "__builtin_signbitl"
+  or name == "__builtin_isnan" or name == "__builtin_isnanf" or name == "__builtin_isnanl"
+  or name == "__builtin_isinf" or name == "__builtin_isinff" or name == "__builtin_isinfl"
+  or name == "__builtin_issignaling" or name == "__builtin_finite" or name == "__builtin_finitef" or name == "__builtin_finitel"
+  or name == "__builtin_isfinite" or name == "__builtin_isnormal" or name == "__builtin_isinf_sign"
+  or name == "__builtin_copysign" or name == "__builtin_copysignf" or name == "__builtin_copysignl"
+}
+
+fn comparison_builtin(name: Text) -> bool {
+  name == "__builtin_isunordered" or name == "__builtin_islessgreater"
+  or name == "__builtin_isgreater" or name == "__builtin_isgreaterequal"
+  or name == "__builtin_isless" or name == "__builtin_islessequal"
+}
+
+// Return the width class of a floating constant builtin, or zero.
+// The suffix follows the operation name, including the s of nans.
+fn special_float(name: Text) -> i64 {
+  if len(name) < 13 { return 0; }
+  let prefix = loom::slice_text(name, 0, 13);
+  var end = 13;
+  if prefix == "__builtin_nan" {
+    if len(name) > end and name[end] == 's' { end += 1; }
+  } else if prefix == "__builtin_hug" and len(name) >= 18 and loom::slice_text(name, 0, 18) == "__builtin_huge_val" {
+    end = 18;
+  } else if prefix != "__builtin_inf" { return 0; }
+  let s = loom::slice_text(name, end, len(name));
+  if s == "" or s == "f64" or s == "f32x" { 2 }
+  else if s == "f" or s == "f32" { 1 }
+  else if s == "l" or s == "f64x" { 3 }
+  else if s == "q" or s == "f128" { 4 }
+  else if s == "f16" { 5 }
+  else if s == "f16b" or s == "bf16" { 6 }
+  else { 0 }
+}
+
 fn supported_builtin(name: Text) -> bool {
+  comparison_builtin(name) or fp_class_builtin(name) or name == "__builtin_fpclassify" or name == "__builtin_tgmath" or special_float(name) != 0
+  or name == "__builtin_parity" or name == "__builtin_parityl" or name == "__builtin_parityll"
+  or name == "__builtin_clrsb" or name == "__builtin_clrsbl" or name == "__builtin_clrsbll" or
+  checked_builtin(name) or typed_overflow(name) or library_builtin(name) or name == "__builtin_classify_type" or
   name == "__builtin_va_list" or name == "__builtin_va_start"
   or name == "__builtin_va_end" or name == "__builtin_va_arg"
   or name == "__builtin_va_copy" or name == "__builtin_offsetof"
   or name == "__builtin_expect" or name == "__builtin_unreachable"
+  or name == "__builtin_setjmp" or name == "__builtin_longjmp"
+  or name == "__builtin_prefetch"
   or name == "__builtin_trap" or name == "__builtin_clz" or name == "__builtin_clzl"
   or name == "__builtin_clzll" or name == "__builtin_ctz" or name == "__builtin_ctzl"
   or name == "__builtin_ctzll" or name == "__builtin_popcount"
@@ -973,20 +1695,58 @@ fn supported_builtin(name: Text) -> bool {
   or name == "__builtin_bswap16" or name == "__builtin_bswap32"
   or name == "__builtin_bswap64" or name == "__builtin_memcpy"
   or name == "__builtin_memmove" or name == "__builtin_memset"
+  or name == "__builtin_stack_save" or name == "__builtin_stack_restore" or name == "__builtin___clear_cache"
+  or name == "__builtin_va_arg_pack" or name == "__builtin_va_arg_pack_len"
+  or name == "__builtin_clear_padding"
+  or name == "__builtin_shuffle" or name == "__builtin_shufflevector" or name == "__builtin_convertvector"
   or name == "__builtin_alloca" or name == "__builtin_constant_p"
-  or name == "__builtin_types_compatible_p" or name == "__builtin_huge_val"
+  or name == "__builtin_alloca_with_align" or name == "__builtin_alloca_with_align_and_max"
+  or name == "__builtin_choose_expr" or name == "__builtin_types_compatible_p" or name == "__builtin_huge_val"
   or name == "__builtin_huge_valf" or name == "__builtin_inf"
   or name == "__builtin_inff" or name == "__builtin_nan" or name == "__builtin_nanf"
   or name == "__builtin_fabs" or name == "__builtin_fabsf"
   or name == "__builtin_sqrt" or name == "__builtin_sqrtf"
+  or name == "__builtin_add_overflow_p" or name == "__builtin_sub_overflow_p" or name == "__builtin_mul_overflow_p"
   or name == "__builtin_add_overflow" or name == "__builtin_sub_overflow"
   or name == "__builtin_mul_overflow"
+  or name == "__builtin_frame_address" or name == "__builtin_return_address"
+  or name == "__builtin_thread_pointer"
+  or name == "__builtin_extract_return_addr" or name == "__builtin_frob_return_addr"
 }
 
 // What __has_attribute says: those stogir-cc does, or ignores knowing they
 // cannot change a correct program (src/spec/c11.cspec, `attributes`).
 fn supported_attribute(name: Text) -> bool {
+  if name == "counted_by" or name == "__counted_by__" { return false; }
   spec::attribute_role(name) != 0
+}
+
+// Dynamic predefined macros do not have a replacement list in the table.
+// Keep the answers consistent across #ifdef, #ifndef and defined().
+fn macro_defined(st: PpState, name: Text) -> bool {
+  st.macros.has?(name) or name == "__has_include" or name == "__has_include_next"
+    or name == "__has_builtin" or name == "__has_attribute"
+    or name == "__LINE__" or name == "__FILE__" or name == "__BASE_FILE__"
+    or name == "__DATE__" or name == "__TIME__" or name == "__COUNTER__" or name == "__INCLUDE_LEVEL__"
+}
+
+fn query_macro(name: Text) -> bool {
+  name == "__has_builtin" or name == "__has_attribute" or name == "__has_feature"
+    or name == "__has_extension" or name == "__has_c_attribute" or name == "__is_identifier"
+}
+
+fn query_result(st: PpState, kind: Text, name: Text) -> bool {
+  if kind == "__has_builtin" and (name == "__builtin_apply_args" or name == "__builtin_apply" or name == "__builtin_return") {
+    return not spec::target_macos(st.cfg.target);
+  }
+  if kind == "__has_attribute" and (name == "ifunc" or name == "__ifunc__") { return not spec::target_macos(st.cfg.target); }
+  if kind == "__has_builtin" and name == "__builtin_bswap128" { return st.cfg.code_bits == 64; }
+  if kind == "__has_builtin" { supported_builtin(name) }
+  else if kind == "__has_attribute" { supported_attribute(name) }
+  else if kind == "__has_feature" or kind == "__has_extension" {
+    name == "c_static_assert" or name == "c_alignas" or name == "c_alignof"
+      or name == "c_generic_selections" or name == "c_atomic"
+  } else { false }
 }
 
 fn parse_header_name_from(toks: List[Token], start: i64) -> FoundHeader {
@@ -1030,9 +1790,7 @@ fn prepare_if_expr(st: PpState, line_toks: List[Token], cur_file: Text, cur_dir_
       var is_def = false;
       if i < n {
         let nm = line_toks[i].text;
-        is_def = st.macros.has?(nm)
-          or nm == "__LINE__" or nm == "__FILE__" or nm == "__DATE__"
-          or nm == "__TIME__" or nm == "__COUNTER__" or nm == "__INCLUDE_LEVEL__";
+        is_def = macro_defined(st, nm);
         i += 1;
       }
       if has_p and i < n and line_toks[i].text == ")" { i += 1; }
@@ -1043,8 +1801,18 @@ fn prepare_if_expr(st: PpState, line_toks: List[Token], cur_file: Text, cur_dir_
       let is_next = t.text == "__has_include_next";
       var j = i + 2;
       let inner = List[Token]();
-      while j < n and line_toks[j].text != ")" { inner.push(line_toks[j]); j += 1; }
-      let hdr = parse_header_name_from(inner, 0);
+      var depth = 0;
+      while j < n {
+        if line_toks[j].text == ")" {
+          if depth == 0 { break; }
+          depth -= 1;
+        }
+        if line_toks[j].text == "(" { depth += 1; }
+        inner.push(line_toks[j]);
+        j += 1;
+      }
+      let h = parse_header_name_from(inner, 0);
+      let hdr = if h.found { h } else { parse_header_name_from(expand_tokens(st, inner, 0), 0) };
       let ok = if hdr.found {
         find_header(st, hdr.path, hdr.dir_idx == 1, cur_file, cur_dir_idx, is_next).found
       } else { false };
@@ -1052,20 +1820,13 @@ fn prepare_if_expr(st: PpState, line_toks: List[Token], cur_file: Text, cur_dir_
       i = if j < n { j + 1 } else { n };
       continue;
     }
-    if (t.text == "__has_builtin" or t.text == "__has_attribute" or t.text == "__has_feature"
-        or t.text == "__has_extension" or t.text == "__has_c_attribute" or t.text == "__is_identifier")
+    if query_macro(t.text)
        and i + 2 < n and line_toks[i + 1].text == "(" {
       let kind = t.text;
       let arg_nm = line_toks[i + 2].text;
       var j = i + 2;
       while j < n and line_toks[j].text != ")" { j += 1; }
-      let ok = if kind == "__has_builtin" { supported_builtin(arg_nm) }
-               else if kind == "__has_attribute" { supported_attribute(arg_nm) }
-               else if kind == "__has_feature" or kind == "__has_extension" {
-                 arg_nm == "c_static_assert" or arg_nm == "c_alignas" or arg_nm == "c_alignof"
-                 or arg_nm == "c_generic_selections" or arg_nm == "c_atomic"
-               }
-               else { false };
+      let ok = query_result(st, kind, arg_nm);
       pre.push(mk_tok(TkNum, if ok { "1" } else { "0" }, t.file, t.line, false, true));
       i = if j < n { j + 1 } else { n };
       continue;
@@ -1086,7 +1847,7 @@ fn prepare_if_expr(st: PpState, line_toks: List[Token], cur_file: Text, cur_dir_
       if k < m and expanded[k].text == "(" { has_p = true; k += 1; }
       var is_def = false;
       if k < m {
-        is_def = st.macros.has?(expanded[k].text);
+        is_def = macro_defined(st, expanded[k].text);
         k += 1;
       }
       if has_p and k < m and expanded[k].text == ")" { k += 1; }
@@ -1120,12 +1881,14 @@ fn is_active(stack: List[CondFrame]) -> bool {
   if len(stack) == 0 { true } else { stack[len(stack) - 1].cur_active }
 }
 
-fn preprocess_tokens(st: PpState, toks: List[Token], file: Text, dir_idx: i64, out: List[Token]) {
+fn preprocess_tokens(st: PpState, toks: List[Token], file: Text, dir_idx: i64, system: bool, out: List[Token]) {
   let cstack = List[CondFrame]();
   let pend = List[Token]();
   let n = len(toks);
   var i = 0;
   let saved_offset = st.line_offset;
+  let saved_file = st.line_file;
+  st.line_file = "";
   st.line_offset = 0;
   // Multiple-Include (MI) guard detection:
   //   0 = start of file (no tokens/directives yet)
@@ -1187,9 +1950,7 @@ fn preprocess_tokens(st: PpState, toks: List[Token], file: Text, dir_idx: i64, o
       if dname == "ifdef" or dname == "ifndef" {
         let cond = if active and dlen >= 2 {
           let nm = toks[dstart + 1].text;
-          let is_def = st.macros.has?(nm)
-            or nm == "__LINE__" or nm == "__FILE__" or nm == "__DATE__"
-            or nm == "__TIME__" or nm == "__COUNTER__" or nm == "__INCLUDE_LEVEL__";
+          let is_def = macro_defined(st, nm);
           if dname == "ifdef" { is_def } else { not is_def }
         } else { false };
         cstack.push(CondFrame {
@@ -1205,7 +1966,7 @@ fn preprocess_tokens(st: PpState, toks: List[Token], file: Text, dir_idx: i64, o
           let rest = List[Token]();
           for k in (dstart + 1)..dend { rest.push(toks[k]); }
           let etoks = prepare_if_expr(st, rest, file, dir_idx);
-          eval_pp_expr(etoks) != 0
+          eval_pp_expr(etoks, st.cfg.char_signed) != 0
         } else { false };
         cstack.push(CondFrame {
           parent_active: active,
@@ -1226,7 +1987,7 @@ fn preprocess_tokens(st: PpState, toks: List[Token], file: Text, dir_idx: i64, o
           let rest = List[Token]();
           for k in (dstart + 1)..dend { rest.push(toks[k]); }
           let etoks = prepare_if_expr(st, rest, file, dir_idx);
-          let cond = eval_pp_expr(etoks) != 0;
+          let cond = eval_pp_expr(etoks, st.cfg.char_signed) != 0;
           top.cur_active = cond;
           if cond { top.branch_taken = true; }
         } else {
@@ -1304,20 +2065,46 @@ fn preprocess_tokens(st: PpState, toks: List[Token], file: Text, dir_idx: i64, o
           if k == bstart { bt.has_space = false; }
           body.push(bt);
         }
-        st.macros.put(mname, Macro {
+        if is_var {
+          var valid = true;
+          for k in 0..len(body) {
+            if body[k].text == "__VA_OPT__" and va_opt_end(body, k) < 0 {
+              pp_error(st, file, line_num, "invalid __VA_OPT__ operand");
+              valid = false;
+              break;
+            }
+          }
+          if not valid { continue; }
+        }
+        let definition = Macro {
           name: mname,
           is_func: is_func,
           has_paste: has_paste,
+          slots: List[i64](), id: 0, singleton: List[i64](),
           params: params,
           is_variadic: is_var,
           va_name: va_name,
           body: body,
-        });
+        };
+        if st.cfg.warnings_as_errors and not system and (file != "<command line>" or line_num >= st.cfg.first_user_macro) {
+          if let Some(old) = st.macros.find(mname) {
+            if not same_definition(old, definition) {
+              pp_error(st, file, line_num, "macro '{mname}' redefined");
+            }
+          }
+        }
+        install_macro(st, definition);
         continue;
       }
 
       if dname == "undef" {
-        if dlen >= 2 { loom::remove(st.macros, toks[dstart + 1].text); }
+        if dlen >= 2 {
+          let name = toks[dstart + 1].text;
+          loom::remove(st.macros, name);
+          if st.cfg.dump_macros == 2 {
+            st.output.push(mk_tok(TkDirective, "#undef {name}", "", 0, false, false));
+          }
+        }
         continue;
       }
 
@@ -1350,13 +2137,15 @@ fn preprocess_tokens(st: PpState, toks: List[Token], file: Text, dir_idx: i64, o
           pp_error(st, file, line_num, "#include nested too deeply");
           continue;
         }
+        // A quoted sibling of a system header is itself a system header.
+        let sys = found.dir_idx >= len(st.cfg.include_dirs) or (system and found.dir_idx < 0);
         let inc_toks = if let Some(cached) = st.file_toks.find(found.path) {
           cached
         } else {
           let t_a = if st.do_time { be::now_us() } else { 0 };
           let inc_src = be::read_file(found.path);
           let t_b = if st.do_time { be::now_us() } else { 0 };
-          let lexed = tokenize(inc_src, found.path);
+          let lexed = tokenize(inc_src, found.path, st.cfg.lex, sys);
           let t_c = if st.do_time { be::now_us() } else { 0 };
           if st.do_time {
             st.io_us += t_b - t_a;
@@ -1365,16 +2154,18 @@ fn preprocess_tokens(st: PpState, toks: List[Token], file: Text, dir_idx: i64, o
             st.n_bytes += len(inc_src);
             st.n_raw_toks += len(lexed);
           }
+          st.deps.push(found.path);
           st.file_toks.put(found.path, lexed);
           lexed
         };
         st.include_depth += 1;
-        preprocess_tokens(st, inc_toks, found.path, found.dir_idx, out);
+        preprocess_tokens(st, inc_toks, found.path, found.dir_idx, sys, out);
         st.include_depth -= 1;
         continue;
       }
 
       if dname == "pragma" {
+        pragma_macro(st, toks, dstart + 1, dend);
         if dlen >= 2 and toks[dstart + 1].text == "once" {
           st.pragma_once.put(file, true);
         } else if dlen >= 2 and toks[dstart + 1].text == "pack" {
@@ -1394,29 +2185,55 @@ fn preprocess_tokens(st: PpState, toks: List[Token], file: Text, dir_idx: i64, o
         continue;
       }
 
-      if dname == "line" {
+      // Numeric linemarkers also occur in preprocessed .i files.
+      if dname == "line" or (not st.cfg.assembler_input and (match toks[dstart].kind { TkNum => true, _ => false })) {
         let rest = List[Token]();
-        for k in (dstart + 1)..dend { rest.push(toks[k]); }
+        let begin = if dname == "line" { dstart + 1 } else { dstart };
+        for k in begin..dend { rest.push(toks[k]); }
         let exp = expand_tokens(st, rest, 0);
         if len(exp) >= 1 {
-          let new_ln = decode_int(exp[0].text).value;
+          var new_ln = 0;
+          for c in exp[0].text {
+            if c == '\'' { continue; }
+            if c < '0' or c > '9' { new_ln = -1; break; }
+            new_ln = new_ln * 10 + (c as i64) - 48;
+            if new_ln > 2147483647 { new_ln = -1; break; }
+          }
+          if new_ln < 0 { pp_error(st, file, line_num, "invalid line number"); continue; }
           st.line_offset = new_ln - (line_num + 1);
+          if len(exp) >= 2 {
+            if not (match exp[1].kind { TkStr => true, _ => false }) {
+              pp_error(st, file, line_num, "expected filename string after line number");
+              continue;
+            }
+            let lit = decode_string_parts([exp[1].text]);
+            let b = loom::text_builder();
+            for k in 0..len(lit.bytes) - 1 { loom::add_byte(b, lit.bytes[k] as u8); }
+            st.line_file = loom::finish_text(b);
+          }
+        } else {
+          pp_error(st, file, line_num, "expected line number");
         }
         continue;
       }
 
-      if dname == "error" {
+      if dname == "error" or (dname == "warning" and st.cfg.warnings_as_errors) {
         let b = loom::text_builder();
         for k in (dstart + 1)..dend {
           if k > dstart + 1 { loom::add_byte(b, ' '); }
           loom::add_text(b, toks[k].text);
         }
         let msg = loom::finish_text(b);
-        pp_error(st, file, line_num, "#error {msg}");
+        pp_error(st, file, line_num, "#{dname} {msg}");
         continue;
       }
 
-      // #warning, #ident, etc. are ignored in non-pedantic mode
+      // In assembler-with-cpp, a leading hash need not introduce a
+      // directive. Preserve and expand the line as input. In particular
+      // the device tree language has properties such as #address-cells.
+      if st.cfg.assembler_input and dname != "warning" and dname != "ident" {
+        expand_run(st, toks, dstart - 1, dend, out, pend);
+      }
       continue;
     }
 
@@ -1447,46 +2264,66 @@ fn preprocess_tokens(st: PpState, toks: List[Token], file: Text, dir_idx: i64, o
         _ => { i += 1; }
       }
     }
-    expand_into(st, toks, chunk_start, i, out, pend, 0);
+    let first = len(out);
+    expand_run(st, toks, chunk_start, i, out, pend);
+    if st.line_offset != 0 or st.line_file != "" {
+      // Do not change tokens in a cached header shared by other inclusions.
+      for k in first..len(out) {
+        let logical = clone_tok(out[k]);
+        logical.line += st.line_offset;
+        if st.line_file != "" { logical.file = st.line_file; }
+        out[k] = logical;
+      }
+    }
   }
+  if len(pend) != 0 { pp_error(st, file, pend[len(pend) - 1].line, "unterminated macro invocation"); }
 
   if guard_state == 2 and guard_name != "" {
     st.include_guards.put(file, guard_name);
   }
   st.line_offset = saved_offset;
+  st.line_file = saved_file;
 }
 
 fn preprocess_file(cfg: PpConfig, path: Text) -> PpResult {
   let st = pp_init(cfg);
   st.cur_file = path;
-  let all = List[Token]();
+  let all = st.output;
 
   // -D and -U, through the directives they stand for, so that a macro with
   // parameters can be defined there too.
   if len(cfg.cmdline_macros) > 0 {
     let b = loom::text_builder();
     for line in cfg.cmdline_macros { loom::add_text(b, line); loom::add_text(b, "\n"); }
-    let ts = tokenize(loom::finish_text(b), "<command line>");
-    preprocess_tokens(st, ts, "<command line>", -1, all);
+    let ts = tokenize(loom::finish_text(b), "<command line>", cfg.lex, false);
+    preprocess_tokens(st, ts, "<command line>", -1, false, all);
   }
 
-  // Process -include force-included headers first
-  for inc in cfg.force_includes {
-    let found = find_header(st, inc, false, path, -1, false);
+  // -imacros is processed before every -include, even when it appeared
+  // later on the command line. Discard ordinary tokens, retaining macros,
+  // include guards, dependencies and any requested directive dump.
+  for i in 0..(len(cfg.macro_includes) + len(cfg.force_includes)) {
+    let only = i < len(cfg.macro_includes);
+    let inc = if only { cfg.macro_includes[i] } else { cfg.force_includes[i - len(cfg.macro_includes)] };
+    let found = find_header(st, inc, false, ".", -1, false);
     if found.found {
       let raw = be::read_file(found.path);
-      let ts = tokenize(raw, found.path);
-      preprocess_tokens(st, ts, found.path, found.dir_idx, all);
+      let ts = tokenize(raw, found.path, cfg.lex, found.dir_idx >= len(cfg.include_dirs));
+      st.deps.push(found.path);
+      st.file_toks.put(found.path, ts);
+      preprocess_tokens(st, ts, found.path, found.dir_idx, found.dir_idx >= len(cfg.include_dirs), if only { List[Token]() } else { all });
+    } else {
+      pp_error(st, path, 1, "forced include not found: {inc}");
     }
   }
 
-  if not be::file_exists(path) {
+  if path != "-" and not be::file_exists(path) {
     pp_error(st, path, 1, "cannot open input file");
   } else {
     let t_a = if st.do_time { be::now_us() } else { 0 };
-    let raw = be::read_file(path);
+    let raw = if path == "-" { be::read_stdin() } else { be::read_file(path) };
     let t_b = if st.do_time { be::now_us() } else { 0 };
-    let ts = tokenize(raw, path);
+    let ts = tokenize(raw, path, cfg.lex, false);
     let t_c = if st.do_time { be::now_us() } else { 0 };
     if st.do_time {
       st.io_us += t_b - t_a;
@@ -1495,7 +2332,7 @@ fn preprocess_file(cfg: PpConfig, path: Text) -> PpResult {
       st.n_bytes += len(raw);
       st.n_raw_toks += len(ts);
     }
-    preprocess_tokens(st, ts, path, -1, all);
+    preprocess_tokens(st, ts, path, -1, false, all);
   }
 
   if st.do_time {
@@ -1505,34 +2342,53 @@ fn preprocess_file(cfg: PpConfig, path: Text) -> PpResult {
     be::write_stderr("  [pp] files={st.n_inc} skipped={st.n_skip} kb={kb} raw_toks={st.n_raw_toks} io={io_ms}ms lex={lex_ms}ms");
   }
 
+  if cfg.dump_macros == 1 {
+    let defs = List[Token]();
+    for name in st.macro_names {
+      if let Some(m) = st.macros.find(name) {
+        defs.push(dump_definition(m));
+        // Each final definition appears once, including redefinitions.
+        loom::remove(st.macros, name);
+      }
+    }
+    defs.push(mk_tok(TkEof, "", path, 1, true, false));
+    return PpResult { tokens: defs, errors: st.errors, deps: st.deps };
+  }
   all.push(mk_tok(TkEof, "", path, 1, true, false));
-  PpResult { tokens: all, errors: st.errors }
+  PpResult { tokens: all, errors: st.errors, deps: st.deps }
 }
 
 record PpResult {
+  deps: List[Text],
   tokens: List[Token],
   errors: List[Text],
 }
 
 fn format_pp_tokens(toks: List[Token]) -> Text {
   let b = loom::text_builder();
-  var prev_line = 1;
+  var line_start = true;
   for t in toks {
     match t.kind {
       TkEof => break
-      TkPragmaPack => {}
-      TkPragmaVis => {}
+      TkPragmaPack(_) => {}
+      TkPragmaVis(_) => {}
+      TkDirective => {
+        if not line_start { loom::add_byte(b, '\n'); }
+        loom::add_text(b, spelling(t));
+        loom::add_byte(b, '\n');
+        line_start = true;
+      }
       _ => {
-        if t.bol and t.line != prev_line {
+        if t.bol and not line_start {
           loom::add_byte(b, '\n');
-          prev_line = t.line;
         } else if t.has_space {
           loom::add_byte(b, ' ');
         }
-        loom::add_text(b, t.text);
+        loom::add_text(b, spelling(t));
+        line_start = false;
       }
     }
   }
-  loom::add_byte(b, '\n');
+  if not line_start { loom::add_byte(b, '\n'); }
   loom::finish_text(b)
 }

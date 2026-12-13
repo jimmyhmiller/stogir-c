@@ -27,6 +27,7 @@ const BIN_SUB: i64 = 15;
 const BIN_MUL: i64 = 16;
 const BIN_DIV: i64 = 17;
 const BIN_MOD: i64 = 18;
+const BIN_COMPLEX: i64 = 19;   // construct from separate real and imaginary parts
 
 // Atomic op codes
 const AT_LOAD: i64 = 1;
@@ -41,6 +42,10 @@ const AT_FETCH_XOR: i64 = 9;
 const AT_FENCE: i64 = 10;
 const AT_SYNC_BCAS: i64 = 11;
 const AT_SYNC_VCAS: i64 = 12;
+const AT_SIGNAL_FENCE: i64 = 13;
+const AT_FETCH_NAND: i64 = 14;
+// Set for the fetch operations that return the value after the update.
+const AT_UPDATED: i64 = 16;
 
 // Builtin op codes
 const BI_CLZ: i64 = 1;
@@ -62,6 +67,34 @@ const BI_FRAME_ADDR: i64 = 16;
 // __atomic_is_lock_free(size, ptr) for a size not done in one instruction:
 // the atomic library's answer.
 const BI_IS_LOCK_FREE: i64 = 17;
+const BI_FFS: i64 = 18;
+const BI_CONSTANT: i64 = 19;
+const BI_RETURN_ADDR: i64 = 20;
+const BI_OBJECT_SIZE: i64 = 21;
+const BI_VECTOR_SPLAT: i64 = 22;
+const BI_CLRSB: i64 = 23;
+const BI_UNORDERED: i64 = 24;
+const BI_LESSGREATER: i64 = 25;
+const BI_SIGNBIT: i64 = 26;
+const BI_ISNAN: i64 = 27;
+const BI_ISFINITE: i64 = 28;
+const BI_ISNORMAL: i64 = 29;
+const BI_ISINF: i64 = 30;
+const BI_ISINF_SIGN: i64 = 31;
+const BI_COPYSIGN: i64 = 32;
+const BI_ABS: i64 = 33;
+const BI_FIELD_VALUE: i64 = 34;
+const BI_STACK_SAVE: i64 = 35;
+const BI_STACK_RESTORE: i64 = 36;
+const BI_ARG_PACK: i64 = 37;
+const BI_ARG_PACK_LEN: i64 = 38;
+const BI_ISSIGNALING: i64 = 39;
+const BI_THREAD_POINTER: i64 = 41;
+const BI_REMAINING: i64 = 40; // internal size_t saturating subtraction with optional member limit
+const BI_EXTENT_RANGE: i64 = 42; // analysis only: loop direction and possible pointer definitions
+const BI_PREFETCH: i64 = 43;
+const BI_ISGREATER: i64 = 44;
+const BI_ISGREATEREQUAL: i64 = 45;
 
 // Storage class / linkage flags
 const SC_NONE: i64 = 0;
@@ -72,6 +105,7 @@ const SC_AUTO: i64 = 4;
 const SC_REGISTER: i64 = 5;
 
 record InitItem {
+  reverse: bool,
   offset: i64,
   ty: CType,
   is_bitfield: bool,
@@ -93,10 +127,10 @@ data Expr {
   ECompoundAssign(op: i64, lhs: Expr, rhs: Expr, op_ty: CType, ty: CType, line: i64),
   ECond(cond: Expr, yes: Expr, no: Expr, ty: CType, line: i64),
   ECall(callee: Expr, args: List[Expr], ty: CType, line: i64),
-  EMember(base: Expr, is_arrow: bool, offset: i64, is_bitfield: bool, bit_offset: i64, bit_width: i64, ty: CType, line: i64),
+  EMember(base: Expr, is_arrow: bool, offset: i64, is_bitfield: bool, bit_offset: i64, bit_width: i64, align: i64, reverse: bool, ty: CType, line: i64),
   ECast(x: Expr, ty: CType, line: i64),
   EAddr(x: Expr, ty: CType, line: i64),
-  ELabelAddr(label: Text, label_id: i64, ty: CType, line: i64),
+  ELabelAddr(label: Text, entry: LabelIdEntry, ty: CType, line: i64),
   EDeref(x: Expr, ty: CType, line: i64),
   EIncDec(x: Expr, is_inc: bool, is_post: bool, ty: CType, line: i64),
   EComma(lhs: Expr, rhs: Expr, ty: CType, line: i64),
@@ -111,7 +145,23 @@ data Expr {
   EZero(ty: CType, line: i64),
 }
 
+record InlineAsm {
+  template: Text,
+  basic: bool,
+  outputs: i64,
+  names: List[Text],
+  constraints: List[Text],
+  args: List[Expr],
+  clobbers: List[Text],
+  labels: List[Text],
+  label_names: List[Text],
+  file: Text,
+  line: i64,
+}
+
 data Stmt {
+  SAsm(assembly: InlineAsm),
+  SCleanup(call: Expr, body: List[Stmt], line: i64),
   SEmpty(line: i64),
   SBlock(stmts: List[Stmt], line: i64),
   SExpr(expr: Expr, line: i64),
@@ -141,6 +191,9 @@ record CaseEntry {
 }
 
 record LocalVar {
+  auto_fill: i64, // -1 for normal C initialization, otherwise the initial byte
+  // Includes implicit uses such as the argument to a cleanup function.
+  referenced: bool,
   id: i64,
   name: Text,
   ty: CType,
@@ -168,10 +221,44 @@ record GlobalVar {
 
 record LabelIdEntry {
   name: Text,
+  original: i64,
   id: i64,
 }
 
+// A block-scope static array initialized entirely with addresses of
+// labels. Index it directly only if every reference to the array occurs
+// in a computed goto and every such jump uses the same table.
+record LabelTable {
+  name: Text,
+  entries: List[LabelIdEntry],
+  references: i64,
+  jumps: i64,
+}
+
+fn label_index(table: LabelTable, e: Expr) -> Option[Expr] {
+  match e {
+    EDeref(EBin(op, EVar(sym, _, true, false, false, _, _), idx, _, _), _, _)
+        if op == BIN_ADD and sym == table.name => Some(idx)
+    _ => None
+  }
+}
+
+// A direct call to an internal function. Retain a bounded set of
+// arguments for integer range inference through small wrappers.
+record CallSite {
+  owner: Text,
+  args: List[Expr],
+}
+
 record FuncDef {
+  has_alloca: bool,
+  apply_id: i64,     // saved incoming arguments or -1
+  pack_start: i64,   // index of the first forwarded unnamed argument or -1
+  references: i64,
+  callers: List[CallSite],
+  label_table: Option[LabelTable],
+  used_statics: List[Text],
+  direct_calls: i64,
   name: Text,
   ty: CType,
   ret_ty: CType,
@@ -180,11 +267,13 @@ record FuncDef {
   is_static: bool,
   is_inline: bool,
   is_gnu_inline: bool,
+  inline_only: bool,  // has a body for substitution, no out-of-line definition
   has_ext_decl: bool,
   is_variadic: bool,
   has_body: bool,
   returns_twice: bool,
   addr_labels: List[LabelIdEntry],
+  local_static_data: bool,
   // For each label, how many variable length array scopes (SVlaScope) enclose it.
   label_vla_depth: Map[Text, i64],
   body: Stmt,
@@ -201,10 +290,44 @@ const VIS_INTERNAL: i64 = 1;
 const VIS_HIDDEN: i64 = 2;
 const VIS_PROTECTED: i64 = 3;
 
+record SymbolAttrs {
+  alloc_size: Option[AllocationSize],
+  access_sizes: List[AccessSize],
+  function_alignment: i64,
+  entry_nops: i64,
+  entry_before: i64,
+  constructor_priority: i64,
+  destructor_priority: i64,
+  keep_indirect: bool,
+  keep_return: bool,
+  protect: i64, // -1 no_stack_protector, 1 stack_protect
+  no_instrument: bool,
+  no_cf_check: bool,
+  no_coverage: bool,
+  regparm: i64,
+  noreturn: bool,
+  section: Text,
+  weak: bool,
+  used: bool,
+  alias: Text,
+  ifunc: bool,
+  always_inline: bool,
+  noinline: bool,
+  pure: bool, // GNU pure or const, with no observable writes
+}
+
 record TransUnit {
+  next_label_id: i64,
+  filename: Text,
+  symbol_attrs: Map[Text, SymbolAttrs],
+  attributed: List[Text],
+  file_asm: List[Text],
+  asm_templates: List[Text],
   env: TypeEnv,
   globals: List[GlobalVar],
   funcs: List[FuncDef],
+  guard_callers: Map[Text, List[Text]],
+  guard_inlined: Map[Text, bool],
   errors: List[Text],
   // Visibility given to a symbol (by attribute or #pragma GCC visibility) on
   // any of its declarations, by symbol name.
@@ -224,7 +347,7 @@ fn expr_ty(e: Expr) -> CType {
     ECompoundAssign(_, _, _, _, t, _) => t
     ECond(_, _, _, t, _) => t
     ECall(_, _, t, _) => t
-    EMember(_, _, _, _, _, _, t, _) => t
+    EMember(_, _, _, _, _, _, _, _, t, _) => t
     ECast(_, t, _) => t
     EAddr(_, t, _) => t
     ELabelAddr(_, _, t, _) => t
@@ -255,7 +378,7 @@ fn expr_line(e: Expr) -> i64 {
     ECompoundAssign(_, _, _, _, _, l) => l
     ECond(_, _, _, _, l) => l
     ECall(_, _, _, l) => l
-    EMember(_, _, _, _, _, _, _, l) => l
+    EMember(_, _, _, _, _, _, _, _, _, l) => l
     ECast(_, _, l) => l
     EAddr(_, _, l) => l
     ELabelAddr(_, _, _, l) => l
@@ -271,5 +394,14 @@ fn expr_line(e: Expr) -> i64 {
     EAtomic(_, _, _, _, l) => l
     EBuiltin(_, _, _, l) => l
     EZero(_, l) => l
+  }
+}
+
+// Array indexing retains the storage order of the array member. An
+// explicit conversion to a pointer has ordinary pointer semantics.
+fn reverse_member(e: Expr) -> bool {
+  match e {
+    EMember(_, _, _, _, _, _, _, rev, _, _) => rev
+    _ => false
   }
 }

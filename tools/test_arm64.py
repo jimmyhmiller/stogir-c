@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Run Linux AArch64 ABI, SIMD and function entry checks under QEMU."""
+
+import argparse
+import ctypes.util
+import itertools
+import os
+import re
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+TESTS = ROOT / "tests"
+ARM = TESTS / "arm64"
+
+
+def run(*cmd):
+    return subprocess.run(cmd, check=True, timeout=60, text=True, stdout=subprocess.PIPE).stdout
+
+
+def test_calls(cc, ref, runner, src):
+    # Include same-compiler calls so each mixed failure has a control.
+    variants = {"gcc": [*ref, "-O2"], "O0": [*cc, "-O0"], "O2": [*cc, "-O2"]}
+    for name, compiler in variants.items():
+        run(*compiler, "-c", src, "-o", f"caller-{name}.o")
+        run(*compiler, "-c", "-DCALLEE", src, "-o", f"callee-{name}.o")
+    for caller, callee in itertools.product(variants, repeat=2):
+        exe = f"calls-{caller}-{callee}"
+        run(*ref, f"caller-{caller}.o", f"callee-{callee}.o", "-o", exe)
+        run(*runner, f"./{exe}")
+    print(f"PASS {src.name} all nine AAPCS64 caller/callee pairs")
+
+
+def test_tls(cc, ref, runner):
+    src = TESTS / "abi_cross" / "tls.c"
+    for opt in ("-O0", "-O2"):
+        for shared in (False, True):
+            obj = Path.cwd() / ("provider.so" if shared else "provider.o")
+            flags = ["-shared", "-fPIC"] if shared else ["-c"]
+            for provider, caller in ((cc, ref), (ref, cc)):
+                run(*provider, opt, *flags, "-DPROVIDER", src, "-o", obj)
+                run(*caller, opt, src, obj, "-pthread", "-o", "tls")
+                run(*runner, "./tls")
+    print("PASS mixed ELF TLS in objects and shared libraries")
+
+
+def test_half_conversion(cc, runner, opt):
+    run(*cc, opt, "-c", ARM / "half-convert.c", "-o", "half-convert.o")
+    code = run("aarch64-linux-gnu-objdump", "-dr", "half-convert.o").lower()
+    for dst, src in ("hs", "hd", "sh", "dh"):
+        if not re.search(rf"\bfcvt\s+{dst}\d+,\s*{src}\d+", code):
+            raise RuntimeError(f"Missing fcvt from {src} to {dst} at {opt}")
+    if re.search(r"__(trunc|extend|float)\w+2", code):
+        raise RuntimeError(f"Unexpected floating-point helper at {opt}")
+    run(*cc, "half-convert.o", "-o", "half-convert")
+    run(*runner, "./half-convert")
+    print(f"PASS {opt} direct AArch64 binary16 conversions and rounding")
+
+
+def test_entry(cc, runner, opt):
+    obj = "entry.o"
+    # Also check the kernel's privileged system register without trying
+    # to read it in user mode.
+    flags = ["-fpatchable-function-entry=4,2", "-fstack-protector-all"]
+    for reg in ("", "tpidr_el0", "sp_el0"):
+        guard = [] if not reg else ["-mstack-protector-guard=sysreg",
+                                    f"-mstack-protector-guard-reg={reg}",
+                                    "-mstack-protector-guard-offset=16"]
+        mode = "pac-ret+leaf+b-key+bti" if reg else "standard"
+        run(*cc, opt, *flags, *guard, f"-mbranch-protection={mode}",
+            "-c", ARM / "entry.c", "-o", obj)
+        code = run("aarch64-linux-gnu-objdump", "-dr", obj).lower()
+        props = run("aarch64-linux-gnu-readelf", "-n", obj)
+        if "BTI" not in props or "PAC" not in props:
+            raise RuntimeError(f"Missing GNU feature bits in {props}")
+        sign = ("pacibsp", "autibsp") if reg else ("paciasp", "autiasp")
+        for mnemonic in (*sign, "xpaclri", "__stack_chk_fail", reg or "__stack_chk_guard"):
+            if mnemonic not in code:
+                raise RuntimeError(f"Missing {mnemonic} at {opt}")
+        if reg != "sp_el0":
+            run(*cc, obj, "-o", "entry")
+            run(*runner, "./entry")
+    print(f"PASS {opt} stack guards, signed returns and patchable entries")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cc", default=os.environ.get("STOGIR_CC", ROOT / "out/bin/stogir-cc"))
+    parser.add_argument("--sysroot", type=Path)
+    args = parser.parse_args()
+    for program in (args.cc, "qemu-aarch64", "aarch64-linux-gnu-gcc", "aarch64-linux-gnu-as",
+                    "aarch64-linux-gnu-objdump", "aarch64-linux-gnu-readelf"):
+        if not shutil.which(program):
+            parser.error(f"missing executable {program}")
+
+    root = args.sysroot.resolve() if args.sysroot else Path("/")
+    multiarch = root / "usr/aarch64-linux-gnu"
+    common = [f"--sysroot={root}"] if args.sysroot else []
+    cc = [Path(shutil.which(args.cc)).resolve(), "--target=aarch64-linux-gnu", *common]
+    ref = ["aarch64-linux-gnu-gcc", *common]
+    runner = ["qemu-aarch64", "-cpu", "max", "-L", multiarch if multiarch.is_dir() else root]
+    os.environ.setdefault("DECLARATIVE_CHECK", "1")
+    with tempfile.TemporaryDirectory() as work:
+        old = Path.cwd()
+        try:
+            os.chdir(work)
+            test_calls(cc, ref, runner, ARM / "calls.c")
+            test_calls(cc, ref, runner, TESTS / "abi_cross/half.c")
+            test_tls(cc, ref, runner)
+            fold = ["-DFOLD"] if ctypes.util.find_library("mpfr") == "libmpfr.so.6" else []
+            for opt in ("-O0", "-O2"):
+                for src in (ARM / "simd.c", TESTS / "gnu/apply.c", TESTS / "gnu/literal.c",
+                            TESTS / "gnu/vla-bounds.c", TESTS / "gnu/powi.c",
+                            TESTS / "gnu/prefetch.c", TESTS / "fortify/dynamic.c",
+                            TESTS / "68_unsigned_streams.c"):
+                    run(*cc, opt, src, "-o", src.stem)
+                    run(*runner, f"./{src.stem}")
+                    print(f"PASS {opt} {src.name}")
+                code = run("aarch64-linux-gnu-objdump", "-d", "--disassemble=hints", "prefetch")
+                for kind in ("pld", "pst"):
+                    for policy in ("l1strm", "l3keep", "l2keep", "l1keep"):
+                        if not re.search(rf"\bprfm\s+{kind}{policy},", code):
+                            raise RuntimeError(f"Missing {kind}{policy} at {opt}")
+                run(*cc, opt, *fold, TESTS / "gnu/half-math.c", "-lm", "-o", "half-math")
+                run(*runner, "./half-math")
+                print(f"PASS {opt} binary16 math builtins")
+                for name, modes in (("compare", ["-ftrapping-math"]), ("signaling", ["-fsignaling-nans"]),
+                                    ("magnitude", [])):
+                    run(*cc, opt, *modes, TESTS / f"fp/{name}.c", "-lm", "-o", name)
+                    run(*runner, f"./{name}")
+                print(f"PASS {opt} quiet and signaling comparisons")
+                test_half_conversion(cc, runner, opt)
+                test_entry(cc, runner, opt)
+        finally:
+            os.chdir(old)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,802 @@
+// Follow local definitions used by GNU object-size queries. This analysis
+// only annotates the unevaluated query. It never substitutes an allocation
+// call, an index, or a pointer expression into ordinary executable code.
+use c.ast *;
+use c.types *;
+use c.conv *;
+use c.const as k;
+use c.analysis as a;
+use c.bounds as bounds;
+
+record Change {
+  id: i64,
+  before: Option[Expr],
+}
+
+record Duplicate {
+  item: InitItem,
+  bounded: bool,
+  bytes: Option[Expr],
+}
+
+record Pending {
+  id: i64,
+  mode: i64,
+  args: List[Expr],
+}
+
+record State {
+  pending: List[Pending],
+  duplicates: Map[i64, Duplicate],
+  origins: Map[i64, Expr],
+  replaced: List[bool],
+  env: TypeEnv,
+  def: FuncDef,
+  taken: List[bool],
+  written: List[bool],
+  values: Map[i64, Expr],
+  changes: List[Change],
+}
+
+fn update(s: State, id: i64, value: Option[Expr]) {
+  if let Some(x) = value { s.values.put(id, x); }
+  else { loom::remove(s.values, id); }
+}
+
+fn write(s: State, id: i64, value: Option[Expr]) {
+  if id < 0 or id >= len(s.taken) or s.taken[id] { return; }
+  s.changes.push(Change { id: id, before: s.values.find(id) });
+  update(s, id, value);
+}
+
+// Restore only the entries changed in this arm. A missing binding on
+// either side makes the size unknown after the join.
+fn restore(s: State, mark: i64) -> Map[i64, Option[Expr]] {
+  let arm = Map[i64, Option[Expr]]();
+  while len(s.changes) > mark {
+    let change = s.changes[len(s.changes) - 1];
+    s.changes.pop();
+    if not arm.has?(change.id) { arm.put(change.id, s.values.find(change.id)); }
+    update(s, change.id, change.before);
+  }
+  arm
+}
+
+// Bound expansion through chains of assignments and repeated joins.
+fn cost(e: Expr, left: i64) -> i64 {
+  if left <= 0 { return 1; }
+  match e {
+    ECast(x, _, _) | EAddr(x, _, _) | EDeref(x, _, _) | EUnary(_, x, _, _)
+      | EMember(x, _, _, _, _, _, _, _, _, _) => 1 + cost(x, left - 1)
+    EBin(_, x, y, _, _) | EComma(x, y, _, _) => {
+      let n = 1 + cost(x, left - 1);
+      n + cost(y, left - n)
+    }
+    ECond(c, x, y, _, _) => {
+      let n = 1 + cost(c, left - 1);
+      let m = n + cost(x, left - n);
+      m + cost(y, left - m)
+    }
+    ECall(_, args, _, _) | EBuiltin(_, args, _, _) => {
+      var n = 1;
+      for x in args { n += cost(x, left - n); }
+      n
+    }
+    _ => 1
+  }
+}
+
+fn string_copy(env: TypeEnv, e: Expr) -> Option[bool] {
+  match e {
+    ECast(x, t, _) if is_ptr_ty(t) => string_copy(env, x)
+    ECall(EVar(name, id, _, true, _, _, _), args, _, _)
+        if id == -2 or (env.library_builtins and not env.disabled_builtins.has?(name)) => {
+      if name == "strdup" and len(args) == 1 { return Some(false); }
+      if name == "strndup" and len(args) == 2 { return Some(true); }
+      None
+    }
+    _ => None
+  }
+}
+
+fn saved_local(s: State, scope: i64, ty: CType, l: i64) -> Expr {
+  let id = len(s.def.locals);
+  let name = "__extent_{id}";
+  s.def.locals.push(LocalVar {
+    auto_fill: -1, referenced: true, id: id, name: name, ty: ty, align: type_align(s.env, ty),
+    is_param: false, param_idx: -1, is_vla: false, block: scope,
+  });
+  EVar(name, id, false, false, false, ty, l)
+}
+
+// Record the allocation size before either string can be changed or
+// freed. Only instrument an initializer when a query needs the result.
+// The copy runs once and a failed allocation must never call strlen.
+fn duplicate_bytes(s: State, e: Expr, mode: i64) -> Option[Expr] {
+  match e {
+    ECast(x, t, _) if is_ptr_ty(t) => duplicate_bytes(s, x, mode)
+    EVar(_, id, false, false, _, _, l) => {
+      let d = match s.duplicates.find(id) { Some(x) => x, None => return None };
+      let ty = size_type(s.env);
+      if d.bounded and (mode & 2) != 0 { return Some(EInt(1, ty, l)); }
+      if let Some(x) = d.bytes { return Some(x); }
+      let scope = s.def.locals[id].block;
+      let pt = TyPtr(TyChar);
+      let copy = saved_local(s, scope, pt, l);
+      let bytes = saved_local(s, scope, ty, l);
+      let params = [ParamType { name: "", ty: pt }];
+      let callee = EVar("strlen", -2, true, true, false, TyFunc(ty, params, false, false, false), l);
+      let size = EBin(BIN_ADD, ECall(callee, [copy], ty, l), EInt(1, ty, l), ty, l);
+      let amount = ECond(copy, size, EInt(0, ty, l), ty, l);
+      d.item.expr = EComma(EAssign(copy, d.item.expr, pt, l),
+                           EComma(EAssign(bytes, amount, ty, l), copy, pt, l), pt, l);
+      d.bytes = Some(bytes);
+      Some(bytes)
+    }
+    _ => None
+  }
+}
+
+fn define(s: State, id: i64, t: CType, rhs: Expr) {
+  if id < 0 or id >= len(s.taken) or s.taken[id] or is_volatile_ty(t) or is_atomic_object_ty(t) { return; }
+  if not is_ptr_ty(t) and not is_integer(t) { return; }
+  let value = a::substitute(s.env, s.values, false, rhs);
+  let l = expr_line(rhs);
+  if is_integer(t) and type_size(s.env, t) <= 8 {
+    let cv = k::eval_const(s.env, value);
+    if cv.ok and not cv.is_addr and not cv.is_float {
+      write(s, id, Some(EInt(k::trunc_to_ty(s.env, cv.iv, t), t, l)));
+      return;
+    }
+  } else if is_ptr_ty(t) and cost(value, 64) <= 64 {
+    write(s, id, Some(ECast(value, t, l)));
+    return;
+  }
+  write(s, id, None);
+}
+
+// A runtime size can use the original value of a local only when no
+// operation could change it. Do not replay a load, call or increment.
+fn stable(s: State, e: Expr) -> bool {
+  match e {
+    EInt(_, _, _) => true
+    EVar(_, id, false, false, _, t, _) => id >= 0 and id < len(s.written) and not s.written[id]
+      and not s.taken[id] and not is_volatile_ty(t) and not is_atomic_object_ty(t)
+    EUnary(_, x, _, _) | ECast(x, _, _) => stable(s, x)
+    EBin(op, x, y, _, _) => op != BIN_DIV and op != BIN_MOD and stable(s, x) and stable(s, y)
+    ECond(c, x, y, _, _) => stable(s, c) and stable(s, x) and stable(s, y)
+    _ => false
+  }
+}
+
+fn array_bytes(s: State, t: CType, l: i64) -> Option[Expr] {
+  let ty = size_type(s.env);
+  if is_void_ty(t) { return Some(EInt(1, ty, l)); }
+  if not has_runtime_size(s.env, t) {
+    if not is_complete_ty(s.env, t) { return None; }
+    return Some(EInt(type_size(s.env, t), ty, l));
+  }
+  match unqual(t) {
+    TyStruct(tag) | TyUnion(tag) => {
+      let id = size_local(s.env, tag, s.def.name);
+      if id < 0 or id >= len(s.def.locals) { return None; }
+      Some(EVar(s.def.locals[id].name, id, false, false, false, ty, l))
+    }
+    TyArray(el, n, _, vla, id) => {
+      if vla and (id < 0 or id >= len(s.def.locals)) { return None; }
+      let count = if vla { EVar(s.def.locals[id].name, id, false, false, false, ty, l) } else { EInt(n, ty, l) };
+      let stride = match array_bytes(s, el, l) { Some(x) => x, None => return None };
+      Some(EBin(BIN_MUL, count, stride, ty, l))
+    }
+    _ => None
+  }
+}
+
+// Keep a nested extent linear in the number of offsets. Expanding
+// each clamp as a conditional expression duplicates its operands.
+fn remaining(s: State, total: Expr, skip: Expr, limit: i64) -> Expr {
+  let ty = size_type(s.env);
+  let l = expr_line(skip);
+  let args = [total, skip];
+  if limit >= 0 { args.push(EInt(limit, ty, l)); }
+  EBuiltin(BI_REMAINING, args, ty, l)
+}
+
+// Delay the clamp until all offsets have been accumulated. Convert
+// each step using its own pointee type, including across pointer casts.
+fn dynamic_offset(s: State, e: Expr, mode: i64, skip: Expr) -> Option[Expr] {
+  let ty = size_type(s.env);
+  match e {
+    ECast(x, t, _) if is_ptr_ty(t) => dynamic_offset(s, x, mode, skip)
+    EAddr(EDeref(x, _, _), _, _) => dynamic_offset(s, x, mode, skip)
+    EMember(_, _, _, _, _, _, _, _, t, l) if is_array_ty(t) and (mode & 1) == 0 =>
+      dynamic_offset(s, EAddr(e, TyPtr(t), l), mode, skip)
+    EAddr(EMember(base, arrow, off, _, _, _, _, _, _, _), _, l) if (mode & 1) == 0 => {
+      let ptr = if arrow { base } else { EAddr(base, TyPtr(expr_ty(base)), l) };
+      dynamic_offset(s, ptr, mode, EBin(BIN_ADD, skip, EInt(off, ty, l), ty, l))
+    }
+    EDeref(x, t, _) if is_array_ty(t) and (mode & 1) == 0 => dynamic_offset(s, x, mode, skip)
+    ECond(c, yes, no, _, l) if stable(s, c) => {
+      let y = match dynamic_offset(s, yes, mode, skip) { Some(x) => x, None => return None };
+      let n = match dynamic_offset(s, no, mode, skip) { Some(x) => x, None => return None };
+      if cost(y, 64) + cost(n, 64) > 64 { return None; }
+      Some(ECond(c, y, n, ty, l))
+    }
+    ECall(EVar(name, id, _, true, _, _, _), args, _, _) if k::returns_destination(s.env, name, id, len(args)) =>
+      dynamic_offset(s, args[0], mode, skip)
+    EBuiltin(op, args, _, _) if op == BI_MEMCPY or op == BI_MEMMOVE or op == BI_MEMSET =>
+      dynamic_offset(s, args[0], mode, skip)
+    EBin(op, base, off, _, l) if op == BIN_ADD or op == BIN_SUB => {
+      if not stable(s, off) { return None; }
+      let elem = pointee_of(decay(expr_ty(base)));
+      let stride = match array_bytes(s, elem, l) { Some(x) => x, None => return None };
+      let delta = EBin(BIN_MUL, ECast(off, ty, l), stride, ty, l);
+      dynamic_offset(s, base, mode, EBin(op, skip, delta, ty, l))
+    }
+    _ => {
+      let total = match dynamic(s, e, mode) { Some(x) => x, None => return None };
+      if cost(total, 48) + cost(skip, 48) > 48 { return None; }
+      Some(remaining(s, total, skip, -1))
+    }
+  }
+}
+
+// An explicit access attribute supplies the number of elements available
+// to the callee. A void pointer counts bytes. Ignore unbound, incomplete
+// and variably modified types, and variables which have been reassigned.
+fn parameter_bytes(s: State, id: i64, t: CType, l: i64) -> Option[Expr] {
+  let shapes = match s.env.access_sizes.find(s.def.name) { Some(xs) => xs, None => return None };
+  if id < 0 or id >= len(s.written) or s.written[id] or s.taken[id] { return None; }
+  let elem = pointee_of(t);
+  if not is_void_ty(elem) and (not is_complete_ty(s.env, elem) or has_runtime_size(s.env, elem)) { return None; }
+  let width = if is_void_ty(elem) { 1 } else { type_size(s.env, elem) };
+  let params = s.def.params;
+  for shape in shapes {
+    if shape.pointer > len(params) or shape.count > len(params) or params[shape.pointer - 1].id != id { continue; }
+    let n = params[shape.count - 1];
+    let count = EVar(n.name, n.id, false, false, false, n.ty, l);
+    if not is_integer(n.ty) or not stable(s, count) { return None; }
+    let ty = size_type(s.env);
+    return Some(EBin(BIN_MUL, ECast(count, ty, l), EInt(width, ty, l), ty, l));
+  }
+  None
+}
+
+fn dynamic(s: State, e: Expr, mode: i64) -> Option[Expr] {
+  let l = expr_line(e);
+  let ty = size_type(s.env);
+  let fixed = k::object_measure(s.env, e, mode);
+  if fixed >= 0 { return Some(EInt(fixed, ty, l)); }
+  match e {
+    ECast(x, _, _) => dynamic(s, x, mode)
+    EAddr(EDeref(x, _, _), _, _) => dynamic(s, x, mode)
+    ECall(EVar(name, id, _, true, _, _, _), args, _, _) if k::returns_destination(s.env, name, id, len(args)) =>
+      dynamic(s, args[0], mode)
+    EBuiltin(op, args, _, _) if op == BI_MEMCPY or op == BI_MEMMOVE or op == BI_MEMSET =>
+      dynamic(s, args[0], mode)
+    EDeref(x, t, _) if is_array_ty(t) or is_record_ty(t) => dynamic(s, x, mode)
+    EBin(op, _, _, _, _) if op == BIN_ADD or op == BIN_SUB => dynamic_offset(s, e, mode, EInt(0, ty, l))
+    ECond(c, yes, no, _, _) if stable(s, c) => {
+      let y = match dynamic(s, yes, mode) { Some(x) => x, None => return None };
+      let n = match dynamic(s, no, mode) { Some(x) => x, None => return None };
+      Some(ECond(c, y, n, ty, l))
+    }
+    EVar(_, _, _, _, _, t, _) if is_array_ty(t) or is_record_ty(t) => array_bytes(s, t, l)
+    EVar(_, id, false, false, _, t, _) if is_ptr_ty(t) => parameter_bytes(s, id, t, l)
+    // Loading a pointer from a member says nothing about its pointee.
+    // Taking the address of that member still refers to the record.
+    EMember(_, _, _, _, _, _, _, _, t, _) if is_ptr_ty(t) => None
+    EAddr(EMember(base, arrow, off, _, _, _, _, _, t, _), _, _)
+      | EMember(base, arrow, off, _, _, _, _, _, t, _) => {
+      // Even a fixed-size member is limited by the bytes remaining in
+      // the enclosing allocation, including at a variable array index.
+      let limit = if (mode & 1) != 0 { k::member_limit(s.env, base, arrow, off, t) } else { -1 };
+      let total = match dynamic(s, base, mode & -2) {
+        Some(x) => x
+        None => {
+          if limit < 0 or k::incomplete_array_base(s.env, base) { return None; }
+          return Some(EInt(limit, ty, l));
+        }
+      };
+      if cost(total, 48) > 48 { return None; }
+      Some(remaining(s, total, EInt(off, ty, l), limit))
+    }
+    EAddr(x, _, _) => dynamic(s, x, mode)
+    _ => {
+      let count = match k::allocation_size(s.env, e) { Some(x) => x, None => return None };
+      if stable(s, count) { Some(ECast(count, ty, l)) } else { None }
+    }
+  }
+}
+
+// A pointer advanced by addition and subtraction still refers to the
+// same allocation. Any other write (including through an escaped address)
+// invalidates that proof. Inspect the increment too for nested writes.
+record Updates {
+  env: TypeEnv,
+  taken: List[bool],
+  other: List[bool],
+  loop_only: bool,
+  steps: Map[i64, i64],
+  stores: Map[i64, List[Expr]],
+}
+
+fn movement(u: Updates, id: i64, op: i64, rhs: Expr) {
+  a::mark_addr_expr(rhs, u.taken, u.other);
+  if not u.loop_only { return; }
+  let n = k::eval_const(u.env, rhs);
+  let forward = n.ok and not n.is_float and not n.is_addr and n.iv >= 0 and op == BIN_ADD;
+  if not forward or not u.steps.has?(id) { u.steps.put(id, if forward { 1 } else { 2 }); }
+}
+
+fn replacements(e: Expr, u: Updates) {
+  match e {
+    EIncDec(EVar(_, id, false, false, _, t, l), inc, _, _, _) if is_ptr_ty(t) =>
+      movement(u, id, if inc { BIN_ADD } else { BIN_SUB }, EInt(1, TyInt, l))
+    ECompoundAssign(op, EVar(_, id, false, false, _, t, _), rhs, _, _, _)
+        if is_ptr_ty(t) and (op == BIN_ADD or op == BIN_SUB) => movement(u, id, op, rhs)
+    EAssign(EVar(_, id, false, false, _, t, _),
+            EBin(op, EVar(_, base, false, false, _, _, _), rhs, _, _), _, _)
+        if is_ptr_ty(t) and id == base and (op == BIN_ADD or op == BIN_SUB) => movement(u, id, op, rhs)
+    EAssign(EVar(_, id, false, false, _, t, _), rhs, _, _) if is_ptr_ty(t) and u.loop_only => {
+      a::mark_addr_expr(rhs, u.taken, u.other);
+      if let Some(xs) = u.stores.find(id) { xs.push(rhs); }
+      else { u.stores.put(id, [rhs]); }
+    }
+    _ => a::mark_addr_expr(e, u.taken, u.other)
+  }
+}
+
+fn replacement_writes(stmt: Stmt, u: Updates) {
+  match stmt {
+    SBlock(xs, _) | SVlaScope(xs, _) => { for x in xs { replacement_writes(x, u); } }
+    SExpr(e, _) => replacements(e, u)
+    SIf(c, yes, no, _) => {
+      a::mark_addr_expr(c, u.taken, u.other);
+      replacement_writes(yes, u);
+      if let Some(x) = no { replacement_writes(x, u); }
+    }
+    SWhile(c, body, _) | SDoWhile(body, c, _) => {
+      a::mark_addr_expr(c, u.taken, u.other);
+      replacement_writes(body, u);
+    }
+    SFor(init, c, step, body, _) => {
+      if let Some(x) = init { replacement_writes(x, u); }
+      if let Some(x) = c { a::mark_addr_expr(x, u.taken, u.other); }
+      if let Some(x) = step { replacements(x, u); }
+      replacement_writes(body, u);
+    }
+    _ => a::mark_addr_stmt(stmt, u.taken, u.other)
+  }
+}
+
+// Remove *all* loop-written names before substituting the assignments.
+// Otherwise a back edge could reuse a pointer's initial definition. Only
+// keep small, finite unions. These describe bounds, never runtime values.
+fn loop_values(s: State, stmt: Stmt, writes: List[bool]) {
+  let ids = List[i64]();
+  let before = List[Expr]();
+  for i in 0..len(writes) {
+    if not writes[i] { continue; }
+    if let Some(value) = s.values.find(i) {
+      if is_ptr_ty(s.def.locals[i].ty) { ids.push(i); before.push(value); }
+      write(s, i, None);
+    }
+  }
+  if len(ids) == 0 { return; }
+  let other = List[bool]();
+  for _ in writes { other.push(false); }
+  let u = Updates { env: s.env, taken: s.taken, other: other, loop_only: true,
+                    steps: Map[i64, i64](), stores: Map[i64, List[Expr]]() };
+  replacement_writes(stmt, u);
+  let summary = List[Option[Expr]]();
+  for j in 0..len(ids) {
+    let id = ids[j];
+    if other[id] or (not u.steps.has?(id) and not u.stores.has?(id)) { summary.push(None); continue; }
+    let l = expr_line(before[j]);
+    let direction = match u.steps.find(id) { Some(n) => n, None => 0 };
+    let args = [EInt(direction, TyInt, l), before[j]];
+    if let Some(stores) = u.stores.find(id) {
+      if len(stores) > 16 { summary.push(None); continue; }
+      for rhs in stores { args.push(a::substitute(s.env, s.values, false, rhs)); }
+    }
+    let value = EBuiltin(BI_EXTENT_RANGE, args, s.def.locals[id].ty, l);
+    summary.push(if cost(value, 96) <= 96 { Some(value) } else { None });
+  }
+  for j in 0..len(ids) { if let Some(x) = summary[j] { write(s, ids[j], Some(x)); } }
+}
+
+fn fixed_base(s: State, e: Expr) -> Option[Expr] {
+  match e {
+    ECast(x, t, _) if is_ptr_ty(t) => fixed_base(s, x)
+    EAddr(EDeref(x, _, _), _, _) => fixed_base(s, x)
+    EMember(EVar(_, _, _, _, _, _, _), false, _, _, _, _, _, _, t, _) if is_array_ty(t) => Some(e)
+    EBin(op, x, _, t, _) if is_ptr_ty(t) and (op == BIN_ADD or op == BIN_SUB) => fixed_base(s, x)
+    EVar(_, _, _, _, _, ty, _) if is_array_ty(ty) or (is_ptr_ty(ty) and stable(s, e)) => Some(e)
+    _ => None
+  }
+}
+
+// Measure the actual induction pointer. This also handles early exits,
+// negative steps, and loops that run zero times. Never substitute the
+// current position for a copy of the pointer saved on an earlier step.
+fn induction_bytes(s: State, e: Expr, mode: i64) -> Option[Expr] {
+  match e {
+    ECast(x, t, _) if is_ptr_ty(t) => induction_bytes(s, x, mode)
+    EVar(_, id, false, false, _, _, l) => {
+      let base = match s.origins.find(id) { Some(x) => x, None => return None };
+      let total = match dynamic(s, base, mode) { Some(x) => x, None => return None };
+      let ty = size_type(s.env);
+      let offset = EBin(BIN_SUB, ECast(e, ty, l), ECast(base, ty, l), ty, l);
+      Some(remaining(s, total, offset, -1))
+    }
+    _ => None
+  }
+}
+
+// Leave an unresolved query intact for inlining. If the size is known
+// here, append it separately so that the pointer is still unevaluated.
+fn query(s: State, args: List[Expr]) {
+  if len(args) != 2 { return; }
+  let mode = k::eval_const(s.env, args[1]).iv;
+  let arg = a::substitute(s.env, s.values, false, args[0]);
+  let n = k::object_measure(s.env, arg, mode);
+  if n >= 0 { args.push(EInt(n, size_type(s.env), expr_line(arg))); }
+  else if (mode & k::SIZE_DYNAMIC) != 0 {
+    if let Some(value) = induction_bytes(s, args[0], mode) { args.push(value); }
+    else if let Some(value) = dynamic(s, arg, mode) { args.push(value); }
+    else if let Some(value) = duplicate_bytes(s, args[0], mode) { args.push(value); }
+    else {
+      let id = queried_pointer(s, args[0]);
+      if id >= 0 and s.written[id] and not s.taken[id] and not s.def.locals[id].is_param and s.values.has?(id) {
+        s.pending.push(Pending { id: id, mode: mode, args: args });
+      }
+    }
+  }
+}
+
+fn forget(s: State, e: Expr) {
+  match e {
+    EVar(_, id, false, false, _, _, _) => write(s, id, None)
+    EMember(x, false, _, _, _, _, _, _, _, _) => forget(s, x)
+    _ => {}
+  }
+}
+
+// Writes inside expressions are not unconditional definitions. Forget
+// the old value even for short-circuit and otherwise skipped expressions.
+fn scan(s: State, e: Expr) {
+  match e {
+    EBuiltin(op, args, _, _) if op == BI_OBJECT_SIZE => query(s, args)
+    ECast(x, _, _) | EUnary(_, x, _, _) | EAddr(x, _, _) | EDeref(x, _, _)
+      | EMember(x, _, _, _, _, _, _, _, _, _) | EVaArg(x, _, _, _) => scan(s, x)
+    EIncDec(x, _, _, _, _) => { forget(s, x); scan(s, x); }
+    EAssign(x, y, _, _) | ECompoundAssign(_, x, y, _, _, _) => {
+      forget(s, x); scan(s, x); scan(s, y);
+    }
+    EBin(_, x, y, _, _) | EComma(x, y, _, _) => { scan(s, x); scan(s, y); }
+    ECond(c, x, y, _, _) => { scan(s, c); scan(s, x); scan(s, y); }
+    ECall(c, args, _, _) => { scan(s, c); for arg in args { scan(s, arg); } }
+    EAtomic(_, args, _, _, _) | EBuiltin(_, args, _, _) => { for arg in args { scan(s, arg); } }
+    ECompoundLit(items, _, _, _) => { for x in items { scan(s, x.expr); } }
+    EStmtExpr(stmts, out, _, _) => {
+      let mark = len(s.changes);
+      for part in stmts { visit(s, part); }
+      if let Some(x) = out { scan(s, x); }
+      // A statement expression need not run, e.g. the right side of &&.
+      let end = len(s.changes);
+      for j in mark..end {
+        let id = s.changes[j].id;
+        if s.values.has?(id) { write(s, id, None); }
+      }
+    }
+    _ => {}
+  }
+}
+
+record LocalAddress {
+  id: i64,
+  offset: i64,
+}
+
+// A local address is not a file-scope constant. Still, two pointers
+// into the same automatic object can compare equal after substitution.
+fn local_address(env: TypeEnv, e: Expr) -> Option[LocalAddress] {
+  match e {
+    ECast(x, t, _) if is_ptr_ty(t) => local_address(env, x)
+    EAddr(EVar(_, id, false, false, _, _, _), _, _) => Some(LocalAddress { id: id, offset: 0 })
+    EVar(_, id, false, false, _, t, _) if is_array_ty(t) => Some(LocalAddress { id: id, offset: 0 })
+    EAddr(EDeref(x, _, _), _, _) => local_address(env, x)
+    EBin(op, x, y, t, _) if (op == BIN_ADD or op == BIN_SUB) and is_ptr_ty(t) => {
+      let elem = pointee_of(t);
+      if has_runtime_size(env, elem) { return None; }
+      let i = k::eval_const(env, y);
+      if not i.ok or i.is_float or i.is_addr { return None; }
+      let a = match local_address(env, x) { Some(v) => v, None => return None };
+      let n = (if op == BIN_ADD { i.iv } else { 0 - i.iv }) * type_size(env, elem);
+      Some(LocalAddress { id: a.id, offset: a.offset + n })
+    }
+    _ => None
+  }
+}
+
+fn condition(env: TypeEnv, test: Expr) -> Option[bool] {
+  if k::size_effects(test) { return None; }
+  let truth = k::eval_const(env, test);
+  if truth.ok { return Some(k::cv_truth(truth)); }
+  match test {
+    EBin(op, lhs, rhs, _, _) if op == BIN_EQ or op == BIN_NE => {
+      let a = match local_address(env, lhs) { Some(v) => v, None => return None };
+      let b = match local_address(env, rhs) { Some(v) => v, None => return None };
+      if a.id != b.id { return None; }
+      Some((op == BIN_EQ) == (a.offset == b.offset))
+    }
+    _ => None
+  }
+}
+
+fn branch(s: State, c: Expr, yes: Stmt, no: Option[Stmt]) {
+  scan(s, c);
+  let test = a::substitute(s.env, s.values, false, c);
+  if let Some(truth) = condition(s.env, test) {
+    if truth { visit(s, yes); }
+    else if let Some(other) = no { visit(s, other); }
+    return;
+  }
+  let mark = len(s.changes);
+  let changed = List[i64]();
+  visit(s, yes);
+  for j in mark..len(s.changes) { changed.push(s.changes[j].id); }
+  let left = restore(s, mark);
+  if let Some(other) = no { visit(s, other); }
+  for j in mark..len(s.changes) { changed.push(s.changes[j].id); }
+  let right = restore(s, mark);
+  if len(changed) == 0 { return; }
+  let merged = Map[i64, bool]();
+  for id in changed {
+    if merged.has?(id) { continue; }
+    merged.put(id, true);
+    let before = s.values.find(id);
+    let x = match left.find(id) { Some(v) => v, None => before };
+    let y = match right.find(id) { Some(v) => v, None => before };
+    let t = s.def.locals[id].ty;
+    if let Some(v) = x {
+      if let Some(w) = y {
+        if is_ptr_ty(t) {
+          let merged_value = ECond(test, v, w, t, expr_line(c));
+          if cost(merged_value, 64) <= 64 { write(s, id, Some(merged_value)); continue; }
+        } else {
+          let i = k::eval_const(s.env, v);
+          let j = k::eval_const(s.env, w);
+          if i.ok and j.ok and i.iv == j.iv { write(s, id, Some(v)); continue; }
+        }
+      }
+    }
+    write(s, id, None);
+  }
+}
+
+fn visit(s: State, stmt: Stmt) {
+  match stmt {
+    SBlock(xs, _) | SVlaScope(xs, _) => { for x in xs { visit(s, x); } }
+    SCleanup(call, xs, _) => { for x in xs { visit(s, x); } scan(s, call); }
+    SLocalInit(id, ty, items, init, _) => {
+      for it in items { scan(s, it.expr); }
+      if init and len(items) == 1 {
+        define(s, id, ty, items[0].expr);
+        if is_ptr_ty(ty) and s.values.has?(id) and s.written[id] and not s.replaced[id] {
+          if let Some(base) = fixed_base(s, items[0].expr) { s.origins.put(id, base); }
+        }
+        if is_ptr_ty(ty) and s.values.has?(id) and not s.written[id] {
+          if let Some(bound) = string_copy(s.env, items[0].expr) {
+            s.duplicates.put(id, Duplicate { item: items[0], bounded: bound, bytes: None });
+          }
+        }
+      }
+      else { write(s, id, None); }
+    }
+    SIf(c, yes, no, _) => branch(s, c, yes, no)
+    SExpr(EAssign(EVar(_, id, false, false, _, t, _), rhs, _, _), _) => {
+      scan(s, rhs);
+      define(s, id, t, rhs);
+    }
+    SExpr(ECompoundAssign(op, x, rhs, ot, _, l), _) => {
+      scan(s, rhs);
+      match x {
+        EVar(_, id, false, false, _, t, _) => define(s, id, t, EBin(op, x, rhs, ot, l))
+        _ => { forget(s, x); scan(s, x); }
+      }
+    }
+    SExpr(EIncDec(EVar(name, id, false, false, tls, t, l), inc, _, _, _), _) => {
+      let x = EVar(name, id, false, false, tls, t, l);
+      define(s, id, t, EBin(if inc { BIN_ADD } else { BIN_SUB }, x, EInt(1, TyInt, l), t, l));
+    }
+    SExpr(e, _) => scan(s, e)
+    SReturn(value, _) => { if let Some(e) = value { scan(s, e); } }
+    SAsm(asm) => { for j in 0..asm.outputs { forget(s, asm.args[j]); } }
+    SFor(_, _, _, _, _) | SWhile(_, _, _) | SDoWhile(_, _, _) | SSwitch(_, _, _, _, _, _) => {
+      // A write in a loop may have happened on a previous iteration.
+      // While scanning the body we can still use invariant definitions
+      // and definitions from earlier in the current iteration.
+      let writes = List[bool]();
+      for _ in s.written { writes.push(false); }
+      a::mark_addr_stmt(stmt, s.taken, writes);
+      loop_values(s, stmt, writes);
+      let mark = len(s.changes);
+      match stmt {
+        SWhile(c, body, _) => { scan(s, c); visit(s, body); }
+        SDoWhile(body, c, _) => { scan(s, c); visit(s, body); }
+        SFor(_, c, step, body, _) => {
+          if let Some(x) = c { scan(s, x); }
+          if let Some(x) = step { scan(s, x); }
+          visit(s, body);
+        }
+        _ => {}
+      }
+      if len(s.changes) != mark { restore(s, mark); }
+    }
+    _ => {}
+  }
+}
+
+// A conditional assignment in a loop can change the allocation itself.
+// If every definition has a computable bound, keep the end address beside
+// the pointer. A step within the same allocation leaves that end unchanged.
+// Only allow a query of the actual local plus a constant displacement.
+fn queried_pointer(s: State, e: Expr) -> i64 {
+  match e {
+    EVar(_, id, false, false, _, t, _) if id >= 0 and id < len(s.written) and is_ptr_ty(t)
+      and not is_volatile_ty(t) and not is_atomic_object_ty(t) => id
+    EAddr(EDeref(x, _, _), _, _) => queried_pointer(s, x)
+    ECast(x, t, _) if is_ptr_ty(t) => queried_pointer(s, x)
+    EBin(op, x, y, _, _) if op == BIN_ADD or op == BIN_SUB => {
+      let n = k::eval_const(s.env, y);
+      if n.ok and not n.is_addr and not n.is_float and not has_runtime_size(s.env, pointee_of(decay(expr_ty(x)))) {
+        queried_pointer(s, x)
+      } else { -1 }
+    }
+    _ => -1
+  }
+}
+
+record EndAddress {
+  id: i64,
+  mode: i64,
+  end: Expr,
+  bad: List[bool],
+  definitions: i64,
+}
+
+// Construct a candidate body without changing the original. Commit it
+// only after checking every write, including those buried in expressions.
+fn remember_end(s: State, b: EndAddress, stmt: Stmt, rhs: Expr, l: i64) -> Stmt {
+  let local = s.def.locals[b.id];
+  let ptr = EVar(local.name, b.id, false, false, false, local.ty, l);
+  let ty = size_type(s.env);
+  let value = a::substitute(s.env, s.values, false, rhs);
+  var amount = dynamic(s, value, b.mode);
+  if let None = amount {
+    if let Some(bounded) = string_copy(s.env, rhs) {
+      if bounded and (b.mode & 2) != 0 { amount = Some(EInt(1, ty, l)); }
+      else {
+        let params = [ParamType { name: "", ty: TyPtr(TyChar) }];
+        let callee = EVar("strlen", -2, true, true, false, TyFunc(ty, params, false, false, false), l);
+        let count = EBin(BIN_ADD, ECall(callee, [ptr], ty, l), EInt(1, ty, l), ty, l);
+        amount = Some(ECond(ptr, count, EInt(0, ty, l), ty, l));
+      }
+    }
+  }
+  let n = match amount { Some(x) => x, None => { b.bad[b.id] = true; return stmt; } };
+  b.definitions += 1;
+  let finish = EBin(BIN_ADD, ECast(ptr, ty, l), n, ty, l);
+  SBlock([stmt, SExpr(EAssign(b.end, finish, ty, l), l)], l)
+}
+
+fn track_end(s: State, b: EndAddress, stmt: Stmt) -> Stmt {
+  if b.bad[b.id] { return stmt; }
+  match stmt {
+    SBlock(xs, l) => {
+      let body = List[Stmt]();
+      for x in xs { body.push(track_end(s, b, x)); }
+      SBlock(body, l)
+    }
+    SVlaScope(xs, l) => {
+      let body = List[Stmt]();
+      for x in xs { body.push(track_end(s, b, x)); }
+      SVlaScope(body, l)
+    }
+    SLocalInit(id, _, items, true, l) if id == b.id and len(items) == 1 => {
+      a::mark_addr_expr(items[0].expr, s.taken, b.bad);
+      remember_end(s, b, stmt, items[0].expr, l)
+    }
+    SExpr(EAssign(EVar(_, id, false, false, _, _, _), rhs, _, _), l) if id == b.id => {
+      a::mark_addr_expr(rhs, s.taken, b.bad);
+      match rhs {
+        EBin(op, EVar(_, base, false, false, _, _, _), _, _, _)
+          if base == id and (op == BIN_ADD or op == BIN_SUB) => stmt
+        _ => remember_end(s, b, stmt, rhs, l)
+      }
+    }
+    SExpr(EIncDec(EVar(_, id, false, false, _, _, _), _, _, _, _), _) if id == b.id => stmt
+    SExpr(ECompoundAssign(op, EVar(_, id, false, false, _, _, _), rhs, _, _, _), _)
+      if id == b.id and (op == BIN_ADD or op == BIN_SUB) => {
+      a::mark_addr_expr(rhs, s.taken, b.bad);
+      stmt
+    }
+    SIf(c, yes, no, l) => {
+      a::mark_addr_expr(c, s.taken, b.bad);
+      let y = track_end(s, b, yes);
+      let n = match no { Some(x) => Some(track_end(s, b, x)), None => None };
+      SIf(c, y, n, l)
+    }
+    SFor(init, c, step, body, l) => {
+      if let Some(x) = c { a::mark_addr_expr(x, s.taken, b.bad); }
+      if let Some(x) = step { a::mark_addr_expr(x, s.taken, b.bad); }
+      let first = match init { Some(x) => Some(track_end(s, b, x)), None => None };
+      SFor(first, c, step, track_end(s, b, body), l)
+    }
+    SWhile(c, body, l) => {
+      a::mark_addr_expr(c, s.taken, b.bad);
+      SWhile(c, track_end(s, b, body), l)
+    }
+    SDoWhile(body, c, l) => {
+      a::mark_addr_expr(c, s.taken, b.bad);
+      SDoWhile(track_end(s, b, body), c, l)
+    }
+    _ => { a::mark_addr_stmt(stmt, s.taken, b.bad); stmt }
+  }
+}
+
+fn resolve_ends(s: State) {
+  if len(s.pending) == 0 { return; }
+  // Only invariant definitions may be substituted at a different point.
+  for i in 0..len(s.written) { if s.written[i] { update(s, i, None); } }
+  let ty = size_type(s.env);
+  let tried = Map[i64, bool]();
+  var budget = 12;
+  for p in s.pending {
+    let key = p.id * 8 + p.mode;
+    if tried.has?(key) { continue; }
+    if budget == 0 { break; }
+    budget -= 1;
+    tried.put(key, true);
+    let bad = List[bool]();
+    for _ in s.def.locals { bad.push(false); }
+    bad.push(false);
+    let end = saved_local(s, s.def.locals[p.id].block, ty, expr_line(p.args[0]));
+    let b = EndAddress { id: p.id, mode: p.mode, end: end, bad: bad, definitions: 0 };
+    let body = track_end(s, b, s.def.body);
+    if bad[p.id] or b.definitions == 0 { s.def.locals.pop(); continue; }
+    s.def.body = body;
+    for q in s.pending {
+      if q.id == p.id and q.mode == p.mode and len(q.args) == 2 {
+        let current = ECast(q.args[0], ty, expr_line(q.args[0]));
+        q.args.push(remaining(s, end, current, -1));
+      }
+    }
+  }
+}
+
+fn analyze(env: TypeEnv, def: FuncDef) {
+  if bounds::has_label(def.body) or def.returns_twice { return; }
+  let taken = List[bool]();
+  let written = List[bool]();
+  for _ in def.locals { taken.push(false); written.push(false); }
+  a::mark_addr_stmt(def.body, taken, written);
+  let replaced = List[bool]();
+  var need_origins = false;
+  for lv in def.locals {
+    replaced.push(false);
+    if is_ptr_ty(lv.ty) and written[lv.id] and not taken[lv.id] { need_origins = true; }
+  }
+  if need_origins {
+    replacement_writes(def.body, Updates { env: env, taken: taken, other: replaced, loop_only: false,
+                       steps: Map[i64, i64](), stores: Map[i64, List[Expr]]() });
+  }
+  let s = State { pending: List[Pending](), origins: Map[i64, Expr](), replaced: replaced, duplicates: Map[i64, Duplicate](), env: env, def: def, taken: taken, written: written, values: Map[i64, Expr](), changes: List[Change]() };
+  let was_lowering = env.lowering;
+  env.lowering = true;
+  visit(s, def.body);
+  resolve_ends(s);
+  env.lowering = was_lowering;
+}

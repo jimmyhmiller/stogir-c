@@ -1,0 +1,504 @@
+// GNU assembler serialization for x86-64. The backend still selects, allocates
+// and encodes the instructions. Branches retain symbolic destinations wherever
+// the final layout depends on user assembly.
+use c.ast *;
+use c.dwarf as dwarf;
+use c.types *;
+use stogir_c.backend as be;
+
+record Assembly {
+  debug: dwarf::Info,
+  fragments: Map[i64, Text],
+  literals: Map[Text, i64],
+  diagnostics: Map[i64, Text],
+  refs: List[Text],
+  // A string symbol needs a unique name but no assembler fragment.
+  literal_count: i64,
+  count: i64,
+  failed: bool,
+  tls: bool,
+}
+
+fn new_assembly() -> Assembly {
+  Assembly { debug: dwarf::new_info(), literals: Map[Text, i64](), diagnostics: Map[i64, Text](), refs: List[Text](), fragments: Map[i64, Text](), literal_count: 0, count: 0, tls: false, failed: false }
+}
+
+// Repeated lowering of the same string literal, including the copies of
+// an inlined function, must preserve the identity of its static array.
+// Pool equal literals of the same width. The key includes embedded NULs.
+fn intern_literal(a: Assembly, u: i64, bytes: List[i64], align: i64) -> i64 {
+  let key = loom::text_builder();
+  loom::add_byte(key, align as u8);
+  for byte in bytes { loom::add_byte(key, (byte & 255) as u8); }
+  let k = loom::finish_text(key);
+  if let Some(sym) = a.literals.find(k) { return sym; }
+  let sym = be::sym_fresh_local(u, "L.str.{a.literal_count}");
+  a.literal_count += 1;
+  be::define_data(u, sym, 1, bytes, align);
+  a.literals.put(k, sym);
+  sym
+}
+
+// Literal symbol references in a template or file-scope assembly are
+// invisible to the native relocation table. Look at operands, not instruction
+// names. An inline helper can have exactly the name of the instruction it
+// wraps. Emitting it on the strength of the mnemonic creates spurious calls.
+fn record_refs(a: Assembly, s: Text) {
+  var i = 0;
+  var opcode = true;
+  while i < len(s) {
+    if s[i] == 10 or s[i] == ';' {
+      opcode = true;
+      i += 1;
+      continue;
+    }
+    // In x86 assembly a '#' outside a string comments out the rest
+    // of its line. A name there does not keep a static definition live.
+    if s[i] == '#' {
+      while i < len(s) and s[i] != 10 { i += 1; }
+      continue;
+    }
+    if s[i] == 34 {
+      i += 1;
+      while i < len(s) and s[i] != 34 {
+        if s[i] == 92 { i += 1; }
+        i += 1;
+      }
+      i += 1;
+      continue;
+    }
+    let start = i;
+    while i < len(s) {
+      let c = s[i];
+      if not (c == '_' or c == '.' or (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')
+          or (c >= '0' and c <= '9')) { break; }
+      i += 1;
+    }
+    if i > start and (s[start] < '0' or s[start] > '9') and (start == 0 or s[start-1] != '%') {
+      let word = loom::slice_text(s, start, i);
+      if opcode {
+        var end = i;
+        while end < len(s) and (s[end] == ' ' or s[end] == 9) { end += 1; }
+        opcode = (end < len(s) and s[end] == ':')
+            or word == "lock" or word == "rep" or word == "repe" or word == "repne"
+            or word == "repz" or word == "repnz" or word == "notrack" or word == "data16"
+            or word == "addr32" or word == "xacquire" or word == "xrelease";
+      } else {
+        a.refs.push(word);
+      }
+    }
+    if i == start { i += 1; }
+  }
+}
+
+fn plus_offset(n: i64) -> Text {
+  if n > 0 { "+{n}" } else if n < 0 { "{n}" } else { "" }
+}
+
+fn elf_tls(env: TypeEnv) -> bool { (env.is_x64 and env.code_bits >= 32) or env.arm_linux }
+
+// Model the resolver as a real call, including clobbers and the return
+// register. Keep each target's linker-relaxable instruction sequence intact.
+// AArch64 descriptors and initial-exec GOT entries both return TP offsets.
+fn tls_resolver(u: i64, a: Assembly, env: TypeEnv, name: Text) -> i64 {
+  let tag = be::sym_fresh_local(u, ".Lstogir_tls_{a.count}");
+  a.count += 1;
+  a.refs.push(name);
+  if env.arm_linux {
+    let offset = if env.dynamic_tls {
+      "adrp x0,:tlsdesc:{name}\nldr x1,[x0,:tlsdesc_lo12:{name}]\nadd x0,x0,:tlsdesc_lo12:{name}\n.tlsdesccall {name}\nblr x1\n"
+    } else {
+      "adrp x0,:gottprel:{name}\nldr x0,[x0,:gottprel_lo12:{name}]\n"
+    };
+    a.fragments.put(tag, "{offset}mrs x1,tpidr_el0\nadd x0,x1,x0");
+  } else {
+    a.fragments.put(tag, "data16 leaq {name}@TLSGD(%rip), %rdi\n.value 0x6666\nrex64\ncall __tls_get_addr@PLT");
+  }
+  be::keep_branches(u);
+  tag
+}
+
+// ELF startup calls init_array in ascending order and fini_array in
+// reverse. Leave ordering across translation units to the linker.
+fn startup_entry(env: TypeEnv, name: Text, kind: Text, priority: i64) -> Text {
+  if priority < 0 { return ""; }
+  let suffix = if priority == 65535 { "" } else { ".{priority}" };
+  let width = if env.code_bits == 64 { 8 } else { 4 };
+  let word = if width == 8 { "quad" } else { "long" };
+  ".pushsection .{kind}{suffix},\"aw\",@{kind}\n.balign {width}\n.{word} {name}\n.popsection\n"
+}
+
+fn function_alignment(tu: TransUnit, name: Text, base: i64) -> i64 {
+  var align = tu.env.function_alignment;
+  if let Some(attr) = tu.symbol_attrs.find(name) {
+    if attr.function_alignment > align { align = attr.function_alignment; }
+  }
+  if align > base { align } else { base }
+}
+
+// Record the first patchable byte, which may precede the function symbol.
+// Link order associates the entry with its code even under --gc-sections.
+fn patch_entry(tu: TransUnit, name: Text, prefix: bool) -> Text {
+  var count = tu.env.entry_nops;
+  var offset = tu.env.entry_before;
+  if let Some(a) = tu.symbol_attrs.find(name) {
+    if a.entry_nops >= 0 { count = a.entry_nops; offset = a.entry_before; }
+  }
+  let n = if prefix { offset } else { count - offset };
+  if n == 0 { return ""; }
+  let padding = if tu.env.arm_linux { ".rept {n}\nnop\n.endr\n" } else { ".fill {n},1,0x90\n" };
+  if not prefix and offset != 0 { return padding; }
+  let marker = ".Lstogir_patch_{name}";
+  let entry = if tu.env.code_bits == 64 { ".balign 8\n.quad" } else { ".balign 4\n.long" };
+  ".pushsection __patchable_function_entries,\"awo\",@progbits,{marker}\n{entry} {marker}\n.popsection\n{marker}:\n{padding}"
+}
+
+fn landing_pad(tu: TransUnit, name: Text) -> Text {
+  if (tu.env.cf_protection & 1) == 0 { return ""; }
+  if tu.env.arm_linux { return "hint #34\n"; }
+  if let Some(a) = tu.symbol_attrs.find(name) { if a.no_cf_check { return ""; } }
+  if tu.env.code_bits == 64 { "endbr64\n" } else { "endbr32\n" }
+}
+
+// Both GNU FEATURE_1_AND properties have a four-byte payload
+// aligned to one target word inside the GNU property descriptor.
+fn feature_note(env: TypeEnv) -> Text {
+  if env.cf_protection == 0 { return ""; }
+  let align = if env.code_bits == 64 { 8 } else { 4 };
+  let desc = if env.code_bits == 64 { 16 } else { 12 };
+  let property = if env.arm_linux { "0xc0000000" } else { "0xc0000002" };
+  ".section .note.gnu.property,\"a\",@note\n.balign {align}\n.long 4,{desc},5\n.asciz \"GNU\"\n.long {property},4,{env.cf_protection}\n.balign {align}\n"
+}
+
+fn needs_assembler(tu: TransUnit, a: Assembly) -> bool {
+  if a.tls or ((tu.env.is_x64 or tu.env.arm_linux) and tu.env.function_alignment > 1) { return true; }
+  if tu.env.cf_protection != 0 or tu.env.entry_nops > 0 or tu.env.branch_thunk != 0 or tu.env.return_thunk or tu.env.profiling != 0 { return true; }
+  if tu.env.code_bits < 64 or a.count != 0 or len(tu.file_asm) != 0 { return true; }
+  for name in tu.attributed {
+    if let Some(attr) = tu.symbol_attrs.find(name) {
+      if (tu.env.is_x64 or tu.env.arm_linux) and (attr.function_alignment > 1 or attr.entry_nops > 0) { return true; }
+      if attr.section != "" or attr.alias != "" or attr.constructor_priority >= 0 or attr.destructor_priority >= 0 { return true; }
+    }
+  }
+  false
+}
+
+// The call at the end of the inline form supplies the caller's normal
+// return address. The inner call's return address is replaced by the target.
+// Labels are TU-local and independent of numbering in user-written asm.
+fn indirect(tu: TransUnit, func: Text, reg: Text, jump: bool, name: Text) -> Text {
+  let op = if jump { "jmp" } else { "call" };
+  let env = tu.env;
+  if let Some(a) = tu.symbol_attrs.find(func) {
+    if a.keep_indirect { return "{op} *%{reg}"; }
+  }
+  if env.branch_thunk == 0 { return "{op} *%{reg}"; }
+  if env.branch_thunk == 1 { return "{op} __x86_indirect_thunk_{reg}"; }
+  let stack = if env.code_bits == 64 { "rsp" } else { "esp" };
+  let prefix = if jump { "" } else { "jmp {name}_call\n{name}_entry:\n" };
+  let suffix = if jump { "" } else { "\n{name}_call:\ncall {name}_entry" };
+  "{prefix}call {name}_set\n{name}_loop:\npause\nlfence\njmp {name}_loop\n{name}_set:\nmov %{reg},(%{stack})\nret{suffix}"
+}
+
+// The x64 ISA register numbers are the architectural encoding order.
+fn profile_entry(tu: TransUnit, func: Text) -> Text {
+  if tu.env.profiling == 0 { return ""; }
+  if let Some(a) = tu.symbol_attrs.find(func) { if a.no_instrument { return ""; } }
+  if tu.env.profiling == 2 { return "call __fentry__\n"; }
+  // mcount expects a frame pointer even when the body can omit the frame.
+  if tu.env.code_bits == 32 { return "pushl %ebp\nmovl %esp,%ebp\ncall mcount\npopl %ebp\n"; }
+  "pushq %rbp\nmovq %rsp,%rbp\ncall mcount\npopq %rbp\n"
+}
+
+fn return_thunk(tu: TransUnit, func: Text) -> bool {
+  if let Some(a) = tu.symbol_attrs.find(func) { if a.keep_return { return false; } }
+  tu.env.return_thunk
+}
+
+fn control(tu: TransUnit, func: Text, info: i64, at: i64) -> Text {
+  let kind = (info / 32) & 31;
+  if kind == 1 { return if return_thunk(tu, func) { "jmp __x86_return_thunk" } else { "ret" }; }
+  let id = info & 31;
+  let reg = match id {
+    0 => "rax", 1 => "rcx", 2 => "rdx", 3 => "rbx", 4 => "rsp", 5 => "rbp", 6 => "rsi", 7 => "rdi", _ => "r{id}"
+  };
+  indirect(tu, func, reg, kind == 3, ".Lstogir_thunk_{at}")
+}
+
+fn arm_word(u: i64, at: i64) -> i64 {
+  var word = 0;
+  for k in 0..4 { word = word | (be::section_byte(u, 0, at + k) << (8 * k)); }
+  word
+}
+
+// GNU as recomputes branch distances after inserting inline assembly.
+// Native relocation numbers 0..4 describe a branch, page address,
+// low twelve bits, GOT page address and GOT load respectively.
+fn arm_instruction(u: i64, at: i64, kind: i64, target: Text) -> Text {
+  let op = arm_word(u, at);
+  let rd = op & 31;
+  let rn = (op >> 5) & 31;
+  if kind == 0 {
+    if (op >> 31) != 0 { return "bl {target}"; }
+    return "b {target}";
+  }
+  if kind == 1 { return "adrp x{rd}, {target}"; }
+  if kind == 2 { return "add x{rd}, x{rn}, :lo12:{target}"; }
+  if kind == 3 { return "adrp x{rd}, :got:{target}"; }
+  if kind == 4 { return "ldr x{rd}, [x{rn}, :got_lo12:{target}]"; }
+  if (op >> 26) == 5 { return "b {target}"; }
+  if (op >> 24) == 84 {
+    let cond = ["eq", "ne", "cs", "cc", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "al", "nv"];
+    return "b.{cond[op & 15]} {target}";
+  }
+  if ((op >> 25) & 63) == 26 {
+    let cb = if (op & 0x1000000) == 0 { "cbz" } else { "cbnz" };
+    let width = if (op >> 31) == 0 { "w" } else { "x" };
+    return "{cb} {width}{rd}, {target}";
+  }
+  ".error \"unknown AArch64 local branch\""
+}
+
+fn render(u: i64, tu: TransUnit, a: Assembly) -> Text {
+  let b = loom::text_builder();
+  if tu.env.arm_target != "" { loom::add_text(b, tu.env.arm_target); }
+  // A file symbol also gives otherwise empty translation units a
+  // symbol table, required by tools that add sections to the object.
+  loom::add_text(b, ".file \"");
+  for i in 0..len(tu.filename) {
+    let c = tu.filename[i];
+    if c == '\\' or c == '"' { loom::add_byte(b, '\\'); }
+    if c == '\n' { loom::add_text(b, "\\n"); }
+    else if c == '\r' { loom::add_text(b, "\\r"); }
+    else { loom::add_byte(b, c); }
+  }
+  loom::add_text(b, "\"\n");
+  let reloc = Map[i64, i64]();
+  let labels = a.debug.labels;
+  let referenced = Map[i64, bool]();
+  for name in a.refs {
+    let sym = be::sym_lookup(u, name);
+    if sym >= 0 { referenced.put(sym, true); }
+  }
+  let aligns = Map[Text, i64]();
+  let readonly = Map[Text, bool]();
+  let tls = Map[Text, bool]();
+  for g in tu.globals {
+    aligns.put(g.sym_name, g.align);
+    if g.is_const_sec { readonly.put(g.sym_name, true); }
+    if g.is_tls and elf_tls(tu.env) { tls.put(g.sym_name, true); }
+  }
+  for asm in tu.file_asm {
+    loom::add_text(b, ".text\n{asm}\n");
+  }
+  for name in tu.attributed {
+    if let Some(attr) = tu.symbol_attrs.find(name) {
+      if attr.constructor_priority >= 0 or attr.destructor_priority >= 0 {
+        for f in tu.funcs {
+          if f.name == name {
+            loom::add_text(b, startup_entry(tu.env, name, "init_array", attr.constructor_priority));
+            loom::add_text(b, startup_entry(tu.env, name, "fini_array", attr.destructor_priority));
+            break;
+          }
+        }
+      }
+      if attr.alias != "" {
+        var internal = false;
+        for g in tu.globals { if g.sym_name == name { internal = g.is_static; break; } }
+        for f in tu.funcs { if f.name == name { internal = f.is_static; break; } }
+        let binding = if attr.weak { ".weak" } else if internal { ".local" } else { ".globl" };
+        loom::add_text(b, "{binding} {name}\n");
+        if attr.ifunc { loom::add_text(b, ".type {name}, @gnu_indirect_function\n"); }
+        loom::add_text(b, ".set {name}, {attr.alias}\n");
+      }
+    }
+  }
+  // Key by byte offset within the native section. A template replaces the
+  // entire five-byte E8 rel32 instruction, including its opcode.
+  for i in 0..be::reloc_count(u) {
+    let sec = be::reloc_info(u, i, 0);
+    let off = be::reloc_info(u, i, 1);
+    let sym = be::reloc_info(u, i, 2);
+    let kind = be::reloc_info(u, i, 3);
+    referenced.put(sym, true);
+    let key = off * 8 + sec;
+    if kind == 10 or (kind == 5 and be::code_anchor?(u, sym)) {
+      labels.put(be::symbol_offset(u, sym) + be::reloc_info(u, i, 4), true);
+    }
+    if let Some(message) = a.diagnostics.find(sym) {
+      be::write_stderr(message);
+      a.failed = true;
+      return "";
+    }
+    if a.fragments.has?(sym) {
+      if tu.env.arm_linux {
+        if sec != 0 or kind != 0 or (arm_word(u, off) >> 26) != 37 {
+          be::write_stderr("stogir-cc: invalid AArch64 inline assembly call site");
+          a.failed = true;
+          return "";
+        }
+        reloc.put(key, i);
+        continue;
+      }
+      if sec != 0 or off < 1 or be::section_byte(u, sec, off - 1) != 232 {
+        be::write_stderr("stogir-cc: invalid inline assembly call site: {sym} opcode {be::section_byte(u, sec, off - 1)} offset {off} kind {kind}");
+        a.failed = true;
+        return "";
+      }
+      reloc.put(key - 8, i);
+    } else {
+      reloc.put(key, i);
+    }
+  }
+
+  for id in 0..be::symbol_count(u) {
+    let sec = be::symbol_section(u, id);
+    if sec == 0 and be::code_anchor?(u, id) { continue; }
+    // A standalone .hidden directive materializes an undefined symbol.
+    // Interned calls discarded by optimization must stay discarded.
+    if sec < 0 and not referenced.has?(id) { continue; }
+    let name = be::symbol_name(u, id);
+    let bind = be::symbol_binding(u, id);
+    let vis = be::symbol_visibility(u, id);
+    if bind == 2 { loom::add_text(b, ".weak {name}\n"); }
+    if vis == 1 { loom::add_text(b, ".internal {name}\n"); }
+    if vis == 2 { loom::add_text(b, ".hidden {name}\n"); }
+    if vis == 3 { loom::add_text(b, ".protected {name}\n"); }
+    if sec < 0 { continue; }
+    if bind == 1 { loom::add_text(b, ".globl {name}\n"); }
+    let start = be::symbol_offset(u, id);
+    let end = start + be::symbol_size(u, id);
+    let local = tls.has?(name);
+    let ty = if local { "tls_object" } else if sec == 0 { "function" } else { "object" };
+    let ro = sec == 1 or sec == 2 or readonly.has?(name);
+    let custom = match tu.symbol_attrs.find(name) { Some(x) => x.section, None => "" };
+    let section = if custom != "" { custom }
+      else if local { if sec == 5 { ".tbss" } else { ".tdata" } }
+      else if sec == 0 { ".text" } else if sec == 5 { ".bss" }
+      else if sec == 4 { ".data.rel.ro" } else if ro { ".rodata" } else { ".data" };
+    let flags = if local { "awT" } else if sec == 0 { "ax" } else if section == ".bss" or sec == 4 { "aw" } else if ro { "a" } else { "aw" };
+    let bss = section == ".tbss" or section == ".bss" or (len(section) >= 5 and loom::slice_text(section, 0, 5) == ".bss.");
+    let note = len(section) >= 6 and loom::slice_text(section, 0, 6) == ".note.";
+    let kind = if bss { "nobits" } else if note { "note" } else { "progbits" };
+    var align = match aligns.find(name) { Some(n) => if n > 0 { n } else { 1 }, None => 16 };
+    if sec == 0 { align = function_alignment(tu, name, align); }
+    loom::add_text(b, ".section {section},\"{flags}\",@{kind}\n.balign {align}\n");
+    if sec == 0 { loom::add_text(b, patch_entry(tu, name, true)); }
+    loom::add_text(b, ".type {name}, @{ty}\n{name}:\n");
+    if sec == 0 {
+      // A weak definition can lose to another object. Its debug ranges
+      // must still name the bytes in this object at both ends.
+      if tu.env.debug_level != 0 { loom::add_text(b, ".Lstogir_start{id}:\n"); }
+      loom::add_text(b, landing_pad(tu, name));
+      loom::add_text(b, patch_entry(tu, name, false));
+      loom::add_text(b, profile_entry(tu, name));
+    }
+    var at = start;
+    if sec == 5 {
+      loom::add_text(b, ".zero {end - start}\n");
+      at = end;
+    }
+    while at < end {
+      if sec == 0 and labels.has?(at) { loom::add_text(b, ".Lstogir_b{at}:\n"); }
+      if let Some(i) = reloc.find(at * 8 + sec) {
+        let sym = be::reloc_info(u, i, 2);
+        let rk = be::reloc_info(u, i, 3);
+        let add = be::reloc_info(u, i, 4);
+        let target = be::symbol_name(u, sym);
+        if let Some(fragment) = a.fragments.find(sym) {
+          loom::add_text(b, "{fragment}\n");
+          at += if tu.env.arm_linux { 4 } else { 5 };
+        } else if tu.env.arm_linux and (rk <= 4 or rk == 10) {
+          let dest = if rk == 10 { ".Lstogir_b{start + add}" } else { "{target}{plus_offset(add)}" };
+          loom::add_text(b, "{arm_instruction(u, at, rk, dest)}\n");
+          at += 4;
+        } else if rk == 10 {
+          loom::add_text(b, ".long .Lstogir_b{start + add} - . - 4\n");
+          at += 4;
+        } else if rk == 12 {
+          loom::add_text(b, "{control(tu, name, add, at)}\n");
+          at += add / 1024;
+        } else if rk == 7 and be::symbol_binding(u, sym) != 0 {
+          // File-scope assembly can define an extern as a local function.
+          // GAS changes .long local@PLT-4 to an absolute R_X86_64_32.
+          // Keep the rel32 branch PC-relative even for such definitions.
+          loom::add_text(b, ".reloc ., R_X86_64_PLT32, {target}{plus_offset(add - 4)}\n.long 0\n");
+          at += 4;
+        } else if rk == 11 {
+          // .long alone would request an unsigned relocation.
+          loom::add_text(b, ".reloc ., R_X86_64_32S, {target}{plus_offset(add)}\n.long 0\n");
+          at += 4;
+        } else if rk == 5 and be::code_anchor?(u, sym) {
+          loom::add_text(b, ".quad .Lstogir_b{be::symbol_offset(u, sym) + add}\n");
+          at += 8;
+        } else if rk == 5 or rk == 9 {
+          let directive = if rk == 5 and tu.env.code_bits == 64 { ".quad" } else { ".long" };
+          loom::add_text(b, "{directive} {target}{plus_offset(add)}\n");
+          at += if rk == 5 and tu.env.code_bits == 64 { 8 } else { 4 };
+        } else {
+          let suffix = if rk == 8 { "@GOTPCREL" } else if rk == 13 { "@GOTTPOFF" } else { " - ." };
+          loom::add_text(b, ".long {target}{suffix}{plus_offset(add - 4)}\n");
+          at += 4;
+        }
+      } else if tu.env.arm_linux and sec == 0 {
+        loom::add_text(b, ".inst {arm_word(u, at)}\n");
+        at += 4;
+      } else {
+        // Large initializers often contain long runs of one byte. Keep
+        // assembler input small, stopping at every relocation. No code
+        // labels or instruction fragments can occur in data sections.
+        if sec != 0 and end - at >= 16 {
+          let value = be::section_byte(u, sec, at);
+          var limit = at + 1;
+          while limit < end and be::section_byte(u, sec, limit) == value and not reloc.has?(limit * 8 + sec) {
+            limit += 1;
+          }
+          if limit - at >= 16 {
+            loom::add_text(b, ".fill {limit-at},1,{value}\n");
+            at = limit;
+            continue;
+          }
+        }
+        loom::add_text(b, ".byte ");
+        let first = at;
+        loop {
+          if at > first { loom::add_byte(b, ','); }
+          loom::add_int(b, be::section_byte(u, sec, at));
+          at += 1;
+          if at >= end or at - first == 24 or reloc.has?(at * 8 + sec) or (sec == 0 and labels.has?(at)) { break; }
+        }
+        loom::add_byte(b, '\n');
+      }
+    }
+    if sec == 0 and tu.env.debug_level != 0 { loom::add_text(b, ".Lstogir_end{id}:\n"); }
+    loom::add_text(b, ".size {name}, . - {name}\n");
+  }
+  if tu.env.debug_level != 0 { loom::add_text(b, dwarf::render(a.debug, tu, u)); }
+  loom::add_text(b, feature_note(tu.env));
+  loom::add_text(b, ".section .note.GNU-stack,\"\",@progbits\n");
+  loom::finish_text(b)
+}
+
+fn emit(u: i64, tu: TransUnit, a: Assembly, path: Text, text_only: bool) -> bool {
+  if a.failed { return false; }
+  if not text_only and tu.env.debug_level == 0 and not needs_assembler(tu, a) { return be::emit_object(u, path); }
+  if not tu.env.is_x64 and not tu.env.arm_linux {
+    be::write_stderr("stogir-cc: GNU assembly output requires x86-64");
+    return false;
+  }
+  let source = render(u, tu, a);
+  if a.failed { return false; }
+  if text_only {
+    if path == "-" { loom::print_line(source); return true; }
+    return be::write_text_file(path, source);
+  }
+  let tmp = be::temporary_file();
+  if tmp == "" { return false; }
+  let bits = if tu.env.code_bits == 64 { "--64" } else { "--32" };
+  let command = if tu.env.arm_linux { ["aarch64-linux-gnu-as"] } else { ["as", bits] };
+  for option in tu.env.assembler_flags { command.push(option); }
+  command.push("-o"); command.push(path); command.push(tmp);
+  let ok = be::write_text_file(tmp, source) and be::run_command(command) == 0;
+  be::remove_file(tmp);
+  ok
+}

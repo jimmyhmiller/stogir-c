@@ -1,0 +1,245 @@
+// Bounded evaluation of helpers whose entire effect is on private scalar
+// storage. An address is an identity in this evaluation, never an integer
+// invented for the target. Any unmodelled read, write, call, or control
+// transfer fails the whole attempt, leaving normal lowering in charge.
+use c.ast *;
+use c.types *;
+use c.conv *;
+use c.const as k;
+
+data Value {
+  Number(n: i64),
+  Address(slot: i64),
+  Uninitialized,
+  NoValue,
+  Unknown,
+}
+
+record Cell {
+  ty: CType,
+  value: Value,
+}
+
+record Evaluation {
+  tu: TransUnit,
+  defs: Map[Text, FuncDef],
+  cells: List[Cell],
+  fuel: i64,
+  depth: i64,
+}
+
+record Frame {
+  state: Evaluation,
+  base: i64,
+  count: i64,
+  result: Option[Value],
+}
+
+fn scalar(env: TypeEnv, t: CType) -> bool {
+  (is_integer(t) or is_ptr_ty(t)) and not is_volatile_ty(t) and not is_atomic_object_ty(t)
+    and type_size(env, t) <= 8
+}
+
+fn converted(env: TypeEnv, value: Value, t: CType) -> Value {
+  if not scalar(env, t) { return Unknown; }
+  match value {
+    Number(n) => Number(k::trunc_to_ty(env, n, t))
+    Address(i) => {
+      match unqual(t) { TyBool => return Number(1), _ => {} }
+      if is_ptr_ty(t) or type_size(env, t) >= type_size(env, TyPtr(TyVoid)) { Address(i) } else { Unknown }
+    }
+    _ => Unknown
+  }
+}
+
+fn location(f: Frame, x: Expr, query: bool) -> i64 {
+  match x {
+    EVar(_, id, false, false, false, _, _) if id >= 0 and id < f.count => f.base + id
+    EDeref(p, t, _) if scalar(f.state.tu.env, t) => {
+      let i = match evaluate(f, p, query) { Address(slot) => slot, _ => return -1 };
+      if i < 0 or i >= len(f.state.cells) { return -1; }
+      let stored = f.state.cells[i].ty;
+      if types_compat(f.state.tu.env, unqual(t), unqual(stored)) { i } else { -1 }
+    }
+    _ => -1
+  }
+}
+
+fn binary(env: TypeEnv, op: i64, a: Value, b: Value, ta: CType, tb: CType, t: CType) -> Value {
+  match a {
+    Address(i) => match b {
+      Number(0) if (op == BIN_ADD or op == BIN_SUB) and is_ptr_ty(decay(ta)) => Address(i)
+      Number(0) if op == BIN_NE => Number(1)
+      Number(0) if op == BIN_EQ => Number(0)
+      _ => Unknown
+    }
+    Number(x) => {
+      let y = match b { Number(n) => n, _ => return Unknown };
+      if (op == BIN_DIV or op == BIN_MOD) and y == 0 { return Unknown; }
+      if not is_integer(ta) or not is_integer(tb) or not scalar(env, t) { return Unknown; }
+      let v = k::cv_bin(env, op, k::cv_int(x), k::cv_int(y), ta, tb, t);
+      if v.ok and not v.is_float and not v.is_addr { Number(v.iv) } else { Unknown }
+    }
+    _ => Unknown
+  }
+}
+
+fn evaluate(f: Frame, e: Expr, query: bool) -> Value {
+  let st = f.state;
+  st.fuel -= 1;
+  if st.fuel <= 0 { return Unknown; }
+  let env = st.tu.env;
+  match e {
+    EInt(n, t, _) if scalar(env, t) => Number(k::trunc_to_ty(env, n, t))
+    EZero(t, _) if scalar(env, t) => Number(0)
+    EVar(_, _, false, false, false, t, _) if is_array_ty(t) => {
+      let i = location(f, e, query);
+      if i < 0 { Unknown } else { Address(i) }
+    }
+    EVar(_, _, false, false, false, _, _) | EDeref(_, _, _) => {
+      let i = location(f, e, query);
+      if i < 0 or not scalar(env, expr_ty(e)) { return Unknown; }
+      st.cells[i].value
+    }
+    EAddr(x, _, _) => {
+      let i = location(f, x, query);
+      if i < 0 { Unknown } else { Address(i) }
+    }
+    ECast(x, t, _) => converted(env, evaluate(f, x, query), t)
+    EUnary(op, x, t, l) if scalar(env, t) => {
+      let n = match evaluate(f, x, query) { Number(v) => v, _ => return Unknown };
+      let v = k::eval_const(env, EUnary(op, EInt(n, expr_ty(x), l), t, l));
+      if v.ok and not v.is_float and not v.is_addr { Number(v.iv) } else { Unknown }
+    }
+    EBin(op, x, y, t, _) => {
+      let a = evaluate(f, x, query);
+      if op == BIN_LAND or op == BIN_LOR {
+        let v = match a { Number(n) => n, _ => return Unknown };
+        if op == BIN_LAND and v == 0 { return Number(0); }
+        if op == BIN_LOR and v != 0 { return Number(1); }
+        return match evaluate(f, y, query) {
+          Number(n) => Number(if n == 0 { 0 } else { 1 })
+          _ => Unknown
+        };
+      }
+      binary(env, op, a, evaluate(f, y, query), expr_ty(x), expr_ty(y), t)
+    }
+    ECond(c, yes, no, _, _) => {
+      let n = match evaluate(f, c, query) { Number(v) => v, _ => return Unknown };
+      evaluate(f, if n != 0 { yes } else { no }, query)
+    }
+    EBuiltin(19, args, _, _) if len(args) == 1 => match evaluate(f, args[0], true) {
+      Number(_) => Number(1)
+      _ => Unknown
+    }
+    ECall(EVar(name, id, true, true, false, _, _), args, _, _) if id != -2 and not query => {
+      let d = match st.defs.find(name) { Some(x) => x, None => return Unknown };
+      if not d.is_inline or not d.is_static or len(args) != len(d.params) { return Unknown; }
+      if let Some(a) = st.tu.symbol_attrs.find(name) { if a.weak or a.noinline { return Unknown; } }
+      let inputs = List[Value]();
+      for arg in args {
+        // Do not choose an order for interacting arguments.
+        let value = evaluate(f, arg, true);
+        match value { Number(_) | Address(_) => inputs.push(value), _ => return Unknown }
+      }
+      invoke(st, d, inputs)
+    }
+    EAssign(x, y, _, _) if not query => store(f, x, y, 0, expr_ty(x))
+    ECompoundAssign(op, x, y, opt, _, _) if not query => store(f, x, y, op, opt)
+    _ => Unknown
+  }
+}
+
+fn store(f: Frame, x: Expr, y: Expr, op: i64, ot: CType) -> Value {
+  let i = location(f, x, true);
+  if i < 0 { return Unknown; }
+  let env = f.state.tu.env;
+  let dest = f.state.cells[i];
+  if is_ptr_ty(dest.ty) { return Unknown; }
+  let v = evaluate(f, y, false);
+  var r = v;
+  if op != 0 {
+    // An AND with zero initializes every bit, even if no preceding
+    // write supplied a useful value for the word.
+    let b = converted(env, v, ot);
+    let zero = match b { Number(0) => op == BIN_BAND, _ => false };
+    if not zero {
+      r = binary(env, op, converted(env, dest.value, ot), b, ot, ot, ot);
+    } else { r = Number(0); }
+  }
+  dest.value = converted(env, r, dest.ty);
+  dest.value
+}
+
+fn execute(f: Frame, s: Stmt) -> bool {
+  f.state.fuel -= 1;
+  if f.state.fuel <= 0 { return false; }
+  match s {
+    SEmpty(_) => true
+    SBlock(items, _) => {
+      for x in items {
+        if not execute(f, x) { return false; }
+        if let Some(_) = f.result { break; }
+      }
+      true
+    }
+    SLocalInit(id, _, items, init, _) if id >= 0 and id < f.count => {
+      let cell = f.state.cells[f.base + id];
+      cell.value = Uninitialized;
+      if not init { return true; }
+      if len(items) != 1 or items[0].offset != 0 or items[0].is_bitfield { return false; }
+      cell.value = converted(f.state.tu.env, evaluate(f, items[0].expr, false), cell.ty);
+      match cell.value { Number(_) | Address(_) => true, _ => false }
+    }
+    SExpr(e, _) => match evaluate(f, e, false) { Number(_) | NoValue | Address(_) => true, _ => false }
+    SIf(c, yes, no, _) => {
+      let n = match evaluate(f, c, false) { Number(v) => v, _ => return false };
+      if n != 0 { return execute(f, yes); }
+      match no { Some(x) => execute(f, x), None => true }
+    }
+    SDoWhile(b, EInt(0, _, _), _) => execute(f, b)
+    SReturn(Some(e), _) => {
+      f.result = Some(evaluate(f, e, false));
+      true
+    }
+    SReturn(None, _) => { f.result = Some(NoValue); true }
+    _ => false
+  }
+}
+
+fn invoke(st: Evaluation, d: FuncDef, inputs: List[Value]) -> Value {
+  if st.depth >= 12 or not d.has_body or d.is_variadic or d.returns_twice or len(d.used_statics) != 0
+      or len(d.locals) > 64 or len(d.params) != len(inputs) { return Unknown; }
+  let f = Frame { state: st, base: len(st.cells), count: len(d.locals), result: None };
+  for x in d.locals {
+    let t = match unqual(x.ty) { TyArray(elem, 1, true, false, _) => elem, _ => x.ty };
+    if not scalar(st.tu.env, t) or x.is_vla { return Unknown; }
+    st.cells.push(Cell { ty: t, value: Uninitialized });
+  }
+  for i in 0..len(inputs) {
+    let p = d.params[i];
+    let v = converted(st.tu.env, inputs[i], p.ty);
+    match v { Number(_) | Address(_) => {}, _ => return Unknown }
+    st.cells[f.base+p.id].value = v;
+  }
+  st.depth += 1;
+  let ok = execute(f, d.body);
+  st.depth -= 1;
+  while len(st.cells) > f.base { st.cells.pop(); }
+  if not ok { return Unknown; }
+  match f.result {
+    None | Some(NoValue) if is_void_ty(d.ret_ty) => NoValue
+    Some(Number(n)) if is_integer(d.ret_ty) => converted(st.tu.env, Number(n), d.ret_ty)
+    _ => Unknown
+  }
+}
+
+fn closed(tu: TransUnit, defs: Map[Text, FuncDef], d: FuncDef) -> k::ConstVal {
+  if not d.is_static or len(d.params) != 0 or len(d.locals) == 0 { return k::cv_fail(); }
+  let st = Evaluation { tu: tu, defs: defs, cells: List[Cell](), fuel: 4096, depth: 0 };
+  match invoke(st, d, List[Value]()) {
+    NoValue => k::cv_int(0)
+    Number(n) => k::cv_int(n)
+    _ => k::cv_fail()
+  }
+}

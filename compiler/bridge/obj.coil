@@ -1,4 +1,4 @@
-;;; Mach-O (AArch64 macOS) and ELF (x86-64 Linux) relocatable object file
+;;; Mach-O (AArch64 macOS) and ELF (x86-64 and AArch64 Linux) relocatable object file
 ;;; emitters over `native.asm/Asm`, plus system linker invocation.
 (module stogir_c.obj)
 (import "coil.alloc" :use [malloc-allocator])
@@ -30,7 +30,7 @@
         n (.name s)]
     (if (= (len n) 0)
         (let [(mut sb) (StringBuilder::new (malloc-allocator))]
-          (push-str! (mut sb) "L__stogir_")
+          (push-str! (mut sb) (if (.absolute-symbols a) ".L__stogir_" "L__stogir_"))
           (push-i64! (mut sb) idx)
           (finish! (mut sb)))
         (if (= (len prefix) 0)
@@ -348,24 +348,59 @@
         (= s asm/SEC-BSS) (: 3 u64)           ; WRITE | ALLOC
         :else (: 3 u64)))
 
-(defn emit-elf! [(a (ptr asm/Asm)) (vis (ArrayList u8)) (path String)] (-> bool)
+;;; Native AArch64 has one relocation for direct branches. ELF specifies
+;;; separate CALL26 and JUMP26 relocations. Bit 31 distinguishes BL from B.
+(defn arm-reloc [(a (ptr asm/Asm)) (section i64) (off i64) (kind i64)] (-> u64)
+  (cond (= kind asm/R-ABS64) (: 257 u64)
+        (= kind asm/R-ABS32) (: 258 u64)
+        (= kind asm/R-PAGE21) (: 275 u64)
+        (= kind asm/R-PAGEOFF12) (: 277 u64)
+        (= kind asm/R-BRANCH26)
+          (let [p (.data (asm/sect-buf a section))
+                top (primitive/load (primitive/index p (+ off 3)))]
+            (if (>= top (: 128 u8)) (: 283 u64) (: 282 u64)))
+        (= kind asm/R-GOT-PAGE21) (: 311 u64)
+        (= kind asm/R-GOT-PAGEOFF12) (: 312 u64)
+        :else (panic "unsupported AArch64 ELF relocation")))
+
+(defn emit-elf! [(a (ptr asm/Asm)) (vis (ArrayList u8)) (path String) (arm bool)] (-> bool)
   ;; Fixed 6 data/code sections at indices 1..6, then .rela for any with relocs,
   ;; then .symtab, .strtab, .note.GNU-stack, .shstrtab
   (let [nsyms (cast i64 (asm/sym-count a))
         ;; Order symbols: local first (required by ELF spec), then global/weak
         (mut order) (ArrayList::new [i64] (malloc-allocator))
         (mut sym-map) (ArrayList::new [i64] (malloc-allocator))
+        ;; Kernel switch tables reference anonymous symbols in .rodata
+        ;; and .text. As in GAS, relocate against one STT_SECTION per
+        ;; section and carry the full offset in the addend.
+        (mut text-index) 0 (mut ro-index) 0
         (mut first-global) 1] ; 1 because symbol 0 is STN_UNDEF
     (for _ (range 0 nsyms) (push! (mut sym-map) 0))
+    ;; Only relocations that survive optimization require an undefined
+    ;; symbol. A declaration or an eliminated call alone must not leave
+    ;; an import for the linker or module loader to resolve.
+    (for i (range 0 (len (.relocs a)))
+      (let [r (get (.relocs a) i)]
+        (when (and (>= (.sect r) 0) (< (.sect r) asm/SEC-COUNT))
+          (set! (mut sym-map) (cast i64 (.sym r)) -1))))
     (for i (range 0 nsyms)
       (let [s (asm/sym-at a (cast u32 i))]
         (when (and (>= (.sect s) 0) (= (.binding s) (: 0 u8)))
-          (set! (mut sym-map) i (+ (len order) 1))
-          (push! (mut order) i)
-          (set! first-global (+ first-global 1)))))
+          (let [anon (and (.absolute-symbols a) (= (len (.name s)) 0))
+                text (and anon (= (.sect s) asm/SEC-TEXT))
+                ro (and anon (= (.sect s) asm/SEC-CONST))
+                old (cond text text-index ro ro-index :else 0)]
+            (if (!= old 0)
+                (set! (mut sym-map) i old)
+                (do
+                  (when text (set! text-index first-global))
+                  (when ro (set! ro-index first-global))
+                  (set! (mut sym-map) i first-global)
+                  (push! (mut order) i)
+                  (set! first-global (+ first-global 1))))))))
     (for i (range 0 nsyms)
       (let [s (asm/sym-at a (cast u32 i))]
-        (when (or (< (.sect s) 0) (!= (.binding s) (: 0 u8)))
+        (when (if (< (.sect s) 0) (< (get sym-map i) 0) (!= (.binding s) (: 0 u8)))
           (set! (mut sym-map) i (+ (len order) 1))
           (push! (mut order) i))))
     ;; Build .strtab
@@ -391,18 +426,22 @@
               (let [rb (elem (mut rela-bufs) s)
                     sym-i (get sym-map (cast i64 (.sym r)))
                     kind (cast i64 (.kind r))
-                    rtype (cond (= kind asm/R-ABS64) (: 1 u64)
+                    rtype (cond arm (arm-reloc a s (.off r) kind)
+                                (= kind asm/R-ABS64) (: 1 u64)
                                 (= kind asm/R-PCREL32) (: 2 u64)
                                 (= kind asm/R-PLT32) (: 4 u64)
                                 (= kind asm/R-GOTPCREL32) (: 9 u64)
                                 (= kind asm/R-ABS32) (: 10 u64)
+                                (= kind asm/R-ABS32S) (: 11 u64)
                                 :else (: 1 u64))
                     addend (if (or (= kind asm/R-PCREL32) (or (= kind asm/R-PLT32) (= kind asm/R-GOTPCREL32)))
                                (- (.addend r) 4)
                                (.addend r))]
                 (buf/emit64! rb (cast u64 (.off r)))
                 (buf/emit64! rb (| (<< (cast u64 sym-i) 32) rtype))
-                (buf/emit64! rb (cast u64 addend))
+                (let [bias (if (or (= sym-i text-index) (= sym-i ro-index))
+                               (.off (asm/sym-at a (.sym r))) 0)]
+                  (buf/emit64! rb (cast u64 (+ addend bias))))
                 (set! (mut rela-counts) s (+ (get rela-counts s) 1))))))
         ;; Build .symtab buffer
         (let [(mut symtab) (buf/Buf::new)
@@ -416,18 +455,20 @@
                   s (asm/sym-at a (cast u32 orig))
                   is-def (>= (.sect s) 0)
                   bind (cond (and is-def (= (.binding s) (: 0 u8))) (: 0 u8)
-                             (and is-def (= (.binding s) (: 2 u8))) (: 2 u8)
+                             (= (.binding s) (: 2 u8)) (: 2 u8)
                              :else (: 1 u8))
-                  stype (cond (not is-def) (: 0 u8)
+                  section (or (= (+ i 1) text-index) (= (+ i 1) ro-index))
+                  stype (cond section (: 3 u8) ; STT_SECTION
+                              (not is-def) (: 0 u8)
                               (= (.sect s) asm/SEC-TEXT) (: 2 u8) ; STT_FUNC
                               :else (: 1 u8))                      ; STT_OBJECT
                   shndx (if is-def (cast u16 (+ (.sect s) 1)) (: 0 u16))]
-              (buf/emit32! symp (cast u32 (get str-offs i)))
+              (buf/emit32! symp (if section (: 0 u32) (cast u32 (get str-offs i))))
               (buf/emit8! symp (| (<< bind 4) stype))
               (buf/emit8! symp (if (= bind (: 0 u8)) (: 0 u8) (sym-vis vis orig))) ; st_other: visibility
               (buf/emit16! symp shndx)
-              (buf/emit64! symp (if is-def (cast u64 (.off s)) (: 0 u64)))
-              (buf/emit64! symp (if is-def (cast u64 (.size s)) (: 0 u64)))))
+              (buf/emit64! symp (if (and is-def (not section)) (cast u64 (.off s)) (: 0 u64)))
+              (buf/emit64! symp (if (and is-def (not section)) (cast u64 (.size s)) (: 0 u64)))))
           ;; Count active rela sections
           (let [(mut rela-sects) (ArrayList::new [i64] (malloc-allocator))]
             (for s (range 0 asm/SEC-COUNT)
@@ -502,7 +543,7 @@
                                   (buf/patch8! op 5 (: 1 u8))            ; little-endian
                                   (buf/patch8! op 6 (: 1 u8))            ; version 1
                                   (buf/patch16! op 16 (: 1 u16))         ; ET_REL
-                                  (buf/patch16! op 18 (: 62 u16))        ; EM_X86_64
+                                  (buf/patch16! op 18 (if arm (: 183 u16) (: 62 u16))) ; EM_AARCH64 or EM_X86_64
                                   (buf/patch32! op 20 (: 1 u32))
                                   (buf/patch64! op 40 (cast u64 shoff))
                                   (buf/patch16! op 52 (: 64 u16))        ; ehsize
@@ -520,7 +561,10 @@
                                           entsz (if (= s asm/SEC-CSTRING) (: 1 u64) (: 0 u64))]
                                       (buf/emit32! op (cast u32 (get sh-names s)))
                                       (buf/emit32! op shtype)
-                                      (buf/emit64! op (elf-sect-flags s))
+                                      ;; An unused RELRO section is outside a freestanding
+                                      ;; linker's script. SHF_EXCLUDE omits it at final link.
+                                      (buf/emit64! op (if (and (= s asm/SEC-DATA-CONST) (= sz 0))
+                                                          (: 2147483651 u64) (elf-sect-flags s)))
                                       (buf/emit64! op (: 0 u64))
                                       (buf/emit64! op (cast u64 (get sec-offs s)))
                                       (buf/emit64! op (cast u64 sz))

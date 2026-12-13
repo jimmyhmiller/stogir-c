@@ -1,0 +1,208 @@
+// AArch64 GNU inline assembly. A call boundary reserves the volatile
+// registers and a frame-local slot array carries values to and from it.
+// The template replaces the BL in the assembly writer.
+use c.ast *;
+use c.types *;
+use c.conv *;
+use c.inline_asm as ia;
+use c.const as k;
+use c.gas as gas;
+
+fn register(name: Text) -> i64 {
+  let at = if len(name) > 0 and name[0] == '%' { 1 } else { 0 };
+  if name == "lr" { return 30; }
+  if len(name) < at + 2 or len(name) > at + 3 { return -1; }
+  let vector = name[at] == 'v' or name[at] == 'q' or name[at] == 'd' or name[at] == 's';
+  if not vector and name[at] != 'x' and name[at] != 'w' and name[at] != 'r' { return -1; }
+  var n = 0;
+  for i in at + 1..len(name) {
+    if name[i] < '0' or name[i] > '9' { return -1; }
+    n = n * 10 + (name[i] as i64) - 48;
+  }
+  if vector and n < 32 { n + 32 } else if n < 31 { n } else { -1 }
+}
+
+fn allocate(p: ia::Plan) -> i64 {
+  // Keep x18 for the platform and x29/x30 for the frame and link.
+  for i in 0..28 {
+    let r = if i < 17 { i + 1 } else if i == 17 { 0 } else { i + 1 };
+    if not p.busy[r] { p.busy[r] = true; return r; }
+  }
+  ia::error(p, "out of general registers");
+  0
+}
+
+fn plan(env: TypeEnv, a: InlineAsm, id: i64, values: List[k::ConstVal]) -> ia::Plan {
+  let p = ia::Plan { arm: true, i386: false, id: id, ops: List[ia::Operand](),
+    busy: List[bool](), base: -1, size: 0, saved_at: 0, x87: false, invalid: false, diagnostic: "", asm: a };
+  for i in 0..64 { p.busy.push(((env.fixed_registers >> i) & 1) != 0); }
+  for name in a.clobbers {
+    let r = register(name);
+    if r >= 0 { p.busy[r] = true; }
+  }
+  for i in 0..len(a.args) {
+    let e = a.args[i];
+    let ty = if i < a.outputs { expr_ty(e) } else { decay(expr_ty(e)) };
+    let raw = a.constraints[i];
+    let c = if len(raw) > 0 and raw[0] == '%' { loom::slice_text(raw, 1, len(raw)) } else { raw };
+    let o = ia::Operand { reg: -1, width: type_size(env, ty), offset: 0, memory: false,
+      imm: "", tied: -1, cc: "", read: i >= a.outputs or ia::contains(c, '+'), write: i < a.outputs };
+    p.ops.push(o);
+    let v = values[i];
+    if len(c) > 4 and loom::slice_text(c, 0, 4) == "=@cc" {
+      o.cc = loom::slice_text(c, 4, len(c));
+    } else if len(c) > 0 and ((c[0] >= '0' and c[0] <= '9') or c[0] == '[') {
+      if c[0] == '[' and len(c) > 2 {
+        let key = loom::slice_text(c, 1, len(c) - 1);
+        for j in 0..a.outputs { if a.names[j] == key { o.tied = j; } }
+      } else {
+        o.tied = 0;
+        for j in 0..len(c) {
+          if c[j] == ',' { break; }
+          if c[j] < '0' or c[j] > '9' or o.tied >= a.outputs { break; }
+          o.tied = 10 * o.tied + (c[j] as i64) - 48;
+        }
+      }
+      if o.tied < 0 or o.tied >= i or o.tied >= a.outputs { ia::error(p, "bad matching constraint '{c}'"); }
+    } else if ia::contains(c, 'w') and not ia::contains(c, 'r') {
+      // Allocate from the caller-saved Advanced SIMD registers.
+      for r in 32..64 {
+        if (r < 40 or r >= 48) and not p.busy[r] { o.reg = r; p.busy[r] = true; break; }
+      }
+      if o.reg < 0 { ia::error(p, "out of SIMD registers"); }
+    } else {
+      let constant = v.ok and not v.is_float and not v.is_str;
+      let reg = ia::contains(c, 'p') or ia::contains(c, 'r') or ia::contains(c, 'g') or ia::contains(c, 'X');
+      let immediate = ia::contains(c, 'i') or ia::contains(c, 'g') or ia::contains(c, 's')
+        or ia::contains(c, 'S') or (not v.is_addr and (ia::contains(c, 'n') or (v.iv == 0 and ia::contains(c, 'Z'))
+        or (ia::contains(c, 'I') and v.iv >= 0 and v.iv < 4096)));
+      if not o.write and constant and (immediate or (not reg and not ia::contains(c, 'm') and not ia::contains(c, 'Q'))) {
+        o.imm = if v.is_addr { "{v.sym}{gas::plus_offset(v.addend)}" } else { "{v.iv}" };
+        continue;
+      }
+      if not reg and (ia::contains(c, 'm') or ia::contains(c, 'Q') or ia::contains(c, 'o')) {
+        o.memory = true;
+      } else if not reg {
+        ia::error(p, "unsatisfied constraint '{c}'");
+      }
+      match e {
+        EVar(name, _, _, _, _, _, _) if len(name) > 1 and name[0] == '%' and not o.memory => {
+          if name == "%sp" { o.imm = "sp"; continue; }
+          let r = register(name);
+          if r < 0 or r == 29 { ia::error(p, "invalid register '{name}'"); }
+          else { o.reg = r; p.busy[r] = true; }
+        }
+        _ => {}
+      }
+    }
+    if o.width == 16 and not o.memory { p.size = (p.size + 15) & -16; }
+    o.offset = p.size;
+    p.size += if o.width == 16 and not o.memory { 16 } else { 8 };
+  }
+  if p.invalid { return p; }
+  for o in p.ops {
+    if o.imm != "" { continue; }
+    if o.tied >= 0 { o.reg = p.ops[o.tied].reg; }
+    else if o.reg < 0 and o.width == 16 and not o.memory {
+      for i in 0..14 {
+        let r = i * 2;
+        if r != 18 and not p.busy[r] and not p.busy[r+1] {
+          o.reg = r;
+          p.busy[r] = true;
+          p.busy[r+1] = true;
+          break;
+        }
+      }
+      if o.reg < 0 { ia::error(p, "no available register pair"); }
+    }
+    else if o.reg < 0 { o.reg = allocate(p); }
+    if o.width > 16 and not o.memory { ia::error(p, "unsupported wide register operand"); }
+  }
+  p.saved_at = p.size;
+  if p.size != 0 or len(a.labels) > 0 { p.busy[0] = true; }
+  if p.size != 0 or (any_saved(p)) {
+    p.base = allocate(p);
+    for r in 19..29 { if p.busy[r] { p.size += 8; } }
+    for r in 40..48 { if p.busy[r] { p.size += 8; } }
+  }
+  p
+}
+
+fn any_saved(p: ia::Plan) -> bool {
+  for r in 19..29 { if p.busy[r] { return true; } }
+  for r in 40..48 { if p.busy[r] { return true; } }
+  false
+}
+
+fn transfer_reg(o: ia::Operand) -> Text {
+  if o.reg < 32 { return "x{o.reg}"; }
+  if o.width == 16 { return "q{o.reg - 32}"; }
+  if o.width == 8 { return "d{o.reg - 32}"; }
+  if o.width == 4 { return "s{o.reg - 32}"; }
+  if o.width == 2 { return "h{o.reg - 32}"; }
+  "b{o.reg - 32}"
+}
+
+fn fragment(p: ia::Plan, fallthrough: Text) -> Text {
+  let b = loom::text_builder();
+  let base = "x{p.base}";
+  if p.base >= 0 {
+    var save = p.saved_at;
+    for r in 19..29 {
+      if p.busy[r] { loom::add_text(b, "str x{r}, [x0, #{save}]\n"); save += 8; }
+    }
+    for r in 40..48 {
+      if p.busy[r] { loom::add_text(b, "str d{r - 32}, [x0, #{save}]\n"); save += 8; }
+    }
+    if p.base != 0 { loom::add_text(b, "mov {base}, x0\n"); }
+    for o in p.ops {
+      if o.imm == "" and (o.memory or o.read) {
+        loom::add_text(b, "ldr {transfer_reg(o)}, [{base}, #{o.offset}]\n");
+        if o.width == 16 and o.reg < 32 and not o.memory {
+          loom::add_text(b, "ldr x{o.reg + 1}, [{base}, #{o.offset + 8}]\n");
+        }
+      }
+    }
+  }
+  loom::add_text(b, "{ia::expand(p)}\n");
+  let out = loom::text_builder();
+  for i in 0..p.asm.outputs {
+    let o = p.ops[i];
+    if o.cc != "" { loom::add_text(out, "cset x{o.reg}, {o.cc}\n"); }
+    if not o.memory and o.imm == "" {
+      loom::add_text(out, "str {transfer_reg(o)}, [{base}, #{o.offset}]\n");
+      if o.width == 16 and o.reg < 32 {
+        loom::add_text(out, "str x{o.reg + 1}, [{base}, #{o.offset + 8}]\n");
+      }
+    }
+  }
+  if p.base >= 0 {
+    var save = p.saved_at;
+    var last = -1;
+    for r in 19..29 {
+      if p.busy[r] {
+        if p.base == r { last = save; }
+        else { loom::add_text(out, "ldr x{r}, [{base}, #{save}]\n"); }
+        save += 8;
+      }
+    }
+    for r in 40..48 {
+      if p.busy[r] { loom::add_text(out, "ldr d{r - 32}, [{base}, #{save}]\n"); save += 8; }
+    }
+    if last >= 0 { loom::add_text(out, "ldr {base}, [{base}, #{last}]\n"); }
+  }
+  let outputs = loom::finish_text(out);
+  for j in 0..len(p.asm.labels) {
+    if p.asm.labels[j] == fallthrough { loom::add_text(b, ".Lstogir_taken{p.id}_{j}:\n"); }
+  }
+  loom::add_text(b, outputs);
+  if len(p.asm.labels) > 0 {
+    loom::add_text(b, "mov x0, #0\n");
+    for j in 0..len(p.asm.labels) {
+      if p.asm.labels[j] == fallthrough { continue; }
+      loom::add_text(b, "b .Lstogir_join{p.id}\n.Lstogir_taken{p.id}_{j}:\n{outputs}mov x0, #{j + 1}\n");
+    }
+    loom::add_text(b, ".Lstogir_join{p.id}:\n");
+  }
+  loom::finish_text(b)
+}

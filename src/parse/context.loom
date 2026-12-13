@@ -1,0 +1,94 @@
+// GNU nonlocal transfers. A user buffer holds five pointer-sized words and
+// may be copied before the jump. Keep the register save area in the live
+// invocation of the function doing the save, and put its address in word 0.
+// Each save site gets a separate area, including recursive invocations.
+use c.types *;
+use c.ast *;
+
+fn storage(locals: List[LocalVar], words: i64, scope_id: i64) -> LocalVar {
+  let id = len(locals);
+  let lv = LocalVar {
+    auto_fill: -1, referenced: true, id: id, name: ".context.{id}",
+    ty: TyArray(TyPtr(TyVoid), words, true, false, -1), align: 16,
+    is_param: false, param_idx: -1, is_vla: false, block: scope_id,
+  };
+  locals.push(lv);
+  lv
+}
+
+fn address(lv: LocalVar, ln: i64) -> Expr {
+  let x = EVar(lv.name, lv.id, false, false, false, lv.ty, ln);
+  EAddr(x, TyPtr(TyVoid), ln)
+}
+
+// The generated helpers are local to the object. The variadic signature
+// keeps them cdecl even for i386 translation units using -mregparm.
+fn context_call(name: Text, args: List[Expr], ret: CType, cdecl: bool, ln: i64) -> Expr {
+  let ps = List[ParamType]();
+  for a in args { ps.push(ParamType { name: "", ty: expr_ty(a) }); }
+  let ft = TyFunc(ret, ps, cdecl, false, false);
+  ECall(EVar(name, -2, true, true, false, ft, ln), args, ret, ln)
+}
+
+fn emit(assembly: List[Text], name: Text, body: Text) {
+  let fragment = ".type {name},@function\n{name}:\n{body}\n.size {name},.-{name}";
+  for s in assembly { if s == fragment { return; } }
+  assembly.push(fragment);
+}
+
+fn save(env: TypeEnv, assembly: List[Text], locals: List[LocalVar], scope_id: i64, buf: Expr, ln: i64) -> Expr {
+  let vp = TyPtr(TyVoid);
+  let slot = ECast(buf, vp, ln);
+  if not env.is_x64 {
+    let area = address(storage(locals, 64, scope_id), ln);
+    let dst = EDeref(ECast(buf, TyPtr(vp), ln), vp, ln);
+    return EComma(EAssign(dst, area, vp, ln), context_call("_setjmp", [area], TyInt, false, ln), TyInt, ln);
+  }
+  let name = "__stogir_save_context";
+  let area = address(storage(locals, 8, scope_id), ln);
+  let b = loom::text_builder();
+  if env.code_bits == 64 {
+    loom::add_text(b, "movq %rsi,(%rdi)\nmovq %rbp,(%rsi)\n");
+    loom::add_text(b, "movq (%rsp),%rax\nmovq %rax,8(%rsi)\nleaq 8(%rsp),%rax\nmovq %rax,16(%rsi)\n");
+    loom::add_text(b, "movq %rbx,24(%rsi)\nmovq %r12,32(%rsi)\nmovq %r13,40(%rsi)\n");
+    loom::add_text(b, "movq %r14,48(%rsi)\nmovq %r15,56(%rsi)\n");
+  } else {
+    loom::add_text(b, "movl 4(%esp),%eax\nmovl 8(%esp),%ecx\nmovl %ecx,(%eax)\nmovl %ebp,(%ecx)\n");
+    loom::add_text(b, "movl (%esp),%eax\nmovl %eax,4(%ecx)\nleal 4(%esp),%eax\nmovl %eax,8(%ecx)\n");
+    loom::add_text(b, "movl %ebx,12(%ecx)\nmovl %esi,16(%ecx)\nmovl %edi,20(%ecx)\n");
+  }
+  loom::add_text(b, "xorl %eax,%eax\nret");
+  emit(assembly, name, loom::finish_text(b));
+  context_call(name, [slot, area], TyInt, true, ln)
+}
+
+fn restore(env: TypeEnv, assembly: List[Text], buf: Expr, ln: i64) -> Expr {
+  let vp = TyPtr(TyVoid);
+  if not env.is_x64 {
+    let area = EDeref(ECast(buf, TyPtr(vp), ln), vp, ln);
+    return context_call("_longjmp", [area, EInt(1, TyInt, ln)], TyVoid, false, ln);
+  }
+  let name = "__stogir_restore_context";
+  let b = loom::text_builder();
+  if env.code_bits == 64 {
+    loom::add_text(b, "movq (%rdi),%rcx\nmovq (%rcx),%rbp\nmovq 16(%rcx),%rsp\n");
+    // A global register belongs to the program even across a nonlocal
+    // goto. Restoring its previous contents would undo an assignment.
+    var off = 24;
+    for reg in ["%rbx", "%r12", "%r13", "%r14", "%r15"] {
+      if (env.fixed_registers & (1 << global_gpr(reg))) == 0 {
+        loom::add_text(b, "movq {off}(%rcx),{reg}\n");
+      }
+      off += 8;
+    }
+    loom::add_text(b, "movl $1,%eax\njmp *8(%rcx)");
+  } else {
+    loom::add_text(b, "movl 4(%esp),%ecx\nmovl (%ecx),%ecx\nmovl (%ecx),%ebp\nmovl 8(%ecx),%esp\n");
+    loom::add_text(b, "movl 12(%ecx),%ebx\n");
+    if (env.fixed_registers & (1 << 6)) == 0 { loom::add_text(b, "movl 16(%ecx),%esi\n"); }
+    if (env.fixed_registers & (1 << 7)) == 0 { loom::add_text(b, "movl 20(%ecx),%edi\n"); }
+    loom::add_text(b, "movl $1,%eax\njmp *4(%ecx)");
+  }
+  emit(assembly, name, loom::finish_text(b));
+  context_call(name, [ECast(buf, vp, ln)], TyVoid, true, ln)
+}

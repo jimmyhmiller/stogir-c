@@ -2714,7 +2714,11 @@
 
 ;;; Element INDEX of the list body CELL (a list's, or a map's values) set:
 ;;; remembered when what it holds reaches a region deeper than the list's.
-(defn element-written! [(cell i64) (index i64)] (-> void)
+(defn element-written! :inline (Always) [(cell i64) (index i64)] (-> void)
+  (when (!= (atomic/read (key-cell)) 0) (remember-element! cell index))
+  (do))
+
+(defn remember-element! [(cell i64) (index i64)] (-> void)
   (let [b (primitive/cast (ptr (ListBody u8)) cell)
         ev (.element (load b))]
     (when (and (!= ev 0) (!= (primitive/cast i64 (current)) 0))
