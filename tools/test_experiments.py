@@ -11,6 +11,7 @@ import unittest
 
 from ablate_sqlite import anchored, functions, masks
 from bench import STOGIR_CC
+from check_word_loops import SEEDS, SIZES, WORDS, check, verify
 from compare_host import phases, read_steps
 from compare_hybrid import audit, groups
 from compare_revisions import Assembly, Layout, check_text, linked_text
@@ -26,6 +27,16 @@ CLANG = os.getenv("CLANG", "clang")
 
 
 class Analysis(unittest.TestCase):
+    def test_loop_mismatch(self):
+        seeds = range(321, 323)
+        expected = bytes(len(seeds) * len(SEEDS) * len(SIZES) * WORDS * 4)
+        actual = bytearray(expected)
+        actual[-1] = 1
+        with self.assertRaisesRegex(ValueError, r"seed 322, pattern 5, n=79, y\[99\]"):
+            verify(seeds, "native", expected, actual)
+        with self.assertRaisesRegex(ValueError, "expected .* bytes"):
+            verify(seeds, "native", expected, actual[:-1])
+
     def test_revision_tables(self):
         def body(name, n):
             return (f'.section .text,"ax",@progbits\n.balign 16\n.type {name}, @function\n'
@@ -268,6 +279,9 @@ class Compiled(unittest.TestCase):
         check_text(layout, *rows, {"g"})
         with self.assertRaises(ValueError):
             check_text(layout, *rows, {"f"})
+
+    def test_loop_batch(self):
+        check(self.work, [4833, 4952, 5305, 5736, 5776], CLANG, [("native", [CC, "-O2"], [])])
 
     def test_probe(self):
         driver = self.work / "driver.o"

@@ -253,8 +253,8 @@ includes startup. Use real translation units to measure build speed.
 * Run `python3 tools/test_experiments.py` to test the harness without a
   SQLite download. Use `CLANG=clang-20` if needed.
 
-The [small corpus](tools/perf_cases.json) preserves 23 reductions from
-three searches. In a replay of the first eight cases, the
+The [small corpus](tools/perf_cases.json) preserves 38 reductions from
+four searches. In a replay of the first eight cases, the
 pre-vectorization compiler took 4.09–7.46× Clang's CPU time. With unsigned
 word expressions and reductions, the median ratios across layouts ranged
 from 0.91 to 1.10×. Individual placements still reached 1.39×. On a
@@ -271,6 +271,32 @@ Clang's time. Across all 23 cases the median ratios ranged from 0.49 to
 1.14× (11 repetitions at each of four placements). The slowest single
 placement took 1.43×. These searches target bad cases deliberately.
 Their ratios do not describe typical programs.
+
+The fourth search screened 1,024 new loops starting at seed 4800. It
+found 15 more reproducible slowdowns. At C `4dae9b8` with backend
+`7af7ff6`, the median across the 38 per-case ratios was 0.92× and the
+largest was 1.16×. Seed 5289 moved two invariant factors outside a sum
+and took 0.49× Clang's time. Seed 4952 took 0.006× because multiplying
+enough even factors forces the unsigned result to zero. The optimized
+path can skip the entire loop in that case. Short inputs still execute
+the original scalar operation.
+
+### Check correctness on a larger sample
+
+```sh
+python3 tools/check_word_loops.py --clang clang-20 --cases 65536 \
+  --i386 --arm64 "$SYSROOT"
+```
+
+Omit either optional target if its runtime is unavailable. The Arm64
+check needs `qemu-aarch64` and a Linux sysroot. The checker builds 256
+loops per translation unit by default. For each loop it compares the
+return value and both complete 100-word arrays against a native Clang
+`-O0` build with trapping UBSan. This includes the words before and after
+the active range. The 84 combinations exercise zero lengths, unaligned
+vector accesses, tails, exact groups, equal words, odd factors, zeroes
+and isolated bits. All three targets use little-endian words.
+Use `--seed N --cases 1` to repeat a reported mismatch.
 
 ## How fast is the compiler itself?
 

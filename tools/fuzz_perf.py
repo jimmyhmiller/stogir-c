@@ -55,10 +55,10 @@ class Kernel:
     kind: str
     expr: tuple
 
-    def source(self):
+    def source(self, name="kernel"):
         dest = {"map": "x[i] =", "sum": "acc +=", "fold": "acc ="}[self.kind]
         return ("#include <stddef.h>\n#include <stdint.h>\n"
-                "uint32_t kernel(uint32_t *restrict x, const uint32_t *restrict y,\n"
+                f"uint32_t {name}(uint32_t *restrict x, const uint32_t *restrict y,\n"
                 "                size_t n, uint32_t seed) {\n"
                 "    uint32_t acc = seed;\n"
                 "    for (size_t i = 0; i < n; ++i)\n"
