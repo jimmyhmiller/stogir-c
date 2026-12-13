@@ -181,11 +181,11 @@ fn word_expr(p: Plan, e: Expr, taken: List[bool]) -> bool {
   }
 }
 
-// Unsigned addition and multiplication wrap modulo 2^32. Like XOR,
+// Unsigned addition and multiplication wrap modulo 2^32. Like bitwise operations,
 // they can be regrouped across independent lanes.
 // Exclude any further uses of the accumulator from the expression tree.
 fn word_reduction(p: Plan, op: i64, lhs: Expr, rhs: Expr, taken: List[bool]) -> bool {
-  if (op != BIN_ADD and op != BIN_MUL and op != BIN_BXOR) or not word(expr_ty(lhs)) { return false; }
+  if not word_op(op) or op == BIN_SUB or not word(expr_ty(lhs)) { return false; }
   let dest = local(lhs, taken);
   if dest < 0 or dest == p.index or dest == local(p.bound, taken) { return false; }
   p.dest = dest;

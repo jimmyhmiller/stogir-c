@@ -1962,10 +1962,16 @@ fn vector_word(lo: Lowerer, p: vec::Plan, e: Expr, off: i64, disp: i64, mask: bo
       if n == 0 { a } else { be::op1(u, code, T_V128, a, n, 0) }
     }
     EBin(op, x, y, _, _) => {
-      if op == BIN_BAND and (vec::comparison(x) or vec::comparison(y)) {
+      if (op == BIN_BAND or op == BIN_MUL) and (vec::comparison(x) or vec::comparison(y)) {
         let left = vec::comparison(x);
         let test = if left { x } else { y };
         let other = if left { y } else { x };
+        // Multiplication by C's zero or one selects zero or the entire word.
+        if op == BIN_MUL {
+          let bits = vector_word(lo, p, test, off, disp, true);
+          let value = vector_word(lo, p, other, off, disp, false);
+          return be::op2(u, OP_VAND, T_V128, bits, value, 0, 0);
+        }
         let bit = vec::masked_bit(p, test, other, lo.taken);
         if bit == 0 { return be::vector_zero(u); }
         if bit == 1 { return vector_word(lo, p, test, off, disp, false); }
@@ -2061,15 +2067,23 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
   let tail = be::new_block(u);
   let iter = be::new_var(u, T_I64);
   let sums = List[i64]();
-  let product = p.combine == BIN_MUL;
+  // A product of comparison results keeps the seed exactly when every
+  // comparison succeeds. Combine full-width masks, including the seed.
+  let test = p.words and vec::comparison(p.expression);
+  let all_true = test and p.combine == BIN_MUL;
+  let count = test and p.combine == BIN_ADD;
+  let op = if all_true { BIN_BAND } else { p.combine };
+  let product = op == BIN_MUL;
   // A packed product has a longer dependency chain than a sum. Keep one
   // independent partial product per vector in the unrolled body.
   let chains = if product { group / 16 } else { 2 };
-  let identity = if product { word_vector(lo, 1) } else if reduction { be::vector_zero(u) } else { -1 };
-  let combine = if product { OP_VMUL32 } else if p.combine == BIN_BXOR { OP_VXOR }
+  let identity = if product { word_vector(lo, 1) } else if op == BIN_BAND { word_vector(lo, -1) }
+                 else if reduction { be::vector_zero(u) } else { -1 };
+  let combine = if product { OP_VMUL32 } else if op == BIN_BXOR { OP_VXOR }
+                else if op == BIN_BAND { OP_VAND } else if op == BIN_BOR { OP_VOR }
                 else if p.words { OP_VADD32 } else { OP_VADD64 };
-  let scalar = if product { OP_MUL } else if p.combine == BIN_BXOR { OP_XOR } else { OP_ADD };
-  let count = p.combine == BIN_ADD and vec::comparison(p.expression);
+  let scalar = if product { OP_MUL } else if op == BIN_BXOR { OP_XOR }
+               else if op == BIN_BAND { OP_AND } else if op == BIN_BOR { OP_OR } else { OP_ADD };
   if reduction {
     for i in 0..chains {
       sums.push(be::new_var(u, T_V128));
@@ -2088,15 +2102,15 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
     let at = if p.words { -1 } else { be::op2(u, OP_ADD, T_I64, vector_pointer(lo, p.sources[0]), off, 0, 0) };
     for k in 0..(group / 16) {
       let partial = if p.words {
-        vector_word(lo, p, p.expression, off, k * 16, count)
+        vector_word(lo, p, p.expression, off, k * 16, count or all_true)
       } else {
         let x = be::load_mem(u, T_V128, at, k * 16, 16, false, false);
         let mask = be::op2(u, OP_VCEQ8, T_V128, x, identity, 0, 0);
         be::op2(u, OP_VSAD8, T_V128, mask, identity, 0, 0)
       };
       let s = sums[k & (chains - 1)];
-      let op = if count { OP_VSUB32 } else { combine };
-      be::def_var(u, s, be::op2(u, op, T_V128, be::use_var(u, s), partial, 0, 0));
+      let update = if count { OP_VSUB32 } else { combine };
+      be::def_var(u, s, be::op2(u, update, T_V128, be::use_var(u, s), partial, 0, 0));
     }
   } else {
     let at = be::op2(u, OP_ADD, T_I64, vector_pointer(lo, p.dest), off, 0, 0);

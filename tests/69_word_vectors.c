@@ -47,6 +47,23 @@ KEEP void scale(unsigned *dst, const unsigned *src, size_t n) {
     for (size_t i = 0; i < n; ++i) dst[i] *= src[i];
 }
 
+KEEP unsigned all_equal(const unsigned *x, const unsigned *y, size_t n, unsigned seed) {
+    for (size_t i = 0; i < n; ++i) seed *= (unsigned)(x[i] == y[i]);
+    return seed;
+}
+
+KEEP unsigned bit_folds(const unsigned *x, const unsigned *y, size_t n, unsigned seed) {
+    unsigned a = seed, b = seed, c = seed;
+    for (size_t i = 0; i < n; ++i) a &= x[i] | 0xaaaaaaaau;
+    for (size_t i = 0; i < n; ++i) b = (y[i] & 0x11111111u) | b;
+    for (size_t i = 0; i < n; ++i) c &= (unsigned)(x[i] == y[i]);
+    return a ^ b ^ c;
+}
+
+KEEP void filtered(unsigned *dst, const unsigned *x, const unsigned *y, size_t n) {
+    for (size_t i = 0; i < n; ++i) dst[i] = x[i] * (unsigned)(x[i] >= y[i]);
+}
+
 KEEP void even_mask(unsigned *dst, const unsigned *x, size_t n, unsigned seed) {
     for (size_t i = 0; i < n; ++i)
         dst[i] = (x[i] & (unsigned)(x[i] == 0x80000002u)) - seed;
@@ -127,6 +144,7 @@ int main(void) {
         // A long product with many even factors would always wrap to zero.
         const volatile unsigned *unaligned = odd + 1;
         unsigned prod = seed | 1u, mixed = seed, even = seed;
+        unsigned ands = seed, ors = seed, low = seed;
         masks(buf, x, y, z, seed, n);
         for (int i = 0; i < n; ++i) {
             unsigned v = a[i], w = b[i];
@@ -139,6 +157,9 @@ int main(void) {
             prod *= unaligned[i];
             mixed ^= v * w;
             even *= v;
+            ands &= v | 0xaaaaaaaau;
+            ors |= w & 0x11111111u;
+            low &= v == w;
             cmp += (v == seed) + 3*(v != w) + 11*(v < w) + 23*(v <= seed)
                    + 47*(v > seed) + 97*(v >= 0x80000000u);
         }
@@ -147,6 +168,20 @@ int main(void) {
         if (recurrence(x, n, seed) != fold || observed(x, n) != twice) return 7;
         if (product(odd + 1, n, seed | 1u) != prod || product(x, n, seed) != even) return 10;
         if (mixed_product(x, y, n, seed) != mixed) return 11;
+        if (bit_folds(x, y, n, seed) != (ands ^ ors ^ low)) return 15;
+        filtered(buf, x, y, n);
+        for (int i = 0; i < n; ++i) if (buf[i] != (a[i] >= b[i] ? a[i] : 0u)) return 16;
+        for (int i = 0; i < n; ++i) buf[i] = x[i];
+        if (all_equal(x, buf, n, 0xfacedeadu) != 0xfacedeadu) return 17;
+        unsigned any = seed;
+        for (int i = 0; i < n; ++i) any |= a[i] & 0x11111111u;
+        if (bit_folds(x, buf, n, seed) != (ands ^ any ^ (n ? seed & 1u : seed))) return 18;
+        // Exercise a single mismatch in each lane and in the scalar tail.
+        for (int i = 0; i < n; ++i) {
+            buf[i] ^= 1u;
+            if (all_equal(x, buf, n, 0xfacedeadu)) return 19;
+            buf[i] ^= 1u;
+        }
         even_mask(buf, x, n, seed);
         for (int i = 0; i < n; ++i) if (buf[i] != 0u - seed) return 12;
         odd_mask(buf, x, n);
