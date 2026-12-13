@@ -115,7 +115,8 @@ def main():
                 for src in (ARM / "simd.c", TESTS / "gnu/apply.c", TESTS / "gnu/literal.c",
                             TESTS / "gnu/vla-bounds.c", TESTS / "gnu/powi.c",
                             TESTS / "gnu/prefetch.c", TESTS / "fortify/dynamic.c",
-                            TESTS / "68_unsigned_streams.c", TESTS / "69_word_vectors.c"):
+                            TESTS / "68_unsigned_streams.c", TESTS / "69_word_vectors.c",
+                            TESTS / "70_unsigned_division.c"):
                     run(*cc, opt, src, "-o", src.stem)
                     run(*runner, f"./{src.stem}")
                     print(f"PASS {opt} {src.name}")
@@ -127,6 +128,11 @@ def main():
                     product = run("aarch64-linux-gnu-objdump", "-d", "--disassemble=product", "69_word_vectors")
                     if not re.search(r"\bmul\s+v\d+\.4s", product):
                         raise RuntimeError("Missing packed mul in product")
+                    for name in ("decimal64", "sevenths64"):
+                        code = run("aarch64-linux-gnu-objdump", "-d", f"--disassemble={name}",
+                                   "70_unsigned_division")
+                        if "udiv" in code.split() or code.split().count("umulh") != 1:
+                            raise RuntimeError(f"{name} should share one high product")
                 code = run("aarch64-linux-gnu-objdump", "-d", "--disassemble=hints", "prefetch")
                 for kind in ("pld", "pst"):
                     for policy in ("l1strm", "l3keep", "l2keep", "l1keep"):
