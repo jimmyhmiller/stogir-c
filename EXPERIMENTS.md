@@ -86,6 +86,19 @@ one reverse swap. Treat it as sensitive to placement. The nine functions
 explain a substantial part of the difference, with meaningful cost spread
 across the remaining bodies. These effects overlap and cannot be added.
 
+A second run split the 55 functions covering 90% into 14 disjoint
+groups. Across 174 executables and 27 shuffled rounds, three groups
+favored Clang at all four placements in both directions. The interpreter
+saved 5.45 M cycles on the Stogir host and added 4.08 M on Clang.
+Formatting gave 3.36 / 1.35 M and B-tree writes 1.22 / 4.30 M. Exchanging
+the **next 71** functions together gave 7.22 / 8.49 M. Optimizing the
+interpreter alone would leave most of the gap.
+
+A follow-up with 134 executables and 31 rounds tested the individual
+functions in these groups and the record comparisons. Only the interpreter
+kept the same sign at all eight placements (4.12 / 4.60 M). Several
+individual swaps were smaller than the variation between placements.
+
 ### Controls and limits
 
 * Both compilers see the complete preprocessed source. The harness gives
@@ -142,6 +155,62 @@ Retired instructions varied by fewer than 100. The branch-miss spread is
 large enough to account for the string comparison's observed difference
 in the hybrid. A single favorable placement would be weak evidence.
 
+## Isolate a change between two Stogir builds
+
+Build the same frontend with backend `810dcaa` and `8dd11a1`, saving the
+compiler paths as `before` and `after`. The example uses SQLite's wide-row
+ORM test. Its verification step converts many numbers to text.
+
+```sh
+python3 tools/compare_revisions.py --cpu 11 --cc "$before" --candidate "$after" \
+  --clang clang-20 --sqlite "$sql" --speedtest "$driver" --testset orm \
+  --group int=sqlite3Int64ToText --group fp=sqlite3FpDecode \
+  --group both=sqlite3Int64ToText,sqlite3FpDecode --group vm=sqlite3VdbeExec \
+  --repeat 27 --perf --json out/experiments/decimal.json
+```
+
+Both compilers emit assembly. The tool checks that the function order,
+shared data and jump-table ownership agree. It carries local jump targets
+with the selected body, and reserves enough space for either version of
+every function. For each layout it verifies all function addresses and
+the **complete linked text** against the corresponding byte ranges of
+the two controls. A change to the set of functions, such as inlining a
+function's last call, needs a different experiment. The Clang executable
+supplies the expected verification hash.
+
+The `free` pair keeps the compilers' internal layouts. The `fixed` pair
+uses the reserved slots. Each `add` row changes just the selected bodies
+on the old build. Each `drop` row restores just those old bodies on the
+new build. Positive numbers favor the new code in either direction.
+
+Before the change, Callgrind counted 4,748,805 unsigned hardware divides
+in Stogir's executable. Of those, 2,431,202 were in `sqlite3Int64ToText`
+and 2,274,576 in `sqlite3FpDecode`. Clang's executable used 5,342 in
+total. Decimal digit extraction requested both quotient and remainder by
+ten. Using a shared reciprocal product removed every divide in these two
+functions and left 38,008 in the executable.
+
+| ORM change | M cycles saved by adding | M cycles lost by removing |
+| --- | ---: | ---: |
+| Integer to text | 12.09 | 12.61 |
+| Floating-point decoder | 14.47 | 16.24 |
+| Both | 27.19 | 27.56 |
+| VM interpreter | 0.38 | −0.53 |
+
+All 1,429 emitted functions were checked. Of the 16 changed bodies,
+the two number conversions accounted for the observed gain. Changing
+all functions saved 26.15 M cycles at fixed addresses and 25.27 M with
+ordinary layouts. The interpreter results varied in sign.
+
+In a separate 39-round comparison with four layouts, median ORM cycles
+fell from 217.76 M to 190.21 M. Clang took 170.84 M. The gap fell from
+27.5% to 11.3%. In 29-round runs, the same backend change saved 4.4%
+on `fp` and 0.8% on `main`. A 3% regression on `cte` did not repeat.
+Two fixed-address repeats changed sign with less than 1% median change
+and identical rounded instruction counts. On SQLite 3.47.2 the stock
+`trigger` driver creates `z1` and `z2` and tries inserting into `t1` and
+`t2`. The Clang reference fails before the timing comparison.
+
 ## Find and reduce slow loops
 
 ```sh
@@ -155,7 +224,10 @@ taskset -c 3 python3 tools/fuzz_perf.py --clang clang-20 --perf \
 The generator uses unsigned 32-bit expressions, bounded shift counts,
 maps and reductions. A common, separately compiled driver checks short
 arrays and a 4,099-element array against a Clang `-O0` build with trapping
-UBSan checks. Only the loop iterations are timed by the process CPU clock.
+UBSan checks. Before timing, it also checks equal inputs, individual
+mismatches in the vector body and tail, unaligned starts and odd factors.
+This catches errors hidden when a long product wraps to zero. Only the
+loop iterations are timed by the process CPU clock.
 Optional perf counters cover the whole process.
 
 A reducer removes subexpressions and requires the slowdown to survive at
@@ -174,15 +246,24 @@ includes startup. Use real translation units to measure build speed.
 * Run `python3 tools/test_experiments.py` to test the harness without a
   SQLite download. Use `CLANG=clang-20` if needed.
 
-The [small corpus](tools/perf_cases.json) preserves 15 reductions from
-the first two searches. In a replay of the first eight cases, the
+The [small corpus](tools/perf_cases.json) preserves 23 reductions from
+three searches. In a replay of the first eight cases, the
 pre-vectorization compiler took 4.09–7.46× Clang's CPU time. With unsigned
 word expressions and reductions, the median ratios across layouts ranged
 from 0.91 to 1.10×. Individual placements still reached 1.39×. On a
 separate `mix_words` probe, 23 repetitions gave 43.69 ms before, 8.95 ms
 after, and 12.34 ms for Clang. The next search exposed products and a
-comparison inside a mask as additional slow cases. These searches target
-bad cases deliberately. Their ratios do not describe typical programs.
+comparison inside a mask as additional slow cases.
+
+A third search over seeds 1000 through 1383 found eight more reductions.
+For example, seed 1291 tested whether an unsigned product by an odd
+constant was nonzero. Odd multipliers are invertible modulo 2³², so only
+the input needs testing. The same transformation is unsafe for an even
+multiplier. With `c170954` and backend `8dd11a1`, that case took 0.49×
+Clang's time. Across all 23 cases the median ratios ranged from 0.49 to
+1.14× (11 repetitions at each of four placements). The slowest single
+placement took 1.43×. These searches target bad cases deliberately.
+Their ratios do not describe typical programs.
 
 ## How fast is the compiler itself?
 
@@ -218,3 +299,17 @@ alone. The native selector repeatedly called small helpers for graph
 inputs and operation tags. LLVM inlined them. Use these measurements to
 choose experiments and rerun the uninstrumented comparison after each
 change. Check the host build time as well.
+
+Backend `af4be57` simplified the initial rewrite walk, skipped rules
+that cannot match a node's operation, and split instruction selection
+by operation to let the host inline graph accessors. In 11 pairs the
+native-built compiler's extra time fell to 30.7 ms in simplification
+and 10.1 ms in selection. The Callgrind instruction difference in the
+executables fell from 3.57 B to 2.80 B.
+
+In a separate four-way rotation of both versions built both ways, each
+producing identical objects, median SQLite compile cycles fell from
+5.20 B to 4.79 B for native and 4.12 B to 3.93 B for LLVM. That still
+leaves a 21.8% gap. On CPython's `ceval.c` the native build saved 3.5%,
+and on Linux x86-64 `mm/filemap.c` it saved 2.0%. SQLite at `-O0` and
+the i386 compiler path showed little change.

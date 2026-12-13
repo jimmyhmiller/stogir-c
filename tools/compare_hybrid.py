@@ -10,9 +10,9 @@ from hybrid import Exchange, digest, link, run
 import sqlite_trials as trials
 
 
-def groups(args, functions):
+def named_groups(specs, functions):
     result = {}
-    for spec in args.group:
+    for spec in specs:
         label, sep, values = spec.partition("=")
         names = {n.strip() for n in values.split(",")}
         if not sep or not re.fullmatch(r"[a-zA-Z0-9_-]+", label) or label in result or label == "base":
@@ -20,6 +20,11 @@ def groups(args, functions):
         if names - functions:
             raise ValueError(f"Unknown out-of-line functions: {sorted(names - functions)}")
         result[label] = names
+    return result
+
+
+def groups(args, functions):
+    result = named_groups(args.group, functions)
     if args.cover and not args.profile:
         raise ValueError("--cover requires a profile")
     if args.profile:

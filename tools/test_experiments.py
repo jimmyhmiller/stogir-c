@@ -13,6 +13,7 @@ from ablate_sqlite import anchored, functions, masks
 from bench import STOGIR_CC
 from compare_host import phases, read_steps
 from compare_hybrid import audit, groups
+from compare_revisions import Assembly, Layout, check_text, linked_text
 from compare_sqlite import profile
 from fuzz_perf import DRIVER, Kernel, generate, is_pruning, minimize, probe, qualifies, saved_cases
 from hybrid import Exchange, data_alignments, declarations, digest, expose, run, symbols
@@ -25,6 +26,25 @@ CLANG = os.getenv("CLANG", "clang")
 
 
 class Analysis(unittest.TestCase):
+    def test_revision_tables(self):
+        def body(name, n):
+            return (f'.section .text,"ax",@progbits\n.balign 16\n.type {name}, @function\n'
+                    f'{name}:\n.Lstogir_b{n}:\n.byte 90\n.Lstogir_b{n+1}:\n'
+                    f'.byte 195\n.size {name}, . - {name}\n').encode()
+
+        first = Assembly(body("a", 0) + body("b", 2) + b".quad .Lstogir_b0\n.quad .Lstogir_b3\n")
+        second = body("a", 100) + body("b", 104) + b".quad .Lstogir_b101\n.quad .Lstogir_b104\n"
+        sizes = [{"a": 2, "b": 2}] * 2
+        layout = Layout(first, Assembly(second), sizes)
+        self.assertEqual(layout.changed, {"a", "b"})
+        self.assertTrue(layout.render({"a"}).endswith(b".quad .Lswap_a_1\n.quad .Lswap_b_1\n"))
+        with self.assertRaisesRegex(ValueError, "shared data"):
+            Layout(first, Assembly(second + b".quad 1\n"), sizes)
+        with self.assertRaisesRegex(ValueError, "ownership"):
+            Layout(first, Assembly(second.replace(b".quad .Lstogir_b101", b".quad .Lstogir_b104")), sizes)
+        with self.assertRaisesRegex(ValueError, "Missing jump target"):
+            Assembly(second + b".quad .Lstogir_b999\n")
+
     def test_host_phases(self):
         report = ("native backend optimized: 3 functions, summed wall nanoseconds\n"
                   "  optimized graph 250000\n  optimized 0.simplify.run 750000\n"
@@ -224,6 +244,30 @@ class Compiled(unittest.TestCase):
         self.assertEqual(moved[order[0]], table[order[0]])
         with self.assertRaisesRegex(ValueError, "set of emitted"):
             anchored(asm, order[1:], order[1], 128)
+
+    def test_linked_revisions(self):
+        driver = self.work / "driver.o"
+        run([CLANG, "-xc", "-c", "-", "-o", driver], stdin=b"""
+            #include <stdio.h>
+            int f(int); int g(int);
+            int main(void) { printf("%d %d", f(10), g(10)); }
+        """)
+        versions = []
+        for n in (1, 2):
+            self.src.write_text(f"int f(int x){{return x+{n};}} int g(int x){{return x-{n};}}\n")
+            versions.append(Assembly(run([CC, "-O2", "-fPIC", "-S", self.src, "-o", "-"])))
+        layout = Layout(*versions, [{"f": 64, "g": 64}] * 2)
+        self.assertEqual(layout.changed, {"f", "g"})
+        rows = []
+        for selection, expected in ((set(), b"11 9"), ({"f", "g"}, b"12 8"), ({"g"}, b"11 8")):
+            obj, exe = self.work / "choice.o", self.work / "choice"
+            run(["as", "--64", "-o", obj], stdin=layout.render(selection))
+            run([CLANG, driver, obj, "-o", exe])
+            self.assertEqual(run([exe]), expected)
+            rows.append(linked_text(exe, layout.names))
+        check_text(layout, *rows, {"g"})
+        with self.assertRaises(ValueError):
+            check_text(layout, *rows, {"f"})
 
     def test_probe(self):
         driver = self.work / "driver.o"
