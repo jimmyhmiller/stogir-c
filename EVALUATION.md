@@ -5,6 +5,10 @@ Linux. The release compiler was built with Coil's LLVM backend. It uses
 Stogir to generate the C programs below. The direct backend experiments
 build the same Coil source with each backend.
 
+This is the initial evaluation at `7819863`. The [follow-up experiments](EXPERIMENTS.md)
+measure function swaps in both directions, isolate backend steps and reduce
+slow loops. Their results use later revisions.
+
 **The compiler has a substantial speed advantage on the measured builds.
 Runtime parity depends on the workload.** The seven C benchmarks in
 `tools/compare.py` averaged 6.10× faster compilation and 1.005× Clang's
@@ -95,11 +99,12 @@ These included the mutex entry and exit wrappers, two text-conversion
 helpers, `out2Prerelease`, `pcacheManageDirtyList`, `sqlite3PagerWrite` and
 `fillInCell`. The original source and published baseline were unchanged.
 
-Callgrind counted 30.7 million extra register extensions, 25.4 million
-extra register comparisons, 20.7 million extra stack loads, 13.4 million
+With disassembly restarted at executed addresses after inline data,
+the follow-up profile counted 30.7 million extra register extensions, 25.8 million
+extra register comparisons, 21.4 million extra stack loads, 13.4 million
 extra stack stores and 9.8 million extra calls in the executable. These
 counts can offset reductions elsewhere. For example, 29.3 million more
-`lea` instructions came with 25.4 million fewer `add` instructions.
+`lea` instructions came with 25.0 million fewer `add` instructions.
 Inlining also shifts attribution between callers and callees. The
 remaining cycle cost needs controlled tests of instruction selection,
 register allocation and inlining separately.

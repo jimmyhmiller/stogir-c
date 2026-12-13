@@ -122,6 +122,14 @@ link and modpost. Booting tests a smaller subset of that code.
 | 6.12 | x86_64 | allmodconfig | 10,046 |
 | 6.12 | x86_64 | allyesconfig | 71 |
 
+The x86-64 Linux 7.3 `allmodconfig` build at C revision `c17caab` and
+backend `a655bb2` used `--stogir-hostcc --gnuc-version 13.3.0` in a
+fresh output tree. All 11,171 entries in `modules.order` had corresponding
+linked modules. Kbuild logged 38,037 CC and 64 HOSTCC invocations,
+including generated module metadata. The four-CPU KVM check with
+`preempt=full` below repeated the 391,544 bitmap tests and reached userspace.
+The 46 diagnostics also occurred in the GCC reference log.
+
 The x86-64 defconfig build was also repeated with Stogir as both
 `CC` and `HOSTCC`, including the host object tools and generated C
 sources. A further 7.3 run with `--gnuc-version 13.3.0` enabled

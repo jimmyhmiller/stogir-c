@@ -1,0 +1,256 @@
+"""Regression tests for the performance diagnostics. No SQLite download is required."""
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+
+from ablate_sqlite import anchored, functions, masks
+from bench import STOGIR_CC
+from compare_host import phases, read_steps
+from compare_hybrid import audit, groups
+from compare_sqlite import profile
+from fuzz_perf import DRIVER, Kernel, generate, is_pruning, minimize, probe, qualifies, saved_cases
+from hybrid import Exchange, data_alignments, declarations, digest, expose, run, symbols
+from sqlite_trials import differences
+from user_counters import parse_counters
+
+
+CC = os.getenv("STOGIR_CC", STOGIR_CC)
+CLANG = os.getenv("CLANG", "clang")
+
+
+class Analysis(unittest.TestCase):
+    def test_host_phases(self):
+        report = ("native backend optimized: 3 functions, summed wall nanoseconds\n"
+                  "  optimized graph 250000\n  optimized 0.simplify.run 750000\n"
+                  "  optimized 1.simplify.run 1250000\n  optimized 2.alloc.run 0\n")
+        row = read_steps(report)
+        self.assertEqual(row["functions"], 3)
+        self.assertEqual(phases(row), {"graph": 0.25, "simplify.run": 2, "alloc.run": 0})
+        with self.assertRaisesRegex(ValueError, "index"):
+            read_steps(report.replace("1.simplify", "4.simplify"))
+        with self.assertRaisesRegex(ValueError, "one optimized"):
+            read_steps(report * 2)
+
+    def test_generate_and_reduce(self):
+        self.assertEqual(generate(47), generate(47))
+        expr = ("+", ("<<", "x[i]", "13u"), ("*", "y[i]", "2u"))
+        kernel = Kernel("fold", ("^", "acc", expr))
+        reduced = minimize(kernel, lambda k: "<<" in k.source())
+        self.assertEqual(reduced.expr, ("^", "acc", ("<<", "x[i]", "13u")))
+        self.assertNotIn("y[i]", reduced.source())
+        trial = {"ratios": [2, 2, 2, 1.4], "samples": {0: {"clang": [{"cpu_ms": 2}]}}}
+        args = SimpleNamespace(ratio=1.5, reps=1000)
+        self.assertFalse(qualifies(trial, args))
+        trial["ratios"][-1] = 1.5
+        self.assertTrue(qualifies(trial, args))
+        trial["samples"][0]["clang"][0]["cpu_ms"] = 0.01
+        self.assertFalse(qualifies(trial, args))
+
+    def test_replay(self):
+        cases = dict(saved_cases(DRIVER.with_name("perf_cases.json")))
+        self.assertIn(b"acc += (y[i] << 13u);", cases["47"])
+        self.assertFalse(is_pruning(generate(47).expr, ["<<", "y[i]", "33u"]))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path / "seed-47").mkdir()
+            source = path / "seed-47" / "reduced.c"
+            source.write_bytes(cases["47"])
+            record = {"47": {"confirmed": True, "source_sha256": digest(source)}}
+            (path / "results.json").write_text(json.dumps({"reductions": record}))
+            self.assertEqual(dict(saved_cases(path)), {"47": cases["47"]})
+            source.write_text("changed")
+            with self.assertRaisesRegex(ValueError, "Modified"):
+                list(saved_cases(path))
+
+    def test_coverage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = SimpleNamespace(profile=root / "profile.json", sqlite=root / "sql.c",
+                                   speedtest=root / "driver.c", group=[], top=0,
+                                   cover=[50, 100], all_functions=True, size=10, testset=None)
+            sources = (args.sqlite, args.sqlite.with_suffix(".h"), args.speedtest)
+            for path in sources:
+                path.write_text(path.name)
+            profile = {"sources": {p.name: digest(p) for p in sources},
+                       "commands": {k: [[], [k, "--memdb", "--size", "10", "--verify"]]
+                                    for k in ("stogir", "clang")},
+                       "callgrind": {"stogir": {"exclusive": {"a": 7, "b": 2, "driver": 200}},
+                                     "clang": {"exclusive": {"b": 1, "c": 3}}}}
+            args.profile.write_text(json.dumps(profile))
+            functions = {"a", "b", "c", "cold"}
+            self.assertEqual(groups(args, functions), {"cover50": {"a", "c"},
+                             "cover100": {"a", "b", "c"}, "all": functions})
+            args.size = 20
+            with self.assertRaisesRegex(ValueError, "workload"):
+                groups(args, functions)
+            args.speedtest.write_text("changed")
+            with self.assertRaisesRegex(ValueError, "driver"):
+                groups(args, functions)
+
+    def test_data_alignments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "objects.s"
+            path.write_text(".p2align 4, 0 # 16\n.globl a\na:\n.zero 16\nb:\n.byte 0\n"
+                            ".balign 32\n.type c, @object\nc:\n.byte 1\n")
+            self.assertEqual(data_alignments(path, {"a", "b", "c"}), {"a": 16, "b": 1, "c": 32})
+            with self.assertRaisesRegex(ValueError, "Missing data"):
+                data_alignments(path, {"missing"})
+
+    def test_paired_rounds(self):
+        a = [{"cycles": v} for v in (9, 10, 100)]
+        b = [{"cycles": v} for v in (11, 8, 97)]
+        self.assertEqual(differences(a, b), {"cycles": 2})
+        with self.assertRaises(ValueError):
+            differences(a, b[:2])
+
+    def test_masks(self):
+        self.assertEqual(masks(["15", "3,1,1"]), {"15": 32768, "1+3": 10})
+        for value in ("-1", "63", ""):
+            with self.assertRaises(ValueError):
+                masks([value])
+
+    def test_perf(self):
+        events = "cycles", "instructions", "branches", "branch-misses"
+        data = "".join(f"100,,{e}:u,10,100.00,,\n" for e in events)
+        with self.assertRaises(SystemExit):
+            parse_counters(data, task_clock=True)
+        self.assertEqual(parse_counters(data + "9.15,msec,task-clock,10,100.00,,\n",
+                                        task_clock=True)["cpu_ms"], 9.15)
+
+
+@unittest.skipUnless(sys.platform == "linux" and platform.machine() == "x86_64",
+                     "Requires ELF x86-64")
+class Compiled(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.work = Path(tmp.name)
+        self.src = self.work / "unit.c"
+
+    def test_filter(self):
+        # Keep identical switch functions in different sections. Verify their
+        # actual machine bytes, including the no-match and multi-name cases.
+        switch = """
+        __attribute__((noinline,section(".text.NAME"))) int NAME(int x, int a, int b) {
+            switch (x) {
+            case 0: return a; case 1: return b; case 2: return a+1; case 3: return b+4;
+            case 4: return a+b; case 5: return a-b; case 6: return a&b; case 7: return a^b;
+            default: return 17;
+            }
+        }\n"""
+        names = ["hot", "cold"]
+        self.src.write_text("".join(switch.replace("NAME", n) for n in names))
+        obj, raw = self.work / "gates.o", self.work / "raw"
+
+        def compile_for(mask, selected):
+            env = dict(os.environ, DECLARATIVE_OFF=str(mask), DECLARATIVE_OFF_FOR=selected)
+            env.pop("DECLARATIVE_OFF_AT", None)
+            run([CC, "-O2", "-c", self.src, "-o", obj], env=env)
+            result = []
+            for name in names:
+                run(["objcopy", "-O", "binary", f"--only-section=.text.{name}", obj, raw])
+                result.append(raw.read_bytes())
+                self.assertTrue(result[-1])
+            return result
+
+        off = 1 << 15
+        base, both = compile_for(0, ""), compile_for(off, "")
+        self.assertTrue(all(a != b for a, b in zip(base, both)))
+        self.assertEqual(compile_for(off, "hot"), [both[0], base[1]])
+        self.assertEqual(compile_for(off, "cold"), [base[0], both[1]])
+        self.assertEqual(compile_for(off, "hot, cold"), both)
+        self.assertEqual(compile_for(off, "hotter"), base)
+
+    def test_exchange(self):
+        self.src.write_text("""
+            static int shared;
+            static int step(int x) { static int visits; shared += x; return ++visits; }
+            static int (*const indirect)(int) = step;
+            int entry(int x) {
+                shared = x;
+                int a = step(3);
+                int b = indirect(5);
+                return 100*shared + 10*a + b;
+            }
+        """)
+        driver = self.work / "main.c"
+        driver.write_text("""
+            extern int puts(const char *), entry(int);
+            __attribute__((noinline)) static int step(int x) { return entry(x); }
+            int main(int argc, char **argv) {
+                if (step(argc) != 912 || step(argc) != 934) return 1;
+                puts("Verification Hash: 2 abcdef");
+                return 0;
+            }
+        """)
+        obj = self.work / "driver.o"
+        run([CLANG, "-O2", "-c", driver, "-o", obj])
+        x = Exchange(self.work, CC, CLANG, obj, self.src)
+        self.assertEqual(x.interface.noinline, {"step"})
+        self.assertEqual(x.interface.private, {"step"})
+        for label, selected in enumerate((set(), {"step"}, {"entry"})):
+            for host in (0, 1):
+                paths = x.pairs(host, selected, [0, 32], str(label))
+                for path in paths.values():
+                    self.assertEqual(run([path]), b"Verification Hash: 2 abcdef\n")
+                if shutil.which("valgrind") and selected == {"step"}:
+                    entries = audit(paths[0], x, host, selected, [], "2 abcdef")
+                    self.assertEqual(entries["step"], 4)
+        with self.assertRaisesRegex(ValueError, "Unknown"):
+            x.pairs(0, {"absent"}, [0], "bad")
+
+    def test_reject_unsupported_state(self):
+        self.src.write_text("static inline int f(void){ static int n; return ++n; }\n")
+        with self.assertRaisesRegex(ValueError, "static storage"):
+            expose(self.src.read_bytes(), declarations(CLANG, self.src))
+
+    def test_layout(self):
+        self.src.write_text("int first(int x) {return x;} int last(int x) {return x+1;}\n")
+        asm = run([CC, "-O2", "-fPIC", "-S", self.src, "-o", "-"])
+        order = list(functions(asm))
+        obj = self.work / "padded.o"
+        run(["as", "--64", "-o", obj], stdin=anchored(asm, order[::-1], order[1], 128))
+        table = symbols(obj, names=set(order))
+        self.assertEqual(table[order[0]][1] - table[order[1]][1], 128)
+        run(["as", "--64", "-o", obj], stdin=anchored(asm, order[::-1], order[1], 128, 17))
+        moved = symbols(obj, names=set(order))
+        self.assertEqual(moved[order[1]][1] - table[order[1]][1], 17)
+        self.assertEqual(moved[order[0]], table[order[0]])
+        with self.assertRaisesRegex(ValueError, "set of emitted"):
+            anchored(asm, order[1:], order[1], 128)
+
+    def test_probe(self):
+        driver = self.work / "driver.o"
+        run([CLANG, "-O2", "-std=c11", "-c", DRIVER, "-o", driver])
+        self.src.write_text(generate(47).source())
+        args = SimpleNamespace(clang=CLANG, cc=CC, baseline=None, reps=8, seed=2, perf=False,
+                               repeat=1, confirm=1)
+        result = probe(args, self.src, self.work, driver, confirm=True, controls=True)
+        self.assertEqual(len(result["ratios"]), 4)
+        self.assertEqual(set(result["compile"]), {"stogir", "clang", "no_vec", "no_unroll"})
+        self.assertEqual(len(result["checksum"]), 16)
+
+    def test_instruction_resync(self):
+        obj = self.work / "jump.o"
+        # A jump over a data byte. A linear disassembly sees mov eax,imm32
+        # and swallows the actual xor instruction.
+        run(["as", "--64", "-o", obj], stdin=b".text\n.byte 0xeb,1,0xb8,0x31,0xc0,0xc3,0x90\n")
+        path = self.work / "callgrind"
+        path.write_text(f"ob={obj}\nfn=0x0000\n0x0 0 2\ncfn=0x0050\ncalls=2 0\n0x0 0 100\n"
+                        "0x3 0 2\n0x5 0 2\nob=/other\nfn=external\n0x0 0 9\n")
+        result = profile(path, obj, ["f"], symbols={0: "f", 80: "g"})
+        self.assertEqual(result["instructions"], 6)
+        self.assertEqual(result["call_edges"]["f -> g"], 2)
+        self.assertEqual(result["function_classes"]["f"]["xor"], 2)
+        self.assertEqual(result["classes"]["unmatched"], 0)
+        self.assertEqual([row[2] for row in result["weighted_asm"]["f"]], ["jmp", "xor", "ret"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -27,10 +27,10 @@ CONTROLS = {
 }
 
 
-def run(argv):
+def run(argv, *, env=None):
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     start = time.monotonic()
-    p = subprocess.run(argv, text=True, capture_output=True)
+    p = subprocess.run(argv, text=True, capture_output=True, env=env)
     elapsed = time.monotonic() - start
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
     if p.returncode:
@@ -73,21 +73,29 @@ def instruction_class(op, operands):
     return op
 
 
-def profile(path, exe):
+def callgrind_counts(path, exe, symbols=None):
     """Read uncompressed Callgrind Ir counts, excluding shared objects and callees."""
+    def resolve(value):
+        name = value.strip().split("'")[0]
+        if symbols and name.startswith("0x"):
+            return symbols.get(int(name, 16), name)
+        return name
+
     counts, functions, calls = Counter(), Counter(), Counter()
+    owners = {}
     active = inclusive = False
     name = dest = None
     with path.open() as f:
         for line in f:
             if line.startswith("ob="):
                 active = line[3:].strip() == str(exe)
+                inclusive = False
             if not active:
                 continue
             if line.startswith("fn="):
-                name = line[3:].strip().split("'")[0]
+                name = resolve(line[3:])
             elif line.startswith("cfn="):
-                dest = line[4:].strip().split("'")[0]
+                dest = resolve(line[4:])
             elif line.startswith("calls="):
                 calls[f"{name} -> {dest}"] += int(line.split()[0][6:])
                 inclusive = True
@@ -97,23 +105,58 @@ def profile(path, exe):
                 # A jump target row has no Ir column.
                 if not inclusive and len(fields) == 3:
                     address, _, hits = fields
-                    counts[int(address, 16)] += int(hits)
+                    addr = int(address, 16)
+                    counts[addr] += int(hits)
+                    owners[addr] = name
                     functions[name] += int(hits)
                 inclusive = False
     if not counts:
         raise SystemExit(f"No instruction counts for {exe} in {path}")
+    return counts, owners, functions, calls
+
+
+def executed_asm(exe, counts):
+    """Map executed PCs, resynchronizing after data embedded in .text."""
+    def decode(*bounds):
+        _, asm, _ = run(["objdump", "-d", "-z", "-M", "intel", "--no-show-raw-insn",
+                         *bounds, exe])
+        for line in asm.splitlines():
+            match = re.match(r"^\s*([0-9a-f]+):\s+(?:rex\S*\s+)?(\S+)\s*(.*)", line)
+            if not match:
+                continue
+            address, op, operands = match.groups()
+            addr = int(address, 16)
+            hits = counts.pop(addr, 0)
+            if hits:
+                yield addr, op, operands, hits
+
+    yield from decode()
+    # An inline jump table can send linear disassembly into the middle of
+    # the instructions that follow it. Callgrind knows their true addresses.
+    for pc in sorted(counts):
+        if pc in counts:
+            yield from decode(f"--start-address={pc}", f"--stop-address={pc + 256}")
+
+
+def profile(path, exe, focus=(), *, symbols=None):
+    counts, owners, functions, calls = callgrind_counts(path, exe, symbols)
     classes = Counter()
-    _, asm, _ = run(["objdump", "-d", "-M", "intel", "--no-show-raw-insn", exe])
-    for line in asm.splitlines():
-        match = re.match(r"^\s*([0-9a-f]+):\s+(?:rex\S*\s+)?(\S+)\s*(.*)", line)
-        if not match:
-            continue
-        address, op, operands = match.groups()
-        hits = counts.pop(int(address, 16), 0)
-        if hits:
-            classes[instruction_class(op, operands.split("#")[0])] += hits
+    by_function = {name: Counter() for name in functions}
+    instructions = {name: [] for name in focus}
+    for addr, op, operands, hits in executed_asm(exe, counts):
+        kind = instruction_class(op, operands.split("#")[0])
+        name = owners[addr]
+        classes[kind] += hits
+        by_function[name][kind] += hits
+        if name in instructions:
+            instructions[name].append([hits, hex(addr), op, operands])
+    for rows in instructions.values():
+        rows.sort(key=lambda row: int(row[1], 16))
+    for addr, hits in counts.items():
+        by_function[owners[addr]]["unmatched"] += hits
     classes["unmatched"] = sum(counts.values())
     return {"exclusive": functions, "call_edges": calls, "classes": classes,
+            "function_classes": by_function, "weighted_asm": instructions,
             "instructions": sum(functions.values())}
 
 
@@ -169,7 +212,7 @@ def compare(args, work):
             verified(["valgrind", "--tool=callgrind", "--dump-instr=yes",
                       "--compress-pos=no", "--compress-strings=no",
                       f"--callgrind-out-file={path}", *test_cmd[m]], reference)
-            results["callgrind"][m] = profile(path, work / m)
+            results["callgrind"][m] = profile(path, work / m, args.focus)
     return results
 
 
@@ -194,6 +237,11 @@ def report(results):
             a, b = x[field], y[field]
             for name in sorted(a.keys() | b.keys(), key=lambda k: (-abs(a[k] - b[k]), k))[:12]:
                 print(f"{a[name] - b[name]:+12d} {a[name]:12d} {b[name]:12d} {name}")
+        for name in x["weighted_asm"]:
+            a, b = (d["function_classes"].get(name, Counter()) for d in (x, y))
+            print(f"{name} exclusive instruction differences (Stogir minus Clang)")
+            for kind in sorted(a.keys() | b.keys(), key=lambda k: (-abs(a[k] - b[k]), k))[:10]:
+                print(f"{a[kind]-b[kind]:+12d} {a[kind]:12d} {b[kind]:12d} {kind}")
 
 
 def main():
@@ -210,9 +258,13 @@ def main():
     parser.add_argument("--controls", action="store_true",
                         help="also disable Clang vectorization, unrolling, both, or inlining")
     parser.add_argument("--callgrind", action="store_true", help="analyze x86-64 instructions")
+    parser.add_argument("--focus", action="append", default=[], metavar="FUNCTION",
+                        help="save annotated assembly and print exclusive counts (repeatable)")
     parser.add_argument("--keep", type=Path, help="keep outputs in a new directory")
     parser.add_argument("--json", type=Path)
     args = parser.parse_args()
+    if args.focus:
+        args.callgrind = True
     if min(args.repeat, args.builds, args.size) < 1:
         parser.error("--size, --builds and --repeat must be positive")
     with tempfile.TemporaryDirectory() as tmp:

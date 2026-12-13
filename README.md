@@ -5,6 +5,8 @@ A standalone C11/C17 compiler with GNU extensions, targeting [`coil-stogir-decla
 See [Building and testing Linux](LINUX.md) for kernel configurations, QEMU smoke tests, limitations, and reproducible comparisons with Clang.
 The [performance evaluation](EVALUATION.md) separates compilation speed,
 generated C performance and the cost of running a Stogir-built compiler.
+The [performance experiments](EXPERIMENTS.md) include a replayable loop
+corpus, SQLite function swaps, per-function pass controls and host profiles.
 
 ## Architecture
 
@@ -97,7 +99,7 @@ libraries a test needs on Linux.
 
 ## Verification
 
-On x86-64 Linux the current release build passed **100/100** checks in
+On x86-64 Linux the current release build passed **102/102** checks in
 `tools/test.py`, including hosted i386 tests, packed loop code generation,
 kernel relocations and the DWARF/GDB checks. `tools/test_arm64.py` also
 passed under QEMU. The [Linux guide](LINUX.md) lists builds completed at
