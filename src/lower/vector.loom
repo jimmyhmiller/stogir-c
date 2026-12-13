@@ -113,6 +113,39 @@ fn comparison(e: Expr) -> bool {
   }
 }
 
+// After word_expr, casts preserve the low bit and all reads are pure.
+// In "test & value" a false test clears every bit. For a true equality,
+// a compared word has the low bit of the other operand. Return -1 when
+// we cannot prove which bit survives.
+fn constant_bit(e: Expr) -> i64 {
+  match e {
+    EInt(n, _, _) => n & 1
+    ECast(x, _, _) => constant_bit(x)
+    _ => -1
+  }
+}
+
+fn same_word(p: Plan, a: Expr, b: Expr, taken: List[bool]) -> bool {
+  let id = local(a, taken);
+  if id >= 0 { return id == local(b, taken); }
+  let src = stream(a, p.index, taken);
+  src >= 0 and src == stream(b, p.index, taken)
+}
+
+fn masked_bit(p: Plan, test: Expr, value: Expr, taken: List[bool]) -> i64 {
+  let bit = constant_bit(value);
+  if bit >= 0 { return bit; }
+  match test {
+    ECast(x, _, _) => masked_bit(p, x, value, taken)
+    EBin(op, x, y, _, _) if op == BIN_EQ => {
+      if same_word(p, value, x, taken) { constant_bit(y) }
+      else if same_word(p, value, y, taken) { constant_bit(x) }
+      else { -1 }
+    }
+    _ => -1
+  }
+}
+
 // The C parser converts shift counts to int, including unsigned literals.
 fn shift_count(e: Expr) -> i64 {
   match e {

@@ -976,11 +976,14 @@ def test_unsigned_streams():
         for name, expected in (("mix", {"pslld", "psrld", "pxor"}), ("accumulate", {"pslld", "paddd"}),
                                ("compare", {"pcmpeqd", "pcmpgtd"}), ("parity", {"pxor"}),
                                ("product", {"pmuludq"}), ("scale", {"pmuludq"}),
-                               ("mixed_product", {"pmuludq", "pxor"})):
+                               ("mixed_product", {"pmuludq", "pxor"}),
+                               ("odd_mask", {"pcmpeqd"}), ("even_mask", {"movups"})):
             dis = run_cmd(["objdump", f"--disassemble={name}", obj])
             missing = expected.difference(dis.stdout.split())
             if dis.returncode or missing:
                 return False, f"FAIL word vectors, expected {sorted(missing)} in {name}\n{dis.stderr}"
+            if name == "even_mask" and "pcmpeqd" in dis.stdout.split():
+                return False, "FAIL even equality mask still compares each input word"
         r = run_cmd([STOGIR_CC, "-O2", "-mno-sse", "-mno-sse2", "-c", src, "-o", obj])
         dis = run_cmd(["objdump", "-d", obj])
         if r.returncode or dis.returncode or "%xmm" in dis.stdout:

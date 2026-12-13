@@ -47,6 +47,24 @@ KEEP void scale(unsigned *dst, const unsigned *src, size_t n) {
     for (size_t i = 0; i < n; ++i) dst[i] *= src[i];
 }
 
+KEEP void even_mask(unsigned *dst, const unsigned *x, size_t n, unsigned seed) {
+    for (size_t i = 0; i < n; ++i)
+        dst[i] = (x[i] & (unsigned)(x[i] == 0x80000002u)) - seed;
+}
+
+KEEP void odd_mask(unsigned *dst, const unsigned *x, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        dst[i] = (unsigned)(0x80000001u == x[i]) & x[i];
+}
+
+KEEP void other_masks(unsigned *dst, const unsigned *x, const unsigned *y, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        dst[i] = (y[i] & (unsigned)(x[i] == 0x80000002u))
+               | ((x[i] & (unsigned)(x[i] != 0x80000002u)) << 1)
+               | ((14u & (unsigned)(x[i] > y[i])) << 2)
+               | ((13u & (unsigned)(x[i] < y[i])) << 3);
+}
+
 KEEP unsigned compare(const unsigned *x, const unsigned *y, size_t n, unsigned seed) {
     unsigned a = 0, b = 0, c = 0, d = 0, e = 0, f = 0;
     for (size_t i = 0; i < n; i++) a += (unsigned)(x[i] == seed);
@@ -81,6 +99,7 @@ int main(void) {
     if (mix(NULL, NULL, SIZE_MAX, 15) != SIZE_MAX) return 1;
     for (int i = 0; i < 128; ++i) {
         x[i] = i % 7 ? i * 0x90210debu : 0x80000001u;
+        if (i % 13 == 1) x[i] = 0x80000002u;
         y[i] = i % 5 ? ~x[i] : x[i];
         z[i] = 1u + (i ^ x[i]);
         odd[i] = x[i] | 1u;
@@ -128,6 +147,16 @@ int main(void) {
         if (recurrence(x, n, seed) != fold || observed(x, n) != twice) return 7;
         if (product(odd + 1, n, seed | 1u) != prod || product(x, n, seed) != even) return 10;
         if (mixed_product(x, y, n, seed) != mixed) return 11;
+        even_mask(buf, x, n, seed);
+        for (int i = 0; i < n; ++i) if (buf[i] != 0u - seed) return 12;
+        odd_mask(buf, x, n);
+        for (int i = 0; i < n; ++i) if (buf[i] != (a[i] == 0x80000001u)) return 13;
+        other_masks(buf, x, y, n);
+        for (int i = 0; i < n; ++i) {
+            unsigned v = a[i], w = b[i];
+            unsigned want = (v == 0x80000002u ? w & 1u : 2u * (v & 1u)) + 8u * (v < w);
+            if (buf[i] != want) return 14;
+        }
         signed_shift(buf, signed_input, n);
         for (int i = 0; i < n; ++i) if (buf[i] != (unsigned)((i - 63) >> 1)) return 8;
     }
