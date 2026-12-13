@@ -3063,7 +3063,7 @@ fn stored_literal(p: Parser, t: Token, ty: CType, items: List[InitItem], bytes: 
   if bytes > type_size(p.env, ty) { p.env.flex_sizes.put(name, bytes - type_size(p.env, ty)); }
   check_static_init(p, t, name, items);
   p.globals.push(GlobalVar {
-    name: name, sym_name: name, ty: ty, align: type_align(p.env, ty),
+    name: name, sym_name: name, ty: ty, align: array_storage_align(p.env, ty),
     is_static: true, is_extern: false, is_tls: tls, is_const_sec: not tls and readonly_storage(ty),
     has_init: true, is_tentative: false, items: items,
   });
@@ -5639,7 +5639,7 @@ fn parse_local_decl(p: Parser, out: List[Stmt]) {
       }
       check_complete_object(p, dt, dr.name, vty);
       cur_scope(p).syms.put(dr.name, SymVar(-1, sym_nm, true, false, ds.is_thread_local, vty));
-      let val_al = if al > preferred_align(p.env, vty) { al } else { preferred_align(p.env, vty) };
+      let val_al = declaration_align(p.env, vty, al);
       if p.env.code_bits == 64 and len(p.cur_addr_label_list) >= 5 and not ds.is_thread_local {
         if let Some(table) = label_table(sym_nm, vty, items) { p.cur_label_table = Some(table); }
       }
@@ -5678,7 +5678,7 @@ fn parse_local_decl(p: Parser, out: List[Stmt]) {
       let lv = LocalVar {
         auto_fill: -1, referenced: false,
         id: vid, name: dr.name, ty: vty,
-        align: if al > preferred_align(p.env, vty) { al } else { preferred_align(p.env, vty) },
+        align: declaration_align(p.env, vty, al),
         is_param: false, param_idx: -1, is_vla: is_vla, block: cur_block(p),
       };
       p.cur_locals.push(lv);
@@ -5701,7 +5701,7 @@ fn parse_local_decl(p: Parser, out: List[Stmt]) {
         vty = pi.inferred_ty;
         if pi.flex_bytes > 0 { p_err(p, dt, "non-static initialization of a flexible array member"); }
         lv.ty = vty;
-        if type_align(p.env, vty) > lv.align { lv.align = type_align(p.env, vty); }
+        lv.align = declaration_align(p.env, vty, al);
         cur_scope(p).syms.put(dr.name, SymVar(vid, local_name, false, false, false, vty));
         items = pi.items;
         has_init = true;
@@ -6081,13 +6081,21 @@ fn readonly_storage(t: CType) -> bool {
   }
 }
 
+// A zero alignment defers placement of an ordinary x86-64 array until
+// its bounds, redeclarations and expression alignment queries are final.
+// An explicit alignment, including aligned(1), overrides that default.
+fn declaration_align(env: TypeEnv, ty: CType, requested: i64) -> i64 {
+  if requested == 0 and env.is_x64 and env.code_bits == 64 and is_array_ty(ty) { return 0; }
+  max_i64(requested, preferred_align(env, ty))
+}
+
 fn register_global_decl(p: Parser, name: Text, sym_name: Text, ty: CType, align: i64, storage: i64, is_tls: bool, has_init: bool, items: List[InitItem]) {
   let is_static = storage == SC_STATIC;
   let is_extern = storage == SC_EXTERN;
   if (not is_extern or has_init) and flex_offset(p.env, ty) >= 0 {
     if let None = p.env.flex_sizes.find(sym_name) { p.env.flex_sizes.put(sym_name, 0); }
   }
-  let al = if align > preferred_align(p.env, ty) { align } else { preferred_align(p.env, ty) };
+  let al = declaration_align(p.env, ty, align);
   cur_scope(p).syms.put(name, SymVar(-1, sym_name, true, false, is_tls, ty));
 
   if let Some(idx) = p.global_idx.find(sym_name) {
@@ -6426,6 +6434,11 @@ fn parse_func_def(p: Parser, ds: DeclSpecs, dr: DeclResult, sym_name: Text, retu
   // label depths. A goto inside the function must not trigger it.
   if instrument { open_vm_scope(p, true); }
   let parsed_body = parse_compound_stmt(p);
+  if p.env.is_x64 and p.env.code_bits == 64 {
+    for lv in p.cur_locals {
+      if lv.align == 0 { lv.align = array_storage_align(p.env, lv.ty); }
+    }
+  }
   if len(p.nested.stack) > 0 and nest::current(p.nested).has_receiver { p.cur_returns_twice = true; }
   if len(p.nested.stack) > 1 and len(nest::current(p.nested).entry) > 0 {
     let captured = nest::current(p.nested).entry;
@@ -6667,7 +6680,7 @@ fn check_tentative_definitions(p: Parser) {
         }
         if is_array_ty(g.ty) { p.env.completed_arrays.put(po.sym_name, type_size(p.env, g.ty)); }
         let al = type_align(p.env, g.ty);
-        if al > g.align { g.align = al; }
+        if g.align != 0 and al > g.align { g.align = al; }
       }
       if not g.is_extern and not is_complete_ty(p.env, obj_ty) {
         p_err(p, po.tok, "tentative definition of variable '{po.name}' has incomplete type '{type_name(p.env, g.ty)}'");
@@ -6719,6 +6732,11 @@ fn parse_unit(toks: List[Token], env: TypeEnv, filename: Text) -> TransUnit {
   }
   check_tentative_definitions(p);
   check_resolvers(p);
+  if env.is_x64 and env.code_bits == 64 {
+    for g in p.globals {
+      if g.align == 0 { g.align = array_storage_align(env, g.ty); }
+    }
+  }
   TransUnit {
     next_label_id: p.next_label_id,
     filename: filename,

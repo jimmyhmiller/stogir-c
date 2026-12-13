@@ -761,6 +761,16 @@ fn storage_bytes(env: TypeEnv, name: Text, t: CType) -> i64 {
   match env.flex_sizes.find(name) { Some(extra) => bytes + extra, None => bytes }
 }
 
+// SysV x86-64 gives standalone arrays of at least 16 bytes and VLAs
+// stronger storage alignment. Keep the C type, struct layout and
+// __alignof__ independent of that placement decision.
+fn array_storage_align(env: TypeEnv, ty: CType) -> i64 {
+  let natural = type_align(env, ty);
+  if env.is_x64 and env.code_bits == 64 and natural < 16 and is_array_ty(ty)
+      and (has_runtime_size(env, ty) or type_size(env, ty) >= 16) { return 16; }
+  natural
+}
+
 // Stage B passes a copy of an over-aligned aggregate using its natural
 // alignment. An explicit alignment on the aggregate alone does not force
 // the start of a pair into an even register.

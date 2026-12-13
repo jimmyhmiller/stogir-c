@@ -124,6 +124,30 @@ def test_abi_crosslink():
     return True, "PASS abi_cross (clang<->stogir-cc both directions, -O0 & -O2)"
 
 
+def test_array_abi():
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        return True, "SKIP SysV x86-64 array placement"
+    src = os.path.join(TESTS_DIR, "abi_cross", "arrays.c")
+    with tempfile.TemporaryDirectory() as td:
+        provider, consumer, exe = (os.path.join(td, name) for name in ("arrays.o", "use.o", "test"))
+        for opt in ("-O0", "-O2"):
+            for a, b, extra in ((STOGIR_CC, CLANG, ["-DDIRECT"]), (STOGIR_CC, CLANG, []),
+                                (CLANG, STOGIR_CC, [])):
+                for cmd in ([a, opt, "-fPIC", "-DPROVIDER", *extra, "-c", src, "-o", provider],
+                            [b, "-O2", "-fPIC", "-c", src, "-o", consumer],
+                            [CLANG, provider, consumer, "-o", exe], [exe]):
+                    r = run_cmd(cmd)
+                    if r.returncode:
+                        return False, f"FAIL array placement {a} {opt} {cmd}, exit {r.returncode}\n{r.stderr}"
+                if extra:
+                    continue
+                sections = run_cmd(["objdump", "-h", provider])
+                if not any(".one" in row.split() and row.split()[-1] == "2**0"
+                           for row in sections.stdout.splitlines()):
+                    return False, f"FAIL explicit array section alignment {a} {opt}"
+    return True, "PASS SysV x86-64 array placement and cross-compiler copies"
+
+
 def test_half_abi(target=()):
     if sys.platform != "linux" or platform.machine() != "x86_64":
         return True, "SKIP binary16 SysV ABI"
@@ -1299,7 +1323,7 @@ def main():
             failed += 1
     if len(sys.argv) <= 1:
         for extra in (
-            test_abi_crosslink, test_half_abi, test_multi_tu, test_cmdline_macros, test_dialects,
+            test_abi_crosslink, test_array_abi, test_half_abi, test_multi_tu, test_cmdline_macros, test_dialects,
             test_builtin_flags, test_macro_dumps, test_large_macros, test_translation_limits,
             test_source_locations, test_asm_preprocessor, test_assembly, test_link_order, test_visibility,
             test_x64_elf_cross, test_ifunc, test_elf_tls, test_gnu_functions, test_i386, test_i386_hosted,

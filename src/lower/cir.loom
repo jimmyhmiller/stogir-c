@@ -536,7 +536,7 @@ fn emit_anon_global(lo: Lowerer, ty: CType, sz0: i64, items: List[InitItem]) -> 
     let end_off = it.offset + init_bytes(lo.env, it);
     if end_off > sz { sz = end_off; }
   }
-  let al = type_align(lo.env, ty);
+  let al = array_storage_align(lo.env, ty);
   let buf = List[i64]();
   for _ in 0..sz { buf.push(0); }
   let relocs = List[PendingReloc]();
@@ -3295,7 +3295,7 @@ fn lower_lval_addr(lo: Lowerer, e: Expr) -> i64 {
       be::sym_addr(u, sym, 0)
     }
     ECompoundLit(items, sz, ty, _) => {
-      let slot = be::alloca(u, if sz < 1 { 1 } else { sz }, type_align(lo.env, ty));
+      let slot = be::alloca(u, if sz < 1 { 1 } else { sz }, array_storage_align(lo.env, ty));
       emit_init_into(lo, slot, ty, items);
       slot
     }
@@ -3469,7 +3469,7 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
       }
     }
     ECompoundLit(items, sz, ty, _) => {
-      let slot = be::alloca(u, if sz < 1 { 1 } else { sz }, type_align(lo.env, ty));
+      let slot = be::alloca(u, if sz < 1 { 1 } else { sz }, array_storage_align(lo.env, ty));
       emit_init_into(lo, slot, ty, items);
       if aggregate_storage(ty) or is_array_ty(ty) { slot } else { load_scalar(lo, slot, ty) }
     }
