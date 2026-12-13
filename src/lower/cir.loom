@@ -60,6 +60,7 @@ const OP_HFTRUNC: i64 = 161;
 const OP_PREFETCH: i64 = 162;
 const OP_VSHL32: i64 = 163;
 const OP_VLSHR32: i64 = 164;
+const OP_VMUL32: i64 = 165;
 const OP_VADD16: i64 = 141;
 const OP_VADD32: i64 = 142;
 const OP_VSUB8: i64 = 143;
@@ -1983,7 +1984,7 @@ fn vector_word(lo: Lowerer, p: vec::Plan, e: Expr, off: i64, disp: i64, mask: bo
         } else { test };
         if mask { bits } else { be::op2(u, OP_VAND, T_V128, bits, word_vector(lo, 1), 0, 0) }
       } else {
-        let code = match op { 14 => OP_VADD32, 15 => OP_VSUB32, 5 => OP_VAND, 3 => OP_VOR, _ => OP_VXOR };
+        let code = match op { 14 => OP_VADD32, 15 => OP_VSUB32, 16 => OP_VMUL32, 5 => OP_VAND, 3 => OP_VOR, _ => OP_VXOR };
         be::op2(u, code, T_V128, a, b, 0, 0)
       }
     }
@@ -2052,14 +2053,19 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
   let tail = be::new_block(u);
   let iter = be::new_var(u, T_I64);
   let sums = List[i64]();
-  let zero = if reduction { be::vector_zero(u) } else { -1 };
-  let combine = if p.combine == BIN_BXOR { OP_VXOR } else if p.words { OP_VADD32 } else { OP_VADD64 };
-  let scalar = if p.combine == BIN_BXOR { OP_XOR } else { OP_ADD };
+  let product = p.combine == BIN_MUL;
+  // A packed product has a longer dependency chain than a sum. Keep one
+  // independent partial product per vector in the unrolled body.
+  let chains = if product { group / 16 } else { 2 };
+  let identity = if product { word_vector(lo, 1) } else if reduction { be::vector_zero(u) } else { -1 };
+  let combine = if product { OP_VMUL32 } else if p.combine == BIN_BXOR { OP_VXOR }
+                else if p.words { OP_VADD32 } else { OP_VADD64 };
+  let scalar = if product { OP_MUL } else if p.combine == BIN_BXOR { OP_XOR } else { OP_ADD };
   let count = p.combine == BIN_ADD and vec::comparison(p.expression);
   if reduction {
-    for i in 0..2 {
+    for i in 0..chains {
       sums.push(be::new_var(u, T_V128));
-      be::def_var(u, sums[i], zero);
+      be::def_var(u, sums[i], identity);
     }
   }
   let size = be::op2(u, OP_AND, T_I64, remaining, be::iconst(u, 0 - lanes), 0, 0);
@@ -2077,10 +2083,10 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
         vector_word(lo, p, p.expression, off, k * 16, count)
       } else {
         let x = be::load_mem(u, T_V128, at, k * 16, 16, false, false);
-        let mask = be::op2(u, OP_VCEQ8, T_V128, x, zero, 0, 0);
-        be::op2(u, OP_VSAD8, T_V128, mask, zero, 0, 0)
+        let mask = be::op2(u, OP_VCEQ8, T_V128, x, identity, 0, 0);
+        be::op2(u, OP_VSAD8, T_V128, mask, identity, 0, 0)
       };
-      let s = sums[k & 1];
+      let s = sums[k & (chains - 1)];
       let op = if count { OP_VSUB32 } else { combine };
       be::def_var(u, s, be::op2(u, op, T_V128, be::use_var(u, s), partial, 0, 0));
     }
@@ -2100,13 +2106,17 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
   be::condbr(u, more, head, done);
   be::set_block(u, done);
   if reduction {
-    let sum = be::op2(u, combine, T_V128, be::use_var(u, sums[0]), be::use_var(u, sums[1]), 0, 0);
+    let first = be::op2(u, combine, T_V128, be::use_var(u, sums[0]), be::use_var(u, sums[1]), 0, 0);
+    let sum = if chains == 4 {
+      let second = be::op2(u, combine, T_V128, be::use_var(u, sums[2]), be::use_var(u, sums[3]), 0, 0);
+      be::op2(u, combine, T_V128, first, second, 0, 0)
+    } else { first };
     let low = be::op1(u, OP_VLOW64, T_I64, sum, 0, 0);
     let high = be::op1(u, OP_VHIGH64, T_I64, sum, 0, 0);
     let total = be::op2(u, scalar, T_I64, low, high, 0, 0);
     let add = if p.words {
-      // Extract the two upper words before adding, so that carries
-      // between the low words cannot change the answer modulo 2^32.
+      // Extract the upper words separately. Only the low 32 bits of
+      // each scalar operation contribute to the final word.
       let a = be::op2(u, OP_LSHR, T_I64, low, be::iconst(u, 32), 0, 0);
       let b = be::op2(u, OP_LSHR, T_I64, high, be::iconst(u, 32), 0, 0);
       be::op2(u, scalar, T_I64, total, be::op2(u, scalar, T_I64, a, b, 0, 0), 0, 0)
@@ -5166,6 +5176,7 @@ fn vector_binary(lo: Lowerer, op: i64, lhs: i64, rhs: i64, t: CType) -> i64 {
       } else if op == BIN_SUB {
         match bytes { 1 => OP_VSUB8, 2 => OP_VSUB16, 4 => OP_VSUB32, _ => OP_VSUB64 }
       } else if op == BIN_MUL and bytes == 2 { OP_VMUL16 }
+      else if op == BIN_MUL and bytes == 4 { OP_VMUL32 }
       else if op == BIN_EQ and bytes < 8 {
         match bytes { 1 => OP_VCEQ8, 2 => OP_VCEQ16, _ => OP_VCEQ32 }
       } else if (op == BIN_LT or op == BIN_GT) and bytes < 8 and not is_unsigned_int(unqual(elem)) {

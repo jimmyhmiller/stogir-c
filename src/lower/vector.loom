@@ -15,7 +15,7 @@ record Plan {
   sources: List[i64],    // read streams to test for loop-carried dependencies
   invert: bool,
   words: bool,
-  combine: i64,          // BIN_ADD or BIN_BXOR for word reductions, zero for stores
+  combine: i64,          // associative operator for word reductions, zero for stores
 }
 
 fn local(e: Expr, taken: List[bool]) -> i64 {
@@ -102,7 +102,7 @@ fn word(t: CType) -> bool {
 }
 
 fn word_op(op: i64) -> bool {
-  op == BIN_ADD or op == BIN_SUB or op == BIN_BAND or op == BIN_BOR or op == BIN_BXOR
+  op == BIN_ADD or op == BIN_SUB or op == BIN_MUL or op == BIN_BAND or op == BIN_BOR or op == BIN_BXOR
 }
 
 fn comparison(e: Expr) -> bool {
@@ -148,10 +148,11 @@ fn word_expr(p: Plan, e: Expr, taken: List[bool]) -> bool {
   }
 }
 
-// Modulo addition and XOR can be regrouped across independent lanes.
+// Unsigned addition and multiplication wrap modulo 2^32. Like XOR,
+// they can be regrouped across independent lanes.
 // Exclude any further uses of the accumulator from the expression tree.
 fn word_reduction(p: Plan, op: i64, lhs: Expr, rhs: Expr, taken: List[bool]) -> bool {
-  if (op != BIN_ADD and op != BIN_BXOR) or not word(expr_ty(lhs)) { return false; }
+  if (op != BIN_ADD and op != BIN_MUL and op != BIN_BXOR) or not word(expr_ty(lhs)) { return false; }
   let dest = local(lhs, taken);
   if dest < 0 or dest == p.index or dest == local(p.bound, taken) { return false; }
   p.dest = dest;
@@ -210,7 +211,7 @@ fn analyze(env: TypeEnv, idx: i64, unsigned: bool, cond: Expr, body: Stmt, taken
       if byte_count(p, lhs, c, taken, true) { return Some(p); }
       return None;
     }
-    SExpr(ECompoundAssign(op, lhs, rhs, opty, ty, ln), _) if word_op(op) or op == BIN_MUL or op == BIN_DIV
+    SExpr(ECompoundAssign(op, lhs, rhs, opty, ty, ln), _) if word_op(op) or op == BIN_DIV
         or op == BIN_SHL or op == BIN_SHR => {
       if not unsigned and op == BIN_ADD and byte_count(p, lhs, rhs, taken, false) { return Some(p); }
       if word(opty) and word_reduction(p, op, lhs, rhs, taken) { return Some(p); }

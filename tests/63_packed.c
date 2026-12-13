@@ -24,6 +24,7 @@ BINOP(sub16, u16, -)
 BINOP(sub32, u32, -)
 BINOP(sub64, u64, -)
 BINOP(mul16, u16, *)
+BINOP(mul32, u32, *)
 BINOP(eq8, u8, ==)
 BINOP(eq16, u16, ==)
 BINOP(eq32, u32, ==)
@@ -57,7 +58,7 @@ int main(void) {
         if (t[0] || t[1] != 126 + k || t[2] || t[3]) return 1;
     }
     u8 (*const functions[])(u8, u8) = {
-        add8, add16, add32, add64, sub8, sub16, sub32, sub64, mul16,
+        add8, add16, add32, add64, sub8, sub16, sub32, sub64, mul16, mul32,
         eq8, eq16, eq32, gt8, gt16, lt32, ult8, ugt32, bits_and, bits_or, bits_xor
     };
     for (unsigned i = 0; i < sizeof functions / sizeof functions[0]; i++) {

@@ -974,7 +974,9 @@ def test_unsigned_streams():
         if r.returncode:
             return False, f"FAIL word vectors\n{r.stderr}"
         for name, expected in (("mix", {"pslld", "psrld", "pxor"}), ("accumulate", {"pslld", "paddd"}),
-                               ("compare", {"pcmpeqd", "pcmpgtd"}), ("parity", {"pxor"})):
+                               ("compare", {"pcmpeqd", "pcmpgtd"}), ("parity", {"pxor"}),
+                               ("product", {"pmuludq"}), ("scale", {"pmuludq"}),
+                               ("mixed_product", {"pmuludq", "pxor"})):
             dis = run_cmd(["objdump", f"--disassemble={name}", obj])
             missing = expected.difference(dis.stdout.split())
             if dis.returncode or missing:

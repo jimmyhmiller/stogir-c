@@ -33,6 +33,20 @@ KEEP unsigned parity(const unsigned *x, const unsigned *y, int n, unsigned seed)
     return seed;
 }
 
+KEEP unsigned product(const unsigned *x, size_t n, unsigned seed) {
+    for (size_t i = 0; i < n; ++i) seed *= x[i];
+    return seed;
+}
+
+KEEP unsigned mixed_product(const unsigned *x, const unsigned *y, int n, unsigned seed) {
+    for (int i = 0; i < n; ++i) seed ^= x[i] * y[i];
+    return seed;
+}
+
+KEEP void scale(unsigned *dst, const unsigned *src, size_t n) {
+    for (size_t i = 0; i < n; ++i) dst[i] *= src[i];
+}
+
 KEEP unsigned compare(const unsigned *x, const unsigned *y, size_t n, unsigned seed) {
     unsigned a = 0, b = 0, c = 0, d = 0, e = 0, f = 0;
     for (size_t i = 0; i < n; i++) a += (unsigned)(x[i] == seed);
@@ -61,7 +75,7 @@ KEEP unsigned observed(const volatile unsigned *x, size_t n) {
 }
 
 int main(void) {
-    unsigned buf[128], x[128], y[128], z[128];
+    unsigned buf[128], x[128], y[128], z[128], odd[128];
     int signed_input[128];
     volatile unsigned ref[128];
     if (mix(NULL, NULL, SIZE_MAX, 15) != SIZE_MAX) return 1;
@@ -69,6 +83,7 @@ int main(void) {
         x[i] = i % 7 ? i * 0x90210debu : 0x80000001u;
         y[i] = i % 5 ? ~x[i] : x[i];
         z[i] = 1u + (i ^ x[i]);
+        odd[i] = x[i] | 1u;
         signed_input[i] = i - 63;
     }
     for (int delta = -19; delta <= 19; ++delta) {
@@ -80,12 +95,19 @@ int main(void) {
                 ref[start+i] = (ref[start+i] << 5) ^ (ref[start+i] >> 3) ^ ref[20+i];
             if (mix(buf + start, buf + 20, n % 7, n) != i) return 2;
             for (int j = 0; j < 128; ++j) if (buf[j] != ref[j]) return 3;
+            for (int j = 0; j < 128; ++j) buf[j] = ref[j] = odd[j];
+            for (i = 0; i < n; ++i) ref[start+i] *= ref[20+i];
+            scale(buf + start, buf + 20, n);
+            for (int j = 0; j < 128; ++j) if (buf[j] != ref[j]) return 9;
         }
     }
     for (int n = 0; n <= 110; ++n) {
         const volatile unsigned *a = x, *b = y, *c = z;
         unsigned seed = n % 2 ? 0x80000001u : x[n];
         unsigned sum = seed, xr = seed, cmp = 0, fold = seed, twice = 0;
+        // A long product with many even factors would always wrap to zero.
+        const volatile unsigned *unaligned = odd + 1;
+        unsigned prod = seed | 1u, mixed = seed, even = seed;
         masks(buf, x, y, z, seed, n);
         for (int i = 0; i < n; ++i) {
             unsigned v = a[i], w = b[i];
@@ -95,12 +117,17 @@ int main(void) {
             xr ^= v + w;
             fold += fold ^ v;
             twice += v << 1;
+            prod *= unaligned[i];
+            mixed ^= v * w;
+            even *= v;
             cmp += (v == seed) + 3*(v != w) + 11*(v < w) + 23*(v <= seed)
                    + 47*(v > seed) + 97*(v >= 0x80000000u);
         }
         if (accumulate(x, n, seed) != sum || parity(x, y, n, seed) != xr) return 5;
         if (compare(x, y, n, seed) != cmp) return 6;
         if (recurrence(x, n, seed) != fold || observed(x, n) != twice) return 7;
+        if (product(odd + 1, n, seed | 1u) != prod || product(x, n, seed) != even) return 10;
+        if (mixed_product(x, y, n, seed) != mixed) return 11;
         signed_shift(buf, signed_input, n);
         for (int i = 0; i < n; ++i) if (buf[i] != (unsigned)((i - 63) >> 1)) return 8;
     }

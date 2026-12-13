@@ -124,6 +124,9 @@ def main():
                     for op in ("shl", "ushr"):
                         if not re.search(rf"\b{op}\s+v\d+\.4s", shifts):
                             raise RuntimeError(f"Missing packed {op} in mix")
+                    product = run("aarch64-linux-gnu-objdump", "-d", "--disassemble=product", "69_word_vectors")
+                    if not re.search(r"\bmul\s+v\d+\.4s", product):
+                        raise RuntimeError("Missing packed mul in product")
                 code = run("aarch64-linux-gnu-objdump", "-d", "--disassemble=hints", "prefetch")
                 for kind in ("pld", "pst"):
                     for policy in ("l1strm", "l3keep", "l2keep", "l1keep"):
