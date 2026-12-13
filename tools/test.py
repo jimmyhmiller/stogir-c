@@ -973,7 +973,7 @@ def test_unsigned_streams():
         r = run_cmd([STOGIR_CC, "-O2", "-c", src, "-o", obj])
         if r.returncode:
             return False, f"FAIL word vectors\n{r.stderr}"
-        for name, expected in (("mix", {"pslld", "psrld", "pxor"}), ("accumulate", {"pslld", "paddd"}),
+        for name, expected in (("mix", {"pslld", "psrld", "pxor"}), ("accumulate", {"shl", "paddd"}),
                                ("compare", {"pcmpeqd", "pcmpgtd"}), ("parity", {"pxor"}),
                                ("product", {"pmuludq"}), ("scale", {"pmuludq"}),
                                ("mixed_product", {"pmuludq", "pxor"}),
@@ -986,6 +986,8 @@ def test_unsigned_streams():
                 return False, f"FAIL word vectors, expected {sorted(missing)} in {name}\n{dis.stderr}"
             if name == "even_mask" and "pcmpeqd" in dis.stdout.split():
                 return False, "FAIL even equality mask still compares each input word"
+            if name == "accumulate" and "pslld" in dis.stdout.split():
+                return False, "FAIL invariant shift remained inside the vector sum"
             if name in ("all_equal", "filtered") and "pmuludq" in dis.stdout.split():
                 return False, f"FAIL {name} still multiplies by a comparison result"
         r = run_cmd([STOGIR_CC, "-O2", "-mno-sse", "-mno-sse2", "-c", src, "-o", obj])

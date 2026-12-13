@@ -142,40 +142,116 @@ fn masked_bit(p: Plan, test: Expr, value: Expr, taken: List[bool]) -> i64 {
   if n < 0 { -1 } else { n & 1 }
 }
 
-// Odd factors are invertible modulo 2^32, so they cannot affect a
-// zero test. An even factor can wrap a nonzero word to zero.
-fn zero_operand(e: Expr) -> Expr {
+// Bits that may be set. An unknown word can have every bit set.
+fn possible_bits(e: Expr) -> i64 {
   match e {
-    EBin(op, x, y, _, _) if op == BIN_MUL => {
-      let a = literal(x);
-      let b = literal(y);
-      if a >= 0 and (a & 1) == 1 { zero_operand(y) }
-      else if b >= 0 and (b & 1) == 1 { zero_operand(x) }
-      else { e }
-    }
-    _ => e
+    EInt(_, _, _) => literal(e)
+    EBin(op, x, y, _, _) if op == BIN_SHR => possible_bits(x) >> shift_count(y)
+    EBin(op, x, y, _, _) if op == BIN_SHL => (possible_bits(x) << shift_count(y)) & 4294967295
+    EBin(op, x, y, _, _) if op == BIN_BAND => possible_bits(x) & possible_bits(y)
+    EBin(op, x, y, _, _) if op == BIN_BOR or op == BIN_BXOR => possible_bits(x) | possible_bits(y)
+    _ => if comparison(e) { 1 } else { 4294967295 }
   }
 }
 
-fn fold_word(env: TypeEnv, p: Plan, e: Expr, taken: List[bool]) -> Expr {
+// Odd factors are invertible modulo 2^32. Each step doubles the number
+// of correct low bits in the inverse. Even factors cannot be cancelled.
+fn equal_word(op: i64, v: Expr, k: i64, ty: CType, ln: i64) -> Expr {
+  match v {
+    EBin(m, x, y, _, _) if m == BIN_MUL => {
+      let left = literal(x) >= 0;
+      let factor = literal(if left { x } else { y });
+      if factor >= 0 and (factor & 1) != 0 {
+        var inv: i64 = 1;
+        if k != 0 {
+          for i in 0..5 { inv = (inv * (2 - factor * inv)) & 4294967295; }
+        }
+        return equal_word(op, if left { y } else { x }, (k * inv) & 4294967295, ty, ln);
+      }
+    }
+    _ => {}
+  }
+  EBin(op, v, EInt(k, TyUInt, ln), ty, ln)
+}
+
+// A nonzero word strictly decreases on an unsigned right shift.
+// Doubling a word makes it smaller exactly when the top bit is set.
+// An unsigned word can be below a comparison result only at zero.
+fn below(env: TypeEnv, p: Plan, x: Expr, y: Expr, taken: List[bool], ln: i64) -> Option[Expr] {
+  if let EBin(op, a, b, _, _) = x {
+    if same_word(p, a, y, taken) {
+      if op == BIN_SHR and shift_count(b) > 0 {
+        return Some(equal_word(BIN_NE, y, 0, TyInt, ln));
+      }
+      if (op == BIN_SHL and shift_count(b) == 1) or (op == BIN_ADD and same_word(p, b, y, taken)) {
+        return Some(EBin(BIN_SHR, y, EInt(31, TyInt, ln), TyUInt, ln));
+      }
+    }
+  }
+  if let EBin(op, a, b, _, _) = y {
+    if comparison(y) {
+      let l = if same_word(p, x, a, taken) { 0 } else { literal(a) };
+      let r = if same_word(p, x, b, taken) { 0 } else { literal(b) };
+      if l >= 0 and r >= 0 {
+        let test = k::cv_bin(env, op, k::cv_int(l), k::cv_int(r), TyUInt, TyUInt, TyUInt);
+        if test.ok {
+          if test.iv == 0 { return Some(EInt(0, TyUInt, ln)); }
+          return Some(equal_word(BIN_EQ, x, 0, TyInt, ln));
+        }
+      }
+    }
+  }
+  None
+}
+
+// The parent observes only the bits in want. Propagate that mask through
+// shifts and bitwise operators. Arithmetic may carry into a selected bit,
+// and comparisons may depend on any bit of either input.
+fn fold_bits(env: TypeEnv, p: Plan, e: Expr, taken: List[bool], want: i64) -> Expr {
+  if want == 0 or ((want & 1) == 0 and comparison(e)) { return EInt(0, TyUInt, expr_line(e)); }
   match e {
-    ECast(x, _, _) => fold_word(env, p, x, taken)
+    ECast(x, _, _) => fold_bits(env, p, x, taken, want)
     EBin(op, a, b, ty, ln) => {
-      let x = fold_word(env, p, a, taken);
-      let y = fold_word(env, p, b, taken);
+      let bitwise = op == BIN_BAND or op == BIN_BOR or op == BIN_BXOR;
+      let need = if op == BIN_SHL { want >> shift_count(b) }
+                 else if op == BIN_SHR { (want << shift_count(b)) & 4294967295 }
+                 else if bitwise { want } else { 4294967295 };
+      let x = fold_bits(env, p, a, taken, need);
+      let y = fold_bits(env, p, b, taken, if bitwise { want } else { 4294967295 });
       let l = literal(x);
       let r = literal(y);
       let cmp = comparison(e);
       let same = same_word(p, x, y, taken);
-      // Equal operands fix a comparison. A comparison result can only
-      // be 0 or 1, which have the same ordering against any larger word.
-      if (l >= 0 and r >= 0) or (cmp and (same or (l > 1 and comparison(y)) or (r > 1 and comparison(x)))) {
+      // Equal operands fix a comparison. If an operand is smaller than
+      // the other for every input, zero gives that same ordering.
+      if (l >= 0 and r >= 0) or (cmp and (same or (l > 0 and l > possible_bits(y)) or (r > 0 and r > possible_bits(x)))) {
         let left = k::cv_int(if l < 0 { 0 } else { l });
         let right = k::cv_int(if r < 0 { 0 } else { r });
         let v = k::cv_bin(env, op, left, right, TyUInt, TyUInt, TyUInt);
         if v.ok { return EInt(v.iv, TyUInt, ln); }
       }
-      if op == BIN_SHR and r > 0 and comparison(x) { return EInt(0, TyUInt, ln); }
+      if bitwise and (l >= 0 or r >= 0) {
+        let n = if l >= 0 { l } else { r };
+        let other = if l >= 0 { y } else { x };
+        if (n & want) == 0 {
+          return if op == BIN_BAND { EInt(0, TyUInt, ln) } else { other };
+        }
+        if (n & want) == want {
+          if op == BIN_BOR { return EInt(n, TyUInt, ln); }
+          if op == BIN_BAND { return other; }
+        }
+        if op == BIN_BOR and (n & 1) != 0 and comparison(other) { return EInt(n, TyUInt, ln); }
+      }
+      if (op == BIN_ADD and l == 0) or (op == BIN_MUL and l == 1) { return y; }
+      if ((op == BIN_ADD or op == BIN_SUB) and r == 0) or (op == BIN_MUL and r == 1) { return x; }
+      if op == BIN_ADD {
+        if let EBin(sub, v, w, _, _) = x {
+          if sub == BIN_SUB and same_word(p, w, y, taken) { return v; }
+        }
+        if let EBin(sub, v, w, _, _) = y {
+          if sub == BIN_SUB and same_word(p, w, x, taken) { return v; }
+        }
+      }
       if same and (op == BIN_SUB or op == BIN_BXOR) { return EInt(0, TyUInt, ln); }
       if same and (op == BIN_BAND or op == BIN_BOR) { return x; }
       if (op == BIN_MUL or op == BIN_BAND) and (l == 0 or r == 0) { return EInt(0, TyUInt, ln); }
@@ -191,11 +267,69 @@ fn fold_word(env: TypeEnv, p: Plan, e: Expr, taken: List[bool]) -> Expr {
         if (op == BIN_GT and l == 0) or (op == BIN_LT and r == 0) { return EInt(0, TyUInt, ln); }
         if (op == BIN_LE and l == 0) or (op == BIN_GE and r == 0) { return EInt(1, TyUInt, ln); }
         let eq = op == BIN_EQ or op == BIN_LE or op == BIN_GE;
-        return EBin(if eq { BIN_EQ } else { BIN_NE }, zero_operand(v), EInt(0, TyUInt, ln), ty, ln);
+        return equal_word(if eq { BIN_EQ } else { BIN_NE }, v, 0, ty, ln);
+      }
+      if (op == BIN_EQ or op == BIN_NE) and (l >= 0 or r >= 0) {
+        return equal_word(op, if l >= 0 { y } else { x }, if l >= 0 { l } else { r }, ty, ln);
+      }
+      if op == BIN_LT or op == BIN_GT {
+        let swap = op == BIN_GT;
+        if let Some(v) = below(env, p, if swap { y } else { x }, if swap { x } else { y }, taken, ln) { return v; }
       }
       EBin(op, x, y, ty, ln)
     }
     _ => e
+  }
+}
+
+fn fold_word(env: TypeEnv, p: Plan, e: Expr, taken: List[bool]) -> Expr {
+  fold_bits(env, p, e, taken, 4294967295)
+}
+
+// For sums, apply loop-invariant factors to the horizontal sum once.
+// word_expr already excludes the counter, the accumulator and mutable
+// reads through an alias from the set of local operands.
+fn sum_term(e: Expr, factors: List[Expr]) -> Expr {
+  match e {
+    EBin(op, x, y, _, _) if op == BIN_MUL => {
+      match x {
+        EInt(_, _, _) | EVar(_, _, _, _, _, _, _) => {
+          factors.push(x);
+          return sum_term(y, factors);
+        }
+        _ => {}
+      }
+      match y {
+        EInt(_, _, _) | EVar(_, _, _, _, _, _, _) => {
+          factors.push(y);
+          return sum_term(x, factors);
+        }
+        _ => {}
+      }
+    }
+    EBin(op, x, y, _, ln) if op == BIN_SHL => {
+      factors.push(EInt(1 << shift_count(y), TyUInt, ln));
+      return sum_term(x, factors);
+    }
+    _ => {}
+  }
+  e
+}
+
+// For a product of zeroes and ones, AND the source words before
+// extracting the selected bit. The bit must survive every constant
+// mask we cross because possible_bits proved that it can be one.
+fn product_bit(p: Plan, bit: i64) -> i64 {
+  match p.expression {
+    EBin(op, x, y, _, _) if op == BIN_SHR => {
+      p.expression = x;
+      product_bit(p, bit + shift_count(y))
+    }
+    EBin(op, x, y, _, _) if op == BIN_BAND and (literal(x) >= 0 or literal(y) >= 0) => {
+      p.expression = if literal(x) >= 0 { y } else { x };
+      product_bit(p, bit)
+    }
+    _ => bit
   }
 }
 

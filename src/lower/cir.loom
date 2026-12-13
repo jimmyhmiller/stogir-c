@@ -2002,6 +2002,43 @@ fn vector_word(lo: Lowerer, p: vec::Plan, e: Expr, off: i64, disp: i64, mask: bo
   }
 }
 
+// If a whole group suffices to determine the result, skip all remaining
+// iterations on that path. The original loop handles short and empty ranges.
+fn word_shortcut(lo: Lowerer, p: vec::Plan, lanes: i64, ok: i64, limit: i64, remaining: i64) -> bool {
+  let u = lo.u;
+  let op = p.combine;
+  let k = vec::literal(p.expression);
+  // A product of at least 'lanes' multiples of 2^(32/lanes) has no low
+  // 32 bits left. Do not assume this for shorter inputs.
+  let zero = op == BIN_MUL and (vec::possible_bits(p.expression) & ((1 << (32 / lanes)) - 1)) == 0;
+  if op == 0 {
+    if vec::stream(p.expression, p.index, lo.taken) != p.dest { return false; }
+  } else if not zero and (k < 0 or (op == BIN_MUL and k != 1)) { return false; }
+  let done = be::new_block(u);
+  let tail = be::new_block(u);
+  be::condbr(u, ok, done, tail);
+  be::set_block(u, done);
+  if zero {
+    be::store_mem(u, lo.local_slots[p.dest], be::iconst(u, 0), 0, 8, false);
+  } else if op != 0 and op != BIN_MUL {
+    let value = be::iconst(u, k);
+    let delta = if op == BIN_ADD {
+      be::op2(u, OP_MUL, T_I64, remaining, value, 0, 0)
+    } else if op == BIN_BXOR {
+      let odd = be::op2(u, OP_AND, T_I64, remaining, be::iconst(u, 1), 0, 0);
+      be::op2(u, OP_MUL, T_I64, odd, value, 0, 0)
+    } else { value };
+    let code = if op == BIN_ADD { OP_ADD } else if op == BIN_BXOR { OP_XOR }
+               else if op == BIN_BAND { OP_AND } else { OP_OR };
+    let result = be::op2(u, code, T_I64, vector_pointer(lo, p.dest), delta, 0, 0);
+    be::store_mem(u, lo.local_slots[p.dest], extend_int_val(lo, result, TyUInt), 0, 8, false);
+  }
+  be::store_mem(u, lo.local_slots[p.index], limit, 0, 8, false);
+  be::br(u, tail);
+  be::set_block(u, tail);
+  true
+}
+
 // Consume a multiple of a whole vector group. The ordinary scalar loop
 // below handles short inputs, unsafe overlaps, and any remaining elements.
 fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Option[Expr], body: Stmt) -> bool {
@@ -2056,6 +2093,12 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
       ok = be::op2(u, OP_AND, T_I64, ok, safe, 0, 0);
     }
   }
+  if p.words and word_shortcut(lo, p, lanes, ok, limit, remaining) { return true; }
+  let factors = List[Expr]();
+  if p.combine == BIN_ADD { p.expression = vec::sum_term(p.expression, factors); }
+  let bit = if p.combine == BIN_MUL and not vec::comparison(p.expression) and vec::possible_bits(p.expression) == 1 {
+    vec::product_bit(p, 0)
+  } else { -1 };
   let head = be::new_block(u);
   let done = be::new_block(u);
   let tail = be::new_block(u);
@@ -2063,10 +2106,10 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
   let sums = List[i64]();
   // A product of comparison results keeps the seed exactly when every
   // comparison succeeds. Combine full-width masks, including the seed.
-  let test = p.words and vec::comparison(p.expression);
+  let test = p.words and bit < 0 and vec::comparison(p.expression);
   let all_true = test and p.combine == BIN_MUL;
   let count = test and p.combine == BIN_ADD;
-  let op = if all_true { BIN_BAND } else { p.combine };
+  let op = if all_true or bit >= 0 { BIN_BAND } else { p.combine };
   let product = op == BIN_MUL;
   // A packed product has a longer dependency chain than a sum. Keep one
   // independent partial product per vector in the unrolled body.
@@ -2135,14 +2178,23 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
       // each scalar operation contribute to the final word.
       let a = be::op2(u, OP_LSHR, T_I64, low, be::iconst(u, 32), 0, 0);
       let b = be::op2(u, OP_LSHR, T_I64, high, be::iconst(u, 32), 0, 0);
-      be::op2(u, scalar, T_I64, total, be::op2(u, scalar, T_I64, a, b, 0, 0), 0, 0)
+      var reduced = be::op2(u, scalar, T_I64, total, be::op2(u, scalar, T_I64, a, b, 0, 0), 0, 0);
+      for factor in factors {
+        reduced = be::op2(u, OP_MUL, T_I64, reduced, lower_expr(lo, factor), 0, 0);
+      }
+      reduced
     } else {
       // Each matching byte contributed 255. With a signed int index
       // this cannot exceed 255 * (2^32 - 1).
       let eq = be::op2(u, OP_UDIV, T_I64, total, be::iconst(u, 255), 0, 0);
       if p.invert { be::op2(u, OP_SUB, T_I64, size, eq, 0, 0) } else { eq }
     };
-    let updated = be::op2(u, scalar, T_I64, vector_pointer(lo, p.dest), add, 0, 0);
+    let acc = vector_pointer(lo, p.dest);
+    let updated = if bit >= 0 {
+      let shifted = be::op2(u, OP_LSHR, T_I64, add, be::iconst(u, bit), 0, 0);
+      let selected = be::op2(u, OP_AND, T_I64, shifted, be::iconst(u, 1), 0, 0);
+      be::op2(u, OP_MUL, T_I64, acc, selected, 0, 0)
+    } else { be::op2(u, scalar, T_I64, acc, add, 0, 0) };
     let result = extend_int_val(lo, updated, lo.cur_fn.locals[p.dest].ty);
     be::store_mem(u, lo.local_slots[p.dest], result, 0, 8, false);
   }

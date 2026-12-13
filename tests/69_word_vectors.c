@@ -127,20 +127,52 @@ KEEP unsigned observed(const volatile unsigned *x, size_t n) {
     return total;
 }
 
+KEEP void selected_bits(unsigned *dst, const unsigned *x, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        dst[i] = (((x[i] | 0x70000u) >> 16) << 29)
+               | ((unsigned)((x[i] << 1) < x[i]) << 8)
+               | ((unsigned)((x[i] >> 17) < x[i]) << 7)
+               | ((unsigned)(x[i] < (x[i] == 5u)) << 6)
+               | ((unsigned)(x[i] < (x[i] == 0u)) << 5)
+               | ((unsigned)((x[i] >> 24) < 255u) << 4)
+               | ((unsigned)((x[i] >> 24) < 256u) << 3)
+               | ((unsigned)(x[i] * 0xfffffffdu == 0x7ffffffdu) << 2)
+               | ((unsigned)(x[i] * 6u == 6u) << 1)
+               | ((unsigned)(x[i] == 1u) << 31 >> 31);
+}
+
+KEEP size_t reductions(const unsigned *x, size_t first, size_t end, unsigned seed, unsigned *out) {
+    unsigned a = seed, b = seed, c = seed, d = seed, e = seed, f = seed;
+    size_t i;
+    for (i = first; i < end; ++i) a += x[i] * seed * 31u;
+    for (i = first; i < end; ++i) b *= ((x[i] & 0x44441111u) >> 26) >> 4;
+    for (i = first; i < end; ++i) c *= x[i] << 1;
+    for (i = first; i < end; ++i) d *= x[i] << 2;
+    for (i = first; i < end; ++i) e += (x[i] ^ x[i]) + 1u;
+    for (i = first; i < end; ++i) f ^= (unsigned)((x[i] >> 8) < 0x1000000u);
+    out[0] = a; out[1] = b; out[2] = c; out[3] = d; out[4] = e; out[5] = f;
+    return i;
+}
+
 int main(void) {
-    unsigned buf[128], x[128], y[128], z[128], odd[128];
+    unsigned buf[128], x[128], y[128], z[128], odd[128], marked[128];
     int signed_input[128];
     volatile unsigned ref[128];
     if (mix(NULL, NULL, SIZE_MAX, 15) != SIZE_MAX) return 1;
+    if (reductions(NULL, SIZE_MAX, 15, 7, buf) != SIZE_MAX) return 22;
+    for (int i = 0; i < 6; ++i) if (buf[i] != 7) return 23;
     for (int i = 0; i < 128; ++i) {
         x[i] = i % 7 ? i * 0x90210debu : 0x80000001u;
         if (i % 13 == 1) x[i] = 0x80000002u;
         if (i % 17 == 2) x[i] = 0x80000000u;
         if (i % 17 == 3) x[i] = 0;
         if (i % 17 == 4) x[i] = 1;
+        if (i % 17 == 5) x[i] = ~0u;
         y[i] = i % 5 ? ~x[i] : x[i];
         z[i] = 1u + (i ^ x[i]);
         odd[i] = x[i] | 1u;
+        marked[i] = odd[i] | 0x40000000u;
+        if (i == 37) marked[i] &= ~0x40000000u;
         signed_input[i] = i - 63;
     }
     for (int delta = -19; delta <= 19; ++delta) {
@@ -223,6 +255,27 @@ int main(void) {
             if (buf[i] != want) return 20;
         }
         if (nonzero(x, n) != matches) return 21;
+        selected_bits(buf, x, n);
+        for (int i = 0; i < n; ++i) {
+            unsigned v = a[i];
+            unsigned want = 0xe0000008u | ((v >> 31) << 8) | ((v != 0) << 7)
+                          | ((v == 0) << 5) | ((v < 0xff000000u) << 4)
+                          | ((v == 0x80000001u) << 2) | (((v & 0x7fffffffu) == 1) << 1)
+                          | (v == 1);
+            if (buf[i] != want) return 24;
+        }
+        size_t first = n % 3, end = n, count = end - first;
+        unsigned init = seed | 1u, value = init, twice_prod = init, four_prod = init;
+        const volatile unsigned *words = marked;
+        for (size_t i = first; i < end; ++i) {
+            value += words[i] * init * 31u;
+            twice_prod *= words[i] * 2u;
+            four_prod *= words[i] * 4u;
+        }
+        if (reductions(marked, first, end, init, buf) != end) return 25;
+        if (buf[0] != value || buf[1] != (end > 37 ? 0 : init) ||
+            buf[2] != twice_prod || buf[3] != four_prod ||
+            buf[4] != init + (unsigned)count || buf[5] != (init ^ (count & 1))) return 26;
         signed_shift(buf, signed_input, n);
         for (int i = 0; i < n; ++i) if (buf[i] != (unsigned)((i - 63) >> 1)) return 8;
     }
