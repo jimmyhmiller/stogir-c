@@ -133,6 +133,28 @@ including generated module metadata. The four-CPU KVM check with
 `preempt=full` below repeated the 391,544 bitmap tests and reached userspace.
 The 46 diagnostics also occurred in the GCC reference log.
 
+### Rebuilding after the inlining changes
+
+With C `82636a2` and backend `06af7ec`, six fresh Linux 7.3 builds used
+Stogir for both CC and HOSTCC. All linked the module counts above.
+The logs contained no compiler or objtool warnings. The counts include
+generated module metadata. The x86 builds used `--gnuc-version 14.2.0`
+and arm64 used `--gnuc-version 13.3.0`.
+
+| Target | defconfig CC | HOSTCC | allmodconfig CC | HOSTCC |
+| --- | ---: | ---: | ---: | ---: |
+| x86_64 | 3,031 | 32 | 38,065 | 64 |
+| i386 | 2,924 | 32 | 37,027 | 65 |
+| arm64 | 10,789 | 49 | 36,175 | 60 |
+
+All three defconfig guests reached PID 1, forked, waited and rebooted
+with four CPUs. The i386 and arm64 allmodconfig guests also loaded and
+unloaded signed `test_bitmap` modules. They passed 208,664 and 391,544
+checks respectively. All 39 i386 and 33 arm64 diagnostics matched the
+corresponding GCC logs. The x86-64 allmodconfig results are [below](#investigating-x86-64-allmodconfig-on-73).
+
+### Compiler and kernel features
+
 The x86-64 defconfig build was also repeated with Stogir as both
 `CC` and `HOSTCC`, including the host object tools and generated C
 sources. A further 7.3 run with `--gnuc-version 13.3.0` enabled
@@ -171,6 +193,18 @@ booted on four virtual CPUs with the debugging options described below,
 loaded a signed `test_bitmap` module and rebooted after all 391,544
 (x86-64) or 208,664 (i386) checks passed. The serial log comparisons
 allowed only diagnostics also present in the GCC reference boots.
+
+After changing the C inliner, clean allmodconfig builds with the same
+14.2.0 setting and Stogir as CC and HOSTCC produced the same file and
+module counts, with no compiler warnings. Both used backend `2e6a21a`.
+The i386 build (C `256ec69`) passed all 208,664 checks and matched the
+39 diagnostics in its reference boot. For the x86-64 build (C
+`36be231`), three of four boots with `preempt=full kfence.sample_interval=0`
+panicked in the KCOV startup test described below. The fourth boot and
+both boots with `initcall_blacklist=kcov_init` passed all 391,544 checks,
+ran the i386 clock test and rebooted. All three failed the strict log
+comparison. They matched 45 diagnostics and reported the same warning
+at `lib/refcount.c:28` in a different task from the reference.
 
 We also rebuilt 7.3 x86-64 defconfig with DWARF 4 using the compiler
 after the unsigned loop changes. Kbuild emitted no warnings. All 2,911
@@ -383,6 +417,17 @@ All seven Stogir runs reaching PID 1 ran the i386 executable, passed
 391,544 bitmap tests in the signed module and rebooted. The final row
 isolates the startup test by skipping it. It provides no evidence of a
 successful KCOV self-test.
+
+The later `82636a2` build used the same four-CPU KVM options with
+`preempt=full kfence.sample_interval=0`. Three of six Stogir boots and
+one of six GCC boots completed the KCOV test and rebooted. The others
+panicked during that test. The successful boots occurred in different
+pairs. Comparing the three Stogir logs to the successful GCC log gave
+one strict match of 46 diagnostics. The other two reported the warning at
+`lib/refcount.c:28` in a different task. With `initcall_blacklist=kcov_init`
+both kernels rebooted in both pairs, with one strict match and one
+similar task difference. All five successful Stogir guests passed the
+391,544 signed module checks and the 32-bit clock test.
 
 ### Investigating arm64 allyesconfig on 7.3
 
