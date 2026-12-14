@@ -2318,6 +2318,24 @@ fn parse_init_into(p: Parser, ty: CType, base_off: i64, ib: InitBuilder, top_lev
     } else {
       let et = peek(p);
       let e = parse_assign_expr(p);
+      // A vector subobject can take one vector expression or consecutive
+      // lanes when braces are elided. Keep the first expression so any
+      // side effects in it are evaluated only once.
+      if let TyVector(elem, n) = ut {
+        if not top_level and not is_vector_ty(expr_ty(e)) {
+          let stride = type_size(p.env, elem);
+          push_init_override(ib, InitItem { reverse: false,
+            offset: base_off, ty: elem, is_bitfield: false, bit_offset: 0, bit_width: 0,
+            expr: convert_as_if_assigned(p, et, e, elem),
+          });
+          if stride > 0 and n > stride and next_init_element(p, false) {
+            if ib.repeat == -1 { ib.repeat = len(ib.items); }
+            let tail = TyArray(elem, n / stride - 1, true, false, -1);
+            parse_aggregate(p, tail, base_off + stride, ib, false);
+          }
+          return ty;
+        }
+      }
       push_init_override(ib, InitItem { reverse: false,
         offset: base_off, ty: ty, is_bitfield: false, bit_offset: 0, bit_width: 0,
         expr: convert_as_if_assigned(p, et, e, ty),

@@ -3,6 +3,7 @@
 
 typedef unsigned char bytes4 __attribute__((vector_size(4)));
 typedef unsigned words2 __attribute__((vector_size(8)));
+typedef unsigned words4 __attribute__((vector_size(16)));
 typedef unsigned words8 __attribute__((vector_size(32)));
 typedef unsigned words16 __attribute__((vector_size(64)));
 typedef float floats8 __attribute__((vector_size(32)));
@@ -14,7 +15,20 @@ static OUTLINE words8 combine(words8 x, words8 y) { return (x + y) ^ 3; }
 static OUTLINE words16 twice(words16 x) { return x * 2; }
 static OUTLINE floats8 reflect(floats8 x) { return -x + 2.0f; }
 
+static words4 table[] = {1, 2, 3, 4, 5, 6};
+struct entry { unsigned a; words4 v; unsigned b; };
+static struct entry initial = {7, 11, 12, 13, 14, 21};
+
 int main(void) {
+    words4 zero[2] = {0};
+    words4 whole = {3, 5, 7, 11};
+    unsigned next = 1;
+    words4 rows[3] = {whole, next++, 2, 3, 4, 5, 6, 7, 8};
+    struct entry mixed = {1, 3, 4, 5, 6, .b = 12};
+    printf("%zu %u %u %u %u %u %u %u %u %u %u %u %u %u\n",
+           sizeof(table), table[1][0], table[1][2], initial.v[2], initial.b,
+           zero[0][1], zero[1][3], next, rows[0][2], rows[1][0], rows[2][3],
+           mixed.v[1], mixed.v[2], mixed.b);
     bytes4 b = add((bytes4){11,22,33,254}, (bytes4){5,6,7,8});
     words2 w = scale((words2){12,45});
     words8 x = {1,2,3,4,5,6,7,8}, y = {9,8,1,2,7,8,3,5};
