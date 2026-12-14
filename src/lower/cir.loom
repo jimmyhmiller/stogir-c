@@ -1866,6 +1866,22 @@ fn short_step(lo: Lowerer, s: Stmt) -> bool {
   }
 }
 
+// A signed unit-step counter with a nonnegative start and a strict
+// constant upper bound stays in range on every entry through the test.
+// Labels, escaped addresses and body writes invalidate this argument.
+fn for_limit(lo: Lowerer, id: i64, init: Option[Stmt], cond: Option[Expr], body: Stmt) -> i64 {
+  if id < 0 or lo.taken[id] or lo.ranges.locals.has?(id) { return -1; }
+  let bound = match cond {
+    Some(EBin(8, _, rhs, _, _)) => inline_bound(lo, rhs)
+    _ => return -1
+  };
+  if bound <= 0 or bound > 2147483647 or bounds::has_entry(body) { return -1; }
+  let first = match init { Some(x) => x, None => return -1 };
+  let one = match first { SBlock(ss, _) if len(ss) == 1 => ss[0], _ => first };
+  if not bounds::starts_nonnegative(lo.env, lo.cur_fn.locals, id, Some(one)) { return -1; }
+  bound - 1
+}
+
 // Full unrolling makes a small constant range visible to inlined code.
 // Retain the initializer, each step and the final counter value.
 fn try_fixed_for(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Option[Expr], body: Stmt) -> bool {
@@ -2826,7 +2842,11 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
       lo.break_vla.push(len(lo.vla_saves));
       lo.cont_vla.push(len(lo.vla_saves));
       be::set_block(u, b_body);
+      let safe_inc = safe_for_inc_vid(lo, cond, step, body);
+      let upper = for_limit(lo, safe_inc, init, cond, body);
+      if upper >= 0 { lo.ranges.locals.put(safe_inc, upper); }
       lower_stmt(lo, body);
+      if upper >= 0 { loom::remove(lo.ranges.locals, safe_inc); }
       if not be::terminated?(u) { be::br(u, b_step); }
       lo.break_stack.pop();
       lo.cont_stack.pop();
@@ -2834,7 +2854,6 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
       lo.cont_vla.pop();
       if let Some(se) = step {
         be::set_block(u, b_step);
-        let safe_inc = safe_for_inc_vid(lo, cond, step, body);
         if safe_inc >= 0 {
           let slot = lo.local_slots[safe_inc];
           let cur = be::load_mem(u, T_I64, slot, 0, 8, false, false);
@@ -5896,9 +5915,14 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType) -
   lo.taken = taken;
   let bindings = Map[i64, Expr]();
   let nonnull = Map[i64, bool]();
+  let ranges = limits::scope(old_ranges.program);
   for i in 0..len(args) {
     let arg = substitute_args(lo, args[i]);
     let param = f.params[i];
+    if not lo.taken[param.id] and not lo.written[param.id] and is_integer(param.ty)
+        and not is_volatile_ty(param.ty) and not is_atomic_object_ty(param.ty) {
+      limits::pass_local(old_ranges, ranges, param.id, param.ty, args[i]);
+    }
     let cv = kconst::eval_const(lo.env, arg);
     if is_ptr_ty(param.ty) and not lo.taken[param.id] and not lo.written[param.id]
        and not is_volatile_ty(param.ty) and local_address(lo, args[i]) {
@@ -5911,7 +5935,7 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType) -
     }
   }
   lo.inline_args = bindings;
-  lo.ranges = limits::scope(old_ranges.program);
+  lo.ranges = ranges;
   lo.float_facts = None;
   lo.nonnull = nonnull;
   let old_fn = lo.cur_fn;

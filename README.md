@@ -95,8 +95,11 @@ callee that returns a scalar, provided the caller's frame can be released.
 
 Use `-fno-unroll-loops` to turn off the C front end's scalar loop
 unrolling. `-fno-vectorize`, `-fno-tree-vectorize` and
-`-fno-tree-loop-vectorize` turn off its loop vectorizer. Explicit
-vector operations remain available.
+`-fno-tree-loop-vectorize` turn off its loop vectorizer. At `-Os` and
+`-Oz` both optimizations default to off and the preprocessor defines
+`__OPTIMIZE_SIZE__`. Use `-funroll-loops` or `-fvectorize` to enable
+them individually. Explicit loop flags take precedence in either order.
+Explicit vector operations remain available.
 
 Atomic objects of 1, 2, 4 or 8 bytes are done inline. Other sizes (`long
 double` on x86-64, `__int128`, most records) go through the generic `__atomic_*`

@@ -367,8 +367,12 @@ def test_loop_flags():
                 ("78_byte_loads.c", "sum", "paddq", 0, "-fno-vectorize", "-ftree-loop-vectorize"),
                 ("69_word_vectors.c", "mix", "xmm", 0, "-fno-tree-vectorize", "-fvectorize")):
             src = os.path.join(TESTS_DIR, filename)
-            for opts, enabled in (((), True), ((disable,), False), ((disable, enable), True)):
-                r = run_cmd([STOGIR_CC, "-O2", *opts, "-c", src, "-o", obj])
+            for opts, enabled in ((("-O2",), True), (("-O2", disable), False),
+                                  (("-O2", disable, enable), True),
+                                  (("-Os",), False), (("-O2", "-Oz"), False),
+                                  (("-Os", "-O2"), True), ((enable, "-Oz"), True),
+                                  (("-Os", enable), True)):
+                r = run_cmd([STOGIR_CC, *opts, "-c", src, "-o", obj])
                 if r.returncode:
                     return False, f"FAIL loop flags {opts} {filename}\n{r.stderr}"
                 r = run_cmd(["objdump", "-d", "--no-show-raw-insn", "--disassemble=" + function, obj])
@@ -376,6 +380,11 @@ def test_loop_flags():
                 valid = count > scalar_count if enabled else count == scalar_count
                 if r.returncode or f"<{function}>:" not in r.stdout or not valid:
                     return False, f"FAIL loop flags {opts} in {function}\n{r.stdout}{r.stderr}"
+        for opts, small in ((("-Os",), True), (("-O2", "-Oz"), True),
+                            (("-Oz", "-O2"), False), (("-Os", "-O0"), False)):
+            r = run_cmd([STOGIR_CC, *opts, "-dM", "-E", "-x", "c", os.devnull])
+            if r.returncode or ("#define __OPTIMIZE_SIZE__ 1" in r.stdout) != small:
+                return False, f"FAIL size macro with {opts}\n{r.stderr}"
     return True, "PASS scalar unrolling and loop vectorization flags"
 
 
@@ -1427,6 +1436,25 @@ def test_kernel_masks():
     return True, "PASS disabled kernel features in out-of-line helpers"
 
 
+def test_kernel_index():
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        return True, "SKIP cross-target kernel bounds (requires Linux x86-64)"
+    src = os.path.join(TESTS_DIR, "coverage", "kernel_index.c")
+    with tempfile.TemporaryDirectory() as td:
+        for target in ("-m64", "-m32", "--target=aarch64-linux-gnu"):
+            cmd = [STOGIR_CC, target, "-Os", "-fno-unroll-loops", "-fno-inline-functions-called-once",
+                   "-S", src, "-o", os.path.join(td, "index.s")]
+            r = run_cmd(cmd)
+            if r.returncode:
+                return False, f"FAIL valid fixed counter {target}\n{r.stderr}"
+            for case in ("NEGATIVE", "OUTSIDE", "TOO_MANY", "WRITE", "ALIAS", "JUMP",
+                         "CAST", "PARAMETER", "ADDRESS"):
+                r = run_cmd([*cmd, "-D" + case])
+                if r.returncode <= 0 or "invalid fixed counter index" not in r.stderr:
+                    return False, f"FAIL missing diagnostic for {case} {target}\n{r.stderr}"
+    return True, "PASS fixed counter checks without loop unrolling"
+
+
 def test_x86_kernel_flags():
     if sys.platform != "linux" or platform.machine() != "x86_64":
         return True, "SKIP x86 kernel flags (requires Linux x86-64)"
@@ -1766,7 +1794,8 @@ def main():
             test_x64_elf_cross, test_ifunc, test_elf_tls, test_segments, test_qualified_members, test_inlining, test_loop_flags,
             test_gnu_functions, test_i386, test_i386_hosted,
             test_sse, test_flexible_sizes, test_unsigned_streams, test_unsigned_division, test_narrow_arithmetic, test_rotates, test_membership,
-            test_x86_kernel_flags, test_kernel_masks, test_kernel_branches, test_trace_pc, test_fortify, test_stdin_deps, test_debug_info, test_fenv,
+            test_x86_kernel_flags, test_kernel_masks, test_kernel_index, test_kernel_branches,
+            test_trace_pc, test_fortify, test_stdin_deps, test_debug_info, test_fenv,
             test_errors,
         ):
             ok, msg = extra()

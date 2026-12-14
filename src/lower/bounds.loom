@@ -189,15 +189,15 @@ record LoopLimit {
   upper: i64,
 }
 
-fn starts_nonnegative(f: LocalBits, id: i64, init: Option[Stmt]) -> bool {
+fn starts_nonnegative(env: TypeEnv, locals: List[LocalVar], id: i64, init: Option[Stmt]) -> bool {
   let s = match init { Some(x) => x, None => return false };
   let v = match s {
     SExpr(EAssign(EVar(_, i, false, false, _, _, _), x, _, _), _) if id == i => x
     SLocalInit(i, _, items, true, _) if id == i and len(items) == 1 => items[0].expr
     _ => return false
   };
-  let kx = k::eval_const(f.env, v);
-  kx.ok and not kx.is_float and not kx.is_addr and k::trunc_to_ty(f.env, kx.iv, f.locals[id].ty) >= 0
+  let kx = k::eval_const(env, v);
+  kx.ok and not kx.is_float and not kx.is_addr and k::trunc_to_ty(env, kx.iv, locals[id].ty) >= 0
 }
 
 // A pre-test loop establishes a fact on its true edge. Use that fact
@@ -234,7 +234,7 @@ fn loop_limit(f: LocalBits, init: Option[Stmt], cond: Option[Expr], step: Option
             Some(EIncDec(EVar(_, i, false, false, _, _, _), true, _, _, _)) if i == id => {}
             _ => return None
           }
-          if not starts_nonnegative(f, id, init) { return None; }
+          if not starts_nonnegative(f.env, f.locals, id, init) { return None; }
         }
       } else if (op == BIN_GT or op == BIN_GE) and not u {
         m = be::bit_shr(-1, 65 - 8 * type_size(f.env, t));

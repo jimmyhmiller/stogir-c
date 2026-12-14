@@ -207,6 +207,22 @@ fn known(s: Scope, f: FuncDef, written: List[bool], e: Expr) -> i64 {
   find_limit(s, f, written, e, 0)
 }
 
+// Carry a caller's bound into a separate, read-only copy. Use the
+// original argument, whose local IDs belong to the calling function.
+fn pass_local(src: Scope, dst: Scope, id: i64, ty: CType, arg: Expr) {
+  let env = src.program.tu.env;
+  let a = match arg {
+    ECast(x, t, _) if is_integer(t) => x
+    _ => arg
+  };
+  if let EVar(_, i, false, false, false, t, _) = a {
+    if not is_integer(t) or is_volatile_ty(t) or is_atomic_object_ty(t) { return; }
+    if let Some(m) = src.locals.find(i) {
+      if m >= 0 and k::trunc_to_ty(env, m, expr_ty(arg)) == m and k::trunc_to_ty(env, m, ty) == m { dst.locals.put(id, m); }
+    }
+  }
+}
+
 fn initialize(s: Scope, f: FuncDef, written: List[bool], id: i64, t: CType, e: Expr) {
   let m = known(s, f, written, e);
   if m >= 0 and k::trunc_to_ty(s.program.tu.env, m, t) == m {
