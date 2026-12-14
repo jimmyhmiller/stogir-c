@@ -76,6 +76,7 @@ const OP_VCGT8: i64 = 150;
 const OP_VCGT16: i64 = 151;
 const OP_VCGT32: i64 = 152;
 const OP_VAND: i64 = 153;
+const OP_VANDNOT: i64 = 168;
 const OP_VOR: i64 = 154;
 const OP_VXOR: i64 = 155;
 
@@ -2051,14 +2052,12 @@ fn vector_word(lo: Lowerer, p: vec::Plan, e: Expr, off: i64, disp: i64, mask: bo
         if left and right {
           // Products of predicates are conjunctions. Keep full masks
           // through the whole tree, including counts and reductions.
-          // For full masks, false is 0 and true is -1. Thus
-          // !a && b is exactly the signed comparison a > b.
           let both = op == BIN_MUL or op == BIN_BAND;
           let flip_x = both and vec::inverted_comparison(x);
           let flip_y = both and not flip_x and vec::inverted_comparison(y);
           let a = vector_word(lo, p, if flip_x { vec::invert_test(x) } else { x }, off, disp, true);
           let b = vector_word(lo, p, if flip_y { vec::invert_test(y) } else { y }, off, disp, true);
-          let code = if flip_x or flip_y { OP_VCGT32 }
+          let code = if flip_x or flip_y { OP_VANDNOT }
                      else if op == BIN_BXOR { OP_VXOR } else if op == BIN_BOR { OP_VOR } else { OP_VAND };
           let bits = if flip_y { be::op2(u, code, T_V128, b, a, 0, 0) }
                      else { be::op2(u, code, T_V128, a, b, 0, 0) };
@@ -2066,9 +2065,12 @@ fn vector_word(lo: Lowerer, p: vec::Plan, e: Expr, off: i64, disp: i64, mask: bo
         }
         if op == BIN_MUL and (left or right) {
           // Multiplication by C's zero or one selects zero or the entire word.
-          let bits = vector_word(lo, p, if left { x } else { y }, off, disp, true);
+          let test = if left { x } else { y };
+          let inverse = vec::inverted_comparison(test);
+          let bits = vector_word(lo, p, if inverse { vec::invert_test(test) } else { test }, off, disp, true);
           let value = vector_word(lo, p, if left { y } else { x }, off, disp, false);
-          return be::op2(u, OP_VAND, T_V128, bits, value, 0, 0);
+          let code = if inverse { OP_VANDNOT } else { OP_VAND };
+          return be::op2(u, code, T_V128, bits, value, 0, 0);
         }
       }
       let a = vector_word(lo, p, x, off, disp, false);

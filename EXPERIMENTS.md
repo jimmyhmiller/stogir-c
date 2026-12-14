@@ -1214,7 +1214,7 @@ both required and possible bits through unsigned arithmetic and combines
 comparisons of the same operands. It bounds the depth of each query.
 On x86-64 a product shifted left by at least 16 only needs the low
 halfword of each 32-bit product. The backend uses `pmullw` when no other
-use needs the full product. Run `z3 tools/word_facts.smt2` for twenty-two
+use needs the full product. Run `z3 tools/word_facts.smt2` for thirty-one
 bit-vector checks. All should print `unsat`. The cross-target checker
 below tests generated code, including the scalar tails and whole arrays.
 
@@ -1350,7 +1350,82 @@ python3 tools/check_word_loops.py --family shift-runs --cases 32768 --i386 --arm
 python3 tools/check_word_loops.py --family selectors --seed 49152 --cases 32768 --i386 --arm64 "$SYSROOT"
 python3 tools/check_word_loops.py --family wrap --seed 0 --cases 7776 --i386 --arm64 "$SYSROOT"
 python3 tools/check_word_loops.py --family thresholds --seed 0 --cases 13824 --i386 --arm64 "$SYSROOT"
+python3 tools/check_word_loops.py --family prefixes --seed 0 --cases 17856 --i386 --arm64 "$SYSROOT"
+python3 tools/check_word_loops.py --family masks --seed 1632768 --cases 65536 --i386 --arm64 "$SYSROOT"
+python3 tools/check_word_loops.py --family carry --seed 0 --cases 4536 --i386 --arm64 "$SYSROOT"
+python3 tools/check_word_loops.py --family partitions --seed 0 --cases 5184 --i386 --arm64 "$SYSROOT"
+python3 tools/check_word_loops.py --family shift-pairs --seed 0 --cases 4960 --i386 --arm64 "$SYSROOT"
 ```
+
+### What did reducing the loop remove?
+
+A reduced case can preserve one slow operation and lose another. Replay
+the complete inputs as well. Start with a compiler built from C revision
+`1b2ddd9` and backend revision `4d74484` in `$BEFORE`.
+
+```sh
+python3 tools/fuzz_perf.py --cc out/bin/stogir-cc --baseline "$BEFORE" \
+  --clang clang-20 --reps 15750 --confirm 17 --ratio 1.18 --perf \
+  --original --replay tools/mask_cases.json --out out/mask-originals
+```
+
+Repeat without `--original` in a second output directory. The table
+shows the median over four layouts of each loop's ratio to Clang 20.
+The last column counts loops whose median was at least 1.18×.
+
+| Inputs | Compiler | Median across loops | Worst median | Slower by at least 18% |
+| --- | --- | ---: | ---: | ---: |
+| Original | Before | 1.064× | 3.614× | 13/32 |
+| Original | After | 0.963× | 1.151× | 0/32 |
+| Reduced | Before | 0.942× | 1.093× | 0/32 |
+| Reduced | After | 0.945× | 1.097× | 0/32 |
+
+Fifteen original objects changed, compared with three reductions.
+The collection was selected for earlier slowdowns. Its median says
+little about how often these cases occur in an application.
+
+* In 772539, `0u - y == 1555601639u` fixes `y` to a value greater
+  than one. The other test, `(unsigned)(x < seed) < y`, must then
+  succeed. Removing the load of `x` moved the original from 3.383×
+  to 0.837×.
+* In 772941, a masked `y == x` is multiplied by `y < x`. The product
+  is always zero. Comparing it with `y` only needs a test of `y == 0`.
+  The original went from 3.614× to 0.825×.
+* In 772701, the guard `x == 830325455u` makes the other comparison
+  `y + x < (x ^ y)`. The left side wraps exactly when the comparison
+  succeeds because `2 * (x & y)` fits in 32 bits. With the high bit set
+  in both operands, that reasoning fails. The original went from
+  1.746× to 0.755×. The carry tests include that counterexample.
+
+### Can a faster loop still do unnecessary work?
+
+A separate replay of 256 consecutive expressions caught a regression
+in an intermediate build. Generate the inputs without a timing screen
+so that exceptionally fast reference cases stay in the set.
+
+```sh
+mkdir -p out
+PYTHONPATH=tools python3 - <<'PY' > out/extra-words.json
+import json
+from fuzz_perf import generate
+print(json.dumps({n: generate(n).record() for n in range(1598000, 1598256)}))
+PY
+python3 tools/fuzz_perf.py --cc out/bin/stogir-cc --baseline "$BEFORE" \
+  --clang clang-20 --reps 10400 --confirm 9 --ratio 1.18 --perf \
+  --replay out/extra-words.json --out out/extra-words
+```
+
+Seed 1598214 multiplies a per-element comparison by a comparison
+that stays fixed throughout the loop. Folding multiplication to AND
+added an unnecessary `& 1` to the invariant. That hid the opportunity
+to skip the scan when the comparison is false. In 21 interleaved rounds
+with 27,000 calls, restoring the guard cut retired instructions from
+107.73 million to 2.59 million. Separately, the comparison itself is
+`(seed ^ k) == (seed & k)` for a nonzero constant. The two words have
+no common set bit, so equality requires `(seed | k) == 0`. Eliminating
+the scan left 2.16 million instructions including the driver, the same
+as Clang. Both function bodies consisted of a move and a return. Ratios
+of such short timings are particularly sensitive to noise.
 
 ### Check correctness on a larger sample
 

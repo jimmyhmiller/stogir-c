@@ -35,6 +35,69 @@ WRAP = tuple(product(("+", "-", "^"), TESTS, (True, False), (True, False),
                      ("x[i]", "seed", None)))
 THRESHOLDS = tuple(product(range(32), TESTS, (False, True), (0, 1, 0xb3570593),
                            (0, 1), ("^", "|", "&", "+", "-", "bit")))
+PREFIXES = tuple(product(range(1, 32), TESTS, (False, True), (False, True),
+                         (0, 0x80000000, 0xb3570593, 0xffffffff), range(6)))
+CARRY = tuple(product(("&", "|", "^"), TESTS, (False, True), (False, True),
+                      ("x[i]", "(x[i] & 0x7fffffffu)", "(x[i] | 0x80000000u)"),
+                      ("y[i]", "seed", "7u", "0x80000000u", "0xffffffffu",
+                       "(y[i] & 0x7fffffffu)", "(y[i] | 0x80000000u)"),
+                      (None, "seed", "(x[i] + 1u)")))
+PARTITIONS = tuple(product(("&", "|", "^"), ("&", "|", "^"), ("==", "!=", "+", "-"),
+                           (False, True), (False, True), ("x[i]", "seed"),
+                           ("y[i]", "seed", "0u", "1u", "0x80000000u", "0xffffffffu"),
+                           (None, "x[i]", "(y[i] + 1u)")))
+SHIFT_PAIRS = tuple(product(range(1, 32), ("<<", ">>"), ("==", "!="),
+                            (False, True), ("x[i]", "y[i]", "seed", "(x[i] ^ seed)"),
+                            ("single", "same", "shorter", "longer", "zero")))
+
+
+def prefix(seed):
+    shift, test, swap, flip, c, position = PREFIXES[seed % len(PREFIXES)]
+    width = 1 << shift
+    lo = c & -width
+    hi = lo + width
+    n = (lo - 1, lo, lo + 1, lo + width // 2, hi - 1, hi)[position] & 0xffffffff
+    x = f"(x[i] + {lo}u)"
+    v = f"({c}u ^ {x})" if flip else f"({x} ^ {c}u)"
+    a, b = (f"{n}u", x) if swap else (x, f"{n}u")
+    return Kernel("map", f"(uint32_t)(({v} >> {shift}) < (uint32_t)({a} {test} {b}))")
+
+
+def masked_product(seed):
+    rng = random.Random(seed)
+    x, y = ("x[i]", "y[i]") if rng.randrange(2) else ("y[i]", "x[i]")
+    k = rng.choice((0, 1, 2, 0x7fffffff, 0x80000000, 0xffffffff, rng.getrandbits(32)))
+    if seed % 4 == 0:
+        # The equality may pin x. Include order tests where wrapping
+        # prevents moving an offset to the other side.
+        op = rng.choice(("+", "-", "^"))
+        a, b = (x, f"{k}u") if rng.randrange(2) else (f"{k}u", x)
+        n = rng.choice((0, 1, k, k + 1, -k, ~k)) & 0xffffffff
+        left = f"(uint32_t)(({a} {op} {b}) {rng.choice(('==', '!=', '<', '=='))} {n}u)"
+        other = rng.choice((y, "seed", f"(uint32_t)({y} < seed)"))
+        right = f"(uint32_t)({other} {rng.choice(TESTS)} {x})"
+        combine = rng.choice(("*", "&", "|", "^", "<"))
+    elif seed % 4 == 1:
+        # One or both factors can be predicates masked by a wider word.
+        a = f"(uint32_t)({x} {rng.choice(TESTS)} {y})"
+        b = f"(uint32_t)({y} {rng.choice(TESTS)} {x})"
+        left = f"({a} & ({x} ^ {k}u))"
+        right = rng.choice((b, f"({b} & {y})", f"({y} & 3u)", f"({y} & 1u)"))
+        combine = "*"
+    else:
+        # Put constants, runtime invariants and varying values on either
+        # side of a product. Near misses must still consume both streams.
+        scale = rng.choice(("seed", "(seed + 1u)", y, f"{k}u"))
+        left = f"({x} * {scale})"
+        if seed % 4 == 2:
+            left = f"({left} - {rng.choice((scale, y, x))})"
+            right = rng.choice((scale, x, "seed"))
+        else:
+            right = rng.choice((f"({y} * {k}u)", f"({k}u * {y})", f"({y} * seed)"))
+        combine = "*"
+    if rng.randrange(2):
+        left, right = right, left
+    return Kernel(rng.choice(("map", "sum")), f"({left} {combine} {right})")
 
 
 def threshold(seed):
@@ -86,6 +149,31 @@ def selector(seed):
 
 
 def kernel(seed, family):
+    if family == "partitions":
+        f, g, op, swap, flip, x, y, other = PARTITIONS[seed % len(PARTITIONS)]
+        a, b = (y, x) if swap else (x, y)
+        c, d = (y, other or x) if flip else (other or x, y)
+        return Kernel("map", f"(uint32_t)(({a} {f} {b}) {op} ({c} {g} {d}))")
+    if family == "shift-pairs":
+        k, op, cmp, swap, other, which = SHIFT_PAIRS[seed % len(SHIFT_PAIRS)]
+        value = f"(x[i] {op} {k})"
+        if which != "single":
+            count = {"same": k, "shorter": k - 1, "longer": min(31, k + 1), "zero": 0}[which]
+            reverse = ">>" if op == "<<" else "<<"
+            value = f"({value} {reverse} {count})"
+        a, b = (other, value) if swap else (value, other)
+        return Kernel("map", f"(uint32_t)({a} {cmp} {b})")
+    if family == "carry":
+        op, test, swap, flip, x, y, other = CARRY[seed % len(CARRY)]
+        a, b = (y, x) if flip else (x, y)
+        pivot = f"({other or a} {op} {b})"
+        value = f"({x} + {y})"
+        left, right = (pivot, value) if swap else (value, pivot)
+        return Kernel("map", f"(uint32_t)({left} {test} {right})")
+    if family == "prefixes":
+        return prefix(seed)
+    if family == "masks":
+        return masked_product(seed)
     if family == "thresholds":
         return threshold(seed)
     if family == "wrap":
@@ -165,7 +253,7 @@ def program(seeds, family="expressions"):
     sizes = ", ".join(map(str, SIZES))
     values = ", ".join(f"{v}u" for v in SEEDS)
     pattern = ("((i & 1 ? 0x80000000u : 0u) + i / 2 - 5u)"
-               if family in ("bounds", "thresholds") else "(a | 1u)")
+               if family in ("bounds", "thresholds", "prefixes") else "(a | 1u)")
     return "\n".join(kernels) + f"""
 #include <stdio.h>
 typedef uint32_t (*Fn)(uint32_t *, const uint32_t *, size_t, uint32_t);
@@ -226,7 +314,8 @@ def main():
     check_batches.run(__doc__, check, "loops", len(SEEDS) * len(SIZES),
                       families=("expressions", "pressure", "sums", "comparisons", "bounds",
                                 "demand", "fixed", "gated", "shift-tests", "shift-runs",
-                                "selectors", "wrap", "thresholds"))
+                                "selectors", "wrap", "thresholds", "prefixes", "masks", "carry",
+                                "partitions", "shift-pairs"))
 
 
 if __name__ == "__main__":

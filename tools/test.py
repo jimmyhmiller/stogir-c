@@ -1276,7 +1276,7 @@ def test_unsigned_streams():
                                ("product", {"pmuludq"}), ("scale", {"pmuludq"}),
                                ("mixed_product", {"pmuludq", "pxor"}),
                                ("all_equal", {"pcmpeqd", "pand"}), ("bit_folds", {"por", "pand"}),
-                               ("filtered", {"pcmpgtd", "pand"}),
+                               ("filtered", {"pcmpgtd", "pandn"}),
                                ("odd_mask", {"pcmpeqd"}), ("even_mask", {"movups"})):
             dis = run_cmd(["objdump", f"--disassemble={name}", obj])
             missing = expected.difference(dis.stdout.split())
@@ -1319,6 +1319,19 @@ def test_unsigned_streams():
             symbols = run_cmd(["nm", "-u", obj])
             if r.returncode or symbols.returncode or "memset" in symbols.stdout.split():
                 return False, f"FAIL word fills with {flag}\n{r.stderr}{symbols.stdout}{symbols.stderr}"
+        src = os.path.join(TESTS_DIR, "81_word_guards.c")
+        r = run_cmd([STOGIR_CC, "-O2", "-c", src, "-o", obj])
+        if r.returncode:
+            return False, f"FAIL word guards\n{r.stderr}"
+        dis = run_cmd(["objdump", "--disassemble=impossible", obj])
+        if (dis.returncode or "<impossible>:" not in dis.stdout or
+                re.search(r"\bj\w+\s|\(%rdi|%xmm", dis.stdout)):
+            return False, f"FAIL impossible guard still scans its input\n{dis.stdout}{dis.stderr}"
+        dis = run_cmd(["objdump", "--disassemble=enabled", obj])
+        prefix, vector, _ = dis.stdout.partition("%xmm")
+        # Both the trip count and the invariant predicate can skip the vector loop.
+        if dis.returncode or not vector or len(re.findall(r"\bj(?!mp)\w+\s", prefix)) < 2:
+            return False, f"FAIL missing invariant predicate guard\n{dis.stdout}{dis.stderr}"
     return True, "PASS packed floating-point streams, word operations and reductions"
 
 

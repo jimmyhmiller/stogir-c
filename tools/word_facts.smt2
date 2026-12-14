@@ -213,3 +213,86 @@
             (and (agree (bvadd b #x00000001)) (distinct (bvule a b) (bvule c b)))))
 (check-sat)
 (pop)
+
+; Moving a constant across equality works even at unsigned wraparound.
+(push)
+(assert (or (distinct (= (bvadd a b) c) (= a (bvsub c b)))
+            (distinct (= (bvsub a b) c) (= a (bvadd c b)))
+            (distinct (= (bvsub b a) c) (= a (bvsub b c)))
+            (distinct (= (bvxor a b) c) (= a (bvxor c b)))))
+(check-sat)
+(pop)
+
+; The shifted XOR vanishes on exactly one aligned interval. The
+; difference form represents its intersection with an ordered test.
+(push)
+(assert (bvult n #x00000020))
+(assert (distinct (= (bvlshr (bvxor a b) n) #x00000000)
+                  (bvult (bvsub a (bvand b (bvneg limit))) limit)))
+(check-sat)
+(pop)
+(push)
+(assert (bvule b c))
+(assert (or (distinct (and (bvuge a b) (bvult a c))
+                      (bvult (bvsub a b) (bvsub c b)))
+            (distinct (bvsub a #x80000000) (bvxor a #x80000000))))
+(check-sat)
+(pop)
+
+; Sum = OR + AND = XOR + twice AND in unbounded arithmetic.
+; The last addend fits in a word if the sign bits cannot both be set.
+(push)
+(define-fun sum () W (bvadd a b))
+(define-fun carry () Bool (bvult sum a))
+(assert (or (distinct (bvult sum (bvor a b)) carry)
+            (distinct (bvult sum (bvand a b)) carry)
+            (and (bvult (bvand a b) #x80000000)
+                 (distinct (bvult sum (bvxor a b)) carry))))
+(check-sat)
+(pop)
+
+; A false equality suppresses the entire other factor. On the true
+; path an expression of a equals the same expression of c.
+(push)
+(assert (=> (= a c) (= b fixed)))
+(assert (or (distinct (bvmul (bit (= a c)) b) (bvmul (bit (= a c)) fixed))
+            (distinct (and (= a #x00000000) (= b a)) bothZero)
+            (distinct (bvsub (bvshl a #x00000001) a) a)))
+(check-sat)
+(pop)
+
+; Once one factor is a bit, the low bit of the other needs no mask.
+(push)
+(assert (bvule a #x00000001))
+(assert (or (distinct (bvmul a (bvand b #x00000001)) (bvand a b))
+            (distinct (bvshl (bvmul a b) n) (bvmul a (bvshl b n)))))
+(check-sat)
+(pop)
+
+; AND and XOR partition OR. Comparing two parts and testing the third
+; for zero gives the same answer for every bit of the entire word.
+(push)
+(assert (not (and
+  (= (= (bvand a b) (bvxor b a)) (= (bvor a b) #x00000000))
+  (= (= (bvor a b) (bvxor b a)) (= (bvand a b) #x00000000))
+  (= (= (bvor a b) (bvand b a)) (= a b)))))
+(check-sat)
+(pop)
+
+; Opposite logical shifts of the same distance keep a contiguous mask.
+(push)
+(assert (bvult n #x00000020))
+(assert (or
+  (distinct (bvlshr (bvshl a n) n) (bvand a (bvlshr #xffffffff n)))
+  (distinct (bvshl (bvlshr a n) n) (bvand a (bvshl #xffffffff n)))))
+(check-sat)
+(pop)
+
+; A nonzero left shift has only one fixed point, including at bit 31.
+(push)
+(assert (bvugt n #x00000000))
+(assert (bvult n #x00000020))
+(assert (distinct a #x00000000))
+(assert (= (bvshl a n) a))
+(check-sat)
+(pop)
