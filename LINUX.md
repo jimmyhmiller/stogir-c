@@ -104,7 +104,10 @@ python3 tools/gcc_torture.py /path/to/gcc/testsuite/gcc.c-torture --arch arm64 -
 These are completed builds during development on x86-64 Linux.
 Counts are linked .ko files, including the ones Kbuild produces in an
 allyesconfig build. A successful build requires completion of the final
-link and modpost. Booting tests a smaller subset of that code.
+link and modpost. After a modules build the harness reads modules.order
+and checks the ELF class, byte order, object type and machine in every
+listed module. This excludes stale files from previous configurations.
+Booting tests a smaller subset of that code.
 
 | Linux | Architecture | Configuration | Modules |
 | --- | --- | --- | ---: |
@@ -190,6 +193,19 @@ KGDB warnings with different inlined function names and one refcount
 warning in a different task from the GCC log. The KGDB-disabled run below
 matched all 39 diagnostics.
 
+With C `3891070` and backend `e13b4ca`, the native-built Stogir compiler
+completed a fresh i386 allmodconfig build in 19 minutes 27 seconds with
+10 jobs, 37,027 CC steps and 65 HOSTCC steps. All 11,047 distinct
+entries in modules.order passed the ELF checks. The first boot passed
+all 208,664 bitmap tests and rebooted but matched only 38 of the 39
+diagnostics in the earlier GCC log. Three fresh pairs with the second
+command below all reached PID 1 and rebooted. Stogir passed the signed
+module check in all three and matched all 39 diagnostics in two pairs.
+In the third, both compilers reported lib/refcount.c:28 during device
+tree testing. The Stogir log showed `of_unittest` in `swapper/0` and
+the GCC log showed a worker running `kobject_delayed_cleanup`. The
+checker treats the task change as a difference.
+
 The Linux 7.3 arm64 defconfig build with the same compiler roles and
 compatibility version completed 10,789 CC, 49 HOSTCC and 78 AS steps.
 It had strong per-task stack protection and kernel return address signing
@@ -204,6 +220,13 @@ generated module objects. The allyesconfig build took 34 minutes
 steps and linked the final Image and all modules without diagnostics.
 Both enabled strong per-task stack protection and kernel pointer
 authentication. These times include other work on the machine.
+
+A further arm64 allmodconfig build with C `4dae9b8` and backend
+`b12b7a0` took 20 minutes 1 second with 11 jobs, 36,175 CC steps and
+60 HOSTCC steps. All 10,731 distinct entries in modules.order had
+corresponding AArch64 relocatable ELF modules. The restricted four-CPU
+boot below again passed the signed module and userspace checks and
+matched all 33 diagnostics from GCC.
 
 The arm64 allmodconfig boot needs a built-in console. That configuration
 builds the virtual machine's PL011 driver as a module. Use the semihosting
@@ -289,6 +312,52 @@ when investigating those. For 7.3 allyesconfig, a restricted boot reached
 PID 1 with KUnit and selected initcalls disabled. The reference comparison
 still reported differences. Unrestricted boot of every stress configuration
 remains unverified.
+
+### Investigating x86-64 allmodconfig on 7.3
+
+A fresh build using C `c170954` and backend `8dd11a1` completed 38,065 CC
+and 64 HOSTCC steps. All 11,171 modules linked. The first four-CPU
+command above panicked during the KCOV startup test in four of five
+boots. In a separate pair, both GCC 13.3 and Stogir logged the same
+path through interrupt exit, preemption, scheduling, lock tracking
+and the instrumented sched_clock function.
+
+The self-test in kernel/kcov.c enables coverage without a buffer for
+300 ms. It deliberately faults if the interrupt causes tracing to run
+in that interval. In both logs the fault recurred in the coverage
+callback until the kernel exhausted its stack. Rebuilding just tsc.o
+with KCOV instrumentation disabled for the experiment exposed a second
+path through plist_del in two of four attempts. Exempting sched_clock
+alone cannot prevent this failure.
+
+Adding `kfence.sample_interval=0` to the unmodified kernel's boot
+arguments gave two strict matches in four additional Stogir/GCC pairs.
+Both matches reached userspace with the 46 shared diagnostics. One
+other Stogir boot panicked during KCOV and one reached userspace but
+logged a refcount warning in a different task. The GCC runs in this
+series supplied the diagnostic reference without loading a module.
+The Stogir runs that reached userspace also passed the signed module
+check. Keep the individual logs when comparing boots of these kernels.
+
+Using C `718a16a` and backend `2276187`, I built the compiler with
+Coil's native backend and used it for both CC and HOSTCC. The same
+38,065 CC and 64 HOSTCC steps took 18 minutes 4 seconds with 11 jobs.
+All 11,171 modules passed the ELF checks. The table shows fresh
+four-CPU KVM boot pairs with the same boot arguments on both sides.
+Each row uses the x86-64 options above with `kfence.sample_interval=0`.
+
+| Preemption and KCOV | GCC boots reaching PID 1 | Stogir boots reaching PID 1 | Strict matches |
+|---|---:|---:|---:|
+| `preempt=full` | 2/4 | 2/4 | 1 |
+| `preempt=lazy` | 2/4 | 2/4 | 0 |
+| `preempt=full initcall_blacklist=kcov_init` | 3/3 | 3/3 | 2 |
+
+Every panic was in the KCOV test. When both guests reached PID 1,
+the remaining differences were refcount warnings in different tasks.
+All seven Stogir runs reaching PID 1 ran the i386 executable, passed
+391,544 bitmap tests in the signed module and rebooted. The final row
+isolates the startup test by skipping it. It provides no evidence of a
+successful KCOV self-test.
 
 ### Investigating arm64 allyesconfig on 7.3
 

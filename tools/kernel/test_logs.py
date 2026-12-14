@@ -13,6 +13,43 @@ WARNING = b"[   10.001111][   T12] WARNING: CPU: 1 PID: 12 at dir/test.c:15 foo+
 FAILURE = b"[  123.123456] ### dt-test ### FAIL probe():37 did not probe\n"
 
 
+class ModulesTest(unittest.TestCase):
+    def test_configured_modules(self):
+        check = KERNEL["check_modules"]
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            order = out / "modules.order"
+            with self.assertRaisesRegex(SystemExit, "Missing"):
+                check(out, "arm64")
+            order.write_text("")
+            (out / "stale.ko").touch()
+            self.assertEqual(check(out, "arm64"), 0)
+            order.write_text("drivers/a/../b.o\ndrivers/b.ko\n")
+            (out / "drivers/a").mkdir(parents=True)
+            with self.assertRaisesRegex(SystemExit, "Cannot read"):
+                check(out, "arm64")
+            module = out / "drivers/b.ko"
+            module.write_bytes(b"\x7fELF")
+            with self.assertRaisesRegex(SystemExit, "relocatable"):
+                check(out, "arm64")
+            for arch, bits, machine in (("arm64", 2, 183), ("i386", 1, 3), ("x86_64", 2, 62)):
+                header = bytearray(64)
+                header[:6] = b"\x7fELF" + bytes([bits, 1])
+                header[16:20] = bytes([1, 0, machine, 0])
+                module.write_bytes(header)
+                self.assertEqual(check(out, arch), 1)
+                with self.assertRaisesRegex(SystemExit, "relocatable"):
+                    check(out, "i386" if bits == 2 else "arm64")
+                header[16] = 2
+                module.write_bytes(header)
+                with self.assertRaisesRegex(SystemExit, "relocatable"):
+                    check(out, arch)
+            for path in ("../outside.o", "/absolute.ko", "invalid.a"):
+                order.write_text(path + "\n")
+                with self.assertRaises(SystemExit):
+                    check(out, "x86_64")
+
+
 class BootLogTest(unittest.TestCase):
     def test_crypto_selftest(self):
         failed = b"[   70.000000][ T12] alg: self-tests for ctr(aes) using ctr-aes-lib failed (rc=-22)\n"

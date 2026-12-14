@@ -41,6 +41,38 @@ def run(*args, **kwargs):
     subprocess.run(args, check=True, **kwargs)
 
 
+def check_modules(out, arch):
+    """Check each configured module, ignoring leftovers in resumed build trees."""
+    out = out.resolve()
+    order = out / "modules.order"
+    if not order.is_file():
+        raise SystemExit(f"Missing {order} after building modules")
+    # ELF class, EM_* for the little-endian targets of this harness.
+    bits, machine = {"i386": (1, 3), "x86_64": (2, 62), "arm64": (2, 183)}[arch]
+    modules = set()
+    for entry in order.read_text().splitlines():
+        path = Path(entry)
+        if path.is_absolute() or path.suffix not in (".o", ".ko"):
+            raise SystemExit(f"Unexpected module path in {order}: {entry!r}")
+        # Some drivers use ../ to refer to another Kbuild directory.
+        module = (out / path.with_suffix(".ko")).resolve()
+        if not module.is_relative_to(out):
+            raise SystemExit(f"Module outside build directory in {order}: {entry!r}")
+        if module in modules:
+            continue
+        modules.add(module)
+        try:
+            with module.open("rb") as f:
+                header = f.read(64)
+        except OSError as error:
+            raise SystemExit(f"Cannot read configured module {module}: {error}") from error
+        # ET_REL with the expected class, data encoding and machine.
+        if (len(header) < 64 or header[:6] != b"\x7fELF" + bytes([bits, 1])
+                or header[16:20] != bytes([1, 0, machine, 0])):
+            raise SystemExit(f"Expected a relocatable {arch} ELF module at {module}")
+    return len(modules)
+
+
 def module_path(out, config):
     if "CONFIG_MODULE_UNLOAD=y" not in config:
         raise SystemExit("--module-test requires CONFIG_MODULE_UNLOAD")
@@ -452,7 +484,10 @@ def main():
             args.modules = "CONFIG_MODULES=y" in cfg.read_text().splitlines()
         start = time.monotonic()
         run(*kbuild, args.image, *(["modules"] if args.modules else []))
-        print(f"Built {image} in {time.monotonic()-start:.2f}s")
+        elapsed = time.monotonic() - start
+        if args.modules:
+            print(f"Verified {check_modules(out, args.arch)} linked {args.arch} modules")
+        print(f"Built {image} in {elapsed:.2f}s")
     if args.boot or args.boot_only or args.check_log:
         config = set(cfg.read_text().splitlines()) if cfg.is_file() else set()
         if args.compat is None:
