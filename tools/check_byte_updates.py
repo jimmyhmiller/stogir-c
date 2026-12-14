@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Compare byte recurrences, including the pointer left after each loop."""
+"""Compare byte recurrences and countdowns, including their final positions."""
 import random
+from functools import partial
 
 import check_batches
 
@@ -48,16 +49,64 @@ def kernel(seed):
     return "\n".join(code)
 
 
-def program(seeds):
+def countdown(seed):
+    rng = random.Random(seed)
+    width = rng.choice((8, 16, 32, 32, 64, 64, 64))
+    factor = rng.choice((1, 2, 3, 4, 5, 8, 9, 16, 17, 32, 33, 63, 0))
+    op = rng.choice(("+", "+", "+", "+", "^", "-"))
+    shift = str(rng.randrange(64))
+
+    def update():
+        index = rng.choice(("n", "i++", "n", "n", "i++"))
+        value = rng.choice((f"p[{index}]", f"p[ids[{index}]]", f"p[ids[{index}]]",
+                            f"q[{index}]", f"ids[{index}]", "n"))
+        count = rng.choice((shift, shift, shift, "(n & 63)"))
+        term = f"((U){value} << {count})"
+        if rng.randrange(5) == 0:
+            return f"x = (U)x * {factor} {op} {term};"
+        return f"x {op}= {term};"
+
+    # Include bodies where the count or control flow can change mid-group.
+    guard = rng.choice(("", "if (!(n & 1)) continue;", "if (p[n] < 100u) continue;",
+                        "if (p[n] == 17u) break;", "if (n == 12) n = 0;", "", "", "", "", ""))
+    step = update()
+    body = [f"    while (n--) {{ {guard} {step} }}"]
+    if not guard and rng.randrange(3) == 0:
+        # Also exercise explicit groups, with and without a common shift.
+        group = ["        n--; " + (step if rng.randrange(4) else update()) for _ in range(4)]
+        body = ["    while (n >= 4) {", *group, "    }", *body]
+    ty = rng.choice(("uint64_t", "unsigned", "unsigned", "unsigned long",
+                     "unsigned short", "unsigned char", "int"))
+    return "\n".join([
+        f"static U {name(seed)}(const unsigned char *p, unsigned len, U start) {{",
+        f"    {ty} n = len;",
+        "    unsigned i = 0;",
+        f"    uint{width}_t x = start;",
+        *body,
+        "    return x ^ ((U)(unsigned)n << 24) ^ ((U)i << 46);",
+        "}"])
+
+
+def program(seeds, generate=kernel):
+    declarations = setup = ""
+    if generate is countdown:
+        declarations = "static U q[256]; static unsigned ids[256];"
+        setup = """
+    for (unsigned i = 0; i < 256; ++i) {
+        ids[i] = (i * 103) & 255;
+        q[i] = (i + 7) * 0xe123456789abcdefULL;
+    }"""
     return "\n".join([
         "#include <stdio.h>", "#include <stdint.h>", "typedef uint64_t U;",
-        *(kernel(s) for s in seeds),
+        declarations,
+        *(generate(s) for s in seeds),
         "typedef U (*Fn)(const unsigned char *, unsigned, U);",
         "static Fn cases[] = {" + ",".join(map(name, seeds)) + "};",
         "static unsigned sizes[] = {" + ",".join(map(str, SIZES)) + "};",
         """
 int main(void) {
     unsigned char b[272];
+""", setup, """
     for (unsigned j = 0; j < sizeof b; ++j)
         b[j] = (unsigned char)(j * 139 + (j >> 2) + 8);
     for (size_t k = 0; k < sizeof cases / sizeof *cases; ++k) {
@@ -72,7 +121,7 @@ int main(void) {
 """])
 
 
-def verify(seeds, target, expected, actual):
+def verify(seeds, target, expected, actual, generate=kernel):
     if expected == actual:
         return
     if len(expected) != len(actual):
@@ -80,12 +129,14 @@ def verify(seeds, target, expected, actual):
     at = next(i for i, (a, b) in enumerate(zip(expected, actual)) if a != b)
     index, trial = divmod(at // 8, len(SIZES))
     seed = seeds[index]
-    raise SystemExit(f"{target} mismatch at seed {seed}, length {SIZES[trial]}\n{kernel(seed)}")
+    raise SystemExit(f"{target} mismatch at seed {seed}, length {SIZES[trial]}\n{generate(seed)}")
 
 
-def check(work, seeds, clang, targets):
-    check_batches.compare(work, seeds, clang, targets, program, verify)
+def check(work, seeds, clang, targets, family="bytes"):
+    generate = countdown if family == "countdowns" else kernel
+    check_batches.compare(work, seeds, clang, targets, partial(program, generate=generate),
+                          partial(verify, generate=generate))
 
 
 if __name__ == "__main__":
-    check_batches.run(__doc__, check, "byte loops", len(SIZES))
+    check_batches.run(__doc__, check, "loops", len(SIZES), families=("bytes", "countdowns"))

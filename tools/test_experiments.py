@@ -19,6 +19,7 @@ from bench import STOGIR_CC
 import bench_lua
 import bench_small
 import check_branches
+import check_byte_updates
 import check_fields
 from check_word_loops import SEEDS, SIZES, WORDS, check, verify
 import compare
@@ -786,6 +787,12 @@ int main(void) {
         check(self.work, [4833, 4952, 5305, 5736, 5776], CLANG, [("native", [CC, "-O2"], [])])
         check(self.work, [64016, 64043, 64048], CLANG, [("native", [CC, "-O2"], [])], "pressure")
         check(self.work, [98000, 98001, 98002, 98023], CLANG, [("native", [CC, "-O2"], [])], "sums")
+
+    def test_byte_updates(self):
+        for family in ("bytes", "countdowns"):
+            with self.subTest(family=family):
+                check_byte_updates.check(self.work, range(32), CLANG,
+                                         [("native", [CC, "-O2"], [])], family)
 
     def test_branch_batch(self):
         check_branches.check(self.work, range(-2, 15), CLANG, [("native", [CC, "-O2"], [])])
