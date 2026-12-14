@@ -26,6 +26,7 @@ CASES = {
     "shift": {"loop": [], "last": ["-DLAST"]},
     "compare": {"logical": [], "bitwise": ["-DBITWISE"], "single": ["-DSINGLE"]},
     "decode": {"locals": [], "direct": ["-DDIRECT"]},
+    "sum": {"index": [], "countdown": ["-DCOUNTDOWN"], "end": ["-DLIMIT"]},
     "dispatch": DISPATCH,
     "mixed": DISPATCH,
 }

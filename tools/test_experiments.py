@@ -365,6 +365,7 @@ class Compiled(unittest.TestCase):
         for case, expected in (("return", "2886310405"), ("lookup", "771750000"),
                                ("shift", "3535830113"),
                                ("compare", "156"), ("decode", "107879610155261516"),
+                               ("sum", "108302075773679216"),
                                ("dispatch", "3370797866"), ("mixed", "3661506623")):
             with self.subTest(case=case):
                 paths, data = bench_small.build(self.work, case, compilers, [16])

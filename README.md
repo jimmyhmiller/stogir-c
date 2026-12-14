@@ -12,8 +12,8 @@ and builtins requiring a generic pointer need ordinary addresses.
 The [performance evaluation](EVALUATION.md) separates compilation speed,
 generated C performance and the cost of running a Stogir-built compiler.
 Start with the [small C cases](EXPERIMENTS.md#small-c-cases) to compare
-local returns, indexed loads, shifts, comparisons and dispatch without
-building an interpreter.
+local returns, indexed loads, shifts, comparisons, byte decoding, sums
+and dispatch without building an interpreter.
 The [performance experiments](EXPERIMENTS.md) also include a replayable loop
 corpus, SQLite function swaps, CPython object swaps, per-function pass
 controls and host profiles.

@@ -41,7 +41,7 @@ Each [source](benchmarks/small) contains a small function named `run`
 and a separate driver selected by `-DDRIVER`. No interpreter, application
 source or library download is needed. On Linux x86-64, run all cases
 or select any combination of `--case return`, `--case lookup`, `--case shift`,
-`--case compare`, `--case decode`, `--case dispatch` and `--case mixed`.
+`--case compare`, `--case decode`, `--case sum`, `--case dispatch` and `--case mixed`.
 
 ```sh
 python3 tools/bench_small.py --clang clang-20 --cpu 3 --repeat 25 --builds 25 \
@@ -126,6 +126,9 @@ ratios before drawing conclusions about small functions.
   `direct` control puts the four reads in a single expression. Both
   versions use the same unaligned inputs and vary the length to cover
   different scalar tails.
+* [sum.c](benchmarks/small/sum.c) removes byte assembly altogether.
+  The same unsigned words go into a 64-bit sum. Change the loop
+  control from an index to a decreasing count or an end pointer.
 * [dispatch.c](benchmarks/small/dispatch.c) runs the same short stream
   with a `for (;;)` switch, a `while (1)` switch and computed goto.
   Changing how `continue` works in a loop with no step removed 97.5
@@ -166,6 +169,56 @@ counts varied by fewer than 50 across the 64 medians for each compiler.
 This isolates code placement as a cause of the variation on this CPU.
 The measurements alone do not identify which processor mechanism
 causes it.
+
+### How much of the decoder cost comes from the sum?
+
+With the same compiler executable, disabling backend optimizations
+37 and 55 made the decoder through locals take 25.73 ms. Enabling
+55 alone combined the four reads into one ordinary load and took
+12.45 ms. The direct control held steady at 12.38 and 12.45 ms.
+At that point both still did one addition per word.
+The two pointer loops in `sum.c` had the same problem even with a
+typed input. Backend `8a6723a` loads four words at a time, widens
+them into two pairs and accumulates both pairs independently. It
+leaves one to four words for the original loop. The indexed loop
+already ran four iterations together and kept identical machine code.
+
+These CPU times in milliseconds use 25 shuffled rounds at offsets
+0, 16, 32 and 48. The baseline compiler used C `75c76a7` with backend
+`4a978a5`. The updated one used C `99f4129` with backend `8a6723a`.
+The drivers each make 50,000 calls of lengths 993 to 1,024.
+
+| Case | Baseline | Updated | Clang 20.1.8 | Updated instructions, millions |
+| --- | ---: | ---: | ---: | ---: |
+| Decoder through locals | 25.41 | 5.91 | 5.92 | 115.66 |
+| Decoder in one expression | 12.48 | 5.98 | 5.89 | 115.66 |
+| Sum by index | 5.31 | 5.29 | 5.89 | 140.72 |
+| Sum by countdown | 12.07 | 5.90 | 5.80 | 115.67 |
+| Sum to end pointer | 12.16 | 5.86 | 5.88 | 115.67 |
+
+Across all 64 placements the median paired ratios for the decoder
+through locals, countdown and end pointer were 0.997, 0.998 and
+0.996 respectively. Individual ratios ranged from 0.846 to 1.188.
+The decoder compiled in 1.73 ms against 30.11 ms for Clang, including
+startup. Compiling the SQLite amalgamation with `-O2 -fPIC` took
+1.226 seconds against 1.229 for the baseline Stogir compiler over
+nine shuffled builds. The difference was smaller than the variation
+between builds.
+
+To repeat the first comparison, set `DECLARATIVE_OFF=36028934457917440`
+and then `DECLARATIVE_OFF=137438953472` when compiling the function.
+These are masks for the two passes, which also control related memory
+optimizations. For just the scalar decoder, `-fno-vectorize` also
+keeps byte combining enabled. The differential
+test varies access order, shifts, masks, byte order and aliasing stores
+and compares both results and final memory with a trapping Clang build.
+
+```sh
+python3 tools/bench_small.py --case decode --case sum --cpu 3 --perf \
+  --clang clang-20 --repeat 25 --builds 25 --before /path/to/old/stogir-cc
+python3 tools/check_byte_loads.py --clang clang-20 --cases 32768 --batch 192 \
+  --i386 --arm64 /path/to/sysroot
+```
 
 ### How much does dispatch depend on placement?
 
