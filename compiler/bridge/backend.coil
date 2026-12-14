@@ -10,7 +10,7 @@
 (import "coil.hashmap" :use [HashMap])
 (import "coil.primitive" :as primitive)
 (import "coil.cc" :as cc)
-(import "coil.string" :as str :use [StringBuilder])
+(import "coil.string" :as str)
 (import "coil.fs" :as fs)
 (import "coil.io" :as io)
 (import "coil.os" :as os)
@@ -42,11 +42,6 @@
 
 (defn get-unit [(h i64)] (-> (ptr Unit))
   (primitive/cast (ptr Unit) h))
-
-(defn copy-to-malloc [(s String)] (-> String)
-  (let [(mut sb) (StringBuilder::new (malloc-allocator))]
-    (push-str! (mut sb) s)
-    (finish! (mut sb))))
 
 ;; The instruction set and object format are independent for AArch64.
 (defn unit-new [(x64 bool) (arm-linux bool) (opt i64)] (-> i64)
@@ -83,6 +78,7 @@
     (alloc/destroy [Unit] (malloc-allocator) u)
     0))
 
+;; The input arena owns the immutable symbol and function names through unit-free.
 ;; Symbols: binding 0=local, 1=global, 2=weak, -1=lookup existing or create extern undef
 (defn sym-intern [(h i64) (name String) (binding i64)] (-> i64)
   (let [u (get-unit h)]
@@ -95,12 +91,11 @@
               (set! (.binding sp) (cast u8 binding)))))
         (cast i64 found))
       (None []
-        (let [owned (copy-to-malloc name)
-              eff-bind (if (< binding 0) (: 1 u8) (cast u8 binding))
-              sid (asm/sym-add-undef! (.ta u) owned eff-bind)]
+        (let [eff-bind (if (< binding 0) (: 1 u8) (cast u8 binding))
+              sid (asm/sym-add-undef! (.ta u) name eff-bind)]
           (when (and (or (.arm-linux u) (.x64 u)) (= binding 0))
             (set! (.local-address (asm/sym-at (.ta u) sid)) true))
-          (insert! (mut (field u sym-map)) owned sid)
+          (insert! (mut (field u sym-map)) name sid)
           (cast i64 sid))))))
 
 ;; The number of a symbol already named in this unit, or -1.
@@ -123,8 +118,7 @@
 ;; Always creates a fresh unique local symbol (for string literals, static locals, etc.)
 (defn sym-fresh-local [(h i64) (name String)] (-> i64)
   (let [u (get-unit h)
-        owned (copy-to-malloc name)
-        sid (asm/sym-add-undef! (.ta u) owned (: 0 u8))]
+        sid (asm/sym-add-undef! (.ta u) name (: 0 u8))]
     (cast i64 sid)))
 
 ;; Global data emission: sect 1=CONST, 2=CSTRING, 3=DATA, 4=DATA_CONST, 5=BSS
@@ -187,7 +181,7 @@
       (cir/func-free! (.func u))
       (alloc/destroy [cir/Func] (malloc-allocator) (.func u)))
     (let [f (box! (malloc-allocator) cir/Func (cir/Func::new))]
-      (set! (.name f) (copy-to-malloc name))
+      (set! (.name f) name)
       (set! (.func u) f)
       (set! (.has-func u) true)
       0)))
@@ -546,7 +540,7 @@
                   (do (store! (field ts sec) epoch) (gmtime_r (field ts sec) tm)))]
     (if (or (= (primitive/cast i64 value) 0) (!= (strftime buf 32 c"%b %e %Y %H:%M:%S" value) 20))
         ""
-        (copy-to-malloc (str/from-cstr buf)))))
+        (loom/copy-text-into (loom/heap) (str/from-cstr buf)))))
 
 ;;; A path the operating system gives for the running executable, into BUF of
 ;;; 4096 bytes when it needs room; null when it cannot say. Darwin's
@@ -579,7 +573,7 @@
         (let [resolved (path/realpath-rooted raw (primitive/cast (ptr i8) 0))]
           (if (= (primitive/cast i64 resolved) 0)
               ""
-              (let [s (copy-to-malloc (str/from-cstr resolved))]
+              (let [s (loom/copy-text-into (loom/heap) (str/from-cstr resolved))]
                 (primitive/free resolved)
                 s))))))
 
@@ -596,7 +590,7 @@
   (let [out (loom/new-list [String])]
     (for i (range 0 (cast i64 argc))
       (let [p (load (index argv i))
-            s (copy-to-malloc (str/from-cstr p))]
+            s (loom/copy-text-into (loom/heap) (str/from-cstr p))]
         (loom/push out s)))
     out))
 
@@ -607,7 +601,7 @@
     (= r (: 0 i32))))
 
 (defn read-stdin [] (-> String)
-  (match (io/read-to-string (malloc-allocator) (io/stdin))
+  (match (io/read-to-string (loom/heap) (io/stdin))
     (Ok [s] s)
     (Err [_] (do (eprintln "stogir-cc: cannot read stdin") (exit (: 1 i32))))))
 
@@ -641,7 +635,7 @@
 (defn host-target [] (-> String) (host-target-name))
 
 (defn working-directory [] (-> String)
-  (match (os/current-dir (malloc-allocator))
+  (match (os/current-dir (loom/heap))
     (Ok [s] s)
     (Err [_] "")))
 
@@ -649,7 +643,7 @@
   (let [c (str/to-cstr (malloc-allocator) name)
         p (getenv c)]
     (primitive/free (primitive/cast (ptr i8) c))
-    (if (= (primitive/cast i64 p) 0) "" (copy-to-malloc (str/from-cstr p)))))
+    (if (= (primitive/cast i64 p) 0) "" (loom/copy-text-into (loom/heap) (str/from-cstr p)))))
 
 (defn parse-f32 [(s String)] (-> f64)
   (let [c (str/to-cstr (malloc-allocator) s)
@@ -759,6 +753,6 @@
 (extern mkstemp :cc (cc/C) [(ptr i8)] (-> i32))
 (extern close :cc (cc/C) [i32] (-> i32))
 (defn temporary-file [] (-> String)
-  (let [path (str/to-cstr (malloc-allocator) "/tmp/stogir-XXXXXX")
+  (let [path (str/to-cstr (loom/heap) "/tmp/stogir-XXXXXX")
         fd (mkstemp path)]
     (if (< fd 0) "" (do (close fd) (str/from-cstr path)))))

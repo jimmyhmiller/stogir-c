@@ -127,6 +127,11 @@ test Clang gets wrong carries a `// clang-wrong:` line saying why, and is
 compared with the `.expected` file beside it instead; `// link-linux:` names the
 libraries a test needs on Linux.
 
+On x86-64 Linux, run `python3 tools/check_memory.py` with Valgrind installed
+to check the compiler for invalid memory accesses and definite leaks during
+preprocessing, code generation and multi-file builds. Set `STOGIR_CC` to
+check a different build.
+
 ## Verification
 
 On x86-64 Linux the current release build passed **118/118** checks in

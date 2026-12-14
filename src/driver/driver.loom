@@ -340,6 +340,14 @@ fn integer_macros(macros: List[Text], mac: bool, bits: i64, short_wchar: bool) {
 }
 
 fn run(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
+  // Arguments and shared options outlive each input's temporary arena.
+  let before = loom::heap_arena_open!();
+  let result = run_driver(argc, argv_raw);
+  loom::heap_arena_free!(loom::heap_arena_close!(before));
+  result
+}
+
+fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
   let args = be::argv_list(argc, argv_raw);
   if len(args) <= 1 {
     be::write_stderr("usage: stogir-cc [options] file.c ...");

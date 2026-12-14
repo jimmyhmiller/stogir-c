@@ -29,13 +29,13 @@
   (let [s (asm/sym-at a (cast u32 idx))
         n (.name s)]
     (if (= (len n) 0)
-        (let [(mut sb) (StringBuilder::new (malloc-allocator))]
+        (let [(mut sb) (StringBuilder::new (loom/heap))]
           (push-str! (mut sb) (if (.absolute-symbols a) ".L__stogir_" "L__stogir_"))
           (push-i64! (mut sb) idx)
           (finish! (mut sb)))
         (if (= (len prefix) 0)
             n
-            (let [(mut sb) (StringBuilder::new (malloc-allocator))]
+            (let [(mut sb) (StringBuilder::new (loom/heap))]
               (push-str! (mut sb) prefix)
               (push-str! (mut sb) n)
               (finish! (mut sb)))))))
@@ -68,8 +68,8 @@
 (defn emit-macho! [(a (ptr asm/Asm)) (vis (ArrayList u8)) (path String)] (-> bool)
   (let [nsyms (cast i64 (asm/sym-count a))
         ;; Decide which sections are active (always include SEC-TEXT as section 1)
-        (mut active) (ArrayList::new [i64] (malloc-allocator))
-        (mut sect-ord) (ArrayList::new [i64] (malloc-allocator))]
+        (mut active) (ArrayList::new [i64] (loom/heap))
+        (mut sect-ord) (ArrayList::new [i64] (loom/heap))]
     (for s (range 0 asm/SEC-COUNT) (push! (mut sect-ord) 0))
     (for s (range 0 asm/SEC-COUNT)
       (let [sec (asm/sect-at a s)
@@ -78,8 +78,8 @@
           (push! (mut active) s)
           (set! (mut sect-ord) s (len active)))))
     ;; Sort symbols: local defined -> external defined -> undefined
-    (let [(mut order) (ArrayList::new [i64] (malloc-allocator))
-          (mut sym-map) (ArrayList::new [i64] (malloc-allocator))
+    (let [(mut order) (ArrayList::new [i64] (loom/heap))
+          (mut sym-map) (ArrayList::new [i64] (loom/heap))
           (mut nlocal) 0
           (mut nextdef) 0
           (mut nundef) 0]
@@ -105,7 +105,7 @@
       ;; Build string table
       (let [(mut strtab) (buf/Buf::new)
             strp (primitive/cast (ptr buf/Buf) (mut strtab))
-            (mut str-offs) (ArrayList::new [i64] (malloc-allocator))]
+            (mut str-offs) (ArrayList::new [i64] (loom/heap))]
         (buf/emit8! strp (: 0 u8))
         (for i (range 0 (len order))
           (let [orig (get order i)
@@ -117,9 +117,9 @@
         (buf/align-to! strp 8)
         ;; Group relocations per active section and patch inline addends for R-ABS64
         (let [nsects (len active)
-              (mut sec-data) (ArrayList::new [buf/Buf] (malloc-allocator))
-              (mut sec-relocs) (ArrayList::new [buf/Buf] (malloc-allocator))
-              (mut sec-nrelocs) (ArrayList::new [i64] (malloc-allocator))]
+              (mut sec-data) (ArrayList::new [buf/Buf] (loom/heap))
+              (mut sec-relocs) (ArrayList::new [buf/Buf] (loom/heap))
+              (mut sec-nrelocs) (ArrayList::new [i64] (loom/heap))]
           (for k (range 0 nsects)
             (let [s (get active k)
                   sec (asm/sect-at a s)
@@ -176,9 +176,9 @@
           (let [seg-cmd-size (+ 72 (* 80 nsects))
                 sizeofcmds (+ seg-cmd-size (+ 24 (+ 24 80)))
                 data-start (align-up (+ 32 sizeofcmds) 16)
-                (mut sec-vmaddr) (ArrayList::new [i64] (malloc-allocator))
-                (mut sec-fileoff) (ArrayList::new [i64] (malloc-allocator))
-                (mut sec-size) (ArrayList::new [i64] (malloc-allocator))
+                (mut sec-vmaddr) (ArrayList::new [i64] (loom/heap))
+                (mut sec-fileoff) (ArrayList::new [i64] (loom/heap))
+                (mut sec-size) (ArrayList::new [i64] (loom/heap))
                 (mut vm) 0
                 (mut foff) data-start]
             ;; Non-BSS sections first for file layout; BSS gets vmaddr at end
@@ -200,7 +200,7 @@
             (let [filesize (- foff data-start)
                   vmsize vm
                   (mut rel-cursor) (align-up foff 8)
-                  (mut sec-reloff) (ArrayList::new [i64] (malloc-allocator))]
+                  (mut sec-reloff) (ArrayList::new [i64] (loom/heap))]
               (for k (range 0 nsects)
                 (let [nr (get sec-nrelocs k)]
                   (if (> nr 0)
@@ -368,8 +368,8 @@
   ;; then .symtab, .strtab, .note.GNU-stack, .shstrtab
   (let [nsyms (cast i64 (asm/sym-count a))
         ;; Order symbols: local first (required by ELF spec), then global/weak
-        (mut order) (ArrayList::new [i64] (malloc-allocator))
-        (mut sym-map) (ArrayList::new [i64] (malloc-allocator))
+        (mut order) (ArrayList::new [i64] (loom/heap))
+        (mut sym-map) (ArrayList::new [i64] (loom/heap))
         ;; Kernel switch tables reference anonymous symbols in .rodata
         ;; and .text. As in GAS, relocate against one STT_SECTION per
         ;; section and carry the full offset in the addend.
@@ -406,7 +406,7 @@
     ;; Build .strtab
     (let [(mut strtab) (buf/Buf::new)
           strp (primitive/cast (ptr buf/Buf) (mut strtab))
-          (mut str-offs) (ArrayList::new [i64] (malloc-allocator))]
+          (mut str-offs) (ArrayList::new [i64] (loom/heap))]
       (buf/emit8! strp (: 0 u8))
       (for i (range 0 (len order))
         (let [orig (get order i)
@@ -414,8 +414,8 @@
           (push! (mut str-offs) (.len strtab))
           (emit-cstr! strp nm)))
       ;; Build per-section .rela buffers
-      (let [(mut rela-bufs) (ArrayList::new [buf/Buf] (malloc-allocator))
-            (mut rela-counts) (ArrayList::new [i64] (malloc-allocator))]
+      (let [(mut rela-bufs) (ArrayList::new [buf/Buf] (loom/heap))
+            (mut rela-counts) (ArrayList::new [i64] (loom/heap))]
         (for _ (range 0 asm/SEC-COUNT)
           (push! (mut rela-bufs) (buf/Buf::new))
           (push! (mut rela-counts) 0))
@@ -470,7 +470,7 @@
               (buf/emit64! symp (if (and is-def (not section)) (cast u64 (.off s)) (: 0 u64)))
               (buf/emit64! symp (if (and is-def (not section)) (cast u64 (.size s)) (: 0 u64)))))
           ;; Count active rela sections
-          (let [(mut rela-sects) (ArrayList::new [i64] (malloc-allocator))]
+          (let [(mut rela-sects) (ArrayList::new [i64] (loom/heap))]
             (for s (range 0 asm/SEC-COUNT)
               (when (> (get rela-counts s) 0) (push! (mut rela-sects) s)))
             ;; Section indices:
@@ -486,12 +486,12 @@
                   shnum (+ 11 nrela)
                   (mut shstr) (buf/Buf::new)
                   shsp (primitive/cast (ptr buf/Buf) (mut shstr))
-                  (mut sh-names) (ArrayList::new [i64] (malloc-allocator))]
+                  (mut sh-names) (ArrayList::new [i64] (loom/heap))]
               (buf/emit8! shsp (: 0 u8))
               (for s (range 0 asm/SEC-COUNT)
                 (push! (mut sh-names) (.len shstr))
                 (emit-cstr! shsp (elf-sect-name s)))
-              (let [(mut rela-name-offs) (ArrayList::new [i64] (malloc-allocator))]
+              (let [(mut rela-name-offs) (ArrayList::new [i64] (loom/heap))]
                 (for k (range 0 nrela)
                   (push! (mut rela-name-offs) (.len shstr))
                   (emit-cstr! shsp (elf-rela-name (get rela-sects k))))
@@ -506,8 +506,8 @@
                         ;; Lay out file contents after 64-byte ELF header
                         (let [(mut out) (buf/Buf::new)
                               op (primitive/cast (ptr buf/Buf) (mut out))
-                              (mut sec-offs) (ArrayList::new [i64] (malloc-allocator))
-                              (mut rela-offs) (ArrayList::new [i64] (malloc-allocator))]
+                              (mut sec-offs) (ArrayList::new [i64] (loom/heap))
+                              (mut rela-offs) (ArrayList::new [i64] (loom/heap))]
                           ;; Reserve 64 bytes for ELF header
                           (for _ (range 0 64) (buf/emit8! op (: 0 u8)))
                           ;; Emit 6 sections
@@ -654,7 +654,7 @@
   (push-str! (mut sb) "'"))
 
 (defn run-cmd [(args (loom/List String))] (-> i64)
-  (let [(mut sb) (StringBuilder::new (malloc-allocator))]
+  (let [(mut sb) (StringBuilder::new (loom/heap))]
     (for i (range 0 (len args))
       (when (> i 0) (push-str! (mut sb) " "))
       (push-shell-quoted! (mut sb) (get args i)))
