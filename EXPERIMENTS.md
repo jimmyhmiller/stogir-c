@@ -17,6 +17,24 @@ at C revision `c17caab` gave a geometric mean compile speedup of 6.92×
 and a runtime ratio of 1.004×. Individual runtime ratios ranged from
 0.957× to 1.070×. The SQLite result below is a separate workload.
 
+To record scheduling effects, keep both clocks from the same runs.
+
+```sh
+taskset -c 11 python3 tools/compare.py --clang clang-20 --repeat 53 \
+  --cpu-time --json short.json
+```
+
+The default summary uses elapsed time. `--cpu-time` reports user and
+system time consumed by the child processes, including the assembler.
+The JSON retains both clocks for every timed sample, the program sources,
+versions, CPU affinity where available and the SHA-256 of each executable.
+Linking uses Clang for both objects and is outside the timings.
+On C `599109f` and backend `06af7ec`, the mean compile speedup was
+6.48× by CPU time and 6.22× by elapsed time. Both clocks gave 0.981×
+Clang's runtime. These are geometric means of the seven per-program
+ratios of median times. A prior 1.83× elapsed-time result for binary
+trees did not recur. Both executables matched their earlier hashes.
+
 ## Does the C inliner duplicate large bodies?
 
 Run `python3 tools/probe_inlining.py --clang clang-20` on Linux x86-64.

@@ -19,6 +19,7 @@ import bench_lua
 import check_branches
 import check_fields
 from check_word_loops import SEEDS, SIZES, WORDS, check, verify
+import compare
 import compare_cpython as cpython
 from compare_host import phases, read_steps
 from compare_hybrid import audit, groups
@@ -36,6 +37,17 @@ CLANG = os.getenv("CLANG", "clang")
 
 
 class Analysis(unittest.TestCase):
+    def test_compiler_timings(self):
+        commands = [["a"], ["b"]]
+        rows = [(b"ok", {"wall_ms": i + 5, "cpu_ms": i}) for i in (101, 100, 2, 1, 3, 4)]
+        with patch.object(compare, "timed", side_effect=rows):
+            samples = compare.measure(commands, 2, check_output=True)
+        self.assertEqual(compare.medians(samples, "cpu_ms"), [2, 3])
+        self.assertEqual(compare.medians(samples, "wall_ms"), [7, 8])
+        with patch.object(compare, "timed", side_effect=rows[:-1] + [(b"bad", {})]):
+            with self.assertRaisesRegex(SystemExit, "printed"):
+                compare.measure(commands, 2, check_output=True)
+
     def test_lua_every_output(self):
         paths = {"clang": "a", "stogir": "b"}
         ok = ({"cpu_s": 0.125}, "42\n", "")
