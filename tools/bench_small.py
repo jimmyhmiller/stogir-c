@@ -21,6 +21,7 @@ from user_counters import parse_counters, perf_command
 ROOT = Path(__file__).resolve().parents[1] / "benchmarks" / "small"
 DISPATCH = {"for": [], "while": ["-DWHILE"], "goto": ["-DTHREADED"]}
 INDEX = {"word": [], "wide": ["-DWIDE"]}
+ADD = {"plain": [], "restrict": ["-DINDEPENDENT"]}
 PARSE = {"checked": [], "local": ["-DLOCAL"], "trusted": ["-DTRUSTED"]}
 CASES = {
     "return": {"assigned": [], "initialized": ["-DINIT"], "direct": ["-DDIRECT"]},
@@ -31,6 +32,10 @@ CASES = {
     "sum": {"index": [], "countdown": ["-DCOUNTDOWN"], "end": ["-DLIMIT"]},
     "columns": {"four": [], "skip": ["-DSKIP"], "one": ["-DONE"]},
     "heap": {"selected": [], "direct": ["-DDIRECT"]},
+    "add": ADD,
+    "add-short": ADD,
+    "add-eight": ADD,
+    "recurrence": {"serial": [], "pair": ["-DPAIR"]},
     "index": INDEX,
     "index-short": INDEX,
     "index-exact": INDEX,
@@ -44,6 +49,8 @@ CASES = {
 }
 DRIVERS = {
     "mixed": ("dispatch", ["-DMIXED"]),
+    "add-short": ("add", ["-DSHORT"]),
+    "add-eight": ("add", ["-DEIGHT"]),
     "index-short": ("index", ["-DSHORT"]),
     "index-exact": ("index", ["-DEXACT"]),
     "index-tiny": ("index", ["-DTINY"]),

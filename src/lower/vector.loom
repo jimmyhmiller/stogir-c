@@ -722,6 +722,11 @@ fn compare_word(env: TypeEnv, p: Plan, op: i64, x: Expr, y: Expr, taken: List[bo
     if left.must >= right.may or covers(p, first, last, taken, 2) {
       return EInt(if strict { 0 } else { 1 }, TyUInt, ln);
     }
+    // The lowest possible set bit is a lower bound on any nonzero
+    // value. Below it, the comparison is just a test for zero.
+    if left.may < (right.may & (0 - right.may)) {
+      return equal_word(if strict { BIN_NE } else { BIN_EQ }, last, 0, ty, ln);
+    }
     // A subset can differ from its superset only by being smaller.
     if covers(p, last, first, taken, 2) {
       return EBin(if strict { BIN_NE } else { BIN_EQ }, x, y, TyInt, ln);
@@ -939,6 +944,7 @@ fn cancel_word(p: Plan, op: i64, x: Expr, y: Expr, taken: List[bool], ln: i64) -
     // x - (x - b) and x ^ (x ^ b) leave just b.
     if inner == op and same_word(p, x, first, taken) { return last; }
     if inner == BIN_SUB and op == BIN_SUB {
+      if literal(x) == 0 { return EBin(BIN_SUB, last, first, TyUInt, ln); }
       if let EBin(sub, base, v, _, _) = x {
         if sub == BIN_SUB and same_word(p, base, first, taken) { return EBin(BIN_SUB, last, v, TyUInt, ln); }
       }
@@ -1111,9 +1117,47 @@ fn fold_bits(env: TypeEnv, p: Plan, e: Expr, taken: List[bool], want: i64) -> Ex
           }
         }
       }
+      // Modulo two, multiplication is AND. In particular, squaring
+      // a word preserves its low bit.
+      if op == BIN_MUL and want == 1 {
+        if same_word(p, x, y, taken) { return x; }
+        return EBin(BIN_BAND, x, y, TyUInt, ln);
+      }
       if op == BIN_MUL { return multiply_word(p, x, y, taken, ln); }
       if op == BIN_ADD and l == 0 { return y; }
       if (op == BIN_ADD or op == BIN_SUB) and r == 0 { return x; }
+      if op == BIN_ADD or op == BIN_SUB {
+        // Adding or subtracting an odd word toggles bit zero.
+        if want == 1 and (l >= 0 or r >= 0) {
+          let value = if l >= 0 { y } else { x };
+          let fixed = if l >= 0 { l } else { r };
+          if (fixed & 1) == 0 { return value; }
+          if comparison(value) { return invert_test(value); }
+        }
+        // If y is a multiple of 2^k, so is -y. Adding an unsigned
+        // x below 2^k cannot carry into the observed high bits.
+        if (want & 1) == 0 {
+          let low = low_bits(possible_bits(x));
+          if (low & want) == 0 and (low & possible_bits(y)) == 0 {
+            if op == BIN_ADD { return y; }
+            return EBin(BIN_SUB, EInt(0, TyUInt, ln), y, TyUInt, ln);
+          }
+        }
+        // Factor a common multiplier once. Multiplication by a
+        // predicate is already a single mask operation.
+        if let EBin(first, a, b, _, _) = x {
+          if first == BIN_MUL and possible_bits(a) > 1 and possible_bits(b) > 1 {
+            for factor in [a, b] {
+              if let Some(other) = without_term(p, BIN_MUL, y, factor, taken) {
+                if possible_bits(other) <= 1 { break; }
+                let term = if same_word(p, factor, a, taken) { b } else { a };
+                let sum = EBin(op, term, other, TyUInt, ln);
+                return multiply_word(p, sum, factor, taken, ln);
+              }
+            }
+          }
+        }
+      }
       if op == BIN_ADD {
         // The low bit of addition is XOR. Two equal addends cancel.
         if want == 1 {
@@ -1201,6 +1245,25 @@ fn fold_word(env: TypeEnv, p: Plan, e: Expr, taken: List[bool]) -> Expr {
 // After word_expr has checked every operand, only a stream load
 // can change from one iteration to the next.
 fn invariant_word(e: Expr) -> bool { invariant_tree(e, -1) }
+
+fn word_leaf(e: Expr) -> bool {
+  match e {
+    EDeref(_, _, _) | EVar(_, _, _, _, _, _, _) | EInt(_, _, _) => true
+    _ => false
+  }
+}
+
+// A copy or one elementary operation can be repeated in the
+// eight-word remainder without duplicating a large expression.
+fn simple_store(e: Expr) -> bool {
+  match e {
+    EDeref(_, _, _) => true
+    EBin(op, x, y, _, _) if op == BIN_ADD or op == BIN_SUB or op == BIN_BAND or
+        op == BIN_BOR or op == BIN_BXOR or op == BIN_SHL or op == BIN_SHR =>
+      word_leaf(x) and word_leaf(y)
+    _ => false
+  }
+}
 
 // Reassociation queries each subtree. Bound its lookahead to avoid
 // repeatedly walking long products. A single whole-loop query uses -1.

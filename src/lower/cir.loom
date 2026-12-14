@@ -2355,7 +2355,12 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
   let start = vector_pointer(lo, index);
   let limit = be::addi(u, lower_expr(lo, p.bound), if p.inclusive { 1 } else { 0 });
   let remaining = be::op2(u, OP_SUB, T_I64, limit, start, 0, 0);
-  let half_group = p.indexed and group == 64;
+  // The folded value of a fill no longer reads a source stream.
+  let fill = p.words and not p.indexed and not reduction and vec::invariant_word(p.expression);
+  // Limit the extra copy of the body to simple stores and to the
+  // indexed case where two induction vectors are already available.
+  let half_group = group == 64 and (p.indexed or
+    (p.words and not reduction and not fill and vec::simple_store(p.expression)));
   let minimum = if half_group { 8 } else { lanes };
   var ok = has_iterations(lo, start, limit, remaining, minimum, unsigned);
   if wide and not unsigned {
@@ -2373,9 +2378,7 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
       other => return other
     }
   }
-  // The folded value of a fill no longer reads a source stream.
-  let fill = p.words and not p.indexed and not reduction and vec::invariant_word(p.expression);
-  if not reduction and not fill and not p.indexed {
+  if not reduction and not fill and not p.indexed and not half_group {
     let dest = vector_pointer(lo, p.dest);
     for id in p.sources {
       if restricted_stream(lo, p.dest, id) { continue; }
@@ -2428,9 +2431,7 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
   var filled = -1;
   let indices = List[i64]();
   var stride = -1;
-  if p.indexed {
-    // The first group contains start + [0,1,2,3], start + [4,5,6,7],
-    // and so on. Advance each vector independently in unsigned lanes.
+  if p.indexed or half_group {
     let pre = be::new_block(u);
     be::condbr(u, ok, pre, tail);
     be::set_block(u, pre);
@@ -2445,15 +2446,19 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
         be::set_block(u, passed);
       }
     }
-    let bits = be::op1(u, OP_BITCAST, T_F32, start, 0, 0);
-    let base = be::op1(u, OP_VSPLAT32, T_V128, bits, 0, 0);
-    for k in 0..(group / 16) {
-      let v = be::new_var(u, T_V128);
-      indices.push(v);
-      let pattern = word_series(lo, k * 4, 1);
-      be::def_var(u, v, be::op2(u, OP_VADD32, T_V128, base, pattern, 0, 0));
+    if p.indexed {
+      // The first group contains start + [0,1,2,3], start + [4,5,6,7],
+      // and so on. Advance each vector independently in unsigned lanes.
+      let bits = be::op1(u, OP_BITCAST, T_F32, start, 0, 0);
+      let base = be::op1(u, OP_VSPLAT32, T_V128, bits, 0, 0);
+      for k in 0..(group / 16) {
+        let v = be::new_var(u, T_V128);
+        indices.push(v);
+        let pattern = word_series(lo, k * 4, 1);
+        be::def_var(u, v, be::op2(u, OP_VADD32, T_V128, base, pattern, 0, 0));
+      }
+      stride = word_vector(lo, lanes);
     }
-    stride = word_vector(lo, lanes);
     if half_group {
       let full = be::op2(u, OP_ICMP, T_I64, size, be::iconst(u, 0), P_NE, 0);
       be::condbr(u, full, head, done);
@@ -2575,8 +2580,8 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
   }
   var processed = end;
   if half_group {
-    // The first two index vectors now hold exactly the next eight positions.
-    // A partial group reuses them without another splat or induction loop.
+    // Finish eight more words when possible. Indexed stores reuse
+    // the first two index vectors without another induction loop.
     let count = be::op2(u, OP_AND, T_I64, remaining, be::iconst(u, 8), 0, 0);
     let eight = be::new_block(u);
     let finish = be::new_block(u);

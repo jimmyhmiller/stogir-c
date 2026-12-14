@@ -256,7 +256,8 @@ class Analysis(unittest.TestCase):
                     list(saved_cases(path))
 
     def test_replay(self):
-        for filename, count in (("word_cases.json", 24), ("mask_cases.json", 32)):
+        for filename, count in (("word_cases.json", 24), ("mask_cases.json", 32),
+                                ("loop_cases.json", 12)):
             words = DRIVER.with_name(filename)
             reduced_words = dict(saved_cases(words))
             self.assertEqual(len(reduced_words), count)
@@ -370,6 +371,10 @@ class Compiled(unittest.TestCase):
                                ("sum", "108302075773679216"),
                                ("columns", "58135838720"),
                                ("heap", "3338665984"),
+                               ("add", "3519676416"),
+                               ("add-short", "782237696"),
+                               ("add-eight", "994050048"),
+                               ("recurrence", "16907786410674536975"),
                                ("index", "3074555904"),
                                ("index-short", "1323302912"),
                                ("index-exact", "3388997632"),

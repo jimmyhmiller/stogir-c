@@ -1742,6 +1742,51 @@ python3 tools/fuzz_perf.py --cc out/bin/stogir-cc --baseline "$BEFORE" \
   --replay out/word-predicates.json --out out/word-predicates
 ```
 
+### Word arithmetic and loop-carried values
+
+[Twelve small loops](tools/loop_cases.json) preserve both wins and
+remaining slow cases. The first eight are reductions from an expression
+search starting at 1835008. The last four are distinct running sums
+from a search starting at 1835776. They were selected for slow generated
+code. Report their results separately from whole-program benchmarks.
+
+```sh
+python3 tools/fuzz_perf.py --cc out/bin/stogir-cc --baseline "$BEFORE" \
+  --clang clang-20 --reps 24000 --confirm 21 --perf \
+  --replay tools/loop_cases.json --out out/loop-replay
+python3 tools/bench_small.py --case add --case add-short --case add-eight \
+  --case recurrence --cc out/bin/stogir-cc --before "$BEFORE" \
+  --clang clang-20 --repeat 17 --perf --json out/loop-lengths.json
+```
+
+* In 1835513 only bit zero of a square survives. At that bit the
+  square equals its input. In 1835322 two products share a factor.
+  Factoring it out saves one packed multiply per vector.
+* In 1835468 the subtrahend is a multiple of 2048. Negating it
+  preserves that property, and adding zero or one cannot affect
+  the high bits. [The correctness test](tests/87_word_factors.c)
+  reverses the operands too, where borrowing does matter.
+* In 1836097 the same value appears twice in a chain of XORs.
+  Removing both occurrences shortens the path to the next iteration.
+  Replay this case with different backend builds.
+
+The addition cases use the same source with and without `restrict`.
+The eight-element version isolates the entry threshold. The short
+version cycles through lengths 1–32 and the long version through
+993–1024. For simple stores a 16-word body can finish another eight
+words in two vectors. This duplicates part of the body, so compare
+code sizes as well as cycles.
+
+The [recurrence benchmark](benchmarks/small/recurrence.c) changes only
+the grouping of three unsigned addends. In one x86-64 trial of 17 rounds
+and four placements, both Stogir versions executed 126.46 million
+instructions. Adding the last two results first took 67.28 million
+cycles. Adding the older result to the new input first took 35.21
+million cycles. Clang 20 took 42.79 and 42.89 million cycles. In the
+second grouping, one addition can start before the newest result is
+available. Inspect the unrolled body to see whether the generated code
+preserves that independence.
+
 ### Check correctness on a larger sample
 
 ```sh
