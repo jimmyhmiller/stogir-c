@@ -587,7 +587,7 @@ fn literal_load(env: TypeEnv, p: Expr, off: i64, ty: CType) -> ConstVal {
       if not n.ok or n.is_addr or n.is_float or step <= 0 or step > 4096 or n.iv < 0 or n.iv > 4096 { return cv_fail(); }
       literal_load(env, base, off + n.iv * step, ty)
     }
-    EAddr(ECompoundLit(items, size, t, _), _, _) => {
+    EAddr(ECompoundLit(items, size, t, _, _), _, _) => {
       let n = type_size(env, ty);
       if n <= 0 or n > 8 or size > 4096 or off < 0 or off > size - n or is_volatile_ty(t)
           or is_atomic_object_ty(t) or is_volatile_ty(ty) or is_atomic_object_ty(ty) { return cv_fail(); }
@@ -852,6 +852,123 @@ fn math_constant(env: TypeEnv, stem: Text, args: List[Expr], ty: CType) -> Const
   math_result(env, mp::evaluate("mpfr_{op}", kind, bits, math_argument(x), b, c, exponent), ty)
 }
 
+// Check the value before implicit assignment conversion. An explicit
+// cast has already changed the source type and value.
+fn constexpr_component(env: TypeEnv, v: ConstVal, from: CType, to: CType) -> bool {
+  if types_compat(env, from, to) { return true; }
+  let w = cv_cast(env, v, from, to);
+  if not w.ok { return false; }
+  let x = cv_to_x80(env, v, from);
+  let y = cv_to_x80(env, w, to);
+  if x80_is_nan(x) {
+    // Narrowing or widening a signaling NaN can change its class.
+    if not cv_is_ld(v) and (be::f64_bits(v.fv) & 0x8000000000000) == 0 { return false; }
+    return x80_is_nan(y);
+  }
+  x80_cmp(x, y) == 0
+}
+
+// In an integer constant expression a floating constant can be
+// the immediate operand of a cast to an integer. Casting a floating
+// computation or another floating cast is a different case.
+fn integer_operands(e: Expr) -> bool {
+  match e {
+    ECast(x, to, _) if is_floating(expr_ty(x)) =>
+      is_integer(to) and match x {
+        EFloat(_, _, _, _) | EVar(_, _, _, _, _, _, _) | EMember(_, _, _, _, _, _, _, _, _, _)
+          | ECompoundLit(_, _, _, _, Some(_)) => true
+        _ => false
+      }
+    ECast(x, _, _) | EUnary(_, x, _, _) => integer_operands(x)
+    EBin(_, x, y, _, _) => integer_operands(x) and integer_operands(y)
+    ECond(c, x, y, _, _) => integer_operands(c) and integer_operands(x) and integer_operands(y)
+    _ => not is_floating(expr_ty(e))
+  }
+}
+
+fn constexpr_conversion(env: TypeEnv, e: Expr, target: CType) -> bool {
+  let source = unqual(expr_ty(e));
+  if not is_arithmetic(source) or not is_arithmetic(target) { return true; }
+  if is_complex_ty(source) and not is_complex_ty(target) { return false; }
+  if is_integer(target) and (not is_integer(source) or not integer_operands(e)) { return false; }
+  let from = real_type(source);
+  let to = real_type(target);
+  if types_compat(env, from, to) { return true; }
+  let v = eval_const(env, e);
+  if not v.ok or v.is_addr or not constexpr_component(env, v, from, to) { return false; }
+  if let Some(im) = v.imag { return constexpr_component(env, im, from, to); }
+  true
+}
+
+// Named constants keep their backing objects for address and lvalue
+// uses. Only constant evaluation looks through to the initializer.
+fn constexpr_object(env: TypeEnv, e: Expr) -> Option[ConstantObject] {
+  if not env.c23 { return None; }
+  match e {
+    EVar(name, _, global, false, false, _, _)
+        if global or (len(name) > 12 and loom::slice_text(name, 0, 12) == ".Lconstexpr.") => env.constexpr_objects.find(name)
+    ECompoundLit(_, _, _, _, obj) => obj
+    EMember(base, false, off, false, _, _, _, _, ty, _) if is_record_ty(ty) => {
+      let src = match constexpr_object(env, base) { Some(xs) => xs, None => return None };
+      let result = List[InitItem]();
+      let size = type_size(env, ty);
+      for it in src.items {
+        if it.offset >= off and it.offset - off < size {
+          result.push(InitItem { offset: it.offset - off, ty: it.ty, reverse: it.reverse,
+            is_bitfield: it.is_bitfield, bit_offset: it.bit_offset, bit_width: it.bit_width, expr: it.expr });
+        }
+      }
+      let active = List[UnionSelection]();
+      for choice in src.active {
+        if choice.offset >= off and choice.offset - off < size {
+          active.push(UnionSelection { offset: choice.offset - off, tag: choice.tag, field: choice.field });
+        }
+      }
+      Some(ConstantObject { items: result, active: active })
+    }
+    _ => None
+  }
+}
+
+fn active_member(env: TypeEnv, e: Expr, tag: i64, field: i64) -> bool {
+  let obj = match constexpr_object(env, e) { Some(o) => o, None => return true };
+  // An implicitly initialized union selects its first named member.
+  let fs = env.tags[tag].fields;
+  var selected = 0;
+  while selected < len(fs) and fs[selected].is_bitfield and fs[selected].name == "" { selected += 1; }
+  for choice in obj.active {
+    if choice.offset == 0 and choice.tag == tag { selected = choice.field; }
+  }
+  field == selected
+}
+
+fn constexpr_read(env: TypeEnv, e: Expr, ty: CType) -> ConstVal {
+  if is_record_ty(ty) or is_array_ty(ty) { return cv_fail(); }
+  var root = e;
+  var offset = 0;
+  var position = 0;
+  var width = 0;
+  loop {
+    match root {
+      EMember(b, false, off, field, bit, bits, _, _, _, _) => {
+        offset += off;
+        if field { position = bit; width = bits; }
+        root = b;
+      }
+      _ => break
+    }
+  }
+  let items = match constexpr_object(env, root) { Some(obj) => obj.items, None => return cv_fail() };
+  for it in items {
+    if it.offset == offset and it.bit_offset == position and it.bit_width == width {
+      if not types_compat(env, unqual(it.ty), unqual(ty)) { return cv_fail(); }
+      return eval_const(env, it.expr);
+    }
+  }
+  // Unspecified members of an initialized aggregate are zero.
+  eval_const(env, EZero(unqual(ty), expr_line(e)))
+}
+
 fn eval_const(env: TypeEnv, e: Expr) -> ConstVal {
   match e {
     // Explicit string builtins can appear in static assertions. Respect
@@ -979,7 +1096,11 @@ fn eval_const(env: TypeEnv, e: Expr) -> ConstVal {
     }
     EZero(ty, _) => if is_x87_ty(env, ty) or is_quad_ty(ty) { cv_ld(x80_zero(false)) } else if is_floating(ty) { cv_float(0.0) } else { cv_int(0) }
     EStr(bytes, esz, _, _) => cv_str(bytes, esz, 0)
+    ECompoundLit(_, _, ty, _, Some(_)) => constexpr_read(env, e, ty)
     EVar(name, id, is_global, is_func, _, ty, _) => {
+      if env.c23 and not is_func and not is_array_ty(ty) and env.constexpr_objects.has?(name) {
+        return constexpr_read(env, e, ty);
+      }
       if env.reading_constants and is_const_ty(ty) and not is_volatile_ty(ty) {
         if is_global {
           if let Some(v) = env.init_constants.find(name) { return cv_int(v); }
@@ -998,7 +1119,9 @@ fn eval_const(env: TypeEnv, e: Expr) -> ConstVal {
       match v.imag { Some(i) => i, None => cv_fail() }
     }
     EMember(_, _, _, _, _, _, _, _, ty, _) => {
-      if is_array_ty(ty) { eval_addr_of(env, e) } else { cv_fail() }
+      if is_array_ty(ty) { eval_addr_of(env, e) }
+      else if env.c23 { constexpr_read(env, e, ty) }
+      else { cv_fail() }
     }
     EDeref(p, ty, _) => {
       if is_array_ty(ty) { eval_const(env, p) }
@@ -1220,7 +1343,7 @@ fn size_effects(e: Expr) -> bool {
     EMember(x, _, _, _, _, _, _, _, _, _) => size_effects(x)
     EBin(_, x, y, _, _) | EComma(x, y, _, _) => size_effects(x) or size_effects(y)
     ECond(c, x, y, _, _) => size_effects(c) or size_effects(x) or size_effects(y)
-    ECompoundLit(items, _, _, _) => {
+    ECompoundLit(items, _, _, _, _) => {
       for item in items { if size_effects(item.expr) { return true; } }
       false
     }
@@ -1525,7 +1648,7 @@ fn lvalue_bytes(env: TypeEnv, e: Expr, mode: i64) -> i64 {
         None => -1
       }
     }
-    ECompoundLit(_, n, _, _) => {
+    ECompoundLit(_, n, _, _, _) => {
       let bytes = type_size(env, ty);
       if n <= bytes { return bytes; }
       let end = flex_offset(env, ty) + (n - bytes);

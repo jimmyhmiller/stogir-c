@@ -769,15 +769,15 @@ fn emit_global(lo: Lowerer, g: GlobalVar) {
     if not cv.ok {
       // Handle file-scope compound literal `(T[]){ ... }` or `&(T){ ... }`
       match it.expr {
-        ECompoundLit(cl_items, cl_sz, cl_ty, _) => {
+        ECompoundLit(cl_items, cl_sz, cl_ty, _, _) => {
           let cl_sym = emit_anon_global(lo, cl_ty, cl_sz, cl_items);
           relocs.push(PendingReloc { off: it.offset, sym: cl_sym, addend: 0 });
         }
-        EAddr(ECompoundLit(cl_items, cl_sz, cl_ty, _), _, _) => {
+        EAddr(ECompoundLit(cl_items, cl_sz, cl_ty, _, _), _, _) => {
           let cl_sym = emit_anon_global(lo, cl_ty, cl_sz, cl_items);
           relocs.push(PendingReloc { off: it.offset, sym: cl_sym, addend: 0 });
         }
-        ECast(ECompoundLit(cl_items, cl_sz, cl_ty, _), _, _) => {
+        ECast(ECompoundLit(cl_items, cl_sz, cl_ty, _, _), _, _) => {
           let cl_sym = emit_anon_global(lo, cl_ty, cl_sz, cl_items);
           relocs.push(PendingReloc { off: it.offset, sym: cl_sym, addend: 0 });
         }
@@ -1707,7 +1707,7 @@ fn expr_writes_var(e: Expr, vid: i64) -> bool {
       false
     }
     EMember(b, _, _, _, _, _, _, _, _, _) => expr_writes_var(b, vid)
-    ECompoundLit(its, _, _, _) => {
+    ECompoundLit(its, _, _, _, _) => {
       for it in its { if expr_writes_var(it.expr, vid) { return true; } }
       false
     }
@@ -3941,7 +3941,7 @@ fn lower_lval_addr(lo: Lowerer, e: Expr) -> i64 {
         match base {
           // An lvalue's own storage, never a copy of its value (one an atomic record's read makes).
           EVar(_, _, _, _, _, _, _) | EDeref(_, _, _) | EMember(_, _, _, _, _, _, _, _, _, _)
-          | EStr(_, _, _, _) | ECompoundLit(_, _, _, _) => lower_lval_addr(lo, base)
+          | EStr(_, _, _, _) | ECompoundLit(_, _, _, _, _) => lower_lval_addr(lo, base)
           _ => lower_lval_or_temp(lo, base)
         }
       };
@@ -3951,7 +3951,7 @@ fn lower_lval_addr(lo: Lowerer, e: Expr) -> i64 {
       let sym = intern_bytes_const(lo, bytes, esz);
       be::sym_addr(u, sym, 0)
     }
-    ECompoundLit(items, sz, ty, _) => {
+    ECompoundLit(items, sz, ty, _, _) => {
       let slot = be::alloca(u, if sz < 1 { 1 } else { sz }, array_storage_align(lo.env, ty));
       emit_init_into(lo, slot, ty, items);
       slot
@@ -3972,7 +3972,7 @@ fn lower_lval_or_temp(lo: Lowerer, e: Expr) -> i64 {
   let u = lo.u;
   match e {
     EVar(_, _, _, _, _, _, _) | EDeref(_, _, _) | EMember(_, _, _, _, _, _, _, _, _, _)
-    | EStr(_, _, _, _) | ECompoundLit(_, _, _, _) => {
+    | EStr(_, _, _, _) | ECompoundLit(_, _, _, _, _) => {
       let ty = expr_ty(e);
       let addr = lower_lval_addr(lo, e);
       if aggregate_storage(ty) and segment_of(ty) != 0 { return segment_temp(lo, addr, ty); }
@@ -4144,7 +4144,7 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
         load_scalar(lo, addr, ty)
       }
     }
-    ECompoundLit(items, sz, ty, _) => {
+    ECompoundLit(items, sz, ty, _, _) => {
       let slot = be::alloca(u, if sz < 1 { 1 } else { sz }, array_storage_align(lo.env, ty));
       emit_init_into(lo, slot, ty, items);
       if aggregate_storage(ty) or is_array_ty(ty) { slot } else { load_scalar(lo, slot, ty) }

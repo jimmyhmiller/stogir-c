@@ -401,7 +401,7 @@ fn predict(f: Frame, e: Expr) -> Expr {
       if saved.ok { return fact(f, saved, t, l, e); }
       fact(f, fold::statement_value(f.env, f.globals, len(f.written), ss, result), t, l, e)
     }
-    ECompoundLit(items, _, t, l) if is_integer(t) and len(items) == 1 =>
+    ECompoundLit(items, _, t, l, _) if is_integer(t) and len(items) == 1 =>
       ECast(predict(f, items[0].expr), t, l)
     EUnary(3, x, t, l) if nonnull(f, x) or bounds::required(f.facts, x) != 0 => EInt(0, t, l)
     EUnary(op, x, t, l) => EUnary(op, predict(f, x), t, l)
@@ -1376,7 +1376,7 @@ fn address(f: Frame, e: Expr, off: i64) {
       if off != 0 { emit(f, "addl ${off},%eax"); }
     }
     EStr(bytes, n, _, _) => symbol_address(f, string_name(f, bytes, n), off)
-    ECompoundLit(items, sz, t, _) => {
+    ECompoundLit(items, sz, t, _, _) => {
       let a = type_align(f.env, t);
       let align = if f.env.code_bits == 32 and a > f.env.i386_stack_align { a } else { 0 };
       let pos = if align != 0 { reserve(f, sz + align - 4) } else { reserve_aligned(f, sz, a) };
@@ -2762,7 +2762,7 @@ fn inline_call(f: Frame, name: Text, args: List[Expr], specialized: Option[Stmt]
     // A compound literal passed by value has no caller-visible address.
     // Construct it directly in the parameter instead of making a second
     // copy whose lifetime extends to the end of the surrounding block.
-    if let ECompoundLit(items, sz, t, _) = args[i] {
+    if let ECompoundLit(items, sz, t, _, _) = args[i] {
       if is_record_ty(t) and sz == bytes and types_compat(f.env, t, abi_ty)
           and not is_volatile_ty(t) and not is_volatile_ty(abi_ty) {
         init_object(f, pos, 0, t, items);
@@ -3716,11 +3716,11 @@ fn expr(f: Frame, e: Expr) {
   match e {
     EInt(n, t, _) => imm_value(f, n, t)
     EZero(t, _) => imm_value(f, 0, t)
-    ECompoundLit(items, _, t, _) if (is_integer(t) or is_floating(t)) and len(items) == 1 => {
+    ECompoundLit(items, _, t, _, _) if (is_integer(t) or is_floating(t)) and len(items) == 1 => {
       expr(f, items[0].expr);
       cast_result(f, expr_ty(items[0].expr), t);
     }
-    EStr(_, _, _, _) | ECompoundLit(_, _, _, _) => address(f, e, 0)
+    EStr(_, _, _, _) | ECompoundLit(_, _, _, _, _) => address(f, e, 0)
     EVar(name, _, true, _, _, _, _) if len(name) > 0 and name[0] == '%' => {
       if name != "%eax" { emit(f, "movl {name},%eax"); }
     }

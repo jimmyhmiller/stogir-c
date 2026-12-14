@@ -4,6 +4,8 @@
 //   char=1, short=2, int=4, long=8, long long=8, ptr=8, float=4, double=8,
 //   long double=8, __int128=16, _Bool=1.
 
+use c.ast as ast;
+
 record FieldInfo {
   align: i64,         // effective alignment after packing and attributes
   name: Text,         // "" for anonymous struct/union or unnamed bitfield
@@ -198,6 +200,7 @@ record TypeEnv {
   completed_arrays: Map[Text, i64],
   // GNU static initializers can use previously initialized const integers.
   // These are not integer constant expressions in other contexts.
+  constexpr_objects: Map[Text, ast::ConstantObject],
   init_constants: Map[Text, i64],
   function_strings: Map[Text, List[i64]],
   local_constants: Map[i64, i64],
@@ -282,6 +285,7 @@ fn new_type_env(is_x64: bool, char_signed: bool) -> TypeEnv {
     lowering: false,
     flex_sizes: Map[Text, i64](),
     completed_arrays: Map[Text, i64](),
+    constexpr_objects: Map[Text, ast::ConstantObject](),
     init_constants: Map[Text, i64](),
     function_strings: Map[Text, List[i64]](),
     local_constants: Map[i64, i64](),

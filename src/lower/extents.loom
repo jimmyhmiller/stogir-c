@@ -478,7 +478,7 @@ fn scan(s: State, e: Expr) {
     ECond(c, x, y, _, _) => { scan(s, c); scan(s, x); scan(s, y); }
     ECall(c, args, _, _) => { scan(s, c); for arg in args { scan(s, arg); } }
     EAtomic(_, args, _, _, _) | EBuiltin(_, args, _, _) => { for arg in args { scan(s, arg); } }
-    ECompoundLit(items, _, _, _) => { for x in items { scan(s, x.expr); } }
+    ECompoundLit(items, _, _, _, _) => { for x in items { scan(s, x.expr); } }
     EStmtExpr(stmts, out, _, _) => {
       let mark = len(s.changes);
       for part in stmts { visit(s, part); }

@@ -724,7 +724,7 @@ fn other_uses(e: Expr, id: i64, members: bool) -> i64 {
       if let Some(x) = result { n += other_uses(x, id, members); }
       n
     }
-    ECompoundLit(items, _, _, _) => {
+    ECompoundLit(items, _, _, _, _) => {
       var n = 0;
       for it in items { n += other_uses(it.expr, id, members); }
       n

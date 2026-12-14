@@ -1086,6 +1086,33 @@ def test_multi_tu():
     return True, "PASS multi_tu (separate TUs, static isolation, #pragma once, -O0 & -O2)"
 
 
+def test_constexpr():
+    """Exercise C23 named constants, storage, linkage and diagnostic locations."""
+    directory = os.path.join(TESTS_DIR, "constexpr")
+    units = [os.path.join(directory, name) for name in ("objects.c", "other.c")]
+    invalid = os.path.join(directory, "invalid.c")
+    with tempfile.TemporaryDirectory() as td:
+        exe = os.path.join(td, "objects")
+        for opt in ("-O0", "-O2"):
+            result = run_cmd([STOGIR_CC, "-std=c23", opt, *units, "-o", exe])
+            if result.returncode:
+                return False, f"FAIL C23 constexpr link {opt}\n{result.stderr}"
+            result = run_cmd([exe])
+            if result.returncode:
+                return False, f"FAIL C23 constexpr {opt} returned {result.returncode}"
+        obj = os.path.join(td, "invalid.o")
+        result = run_cmd([STOGIR_CC, "-std=c23", "-c", invalid, "-o", obj])
+        if not result.returncode:
+            return False, "FAIL accepted invalid constexpr declarations"
+        with open(invalid) as source:
+            for number, line in enumerate(source, 1):
+                _, marker, text = line.partition("// error:")
+                if marker and not any(f":{number}: error:" in msg and text.strip() in msg
+                                      for msg in result.stderr.splitlines()):
+                    return False, f"FAIL constexpr line {number}, expected {text.strip()}\n{result.stderr}"
+    return True, "PASS C23 constexpr objects and diagnostics"
+
+
 def test_errors():
     """Each tests/errors/*.c violates a C11 constraint: stogir-cc must reject it with
     every `// expect-error:` message. Clang must reject it too (proving the test is
@@ -2120,7 +2147,7 @@ def main():
             test_unsigned_division, test_narrow_arithmetic, test_rotates, test_membership,
             test_x86_kernel_flags, test_kernel_masks, test_kernel_index, test_kernel_branches,
             test_trace_pc, test_fortify, test_stdin_deps, test_make_deps, test_debug_info, test_fenv,
-            test_errors,
+            test_constexpr, test_errors,
         ):
             ok, msg = extra()
             print(msg)

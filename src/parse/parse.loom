@@ -48,6 +48,7 @@ record Scope {
 }
 
 record DeclSpecs {
+  tag_mark: i64,
   uninitialized: bool,
   symbol: SymbolAttrs,
   cleanup: Text,
@@ -55,6 +56,7 @@ record DeclSpecs {
   ty: CType,
   storage: i64,
   infer: bool,
+  is_constexpr: bool,
   is_inline: bool,
   is_noreturn: bool,
   is_thread_local: bool,
@@ -102,6 +104,8 @@ record PendingJump {
 }
 
 record Parser {
+  tag_definitions: i64,
+  defining_constant: Text,
   // Read-only empty values. A declaration with no attributes, grouping
   // or suffixes can reuse them without allocating any of these objects.
   no_attrs: AttrInfo,
@@ -189,6 +193,7 @@ fn new_parser(toks: List[Token], env: TypeEnv) -> Parser {
   let scopes = List[Scope]();
   scopes.push(new_scope());
   let p = Parser {
+    tag_definitions: 0, defining_constant: "",
     no_attrs: empty_attrs(), no_levels: List[CType](), no_suffixes: List[DeclSuffix](),
     nested: nest::empty(),
     symbol_attrs: Map[Text, SymbolAttrs](),
@@ -1059,6 +1064,7 @@ fn is_type_start(p: Parser) -> bool {
   match t.kind {
     TkIdent => {
       let r = spec::keyword_role(t.text);
+      if p.env.c23 and t.text == "constexpr" { return true; }
       if r == 1 or r == 2 or r == 3 or r == 4 or r == 6 { return true; }
       if t.text == "_Alignas" or typeof_token(p, t.text)
          or t.text == "__attribute__" or t.text == "__attribute"
@@ -1166,8 +1172,10 @@ fn long_double_type(p: Parser) -> CType {
 }
 
 fn parse_decl_specs(p: Parser) -> DeclSpecs {
+  let mark = p.tag_definitions + len(p.env.tags);
   var storage = SC_NONE;
   var infer = false;
+  var is_constexpr = false;
   var is_inline = false;
   var is_noreturn = false;
   var is_tls = false;
@@ -1212,6 +1220,10 @@ fn parse_decl_specs(p: Parser) -> DeclSpecs {
     }
     if w == "__auto_type" { adv(p); infer = true; continue; }
     // Storage class
+    if p.env.c23 and w == "constexpr" {
+      if is_constexpr { p_err(p, t, "duplicate constexpr"); }
+      adv(p); is_constexpr = true; continue;
+    }
     if w == "typedef" { adv(p); storage = SC_TYPEDEF; continue; }
     if w == "extern" { adv(p); storage = SC_EXTERN; continue; }
     if w == "static" { adv(p); storage = SC_STATIC; continue; }
@@ -1404,7 +1416,12 @@ fn parse_decl_specs(p: Parser) -> DeclSpecs {
     attrs.symbol.noreturn = true;
   }
   let qualified = add_quals(vector_type(p, mode_type(p, ty, attrs.mode), attrs), q_const, q_vol, q_rest, q_atom);
+  if is_constexpr and (storage == SC_TYPEDEF or storage == SC_EXTERN or is_tls or (storage == SC_AUTO and not infer)) {
+    p_err(p, peek(p), "invalid storage class with constexpr");
+  }
   DeclSpecs {
+    tag_mark: mark,
+    is_constexpr: is_constexpr,
     ty: qualify_segment(p, qualified, segment),
     storage: storage,
     symbol: attrs.symbol,
@@ -1459,6 +1476,7 @@ fn parse_struct_or_union(p: Parser) -> CType {
     return if is_union { TyUnion(tid) } else { TyStruct(tid) };
   }
 
+  p.tag_definitions += 1;
   // Definition `{ ... }`: look up in CURRENT scope only (C11 §6.7.2.3p5)
   let tid = if tag_name != "" {
     if let Some(existing) = lookup_tag_cur(p, tag_name) {
@@ -1483,6 +1501,7 @@ fn parse_struct_or_union(p: Parser) -> CType {
       continue;
     }
     let ds = parse_decl_specs(p);
+    if ds.is_constexpr { p_err(p, peek(p), "constexpr is not permitted on a member"); }
     if eat(p, ";") {
       // Anonymous struct or union member (C11 §6.7.2.1p13)
       if is_record_ty(ds.ty) {
@@ -1675,6 +1694,16 @@ fn member_expr(p: Parser, t: Token, tid: i64, name: Text, e: Expr, arrow: bool, 
       return EMember(addr, true, fm.offset, fm.is_bitfield, fm.bit_offset, fm.bit_width, fm.align, fm.reverse, fm.ty, t.line);
     }
   }
+  // Inactive union members can be read at run time, but the named
+  // constant does not extend to them. Keep an ordinary address-based
+  // load so the evaluator cannot confuse members at the same offset.
+  if p.env.c23 and not arrow and p.env.tags[tid].is_union {
+    let field = field_index(p.env, p.env.tags[tid], name);
+    if not kconst::active_member(p.env, e, tid, field) {
+      let ptr = EAddr(e, TyPtr(expr_ty(e)), t.line);
+      return EMember(ptr, true, fm.offset, fm.is_bitfield, fm.bit_offset, fm.bit_width, fm.align, fm.reverse, fm.ty, t.line);
+    }
+  }
   EMember(e, arrow, fm.offset, fm.is_bitfield, fm.bit_offset, fm.bit_width, fm.align, fm.reverse, fm.ty, t.line)
 }
 
@@ -1727,6 +1756,7 @@ fn parse_enum(p: Parser) -> CType {
     tag.align = type_align(p.env, base);
   }
   if eat(p, "\{") {
+    p.tag_definitions += 1;
     var next_val = 0;
     var unsigned_high = false;
     var needs_u64 = false;
@@ -2024,6 +2054,7 @@ fn parse_param_list(p: Parser) -> DeclSuffix {
         break;
       }
       let pds = parse_decl_specs(p);
+      if pds.is_constexpr { p_err(p, peek(p), "constexpr is not permitted on a parameter"); }
       let pdr = parse_declarator(p, pds.ty, true, true);
       let pa = parse_gnu_attrs(p, pdr.attrs);
       if pds.ms_abi or pa.ms_abi { pdr.ty = with_ms_abi(pdr.ty); }
@@ -2229,7 +2260,9 @@ fn abstract_type(p: Parser, ds: DeclSpecs) -> CType {
 }
 
 fn parse_type_name(p: Parser) -> CType {
-  abstract_type(p, parse_decl_specs(p))
+  let ds = parse_decl_specs(p);
+  if ds.is_constexpr { p_err(p, peek(p), "constexpr requires an object definition"); }
+  abstract_type(p, ds)
 }
 
 // ============================================================================
@@ -2237,12 +2270,15 @@ fn parse_type_name(p: Parser) -> CType {
 // ============================================================================
 
 record ParsedInit {
+  constant: Option[ConstantObject],
   flex_bytes: i64,
   items: List[InitItem],
   inferred_ty: CType,
 }
 
 record InitBuilder {
+  constant: Option[ConstantObject],
+  is_constexpr: bool,
   // In a GNU range, only the designated initializer repeats. Following
   // entries after an elided brace continue from the final element.
   repeat: i64,
@@ -2259,6 +2295,19 @@ record InitBuilder {
 // including the elements now implicitly zero. Ordinary member designators
 // override just a single member, handled by push_init_override.
 fn reset_subobject(ib: InitBuilder, offset: i64, size: i64) {
+  // A replacement discards prior union selections too. An empty
+  // initializer can change the active member without storing any bytes.
+  if let Some(obj) = ib.constant {
+    var kept = 0;
+    for i in 0..len(obj.active) {
+      let choice = obj.active[i];
+      if choice.offset < offset or choice.offset - offset >= size {
+        if kept != i { obj.active[kept] = choice; }
+        kept += 1;
+      }
+    }
+    while len(obj.active) > kept { obj.active.pop(); }
+  }
   if offset > ib.max_off or size <= 0 { return; }
   // Interleaved rows of a designated table revisit lower offsets
   // without replacing anything. The index covers every starting byte,
@@ -2364,12 +2413,15 @@ fn is_wide_array(t: CType) -> i64 {
   }
 }
 
-fn parse_initializer(p: Parser, ty: CType) -> ParsedInit {
+fn parse_initializer(p: Parser, ty: CType, is_constexpr: bool) -> ParsedInit {
+  let items = List[InitItem]();
+  let obj = if is_constexpr { Some(ConstantObject { items: items, active: List[UnionSelection]() }) } else { None };
   let ib = InitBuilder {
+    constant: obj, is_constexpr: is_constexpr,
     repeat: -2, shared: false,
     reverse: false,
     flex_bytes: 0,
-    items: List[InitItem](),
+    items: items,
     max_off: -1,
     has_map: false,
     off_map: Map[i64, i64](),
@@ -2381,7 +2433,7 @@ fn parse_initializer(p: Parser, ty: CType) -> ParsedInit {
     ib.flex_bytes = 0;
   }
   if ib.shared { finish_ranges(p, ib); }
-  ParsedInit { flex_bytes: ib.flex_bytes, items: ib.items, inferred_ty: inf_ty }
+  ParsedInit { constant: obj, flex_bytes: ib.flex_bytes, items: ib.items, inferred_ty: inf_ty }
 }
 
 fn try_parse_str_for_array(p: Parser) -> List[Text] {
@@ -2419,6 +2471,13 @@ fn try_parse_str_for_array(p: Parser) -> List[Text] {
   parts
 }
 
+fn initializer_expr(p: Parser, ib: InitBuilder, t: Token, e: Expr, ty: CType) -> Expr {
+  if ib.is_constexpr and not kconst::constexpr_conversion(p.env, e, ty) {
+    p_err(p, t, "constexpr initializer is not representable in the destination type");
+  }
+  convert_as_if_assigned(p, t, e, ty)
+}
+
 fn parse_init_into(p: Parser, ty: CType, base_off: i64, ib: InitBuilder, top_level: bool) -> CType {
   let ut = unqual(ty);
 
@@ -2442,10 +2501,16 @@ fn parse_init_into(p: Parser, ty: CType, base_off: i64, ib: InitBuilder, top_lev
           let final_cnt = if has_len { cnt } else { n_elems };
           reset_subobject(ib, base_off, final_cnt * esz);
           let to_copy = if final_cnt < n_elems { final_cnt } else { n_elems };
+          let check_char = ib.is_constexpr and lit.elem_size == 1 and
+            (any_utf8(parts) or not p.env.char_signed) != is_unsigned_int(integer_storage(p.env, el));
           for i in 0..to_copy {
             var v = 0;
             for b in 0..lit.elem_size {
               v = v | (lit.bytes[i * lit.elem_size + b] << (b * 8));
+            }
+            if check_char and v > 127 {
+              p_err(p, peek(p), "constexpr string byte is not representable in the element type");
+              break;
             }
             push_init_override(ib, InitItem { reverse: false,
               offset: base_off + i * esz,
@@ -2472,7 +2537,7 @@ fn parse_init_into(p: Parser, ty: CType, base_off: i64, ib: InitBuilder, top_lev
     let globals = len(p.globals);
     let e = parse_assign_expr(p);
     let src = match e {
-      ECompoundLit(items, _, _, _) => Some(items)
+      ECompoundLit(items, _, _, _, _) => Some(items)
       EVar(name, _, true, false, _, _, _) if len(name) > 11 and loom::slice_text(name, 0, 11) == ".Lcompound." => {
         var list: Option[List[InitItem]] = None;
         for i in globals..len(p.globals) {
@@ -2507,7 +2572,7 @@ fn parse_init_into(p: Parser, ty: CType, base_off: i64, ib: InitBuilder, top_lev
       expect(p, "}");
       push_init_override(ib, InitItem { reverse: false,
         offset: base_off, ty: ty, is_bitfield: false, bit_offset: 0, bit_width: 0,
-        expr: convert_as_if_assigned(p, et, e, ty),
+        expr: initializer_expr(p, ib, et, e, ty),
       });
     } else {
       let et = peek(p);
@@ -2520,7 +2585,7 @@ fn parse_init_into(p: Parser, ty: CType, base_off: i64, ib: InitBuilder, top_lev
           let stride = type_size(p.env, elem);
           push_init_override(ib, InitItem { reverse: false,
             offset: base_off, ty: elem, is_bitfield: false, bit_offset: 0, bit_width: 0,
-            expr: convert_as_if_assigned(p, et, e, elem),
+            expr: initializer_expr(p, ib, et, e, elem),
           });
           if stride > 0 and n > stride and next_init_element(p, false) {
             if ib.repeat == -1 { ib.repeat = len(ib.items); }
@@ -2532,7 +2597,7 @@ fn parse_init_into(p: Parser, ty: CType, base_off: i64, ib: InitBuilder, top_lev
       }
       push_init_override(ib, InitItem { reverse: false,
         offset: base_off, ty: ty, is_bitfield: false, bit_offset: 0, bit_width: 0,
-        expr: convert_as_if_assigned(p, et, e, ty),
+        expr: initializer_expr(p, ib, et, e, ty),
       });
     }
     return ty;
@@ -2550,8 +2615,20 @@ fn parse_init_into(p: Parser, ty: CType, base_off: i64, ib: InitBuilder, top_lev
       reset_subobject(ib, base_off, type_size(p.env, ty));
       // A record compound literal used by value initializes the object's
       // fields themselves, including any nested pointer relocations.
-      match e {
-        ECompoundLit(items, _, _, _) => {
+      let constant = kconst::constexpr_object(p.env, e);
+      let source = match constant {
+        Some(src) => {
+          if let Some(dst) = ib.constant {
+            for choice in src.active {
+              dst.active.push(UnionSelection { offset: base_off + choice.offset, tag: choice.tag, field: choice.field });
+            }
+          }
+          Some(src.items)
+        }
+        None => match e { ECompoundLit(items, _, _, _, _) => Some(items), _ => None }
+      };
+      match source {
+        Some(items) => {
           for it in items {
             push_init_override(ib, InitItem { reverse: it.reverse,
               offset: base_off + it.offset, ty: it.ty, is_bitfield: it.is_bitfield,
@@ -2573,7 +2650,7 @@ fn parse_init_into(p: Parser, ty: CType, base_off: i64, ib: InitBuilder, top_lev
 
   // Aggregate brace-enclosed initializer `{ ... }`
   let has_brace = eat(p, "\{");
-  if has_brace and base_off <= ib.max_off { reset_subobject(ib, base_off, type_size(p.env, ty)); }
+  if has_brace and (base_off <= ib.max_off or ib.is_constexpr) { reset_subobject(ib, base_off, type_size(p.env, ty)); }
   if has_brace and eat(p, "}") {
     // Empty `{}` (C23 / GNU zero init)
     return match ut {
@@ -2707,7 +2784,7 @@ fn parse_aggregate(p: Parser, ty: CType, base_off: i64, ib: InitBuilder, braced:
           hi = 0;
         }
         if hi > idx {
-          let sub = InitBuilder { repeat: -1, shared: false, reverse: ib.reverse, flex_bytes: 0,
+          let sub = InitBuilder { constant: ib.constant, is_constexpr: ib.is_constexpr, repeat: -1, shared: false, reverse: ib.reverse, flex_bytes: 0,
                                   items: List[InitItem](), max_off: -1, has_map: false, off_map: Map[i64, i64]() };
           let whole = is_tok(p, "\{") or (is_tok(p, "=") and peek_at(p, 1).text == "\{");
           parse_subobject(p, el, 0, sub, true);
@@ -2770,7 +2847,11 @@ fn parse_aggregate(p: Parser, ty: CType, base_off: i64, ib: InitBuilder, braced:
           let f = d.fields[fidx];
           if f.is_bitfield {
             if designated { eat(p, "="); }
+            let t = peek(p);
             let e = parse_assign_expr(p);
+            if ib.is_constexpr and not kconst::constexpr_conversion(p.env, e, f.ty) {
+              p_err(p, t, "constexpr initializer is not representable in the field type");
+            }
             push_init_override(ib, InitItem { reverse: d.reverse,
               offset: base_off + f.offset, ty: f.ty,
               is_bitfield: true, bit_offset: f.bit_offset, bit_width: f.bit_width,
@@ -2781,6 +2862,11 @@ fn parse_aggregate(p: Parser, ty: CType, base_off: i64, ib: InitBuilder, braced:
             ib.reverse = d.reverse and ordered_scalar(f.ty);
             parse_subobject(p, f.ty, base_off + f.offset, ib, designated);
             ib.reverse = outer;
+          }
+          if d.is_union {
+            if let Some(obj) = ib.constant {
+              obj.active.push(UnionSelection { offset: base_off, tag: tid, field: fidx });
+            }
           }
           fidx += 1;
           if d.is_union { fidx = len(d.fields); }
@@ -2849,8 +2935,8 @@ fn is_null_ptr_const(env: TypeEnv, e: Expr) -> bool {
 // storage itself, §6.5.2.5p5) whose own initializers are.
 fn static_init_ok(env: TypeEnv, e: Expr) -> bool {
   match e {
-    ECompoundLit(items, _, _, _) | EAddr(ECompoundLit(items, _, _, _), _, _)
-    | ECast(ECompoundLit(items, _, _, _), _, _) => {
+    ECompoundLit(items, _, _, _, _) | EAddr(ECompoundLit(items, _, _, _, _), _, _)
+    | ECast(ECompoundLit(items, _, _, _, _), _, _) => {
       for it in items { if not static_init_ok(env, it.expr) { return false; } }
       true
     }
@@ -2875,6 +2961,97 @@ fn remember_integer(env: TypeEnv, name: Text, id: i64, ty: CType, items: List[In
     if id < 0 { env.init_constants.put(name, value); }
     else { env.local_constants.put(id, value); }
   }
+}
+
+// constexpr qualifies the object, including the elements of an array.
+// For pointers this leaves the pointed-to type unchanged.
+fn constexpr_qualifiers(env: TypeEnv, ty: CType, depth: i64) -> bool {
+  match ty {
+    TyQual(inner, _, v, r, a, _, _) => not v and not r and not a and constexpr_qualifiers(env, inner, depth)
+    TyArray(el, _, _, _, _) => constexpr_qualifiers(env, el, depth)
+    TyStruct(id) | TyUnion(id) => {
+      if depth >= len(env.tags) { return false; }
+      for f in env.tags[id].fields { if not constexpr_qualifiers(env, f.ty, depth + 1) { return false; } }
+      true
+    }
+    _ => true
+  }
+}
+
+fn constexpr_type(p: Parser, t: Token, ty: CType) -> CType {
+  if is_func_ty(ty) or is_void_ty(ty) or is_vm_ty(p.env, ty) or not constexpr_qualifiers(p.env, ty, 0) {
+    p_err(p, t, "invalid type for constexpr object");
+  }
+  member_quals(ty, add_quals(TyInt, true, false, false, false))
+}
+
+// C23 underspecified declarations cannot introduce a tag in their
+// specifiers or initializer. Count completions of existing tags too.
+fn check_object_tags(p: Parser, t: Token, ds: DeclSpecs) {
+  if (ds.is_constexpr or (ds.infer and p.env.c23)) and ds.tag_mark != p.tag_definitions + len(p.env.tags) {
+    p_err(p, t, "tag declared or defined in an underspecified declaration");
+  }
+}
+
+fn declared_initializer(p: Parser, t: Token, ds: DeclSpecs, name: Text, ty: CType) -> ParsedInit {
+  let saved = p.defining_constant;
+  if ds.is_constexpr { p.defining_constant = name; }
+  let result = if ds.infer {
+    let init = parse_assign_expr(p);
+    let inferred = unqual(decay(expr_ty(init)));
+    let qt = match ds.ty {
+      TyQual(_, c, v, r, a, _, seg) => in_segment(add_quals(inferred, c, v, r, a), seg)
+      _ => inferred
+    };
+    let obj = if ds.is_constexpr { constexpr_type(p, t, qt) } else { qt };
+    inferred_items(p, init, obj, ds.is_constexpr)
+  } else {
+    parse_initializer(p, ty, ds.is_constexpr)
+  };
+  p.defining_constant = saved;
+  result
+}
+
+fn inferred_items(p: Parser, init: Expr, ty: CType, constant: bool) -> ParsedInit {
+  if is_record_ty(ty) {
+    if let Some(src) = kconst::constexpr_object(p.env, init) {
+      return ParsedInit { inferred_ty: ty, items: src.items, constant: Some(src), flex_bytes: 0 };
+    }
+  }
+  let items = [InitItem { reverse: false, offset: 0, ty: ty, is_bitfield: false, bit_offset: 0,
+    bit_width: 0, expr: implicit_cast(p.env, init, unqual(ty)) }];
+  let obj = if constant { Some(ConstantObject { items: items, active: List[UnionSelection]() }) } else { None };
+  ParsedInit { inferred_ty: ty, items: items, constant: obj, flex_bytes: 0 }
+}
+
+fn check_constexpr(p: Parser, t: Token, name: Text, pi: ParsedInit) {
+  let obj = match pi.constant { Some(x) => x, None => return };
+  let items = obj.items;
+  for it in items {
+    let v = kconst::eval_const(p.env, it.expr);
+    if not v.ok or v.is_addr or ((is_ptr_ty(it.ty) or is_nullptr_ty(it.ty)) and v.iv != 0) {
+      p_err(p, t, "constexpr initializer is not a constant value");
+      return;
+    }
+    // Cache arithmetic results once. A chain of initializers containing
+    // repeated references must not repeatedly evaluate its entire prefix.
+    if is_integer(it.ty) and not is_int128(it.ty) {
+      let n = kconst::trunc_to_ty(p.env, v.iv, it.ty);
+      if it.is_bitfield and it.bit_width > 0 and it.bit_width < 64 {
+        let unsigned = is_unsigned_int(integer_storage(p.env, it.ty));
+        let bits = if unsigned { it.bit_width } else { it.bit_width - 1 };
+        let low = if unsigned { 0 } else { 0 - (1 << bits) };
+        if n < low or n > (1 << bits) - 1 {
+          p_err(p, t, "constexpr value cannot be represented in bit-field");
+          return;
+        }
+      }
+      it.expr = EInt(n, it.ty, expr_line(it.expr));
+    } else if v.is_float and not kconst::cv_is_ld(v) and not is_complex_ty(it.ty) and not is_decimal(it.ty) {
+      it.expr = EFloat(v.fv, "", it.ty, expr_line(it.expr));
+    }
+  }
+  if name != "" { p.env.constexpr_objects.put(name, obj); }
 }
 
 fn check_static_init(p: Parser, t: Token, name: Text, items: List[InitItem]) {
@@ -3057,7 +3234,7 @@ fn not_lvalue_reason(e: Expr) -> Text {
   match e {
     EVar(_, _, _, is_func, _, _, _) => if is_func { "a function is not assignable" } else { "" }
     EDeref(_, _, _) => ""
-    ECompoundLit(_, _, _, _) => ""
+    ECompoundLit(_, _, _, _, _) => ""
     EMember(base, is_arrow, _, _, _, _, _, _, _, _) => if is_arrow { "" } else { not_lvalue_reason(base) }
     _ => "expression is not assignable"
   }
@@ -3413,15 +3590,20 @@ fn parse_compound_literal(p: Parser, t: Token, ty: CType, vmark: i64, ds: DeclSp
   // before computing its address.
   let bounds = List[Stmt]();
   take_vla_inits(p, vmark, bounds);
-  let pi = parse_initializer(p, ty);
-  let cty = pi.inferred_ty;
+  let pi = parse_initializer(p, ty, ds.is_constexpr);
+  check_object_tags(p, t, ds);
+  let cty = if ds.is_constexpr { constexpr_type(p, t, pi.inferred_ty) } else { pi.inferred_ty };
+  if ds.is_constexpr { check_constexpr(p, t, "", pi); }
   let persistent = ds.storage == SC_STATIC or ds.is_thread_local;
   if p.in_func and not persistent and pi.flex_bytes > 0 {
     p_err(p, t, "non-static initialization of a flexible array member");
   }
-  let cl = if persistent or (not p.in_func and len(p.proto_stack) == 0 and is_array_ty(cty)) {
+  let cl = if persistent or (not p.in_func and len(p.proto_stack) == 0 and (is_array_ty(cty) or ds.is_constexpr)) {
     stored_literal(p, t, cty, pi.items, type_size(p.env, cty) + pi.flex_bytes, ds.is_thread_local)
-  } else { ECompoundLit(pi.items, type_size(p.env, cty) + pi.flex_bytes, cty, t.line) };
+  } else { ECompoundLit(pi.items, type_size(p.env, cty) + pi.flex_bytes, cty, t.line, pi.constant) };
+  if let Some(obj) = pi.constant {
+    if let EVar(name, _, _, _, _, _, _) = cl { p.env.constexpr_objects.put(name, obj); }
+  }
   if len(bounds) == 0 { return parse_postfix_tail(p, cl); }
   let pt = TyPtr(cty);
   let addr = EStmtExpr(bounds, Some(EAddr(cl, pt, t.line)), pt, t.line);
@@ -3432,7 +3614,7 @@ fn compound_type_start(p: Parser) -> bool {
   if is_type_name_start(p) { return true; }
   if not p.env.c23 { return false; }
   let w = peek(p).text;
-  w == "static" or w == "register" or w == "_Thread_local"
+  w == "static" or w == "register" or w == "_Thread_local" or w == "constexpr"
 }
 
 fn parse_cast_expr(p: Parser) -> Expr {
@@ -3449,6 +3631,7 @@ fn parse_cast_expr(p: Parser) -> Expr {
         if is_tok(p, "\{") {
           return parse_compound_literal(p, t, ty, vmark, ds);
         }
+        if ds.is_constexpr { p_err(p, t, "constexpr requires a compound literal"); }
         let inner = parse_cast_expr(p);
         // A GNU union cast constructs the union with a matching member
         // initialized from the operand. Its value is the object itself.
@@ -3461,7 +3644,7 @@ fn parse_cast_expr(p: Parser) -> Expr {
             if types_compat(p.env, source, unqual(f.ty)) {
               let item = InitItem { reverse: p.env.tags[id].reverse and ordered_scalar(f.ty), offset: f.offset, ty: f.ty, is_bitfield: f.is_bitfield,
                 bit_offset: f.bit_offset, bit_width: f.bit_width, expr: implicit_cast(p.env, inner, f.ty) };
-              let value = ECompoundLit([item], type_size(p.env, ty), ty, t.line);
+              let value = ECompoundLit([item], type_size(p.env, ty), ty, t.line, None);
               return wrap_vla_inits(p, vmark, value);
             }
           }
@@ -3603,7 +3786,7 @@ fn parse_unary_expr(p: Parser) -> Expr {
     // use the usual static-initializer path.
     if not p.in_func {
       match x {
-        ECompoundLit(items, bytes, ty, _) => {
+        ECompoundLit(items, bytes, ty, _, _) => {
           return EAddr(static_literal(p, t, ty, items, bytes), TyPtr(ty), t.line);
         }
         _ => {}
@@ -3658,6 +3841,7 @@ fn parse_unary_expr(p: Parser) -> Expr {
             let e = parse_compound_literal(p, t, ty, vmark, ds);
             return sizeof_expr(p, t, expr_ty(e), Some(e));
           }
+          if ds.is_constexpr { p_err(p, t, "constexpr requires a compound literal"); }
           // Bounds in the pointed-to type cannot affect sizeof a pointer.
           // Preserve evaluation when the object itself has runtime size.
           if not has_runtime_size(p.env, ty) { discard_vla_inits(p, vmark); }
@@ -3933,7 +4117,7 @@ fn parse_postfix_tail(p: Parser, start: Expr) -> Expr {
             // case the member access was not visible after the initializer.
             if not p.in_func {
               match e {
-                ECompoundLit(items, bytes, ty, _) => { e = static_literal(p, t, ty, items, bytes); }
+                ECompoundLit(items, bytes, ty, _, _) => { e = static_literal(p, t, ty, items, bytes); }
                 _ => {}
               }
             }
@@ -4148,6 +4332,9 @@ fn parse_primary_expr(p: Parser) -> Expr {
         if let Some(be_expr) = try_parse_builtin(p) { return be_expr; }
       }
       adv(p);
+      if p.env.c23 and p.defining_constant == w {
+        p_err(p, t, "constexpr object referenced in its own initializer");
+      }
       if let Some(sym) = lookup_sym(p, w) {
         return match sym {
           SymVar(vid, sname, is_g, is_f, is_t, vty) => {
@@ -4741,7 +4928,7 @@ fn parse_vector_builtin(p: Parser, t: Token) -> Expr {
     });
     i += 1;
   }
-  let v = ECompoundLit(items, bytes, result, ln);
+  let v = ECompoundLit(items, bytes, result, ln, None);
   EStmtExpr(stmts, Some(v), result, ln)
 }
 
@@ -5929,8 +6116,12 @@ fn label_table(name: Text, ty: CType, items: List[InitItem]) -> Option[LabelTabl
 fn parse_local_decl(p: Parser, out: List[Stmt]) {
   let ln = peek(p).line;
   let vmark = len(p.vla_inits);
+  let start = peek(p);
   let ds = parse_decl_specs(p);
-  if eat(p, ";") { take_vla_inits(p, vmark, out); return; }
+  if eat(p, ";") {
+    if ds.is_constexpr { p_err(p, start, "constexpr requires an object definition"); }
+    take_vla_inits(p, vmark, out); return;
+  }
   loop {
     let dt = peek(p);
     let dr = parse_declarator(p, ds.ty, false, false);
@@ -5938,6 +6129,11 @@ fn parse_local_decl(p: Parser, out: List[Stmt]) {
     if ds.ms_abi or attrs.ms_abi { dr.ty = with_ms_abi(dr.ty); }
     if attrs.mode != "" { dr.ty = mode_type(p, dr.ty, attrs.mode); }
     if attrs.vector_bytes != 0 { dr.ty = vector_type(p, dr.ty, attrs); }
+    if ds.is_constexpr {
+      if dr.name == "" { p_err(p, dt, "constexpr requires a named object"); }
+      if cur_scope(p).syms.has?(dr.name) { p_err(p, dt, "constexpr object already declared in this scope"); }
+      if not ds.infer { dr.ty = constexpr_type(p, dt, dr.ty); }
+    }
     if ds.storage == SC_TYPEDEF { mark_transparent(p, attrs, dr.ty); }
     if ds.storage != SC_TYPEDEF and ds.storage != SC_STATIC and ds.storage != SC_EXTERN and segment_of(dr.ty) != 0 {
       p_err(p, dt, "named address space on automatic variable");
@@ -5996,14 +6192,16 @@ fn parse_local_decl(p: Parser, out: List[Stmt]) {
       var items = List[InitItem]();
       var has_init = false;
       if eat(p, "=") {
-        let pi = parse_initializer(p, vty);
+        let pi = declared_initializer(p, dt, ds, dr.name, vty);
         vty = pi.inferred_ty;
         items = pi.items;
         if pi.flex_bytes > 0 { p.env.flex_sizes.put(sym_nm, pi.flex_bytes); }
         has_init = true;
+        if ds.is_constexpr { check_constexpr(p, dt, sym_nm, pi); }
         check_static_init(p, dt, dr.name, items);
         if not ds.is_thread_local { remember_integer(p.env, sym_nm, -1, vty, items); }
       }
+      if ds.is_constexpr and not has_init { p_err(p, dt, "constexpr object requires an initializer"); }
       if flex_offset(p.env, vty) >= 0 {
         if let None = p.env.flex_sizes.find(sym_nm) { p.env.flex_sizes.put(sym_nm, 0); }
       }
@@ -6030,17 +6228,19 @@ fn parse_local_decl(p: Parser, out: List[Stmt]) {
       var vty = dr.ty;
       var items = List[InitItem]();
       var has_init = false;
+      // Local ids are reused in the next function. Give a named constant
+      // its own key so a static initializer can still read it during emission.
+      let local_name = if ds.is_constexpr { ".Lconstexpr.{fresh_id(p)}" }
+      else if ds.storage == SC_REGISTER and attrs.asm_name != "" {
+        register_name(attrs.asm_name)
+      } else { dr.name };
       if ds.infer {
         // The declared name only enters scope after its initializer.
         expect(p, "=");
-        let init = parse_assign_expr(p);
-        let inferred = unqual(decay(expr_ty(init)));
-        vty = match ds.ty {
-          TyQual(_, c, v, r, a, _, seg) => in_segment(add_quals(inferred, c, v, r, a), seg)
-          _ => inferred
-        };
-        items.push(InitItem { reverse: false, offset: 0, ty: vty, is_bitfield: false, bit_offset: 0, bit_width: 0,
-          expr: implicit_cast(p.env, init, inferred) });
+        let pi = declared_initializer(p, dt, ds, dr.name, vty);
+        vty = pi.inferred_ty;
+        items = pi.items;
+        if ds.is_constexpr { check_constexpr(p, dt, local_name, pi); }
         has_init = true;
       }
       let vid = len(p.cur_locals);
@@ -6052,9 +6252,6 @@ fn parse_local_decl(p: Parser, out: List[Stmt]) {
         is_param: false, param_idx: -1, is_vla: is_vla, block: cur_block(p),
       };
       p.cur_locals.push(lv);
-      let local_name = if ds.storage == SC_REGISTER and attrs.asm_name != "" {
-        register_name(attrs.asm_name)
-      } else { dr.name };
       // C11 §6.2.1p7: declarator is in scope before its initializer
       cur_scope(p).syms.put(dr.name, SymVar(vid, local_name, false, false, false, vty));
       if is_tok(p, "=") and is_vla {
@@ -6067,16 +6264,18 @@ fn parse_local_decl(p: Parser, out: List[Stmt]) {
         }
       }
       if eat(p, "=") {
-        let pi = parse_initializer(p, vty);
+        let pi = declared_initializer(p, dt, ds, dr.name, vty);
         vty = pi.inferred_ty;
         if pi.flex_bytes > 0 { p_err(p, dt, "non-static initialization of a flexible array member"); }
         lv.ty = vty;
         lv.align = declaration_align(p.env, vty, al);
         cur_scope(p).syms.put(dr.name, SymVar(vid, local_name, false, false, false, vty));
         items = pi.items;
+        if ds.is_constexpr { check_constexpr(p, dt, local_name, pi); }
         has_init = true;
       }
       check_complete_object(p, dt, dr.name, vty);
+      if ds.is_constexpr and not has_init { p_err(p, dt, "constexpr object requires an initializer"); }
       if has_init { remember_integer(p.env, local_name, vid, vty, items); }
       // Only user-declared automatic objects get an implicit fill. Keep
       // this separate from C initializers and constant-expression facts.
@@ -6115,6 +6314,8 @@ fn parse_local_decl(p: Parser, out: List[Stmt]) {
         }
       }
     }
+    check_object_tags(p, dt, ds);
+    if ds.is_constexpr and is_tok(p, ",") { p_err(p, dt, "constexpr requires a single declarator"); }
     if not eat(p, ",") { break; }
   }
   expect(p, ";");
@@ -6913,8 +7114,13 @@ fn parse_external_decl(p: Parser) {
     expect(p, ";");
     return;
   }
+  let start = peek(p);
   let ds = parse_decl_specs(p);
-  if eat(p, ";") { return; }
+  if ds.is_constexpr { ds.storage = SC_STATIC; }
+  if eat(p, ";") {
+    if ds.is_constexpr { p_err(p, start, "constexpr requires an object definition"); }
+    return;
+  }
 
   var first = true;
   loop {
@@ -6924,6 +7130,11 @@ fn parse_external_decl(p: Parser) {
     if ds.ms_abi or attrs.ms_abi { dr.ty = with_ms_abi(dr.ty); }
     if attrs.mode != "" { dr.ty = mode_type(p, dr.ty, attrs.mode); }
     if attrs.vector_bytes != 0 { dr.ty = vector_type(p, dr.ty, attrs); }
+    if ds.is_constexpr {
+      if dr.name == "" { p_err(p, dt, "constexpr requires a named object"); }
+      if cur_scope(p).syms.has?(dr.name) { p_err(p, dt, "constexpr object already declared in this scope"); }
+      if not ds.infer { dr.ty = constexpr_type(p, dt, dr.ty); }
+    }
     if ds.storage == SC_TYPEDEF { mark_transparent(p, attrs, dr.ty); }
     let sym_nm = if attrs.asm_name != "" { attrs.asm_name } else { dr.name };
     let al = if attrs.align > ds.explicit_align { attrs.align } else { ds.explicit_align };
@@ -7004,15 +7215,11 @@ fn parse_external_decl(p: Parser) {
       var has_init = false;
       if ds.infer {
         expect(p, "=");
-        let init = parse_assign_expr(p);
-        let inferred = unqual(decay(expr_ty(init)));
-        vty = match ds.ty {
-          TyQual(_, c, v, r, a, _, seg) => in_segment(add_quals(inferred, c, v, r, a), seg)
-          _ => inferred
-        };
-        items.push(InitItem { reverse: false, offset: 0, ty: vty, is_bitfield: false, bit_offset: 0, bit_width: 0,
-          expr: implicit_cast(p.env, init, inferred) });
+        let pi = declared_initializer(p, dt, ds, dr.name, vty);
+        vty = pi.inferred_ty;
+        items = pi.items;
         has_init = true;
+        if ds.is_constexpr { check_constexpr(p, dt, sym_nm, pi); }
         check_static_init(p, dt, dr.name, items);
       }
       // Register before initializer so self-referential `Node n = { &n };` works!
@@ -7020,14 +7227,16 @@ fn parse_external_decl(p: Parser) {
         cur_scope(p).syms.put(dr.name, SymVar(-1, sym_nm, true, false, ds.is_thread_local, vty));
       }
       if eat(p, "=") {
-        let pi = parse_initializer(p, vty);
+        let pi = declared_initializer(p, dt, ds, dr.name, vty);
         vty = pi.inferred_ty;
         items = pi.items;
         if pi.flex_bytes > 0 { p.env.flex_sizes.put(sym_nm, pi.flex_bytes); }
         has_init = true;
+        if ds.is_constexpr { check_constexpr(p, dt, sym_nm, pi); }
         check_static_init(p, dt, dr.name, items);
         if not ds.is_thread_local { remember_integer(p.env, sym_nm, -1, vty, items); }
       }
+      if ds.is_constexpr and not has_init { p_err(p, dt, "constexpr object requires an initializer"); }
       if dr.name != "" {
         if has_init {
           check_complete_object(p, dt, dr.name, vty);
@@ -7041,6 +7250,8 @@ fn parse_external_decl(p: Parser) {
     }
 
     first = false;
+    check_object_tags(p, dt, ds);
+    if ds.is_constexpr and is_tok(p, ",") { p_err(p, dt, "constexpr requires a single declarator"); }
     if not eat(p, ",") { break; }
   }
   expect(p, ";");

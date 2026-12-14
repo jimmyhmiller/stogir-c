@@ -114,6 +114,11 @@ record InitItem {
   expr: Expr,
 }
 
+// Initializers are stored by byte offset. A union also needs to
+// remember which member was selected, even for equal-typed members.
+record UnionSelection { offset: i64, tag: i64, field: i64 }
+record ConstantObject { items: List[InitItem], active: List[UnionSelection] }
+
 data Expr {
   EInt(value: i64, ty: CType, line: i64),
   // `text`: the constant as written, without its suffix, for a long double
@@ -134,7 +139,7 @@ data Expr {
   EDeref(x: Expr, ty: CType, line: i64),
   EIncDec(x: Expr, is_inc: bool, is_post: bool, ty: CType, line: i64),
   EComma(lhs: Expr, rhs: Expr, ty: CType, line: i64),
-  ECompoundLit(items: List[InitItem], total_size: i64, ty: CType, line: i64),
+  ECompoundLit(items: List[InitItem], total_size: i64, ty: CType, line: i64, constant: Option[ConstantObject]),
   EStmtExpr(stmts: List[Stmt], result: Option[Expr], ty: CType, line: i64),
   EVaStart(ap: Expr, last_param_idx: i64, ty: CType, line: i64),
   EVaEnd(ap: Expr, ty: CType, line: i64),
@@ -369,7 +374,7 @@ fn expr_ty(e: Expr) -> CType {
     EDeref(_, t, _) => t
     EIncDec(_, _, _, t, _) => t
     EComma(_, _, t, _) => t
-    ECompoundLit(_, _, t, _) => t
+    ECompoundLit(_, _, t, _, _) => t
     EStmtExpr(_, _, t, _) => t
     EVaStart(_, _, t, _) => t
     EVaEnd(_, t, _) => t
@@ -400,7 +405,7 @@ fn expr_line(e: Expr) -> i64 {
     EDeref(_, _, l) => l
     EIncDec(_, _, _, _, l) => l
     EComma(_, _, _, l) => l
-    ECompoundLit(_, _, _, l) => l
+    ECompoundLit(_, _, _, l, _) => l
     EStmtExpr(_, _, _, l) => l
     EVaStart(_, _, _, l) => l
     EVaEnd(_, _, l) => l

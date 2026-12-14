@@ -155,7 +155,7 @@ fn mark_addr_expr(e: Expr, taken: List[bool], written: List[bool]) {
     ECond(c, y, n, _, _) => { mark_addr_expr(c, taken, written); mark_addr_expr(y, taken, written); mark_addr_expr(n, taken, written); }
     ECall(c, args, _, _) => { mark_addr_expr(c, taken, written); for a in args { mark_addr_expr(a, taken, written); } }
     EMember(b, _, _, _, _, _, _, _, _, _) => mark_addr_expr(b, taken, written)
-    ECompoundLit(its, _, _, _) => { for it in its { mark_addr_expr(it.expr, taken, written); } }
+    ECompoundLit(its, _, _, _, _) => { for it in its { mark_addr_expr(it.expr, taken, written); } }
     EStmtExpr(ss, res, _, _) => {
       for s in ss { mark_addr_stmt(s, taken, written); }
       if let Some(re) = res { mark_addr_expr(re, taken, written); }
@@ -375,7 +375,7 @@ fn expression_cost(tu: TransUnit, e: Expr, left: i64) -> i64 {
       let k = block_cost(tu, ss, left);
       k + match result { Some(r) => expression_cost(tu, r, left - k), None => 0 }
     }
-    ECompoundLit(items, _, _, _) => init_cost(tu, items, left)
+    ECompoundLit(items, _, _, _, _) => init_cost(tu, items, left)
     _ => 1
   }
 }
