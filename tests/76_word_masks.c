@@ -134,6 +134,14 @@ KEEP void ordered_tests(unsigned *out, const unsigned *x, const unsigned *y, siz
                | ((unsigned)((unsigned)(x[i] == 0) < x[i]) << 3);
 }
 
+// Only three low bits reach the left shift. The second mask still
+// needs contributions from the low bits between its selected bits.
+KEEP void discarded(unsigned *out, const unsigned *x, const unsigned *y, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        out[i] = ((x[i] + 3673676673u * y[i]) << 29)
+               | ((x[i] + 0xffff0002u * y[i]) & 0xaaaau);
+}
+
 int main(void) {
     static const unsigned zeros[80] = {0};
     const unsigned edge[] = {0, 1, 2, 3, 7, 0x7fffffffu, 0x80000000u, ~1u, ~0u};
@@ -145,6 +153,12 @@ int main(void) {
     }
     for (size_t n = 0; n <= 77; ++n) {
         out[n] = 123;
+        discarded(out, x, y, n);
+        if (out[n] != 123) return 21;
+        for (size_t i = 0; i < n; ++i) {
+            unsigned v = a[i], w = b[i];
+            if (out[i] != (((v + w) << 29) | ((v + 2u * w) & 0xaaaau))) return 22;
+        }
         conditional_read(out, zeros, NULL, n);
         for (size_t i = 0; i < n; ++i)
             if (out[i] != 0) return 16;

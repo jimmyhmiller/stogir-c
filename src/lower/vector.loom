@@ -560,7 +560,7 @@ fn invariant_product(term: Expr, factor: Expr, ln: i64) -> Option[Expr] {
   None
 }
 
-fn multiply_word(p: Plan, x: Expr, y: Expr, taken: List[bool], want: i64, ln: i64) -> Expr {
+fn multiply_word(p: Plan, x: Expr, y: Expr, taken: List[bool], ln: i64) -> Expr {
   let l = literal(x);
   let r = literal(y);
   if product_bits(possible_bits(x), possible_bits(y)) == 0 {
@@ -577,11 +577,6 @@ fn multiply_word(p: Plan, x: Expr, y: Expr, taken: List[bool], want: i64, ln: i6
   }
   if l == 1 { return y; }
   if r == 1 { return x; }
-  if want == 1 and (l >= 0 or r >= 0) {
-    let n = if l >= 0 { l } else { r };
-    if (n & 1) == 0 { return EInt(0, TyUInt, ln); }
-    return if l >= 0 { y } else { x };
-  }
   // Move powers of two outside the product. A sum can then
   // apply the shift once after reducing all its lanes.
   let constant = if l >= 0 { l } else { r };
@@ -650,9 +645,10 @@ fn cancel_word(p: Plan, op: i64, x: Expr, y: Expr, taken: List[bool], ln: i64) -
 fn fold_bits(env: TypeEnv, p: Plan, e: Expr, taken: List[bool], want: i64) -> Expr {
   if want == 0 or ((want & 1) == 0 and comparison(e)) { return EInt(0, TyUInt, expr_line(e)); }
   match e {
-    // Hoisted operands are also evaluated by scalar lowering. Preserve
-    // the unsigned value when eliminating a cast of an int literal.
-    EInt(n, TyInt, ln) => EInt(n & 4294967295, TyUInt, ln)
+    // Scalar lowering also evaluates hoisted operands. Keep literals
+    // unsigned and clear bits the parent cannot see. For arithmetic
+    // the mask includes all lower bits that can contribute a carry.
+    EInt(n, _, ln) => EInt(n & want, TyUInt, ln)
     ECast(x, _, _) => fold_bits(env, p, x, taken, want)
     EBin(op, a, b, ty, ln) => {
       let bitwise = op == BIN_BAND or op == BIN_BOR or op == BIN_BXOR;
@@ -717,7 +713,7 @@ fn fold_bits(env: TypeEnv, p: Plan, e: Expr, taken: List[bool], want: i64) -> Ex
           }
         }
       }
-      if op == BIN_MUL { return multiply_word(p, x, y, taken, want, ln); }
+      if op == BIN_MUL { return multiply_word(p, x, y, taken, ln); }
       if op == BIN_ADD and l == 0 { return y; }
       if (op == BIN_ADD or op == BIN_SUB) and r == 0 { return x; }
       if op == BIN_ADD {

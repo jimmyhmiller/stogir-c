@@ -17,9 +17,19 @@ PAIRS = tuple(product(TESTS, TESTS, OUTER, (False, True),
 BOUNDS = tuple(product(TESTS, TESTS, OUTER + ("&&", "||"),
                        (0, 7, 0x7fffffff, 0xfffffffd),
                        ((0, 1), (1, 0), (0, 2), (2, 0), (0, 3), (3, 0))))
+DEMAND = tuple(product(range(1, 32), ("+", "-", "*", "^", "&", "|"),
+                       (0, 1, 2, 3, -1), (False, True), (False, True)))
 
 
 def kernel(seed, family):
+    if family == "demand":
+        k, op, delta, swap, mask = DEMAND[seed % len(DEMAND)]
+        c = ((1 << (32 - k)) + delta) & 0xffffffff
+        a, b = (f"{c}u", "y[i]") if swap else ("y[i]", f"{c}u")
+        expr = f"(x[i] + ({a} {op} {b}))"
+        if mask:
+            return Kernel("map", f"({expr} & {0xb5a593cf >> k}u)")
+        return Kernel("map", f"({expr} << {k}u)")
     if family == "comparisons":
         a, b, op, reverse, rhs = PAIRS[seed % len(PAIRS)]
         left, right = (rhs, "x[i]") if reverse else ("x[i]", rhs)
@@ -96,7 +106,7 @@ def check(work, seeds, clang, targets, family="expressions"):
 
 def main():
     check_batches.run(__doc__, check, "loops", len(SEEDS) * len(SIZES),
-                      families=("expressions", "pressure", "sums", "comparisons", "bounds"))
+                      families=("expressions", "pressure", "sums", "comparisons", "bounds", "demand"))
 
 
 if __name__ == "__main__":
