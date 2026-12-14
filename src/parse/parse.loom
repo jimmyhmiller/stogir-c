@@ -722,9 +722,10 @@ fn parse_gnu_attrs(p: Parser, initial: AttrInfo) -> AttrInfo {
           // Standard attributes have no namespace. Dispatch gnu::name
           // just like __attribute__((name)) and skip other vendors.
           var gnu = not bracket;
-          if bracket and peek_at(p, 1).text == ":" and peek_at(p, 2).text == ":" {
+          if bracket and (peek_at(p, 1).text == "::" or
+             (peek_at(p, 1).text == ":" and peek_at(p, 2).text == ":")) {
             let ns = adv(p).text;
-            adv(p); adv(p);
+            if not eat(p, "::") { adv(p); adv(p); }
             gnu = ns == "gnu" or ns == "__gnu__";
             if not gnu {
               adv(p);
@@ -876,7 +877,8 @@ fn parse_gnu_attrs(p: Parser, initial: AttrInfo) -> AttrInfo {
             } else {
               if 16 > a.align { a.align = 16; }
             }
-          } else if nm == "noreturn" or nm == "__noreturn__" {
+          } else if nm == "noreturn" or nm == "__noreturn__"
+                     or (bracket and not gnu and (nm == "_Noreturn" or nm == "___Noreturn__")) {
             a.noreturn = true;
             a.symbol.noreturn = true;
           } else if nm == "returns_twice" or nm == "__returns_twice__" {
@@ -3891,8 +3893,10 @@ fn parse_primary_expr(p: Parser) -> Expr {
         parts.push(tok.text);
       }
       let lit = decode_literal(parts, p.env.short_wchar);
-      let elem_ty = if lit.elem_size == 1 { TyChar } else if lit.elem_size == 2 { TyUShort }
-                    else if any_utf32(parts) or p.env.arm_linux { TyUInt } else { TyInt };
+      let elem_ty = if lit.elem_size == 1 {
+        if p.env.c23 and any_utf8(parts) { TyUChar } else { TyChar }
+      } else if lit.elem_size == 2 { TyUShort }
+        else if any_utf32(parts) or p.env.arm_linux { TyUInt } else { TyInt };
       let n_elems = len(lit.bytes) / lit.elem_size;
       return EStr(lit.bytes, lit.elem_size, TyArray(elem_ty, n_elems, true, false, -1), t.line);
     }

@@ -1075,8 +1075,14 @@ fn expand_into(st: PpState, input: List[Token], start: i64, end: i64, out: List[
             if args.ok and len(args.args) == 1 and len(args.args[0]) > 0 {
               while len(pend) > args.new_pend_len { pend.pop(); }
               pos = args.new_pos;
-              let ok = query_result(st, nm, args.args[0][0].text);
-              out.push(mk_tok(TkNum, if ok { "1" } else { "0" }, t.file, t.line, false, t.has_space));
+              // GCC expands aliases in the operand of these probes. Preserve
+              // the token boundary when the result begins a line of -E output.
+              let arg = if nm == "__has_attribute" or nm == "__has_c_attribute" or nm == "__has_builtin" {
+                expand_tokens(st, args.args[0], depth + 1)
+              } else { args.args[0] };
+              let result = if nm == "__has_c_attribute" { c_attribute(st, arg) }
+                           else if len(arg) == 1 and query_result(st, nm, arg[0].text) { "1" } else { "0" };
+              out.push(mk_tok(TkNum, result, t.file, t.line, t.bol, t.has_space));
               continue;
             }
           }
@@ -1659,7 +1665,7 @@ fn pe_primary(e: PpEval) -> PpVal {
     TkChar => {
       let error = literal_error(t.text, e.c23);
       if error != "" { e.error = error; }
-      PpVal { v: decode_char(t.text, e.char_signed), is_u: false }
+      PpVal { v: decode_char(t.text, e.char_signed), is_u: t.text[0] == 'u' or t.text[0] == 'U' }
     }
     TkIdent => {
       if e.c23 and t.text == "true" { PpVal { v: 1, is_u: false } }
@@ -1867,7 +1873,8 @@ fn supported_attribute(name: Text) -> bool {
 // Keep the answers consistent across #ifdef, #ifndef and defined().
 fn macro_defined(st: PpState, name: Text) -> bool {
   st.macros.has?(name) or name == "__has_include" or name == "__has_include_next"
-    or name == "__has_builtin" or name == "__has_attribute"
+    or name == "__has_builtin" or name == "__has_attribute" or name == "__has_c_attribute"
+    or name == "__has_extension" or name == "__has_feature"
     or name == "__LINE__" or name == "__FILE__" or name == "__BASE_FILE__"
     or name == "__DATE__" or name == "__TIME__" or name == "__COUNTER__" or name == "__INCLUDE_LEVEL__"
 }
@@ -1875,6 +1882,27 @@ fn macro_defined(st: PpState, name: Text) -> bool {
 fn query_macro(name: Text) -> bool {
   name == "__has_builtin" or name == "__has_attribute" or name == "__has_feature"
     or name == "__has_extension" or name == "__has_c_attribute" or name == "__is_identifier"
+}
+
+// Standard queries return the date of the supported attribute revision.
+// GNU attributes are only available under their vendor namespace.
+fn c_attribute(st: PpState, arg: List[Token]) -> Text {
+  if ((len(arg) == 3 and arg[1].text == "::") or
+      (len(arg) == 4 and arg[1].text == ":" and arg[2].text == ":"))
+      and (arg[0].text == "gnu" or arg[0].text == "__gnu__") {
+    if query_result(st, "__has_attribute", arg[len(arg) - 1].text) { return "1"; }
+    return "0";
+  }
+  if len(arg) != 1 { return "0"; }
+  let name = arg[0].text;
+  if name == "nodiscard" or name == "__nodiscard__" { return "202003L"; }
+  if name == "maybe_unused" or name == "__maybe_unused__" { return "202106L"; }
+  if name == "deprecated" or name == "__deprecated__" { return "201904L"; }
+  if name == "fallthrough" or name == "__fallthrough__" { return "201910L"; }
+  if name == "noreturn" or name == "__noreturn__" or name == "_Noreturn" or name == "___Noreturn__" {
+    return "202202L";
+  }
+  "0"
 }
 
 fn query_result(st: PpState, kind: Text, name: Text) -> bool {
@@ -2004,17 +2032,6 @@ fn prepare_if_expr(st: PpState, line_toks: List[Token], cur_file: Text, cur_dir_
       let ok = if hdr.found {
         find_header(st, hdr.path, hdr.dir_idx == 1, cur_file, cur_dir_idx, is_next).found
       } else { false };
-      pre.push(mk_tok(TkNum, if ok { "1" } else { "0" }, t.file, t.line, false, true));
-      i = if j < n { j + 1 } else { n };
-      continue;
-    }
-    if query_macro(t.text)
-       and i + 2 < n and line_toks[i + 1].text == "(" {
-      let kind = t.text;
-      let arg_nm = line_toks[i + 2].text;
-      var j = i + 2;
-      while j < n and line_toks[j].text != ")" { j += 1; }
-      let ok = query_result(st, kind, arg_nm);
       pre.push(mk_tok(TkNum, if ok { "1" } else { "0" }, t.file, t.line, false, true));
       i = if j < n { j + 1 } else { n };
       continue;

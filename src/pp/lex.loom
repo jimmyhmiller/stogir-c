@@ -774,6 +774,11 @@ fn decode_string_parts(parts: List[Text]) -> StrLit {
   decode_literal(parts, false)
 }
 
+fn any_utf8(parts: List[Text]) -> bool {
+  for s in parts { if len(s) >= 3 and s[0] == 'u' and s[1] == '8' { return true; } }
+  false
+}
+
 fn any_utf32(parts: List[Text]) -> bool {
   for s in parts { if len(s) >= 2 and s[0] == 'U' { return true; } }
   false

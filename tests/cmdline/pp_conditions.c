@@ -24,6 +24,33 @@
 #if true != C23
 #error wrong true keyword mode
 #endif
+#if !defined(__has_c_attribute) || !defined(__has_feature) || !defined(__has_extension)
+#error feature probes must be visible to fallback guards
+#endif
+#define STD_ATTR maybe_unused
+#define GNU_ATTR packed
+#define PROBE __has_c_attribute
+#define BUILTIN __builtin_memcpy
+#if PROBE(STD_ATTR) != 202106L || __has_c_attribute(__nodiscard__) != 202003L
+#error wrong standard attribute revision
+#endif
+#if !PROBE(gnu::GNU_ATTR) || !__has_attribute(GNU_ATTR) || !__has_builtin(BUILTIN)
+#error feature query arguments must expand
+#endif
+#if PROBE(other::packed) || PROBE(gnu::not_an_attribute) || PROBE(packed)
+#error attribute namespaces are distinct
+#endif
+#if !__has_extension(c_atomic) || !__has_feature(c_static_assert)
+#error supported features must remain visible
+#endif
+#if u'\0' - 1 < 0 || U'\0' - 1 < 0
+#error unsigned character constants in preprocessing expressions
+#endif
+#ifdef C23
+#if u8'\0' - 1 < 0
+#error unsigned UTF-8 character constant
+#endif
+#endif
 #if 0 && (1 / 0)
 #error short circuit
 #elif !(1 || (1 % 0)) || (1 ? 0 : 1 / 0)

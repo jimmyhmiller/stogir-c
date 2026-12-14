@@ -17,6 +17,17 @@ static_assert(sizeof(nullptr_t) == sizeof(void *));
 static_assert(0x1'ff == 511 && 1'23'45 == 12345);
 static_assert(_Generic(u8'x', unsigned char: 1, default: 0));
 static_assert(u8'\xff' == 255);
+static_assert(_Generic(u8"x", unsigned char *: 1, default: 0));
+static_assert(_Generic("a" u8"b", unsigned char *: 1, default: 0));
+static_assert(_Generic("a", char *: 1, default: 0));
+static_assert(__has_c_attribute(fallthrough) == 201910L);
+static_assert(__has_c_attribute(deprecated) == 201904L);
+static_assert(__has_c_attribute(_Noreturn) == 202202L);
+static_assert(__has_c_attribute(__gnu__::__packed__));
+struct [[gnu::packed]] packed_word { char c; int i; };
+struct [[other::packed]] ordinary_word { char c; int i; };
+static_assert(sizeof(struct packed_word) == 1 + sizeof(int));
+static_assert(sizeof(struct ordinary_word) == 2 * sizeof(int));
 static_assert(alignof(int) == _Alignof(int));
 
 static auto count = 5u;

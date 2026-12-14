@@ -491,6 +491,13 @@ def test_conditional_directives():
                          "-A-choice=second", "-I", os.path.dirname(src), "-O2", src, "-o", exe])
             if r.returncode or run_cmd([exe]).returncode:
                 return False, f"FAIL conditional directives {opts}\n{r.stderr}"
+        queries = os.path.join(td, "queries.c")
+        with open(queries, "w") as f:
+            f.write("#define A aligned\n__has_attribute(A)\n__has_c_attribute(nodiscard)\n"
+                    "__has_builtin(__builtin_memcpy)\n")
+        r = run_cmd([STOGIR_CC, "-E", "-P", "-std=c23", queries])
+        if r.returncode or r.stdout.strip().splitlines() != ["1", "202003L", "1"]:
+            return False, f"FAIL feature query line boundaries\n{r.stdout}{r.stderr}"
         invalid = os.path.join(td, "invalid.c")
         for text, message in (
             ("#elifdef A", "#elifdef without #if"),
