@@ -8,6 +8,8 @@ build the same Coil source with each backend.
 This is the initial evaluation at `7819863`. The [follow-up experiments](EXPERIMENTS.md)
 measure function swaps in both directions, isolate backend steps and reduce
 slow loops. Their results use later revisions.
+The [14 December timed run](benchmarks/results-2026-12-14.md) records
+the latest compile and runtime results.
 
 **The compiler has a substantial speed advantage on the measured builds.
 Runtime parity depends on the workload.** The seven C benchmarks in
