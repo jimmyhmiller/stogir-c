@@ -108,14 +108,18 @@ TESTS = [
 ]
 
 iters = int(sys.argv[1]) if len(sys.argv) > 1 else 5
+selected = sys.argv[2] if len(sys.argv) > 2 else None
+clock = time.process_time if "--cpu-time" in sys.argv[3:] else time.perf_counter
 for name, fn in TESTS:
+    if selected and fn.__name__[2:] != selected:
+        continue
     # 1 warmup + `iters` measured runs
     chk = fn()
     times = []
     for _ in range(iters):
-        t0 = time.perf_counter()
+        t0 = clock()
         c = fn()
-        times.append((time.perf_counter() - t0) * 1000.0)
+        times.append((clock() - t0) * 1000.0)
         assert c == chk
     times.sort()
     med = (times[(len(times) - 1) // 2] + times[len(times) // 2]) / 2

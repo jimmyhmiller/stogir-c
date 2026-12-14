@@ -1,4 +1,5 @@
 """Regression tests for the performance diagnostics. No SQLite download is required."""
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import unittest
 from ablate_sqlite import anchored, functions, masks
 from bench import STOGIR_CC
 from check_word_loops import SEEDS, SIZES, WORDS, check, verify
+import compare_cpython as cpython
 from compare_host import phases, read_steps
 from compare_hybrid import audit, groups
 from compare_revisions import Assembly, Layout, check_text, linked_text
@@ -163,6 +165,50 @@ class Compiled(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.work = Path(tmp.name)
         self.src = self.work / "unit.c"
+
+    def test_interpreter_swap(self):
+        roots = [self.work / name for name in cpython.HOSTS]
+        link = "cc -Xlinker -export-dynamic -o python main.o choice.o tail.o -ldl -lm\n"
+        for i, root in enumerate(roots):
+            root.mkdir()
+            (root / "make.log").write_text(link)
+            (root / "pyconfig.h").write_text(f"#define PY_SUPPORT_TIER {i+1}\n")
+            sources = {
+                "main.o": """
+                    #include <stdio.h>
+                    int choice(void);
+                    int tail(void);
+                    int main(void) { printf("%d %d", choice(), tail()); }
+                """,
+                "choice.o": f"int choice(void) {{ return {10+i}; }}",
+                "tail.o": f"int tail(void) {{ return {20+i}; }}",
+            }
+            if i:
+                sources["choice.o"] += "int extra(void) { return 42; }"
+            for name, src in sources.items():
+                self.src.write_text(src)
+                run([CLANG if i else CC, "-O2", "-c", self.src, "-o", root / name])
+        args = SimpleNamespace(offsets=[0, 16], linker=CLANG)
+        inputs = cpython.matching_inputs(roots)
+        with ExitStack() as cleanup:
+            paths, addresses = cpython.build(args, roots, inputs, {"swap": {"choice.o"}},
+                                             self.work, cleanup)
+            self.assertEqual(len(paths), 8)
+            for i, host in enumerate(cpython.HOSTS):
+                for offset in args.offsets:
+                    key = f"{host}/swap/{offset}"
+                    self.assertEqual(run([paths[key]]), f"{11-i} {20+i}".encode())
+                    self.assertEqual(run([paths[f"{host}/base/{offset}"]]), f"{10+i} {20+i}".encode())
+                    self.assertEqual(addresses[key]["choice.o"],
+                                     addresses[f"{host}/base/0"]["choice.o"] + offset)
+        self.assertTrue(all(not path.exists() for path in paths.values()))
+        (roots[0] / "pyconfig.h").write_text("#define Py_DEBUG 1\n")
+        with self.assertRaisesRegex(ValueError, "configurations differ"):
+            cpython.matching_inputs(roots)
+        for other in (link.replace("main.o", "-Wl,flag"), link + link, link.replace("tail.o", "main.o")):
+            (roots[0] / "make.log").write_text(other)
+            with self.assertRaises(ValueError):
+                cpython.objects(roots[0])
 
     def test_filter(self):
         # Keep identical switch functions in different sections. Verify their

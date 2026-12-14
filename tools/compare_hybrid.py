@@ -10,15 +10,16 @@ from hybrid import Exchange, digest, link, run
 import sqlite_trials as trials
 
 
-def named_groups(specs, functions):
+def named_groups(specs, functions, *, kind="function"):
     result = {}
     for spec in specs:
         label, sep, values = spec.partition("=")
         names = {n.strip() for n in values.split(",")}
         if not sep or not re.fullmatch(r"[a-zA-Z0-9_-]+", label) or label in result or label == "base":
-            raise ValueError(f"Expected a unique group LABEL=FUNCTION[,FUNCTION...]: {spec}")
+            unit = kind.upper()
+            raise ValueError(f"Expected a unique group LABEL={unit}[,{unit}...]: {spec}")
         if names - functions:
-            raise ValueError(f"Unknown out-of-line functions: {sorted(names - functions)}")
+            raise ValueError(f"Unknown {kind}s: {sorted(names - functions)}")
         result[label] = names
     return result
 

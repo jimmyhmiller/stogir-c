@@ -298,6 +298,75 @@ vector accesses, tails, exact groups, equal words, odd factors, zeroes
 and isolated bits. All three targets use little-endian words.
 Use `--seed N --cases 1` to repeat a reported mismatch.
 
+## Does an object help on more than one workload?
+
+Use a single clean CPython 3.12.8 source tree and two fresh build directories
+on x86-64 Linux. Capture the full link command in each build. For example,
+with an absolute source directory in `src`, run the following from this repo.
+
+```sh
+export PYTHONHASHSEED=738 LC_ALL=C.UTF-8
+work=$(mktemp -d)
+stogir=$PWD/out/bin/stogir-cc
+clang=$(command -v clang-20)
+for name in stogir clang; do
+  mkdir "$work/$name"
+  cc=$stogir
+  if [ "$name" = clang ]; then cc=$clang; fi
+  (cd "$work/$name" &&
+   "$src/configure" "CC=$cc" 'CFLAGS=-O2 -g0' --without-ensurepip &&
+   make -j8 >make.log 2>&1) || exit 1
+done
+python3 tools/compare_cpython.py --linker "$clang" --cpu 11 --perf \
+  --stogir "$work/stogir" --clang "$work/clang" --test sort \
+  --iterations 3 --repeat 13 --group long=Objects/longobject.o \
+  --group list=Objects/listobject.o \
+  --group both=Objects/longobject.o,Objects/listobject.o \
+  --json "$work/sort.json"
+```
+
+The tool accepts the default static interpreter link with `-ldl -lm`,
+matching ordered object lists and matching `pyconfig.h` except for
+`PY_SUPPORT_TIER`. It uses GNU binutils to reserve a common text slot
+for each selected object and verifies the slot addresses and all symbol
+addresses in the rest of `.text`. Data, relocations and the order of
+functions within a slot can change. All temporary interpreters use the
+same standard library and extensions in the Stogir build directory.
+Both original interpreters must agree on the workload result, and every
+trial must reproduce it.
+
+Each round randomizes the four placements and the runs within each
+placement. The first round warms up the executables. CPU time is the
+median per iteration inside Python. Optional counters cover the whole
+process including startup and one extra warmup iteration. Positive
+paired differences favor Clang on either host.
+
+On the Ryzen machine, C `4dae9b8` and backend `7af7ff6` produced these
+median changes in CPU milliseconds per iteration. The bigint run used
+only the long group, 41 iterations and nine paired rounds.
+
+| Workload | Object group | Stogir host | Clang host |
+|---|---|---:|---:|
+| sort | long | +4.96 | +8.56 |
+| sort | list | −3.67 | −1.01 |
+| sort | both | +4.48 | +5.52 |
+| bigint | long | −0.60 | −0.62 |
+
+The groups interact. Adding their individual effects would give a poor
+prediction for the combined swap. With C `718a16a` and backend `2276187`,
+the long swap on sort measured +1.23 and +6.83 ms. The Stogir host ranged
+from −0.56 to +3.26 ms across placements. The Clang host favored Clang
+at all four. Separate runs can differ in machine load.
+
+To isolate the narrowing change in `2276187`, a separate run replaced
+only `long_richcompare` in a fixed 640-byte slot. Every other byte of
+linked `.text` matched at each placement. Across 19 rounds at four
+placements the median fell from 286.32 to 269.98 M cycles per sort.
+The Clang body measured 262.94 M. Those counts include a share of startup.
+Using `-fgnuc-version=4.5.0` on the new body also let the headers select
+`__builtin_unreachable` and measured 259.73 M. That changes the input
+seen by the compiler and is a separate experiment.
+
 ## How fast is the compiler itself?
 
 Build two executables from the same source using the
@@ -354,3 +423,18 @@ profiles counted 10.10 B and 7.36 B instructions in the executables.
 The memory operations based on `rsp` alone differed by 748 M. Including
 `rbp` reduced the difference to 472 M. Measuring the cycle cost of those
 operations requires a separate change to the generated code.
+
+Backend `7af7ff6` removed redundant checks of dead graph nodes. In 11
+pairs the native compiler's median branch misses on SQLite fell from
+60.41 to 52.57 M and its cycles fell from 4.84 to 4.60 B. The LLVM build
+moved from 3.98 to 3.97 B cycles. Backend `b12b7a0` precomputed the
+rewrite actions for each opcode. That saved another 297 M native
+instructions. Native cycles varied from a 0.5% increase in 11 pairs to
+a 2.7% reduction in 21 pairs. All versions produced identical objects.
+
+With C `718a16a` and backend `2276187`, building the compiler took
+22.96 seconds with native and 112.45 seconds with LLVM. The backend
+spans alone took 5.83 and 95.41 seconds. Compiling SQLite with the
+resulting executables took 1032.02 and 886.98 ms of CPU time over 13
+pairs, a 16.4% runtime gap. Simplification still accounted for 25.70 ms
+of extra wall time in the median paired steps.

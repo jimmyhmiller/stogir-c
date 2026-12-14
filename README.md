@@ -6,7 +6,8 @@ See [Building and testing Linux](LINUX.md) for kernel configurations, QEMU smoke
 The [performance evaluation](EVALUATION.md) separates compilation speed,
 generated C performance and the cost of running a Stogir-built compiler.
 The [performance experiments](EXPERIMENTS.md) include a replayable loop
-corpus, SQLite function swaps, per-function pass controls and host profiles.
+corpus, SQLite function swaps, CPython object swaps, per-function pass
+controls and host profiles.
 
 ## Architecture
 
