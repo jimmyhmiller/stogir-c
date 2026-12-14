@@ -2026,15 +2026,18 @@ fn word_shortcut(lo: Lowerer, p: vec::Plan, lanes: i64, ok: i64, limit: i64, rem
   let zero = op == BIN_MUL and (vec::possible_bits(p.expression) & ((1 << (32 / lanes)) - 1)) == 0;
   if op == 0 {
     if vec::stream(p.expression, p.index, lo.taken) != p.dest { return false; }
-  } else if not zero and (k < 0 or (op == BIN_MUL and k != 1)) { return false; }
+  } else if not zero {
+    if not vec::invariant_word(p.expression) { return false; }
+    if op == BIN_MUL and k != 1 and not vec::comparison(p.expression) { return false; }
+  }
   let done = be::new_block(u);
   let tail = be::new_block(u);
   be::condbr(u, ok, done, tail);
   be::set_block(u, done);
   if zero {
     be::store_mem(u, lo.local_slots[p.dest], be::iconst(u, 0), 0, 8, false);
-  } else if op != 0 and op != BIN_MUL {
-    let value = be::iconst(u, k);
+  } else if op != 0 and (op != BIN_MUL or k != 1) {
+    let value = lower_expr(lo, p.expression);
     let delta = if op == BIN_ADD {
       be::op2(u, OP_MUL, T_I64, remaining, value, 0, 0)
     } else if op == BIN_BXOR {
@@ -2042,7 +2045,7 @@ fn word_shortcut(lo: Lowerer, p: vec::Plan, lanes: i64, ok: i64, limit: i64, rem
       be::op2(u, OP_MUL, T_I64, odd, value, 0, 0)
     } else { value };
     let code = if op == BIN_ADD { OP_ADD } else if op == BIN_BXOR { OP_XOR }
-               else if op == BIN_BAND { OP_AND } else { OP_OR };
+               else if op == BIN_BAND { OP_AND } else if op == BIN_MUL { OP_MUL } else { OP_OR };
     let result = be::op2(u, code, T_I64, vector_pointer(lo, p.dest), delta, 0, 0);
     be::store_mem(u, lo.local_slots[p.dest], extend_int_val(lo, result, TyUInt), 0, 8, false);
   }
@@ -2102,7 +2105,9 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
     let fits = be::op2(u, OP_ICMP, T_I64, limit, be::iconst(u, 2147483647), P_SLE, 0);
     ok = be::op2(u, OP_AND, T_I64, ok, fits, 0, 0);
   }
-  if not reduction {
+  // The folded value of a fill no longer reads a source stream.
+  let fill = p.words and not reduction and vec::invariant_word(p.expression);
+  if not reduction and not fill {
     // The only unsafe dependence is a store followed by a read of its
     // address in the same group. Equal bases are pointwise operations.
     let dest = vector_pointer(lo, p.dest);
@@ -2149,7 +2154,30 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
   let size = be::op2(u, OP_AND, T_I64, remaining, be::iconst(u, 0 - lanes), 0, 0);
   let end = be::op2(u, OP_ADD, T_I64, start, size, 0, 0);
   be::def_var(u, iter, start);
-  be::condbr(u, ok, head, tail);
+  var guarded = false;
+  for f in factors { if vec::comparison(f) { guarded = true; } }
+  var filled = -1;
+  if fill or guarded {
+    let pre = be::new_block(u);
+    be::condbr(u, ok, pre, tail);
+    be::set_block(u, pre);
+    if fill {
+      filled = vector_word(lo, p, p.expression, be::iconst(u, 0), 0, false);
+      be::br(u, head);
+    } else {
+      // A false invariant factor zeroes every term, including the
+      // scalar remainder. Preserve the accumulator and final counter.
+      let skip = be::new_block(u);
+      var enabled = be::iconst(u, 1);
+      for f in factors {
+        if vec::comparison(f) { enabled = be::op2(u, OP_AND, T_I64, enabled, lower_expr(lo, f), 0, 0); }
+      }
+      be::condbr(u, enabled, head, skip);
+      be::set_block(u, skip);
+      be::store_mem(u, lo.local_slots[index], limit, 0, 8, false);
+      be::br(u, tail);
+    }
+  } else { be::condbr(u, ok, head, tail); }
   be::set_block(u, head);
   let cur = be::use_var(u, iter);
   let next = be::addi(u, cur, lanes);
@@ -2172,7 +2200,7 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
     let at = be::op2(u, OP_ADD, T_I64, vector_pointer(lo, p.dest), off, 0, 0);
     let parts = List[i64]();
     for k in 0..(group / 16) {
-      parts.push(if p.words { vector_word(lo, p, p.expression, off, k * 16, false) }
+      parts.push(if fill { filled } else if p.words { vector_word(lo, p, p.expression, off, k * 16, false) }
                  else { vector_fp(lo, p, p.expression, off, k * 16) });
     }
     for k in 0..len(parts) {
@@ -2199,6 +2227,7 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
       let b = be::op2(u, OP_LSHR, T_I64, high, be::iconst(u, 32), 0, 0);
       var reduced = be::op2(u, scalar, T_I64, total, be::op2(u, scalar, T_I64, a, b, 0, 0), 0, 0);
       for factor in factors {
+        if vec::comparison(factor) { continue; }
         reduced = be::op2(u, OP_MUL, T_I64, reduced, lower_expr(lo, factor), 0, 0);
       }
       reduced
