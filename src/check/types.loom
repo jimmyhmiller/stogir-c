@@ -23,6 +23,7 @@ record TagDef {
   is_enum: bool,
   enum_base: CType,
   enum_fixed: bool,
+  enum_wide: bool,    // completed enum has values outside the range of int
   is_complete: bool,
   size: i64,
   owner: i64,         // lexical function depth of a runtime layout
@@ -298,6 +299,7 @@ fn new_tag(env: TypeEnv, name: Text, is_union: bool, is_enum: bool) -> i64 {
     is_enum: is_enum,
     enum_base: TyUInt,
     enum_fixed: false,
+    enum_wide: false,
     is_complete: is_enum,
     owner: 0, size_var: -1,
     size: if is_enum { 4 } else { 0 },

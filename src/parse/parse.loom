@@ -23,7 +23,7 @@ use c.const as kconst;
 data SymKind {
   SymVar(var_id: i64, sym_name: Text, is_global: bool, is_func: bool, is_tls: bool, ty: CType),
   SymTypedef(ty: CType),
-  SymEnumConst(value: i64, ty: CType),
+  SymEnumConst(value: i64, ty: CType, tag: TagDef),
 }
 
 // A GNU local label belongs to its declaring function. A nested function
@@ -1033,6 +1033,22 @@ fn ordinary_name(p: Parser, name: Text) -> bool {
   not spec::is_keyword(name) or (name == "typeof" and not p.env.gnu_mode and not p.env.c23)
 }
 
+// Repeated typedefs in the same scope keep their strongest explicit
+// alignment. An inner declaration starts with its own alignment.
+fn typedef_target(p: Parser, name: Text, target: CType, align: i64) -> CType {
+  if let Some(SymTypedef(old)) = cur_scope(p).syms.find(name) {
+    if types_compat(p.env, old, target) {
+      if align > 0 {
+        let before = type_align(p.env, old);
+        if before > align { return typedef_align(target, before); }
+      } else if let TyQual(_, _, _, _, _, previous, _) = old {
+        if previous > 0 { return typedef_align(target, previous); }
+      }
+    }
+  }
+  typedef_align(target, align)
+}
+
 fn is_type_start(p: Parser) -> bool {
   var k = skip_extension_offset(p);
   if peek_at(p, k).text == "[" {
@@ -1676,7 +1692,14 @@ fn parse_enum(p: Parser) -> CType {
     _ => {}
   }
   // C23 / Apple SDK fixed underlying type: `enum foo : uint64_t { ... }`
-  let base = if eat(p, ":") { unqual(parse_unevaluated_type_name(p)) } else { TyVoid };
+  // The colon in a generic association or an unnamed bit-field
+  // belongs to the enclosing construct unless a type follows it.
+  var base = TyVoid;
+  let before = p.pos;
+  if eat(p, ":") {
+    if is_type_name_start(p) { base = unqual(parse_unevaluated_type_name(p)); }
+    else { p.pos = before; }
+  }
   let tid = if tag_name != "" {
     if is_tok(p, "\{") {
       if let Some(ex) = lookup_tag_cur(p, tag_name) { ex }
@@ -1709,32 +1732,34 @@ fn parse_enum(p: Parser) -> CType {
     var needs_u64 = false;
     var low = 0;
     var high = 0;
-    let wide_names = List[Text]();
-    let wide_values = List[i64]();
+    var previous = TyInt;
     while not at_eof(p) and not is_tok(p, "}") {
       let etok = adv(p);
       let ename = etok.text;
       parse_gnu_attrs(p, empty_attrs());
-      if eat(p, "=") {
+      let explicit = eat(p, "=");
+      if explicit {
         let ce = parse_cond_expr(p);
         let cv = kconst::eval_const(p.env, ce);
         next_val = cv.iv;
-        unsigned_high = next_val < 0 and is_unsigned_int(integer_storage(p.env, expr_ty(ce)));
+        previous = integer_storage(p.env, expr_ty(ce));
+        unsigned_high = next_val < 0 and is_unsigned_int(previous);
       }
       if unsigned_high { needs_u64 = true; }
       else if next_val < low { low = next_val; }
       else if next_val > high { high = next_val; }
-      // The type of a previous name can affect later initializer expressions.
-      let ety = if tag.enum_fixed { tag.enum_base }
-        else if unsigned_high { int64_type(p.env, true) }
-        else if next_val < -2147483648 or next_val > 4294967295 { int64_type(p.env, false) }
-        else if next_val > 2147483647 { TyUInt }
-        else { TyInt };
-      if (unsigned_high or next_val < -2147483648 or next_val > 2147483647) and not tag.enum_fixed {
-        wide_names.push(ename);
-        wide_values.push(next_val);
+      // Inside the list, a wide initializer keeps its type. An
+      // implicit successor widens with the preceding type's signedness.
+      if tag.enum_fixed { previous = tag.enum_base; }
+      else if not unsigned_high and next_val >= -2147483648 and next_val <= 2147483647 { previous = TyInt; }
+      else if not explicit {
+        let unsigned = is_unsigned_int(previous);
+        if unsigned_high and not unsigned { previous = int64_type(p.env, true); }
+        else if type_size(p.env, previous) < 8 and (not unsigned or next_val > 4294967295) {
+          previous = int64_type(p.env, unsigned);
+        }
       }
-      cur_scope(p).syms.put(ename, SymEnumConst(next_val, ety));
+      cur_scope(p).syms.put(ename, SymEnumConst(next_val, previous, tag));
       if p.env.debug_level >= 2 {
         let values = match p.env.debug_enums.find(tid) {
           Some(xs) => xs
@@ -1766,11 +1791,9 @@ fn parse_enum(p: Parser) -> CType {
         };
       tag.size = type_size(p.env, tag.enum_base);
       tag.align = type_align(p.env, tag.enum_base);
-      // GNU C extends the range of enumerators. Values fitting int still have
-      // type int, larger ones get the completed enumeration's integer type.
-      for i in 0..len(wide_names) {
-        cur_scope(p).syms.put(wide_names[i], SymEnumConst(wide_values[i], tag.enum_base));
-      }
+      // After the closing brace all names of a wide enumeration,
+      // including small values, use the completed representation.
+      tag.enum_wide = needs_u64 or low < -2147483648 or high > 2147483647;
     }
     if attrs.align > tag.align { tag.align = attrs.align; }
   }
@@ -4139,7 +4162,7 @@ fn parse_primary_expr(p: Parser) -> Expr {
             }
             EVar(sname, vid, is_g, is_f, is_t, vty, t.line)
           }
-          SymEnumConst(value, ety) => EInt(value, ety, t.line)
+          SymEnumConst(value, ety, tag) => EInt(value, if tag.enum_wide { tag.enum_base } else { ety }, t.line)
           SymTypedef(_) => {
             p_err(p, t, "unexpected typedef name '{w}' in expression");
             EInt(0, TyInt, t.line)
@@ -5916,7 +5939,7 @@ fn parse_local_decl(p: Parser, out: List[Stmt]) {
       return;
     }
     if ds.storage == SC_TYPEDEF {
-      if dr.name != "" { cur_scope(p).syms.put(dr.name, SymTypedef(typedef_align(dr.ty, al))); }
+      if dr.name != "" { cur_scope(p).syms.put(dr.name, SymTypedef(typedef_target(p, dr.name, dr.ty, al))); }
       if is_vm_ty(p.env, dr.ty) { open_vm_scope(p, false); }
     } else if is_func_ty(dr.ty) or ds.storage == SC_EXTERN {
       // §6.7.6.2p2: a variably modified type cannot have linkage.
@@ -6937,7 +6960,7 @@ fn parse_external_decl(p: Parser) {
 
     if ds.storage == SC_TYPEDEF {
       if dr.name != "" {
-        let target = typedef_align(dr.ty, al);
+        let target = typedef_target(p, dr.name, dr.ty, al);
         var alias = target;
         if p.env.debug_level >= 2 {
           alias = debug_spelling(target);

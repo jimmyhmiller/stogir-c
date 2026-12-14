@@ -2410,9 +2410,17 @@ fn update(f: Frame, lhs: Expr, op: i64, rhs: Expr, t: CType, post: bool) {
     if word64(f, ty) { push(f, "%edx"); }
     push(f, "%eax");
   }
-  cast_result(f, ty, t);
-  math(f, op, t, rhs);
-  cast_result(f, t, ty);
+  // The result of a compound assignment is converted back to the
+  // destination type. These operations commute with taking its low
+  // word, including when a wide enum promoted the operation to 64 bits.
+  if f.env.optimized and is_integer(t) and word64(f, t) and is_integer(ty) and width(f, ty) == 4 and
+     (op == BIN_BOR or op == BIN_BAND or op == BIN_BXOR or op == BIN_ADD or op == BIN_SUB or op == BIN_MUL) {
+    math(f, op, TyUInt, rhs);
+  } else {
+    cast_result(f, ty, t);
+    math(f, op, t, rhs);
+    cast_result(f, t, ty);
+  }
   if post and at == "" {
     let skip = if word64(f, ty) { 8 } else { 4 };
     emit(f, "movl {skip}(%esp),%ecx");

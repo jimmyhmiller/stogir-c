@@ -6,6 +6,43 @@
 #include <stdint.h>
 #include <fenv.h>
 
+enum wide {
+    small = 1,
+    last_signed = INT_MAX,
+    next_signed,
+    signed_in_list = (typeof(next_signed))-1 < 0,
+    last_unsigned = UINT_MAX,
+    next_unsigned,
+    unsigned_in_list = (typeof(next_unsigned))-1 > 0,
+    explicit_wide = 1LL << 40,
+    long_long_in_list = _Generic(explicit_wide, long long: 1, default: 0)
+};
+static_assert(signed_in_list && unsigned_in_list && long_long_in_list);
+static_assert(next_signed == (long long)INT_MAX + 1 && next_unsigned == (long long)UINT_MAX + 1);
+static_assert(_Generic(small, enum wide: 1, default: 0));
+
+typedef int aligned_word __attribute__((aligned(16)));
+typedef int aligned_word __attribute__((aligned(32)));
+typedef int aligned_word __attribute__((aligned(8)));
+typedef int aligned_word;
+static_assert(alignof(aligned_word) == 32);
+
+// A 64-bit operation followed by conversion back to the destination.
+static int update_word(unsigned *ptr, unsigned long long mask)
+{
+    if ((*ptr |= small) != 7) return 1;
+    if ((*ptr += mask) != 9) return 2;
+    if ((*ptr *= mask) != 18) return 3;
+    if ((*ptr ^= mask) != 16) return 4;
+    if ((*ptr -= mask) != 14) return 5;
+    if ((*ptr &= mask) != 2) return 6;
+    bool b = false;
+    b |= mask & ~0xffffffffULL;
+    if (!b) return 7;
+    *ptr /= mask;
+    return *ptr != 0;
+}
+
 static_assert(BOOL_WIDTH == 1 && SCHAR_WIDTH == CHAR_BIT);
 static_assert(LONG_WIDTH == sizeof(long) * CHAR_BIT && LLONG_WIDTH == 64);
 static_assert(UINT_FAST16_WIDTH == sizeof(uint_fast16_t) * CHAR_BIT);
@@ -94,6 +131,8 @@ tag:
 
 int main(void)
 {
+    unsigned x = 6;
+    if (update_word(&x, 0x100000002ULL)) return 11;
     int *p = nullptr;
     if (p || p != nullptr || zero) return 5;
     if (!__builtin_issignaling(snan) || __builtin_issignaling(NAN)) return 6;
