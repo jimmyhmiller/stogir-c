@@ -21,8 +21,10 @@ def check(cc, ref, runner=(), objdump="objdump"):
         run(*ref, "-O0", "-DDRIVER", "-c", src, "-o", driver)
         enable = "-foptimize-sibling-calls"
         disable = "-fno-optimize-sibling-calls"
-        wrappers = ("discarded", "floating", "indirect", "returned")
-        keep = ("local", "publish", "publish_return", "variadic", "stack_args")
+        wrappers = ("discarded", "floating", "indirect", "returned",
+                    "selected", "initialized", "assigned")
+        keep = ("local", "publish", "publish_return", "variadic", "stack_args",
+                "falling", "pinned", "narrowed", "escaped", "with_cleanup")
         for flags, optimize in (
             (("-O0",), False), (("-O2",), True), (("-O2", disable), False),
             (("-O2", disable, enable), True), (("-O2", enable, disable), False),

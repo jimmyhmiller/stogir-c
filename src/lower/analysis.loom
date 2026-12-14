@@ -664,6 +664,72 @@ fn can_inline_func(tu: TransUnit, defs: Map[Text, FuncDef], stack: List[Text], f
   once or estimate <= normal
 }
 
+fn result_call(env: TypeEnv, s: Stmt, t: CType, e: Expr, width: i64, line: i64) -> Stmt {
+  if let ECall(_, _, ret, _) = e {
+    if not is_volatile_ty(t) and not is_atomic_object_ty(t) and
+       is_integer(ret) and type_size(env, ret) == width { return SReturn(Some(e), line); }
+  }
+  s
+}
+
+// When an arm assigns a call to the local returned immediately after
+// it, expose the return before lowering the local to a stack slot.
+// Only follow paths that fall through to the return or break out of a
+// final switch. Stop at loops, cleanups and variable-length scopes.
+fn result_arm(env: TypeEnv, s: Stmt, id: i64, width: i64, in_switch: bool) -> Stmt {
+  match s {
+    SExpr(EAssign(EVar(_, i, false, false, false, t, _), e, _, _), l) if i == id =>
+      result_call(env, s, t, e, width, l)
+    SLocalInit(i, t, items, true, l) if i == id and len(items) == 1 =>
+      result_call(env, s, t, items[0].expr, width, l)
+    SBlock(xs, l) => {
+      let out = List[Stmt]();
+      for i in 0..len(xs) {
+        let exits = i + 1 == len(xs) or (in_switch and (match xs[i+1] { SBreak(_) => true, _ => false }));
+        out.push(if exits { result_arm(env, xs[i], id, width, in_switch) } else { xs[i] });
+      }
+      SBlock(out, l)
+    }
+    SIf(c, y, n, l) => {
+      let alt = match n { Some(a) => Some(result_arm(env, a, id, width, in_switch)), None => None };
+      SIf(c, result_arm(env, y, id, width, in_switch), alt, l)
+    }
+    SSwitch(e, body, cases, d, key, l) => SSwitch(e, result_arm(env, body, id, width, true), cases, d, key, l)
+    SCase(key, body, l) => SCase(key, result_arm(env, body, id, width, in_switch), l)
+    SDefault(key, body, l) => SDefault(key, result_arm(env, body, id, width, in_switch), l)
+    _ => s
+  }
+}
+
+fn forward_result(env: TypeEnv, f: FuncDef, taken: List[bool]) -> Stmt {
+  if f.returns_twice or not is_integer(f.ret_ty) { return f.body; }
+  if let SBlock(xs, line) = f.body {
+    if len(xs) < 2 { return f.body; }
+    if let SReturn(Some(EVar(_, id, false, false, false, t, _)), _) = xs[len(xs) - 1] {
+      match unqual(t) { TyInt | TyUInt | TyLong | TyULong | TyLLong | TyULLong => {}, _ => return f.body }
+      let width = type_size(env, t);
+      if id < 0 or id >= len(taken) or taken[id] or type_size(env, f.ret_ty) != width or
+         is_volatile_ty(t) or is_atomic_object_ty(t) { return f.body; }
+      var i = len(xs) - 2;
+      while i >= 0 {
+        match xs[i] {
+          // An empty hook macro often expands to ((void)0).
+          SEmpty(_) | SExpr(ECast(EInt(_, _, _), TyVoid, _), _) => { i -= 1; }
+          _ => break
+        }
+      }
+      if i >= 0 {
+        let out = List[Stmt]();
+        for j in 0..len(xs) {
+          out.push(if j == i { result_arm(env, xs[j], id, width, false) } else { xs[j] });
+        }
+        return SBlock(out, line);
+      }
+    }
+  }
+  f.body
+}
+
 // Object-size queries do not evaluate the pointer. Substitute the
 // caller's expression before choosing the unknown-size sentinel.
 fn inline_size(env: TypeEnv, bindings: Map[i64, Expr], args: List[Expr]) -> i64 {

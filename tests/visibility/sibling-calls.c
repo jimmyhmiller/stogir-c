@@ -4,12 +4,18 @@ extern int *published;
 extern double measure(void *);
 extern long var(int, ...);
 extern long sum(long, long, long, long, long, long, long, long, long);
+extern int reflect(int);
+extern int adjust(int);
+extern int actions;
 
 #ifdef DRIVER
 #include <stdarg.h>
 
 int *published;
 static int total;
+int actions;
+int reflect(int n) { return n; }
+int adjust(int n) { return n + 10; }
 
 long side(void *p) { return total += *(int *)p; }
 double measure(void *p) { return side(p) + 0.5; }
@@ -41,6 +47,14 @@ long returned(void *);
 void local(int);
 void publish(int);
 long publish_return(int);
+int selected(int, int);
+int initialized(int);
+long assigned(int, void *);
+int falling(int, int);
+int pinned(int);
+int narrowed(int);
+int escaped(int);
+int with_cleanup(int);
 unsigned long count(unsigned long);
 unsigned long gcd(unsigned long, unsigned long);
 void barrier(void);
@@ -59,6 +73,13 @@ int main(void) {
     stack_args(9);
     if (total != 109) return 4;
     barrier();
+    if (selected(-1, 11) != -5 || selected(3, 10) != -5) return 5;
+    if (selected(1, -42) != -42 || selected(0, 71) != 81 || selected(2, -1) != -1) return 6;
+    if (assigned(0, &n) != -9 || assigned(1, &n) != 112 || total != 112) return 7;
+    if (falling(0, -42) != -35 || falling(1, -42) != 2 || falling(2, -42) != -5) return 8;
+    if (pinned(-336) != -336 || narrowed(300) != 44 || escaped(-33) != -33) return 9;
+    if (with_cleanup(7) != 7 || actions != 1) return 10;
+    if (initialized(-41) != -41) return 11;
     return count(10) != 55 || gcd(30, 21) != 3;
 }
 #else
@@ -73,6 +94,48 @@ void local(int n) { side(&n); }
 // A callee with no arguments can still reach a live stack slot.
 void publish(int n) { published = &n; read_local(); }
 long publish_return(int n) { published = &n; return read_local(); }
+
+// A switch can pass a result through a local and an empty hook macro.
+int selected(int op, int n) {
+    int r = -5;
+    if (op >= 0) {
+        switch (op) {
+        case 0: r = adjust(n); break;
+        case 1: case 2: r = reflect(n); break;
+        default: (void)0;
+        }
+    }
+    (void)0;
+    return r;
+}
+int initialized(int x) {
+    int r = reflect(x);
+    return r;
+}
+long assigned(int test, void *p) {
+    long r = -9;
+    if (test) r = side(p);
+    return r;
+}
+
+// Preserve fallthrough, conversions, observable stores and cleanup.
+int falling(int op, int n) {
+    int r = -5;
+    switch (op) {
+    case 0: r = reflect(n);
+    case 1: r += 7; break;
+    }
+    return r;
+}
+int pinned(int n) { volatile int r; r = reflect(n); return r; }
+int narrowed(int n) { unsigned char r; r = reflect(n); return r; }
+int escaped(int n) { int r; published = &r; r = reflect(n); return r; }
+static void note(int *p) { if (*p == 7) ++actions; }
+int with_cleanup(int n) {
+    int r __attribute__((cleanup(note)));
+    r = reflect(n);
+    return r;
+}
 
 __attribute__((noinline)) unsigned long count(unsigned long n) {
     if (!n) return 0;

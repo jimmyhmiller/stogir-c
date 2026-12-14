@@ -1343,7 +1343,8 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
   }
 
   // 5. Lower function body
-  lower_stmt(lo, f.body);
+  let direct = lo.opt >= 2 and ta_op == 0 and not lo.env.no_sibling_calls;
+  lower_stmt(lo, if direct { forward_result(lo.env, f, taken) } else { f.body });
 
   // 6. Implicit return at end of function if block not terminated
   if not be::terminated?(u) {
@@ -1443,12 +1444,12 @@ fn emit_return_val(lo: Lowerer, e: Expr) {
       return_void(lo);
     }
     AbiInt(bytes, signed) => {
-      // A 32-bit integer return passes through eax unchanged. Encoding
+      // A 32-bit result passes through eax or w0 unchanged. Encoding
       // the caller's extension here would prevent a sibling call, even
       // though only the eventual consumer needs the upper 32 bits.
       let v = match e {
-        ECall(_, _, ty, _) if lo.env.is_x64 and bytes == 4 and is_integer(ty)
-                              and type_size(lo.env, ty) == 4 => lower_call_scalar(lo, e, true)
+        ECall(_, _, ty, _) if (lo.env.is_x64 or lo.env.arm_linux) and bytes == 4
+                              and is_integer(ty) and type_size(lo.env, ty) == 4 => lower_call_scalar(lo, e, true)
         _ => extend_int_val(lo, lower_expr(lo, e), rty)
       };
       vla_unwind(lo, lo.vla_base);
