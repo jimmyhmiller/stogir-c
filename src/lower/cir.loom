@@ -272,6 +272,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
   if tu.env.no_jump_tables { be::no_jump_tables(u); }
   if tu.env.no_sibling_calls { be::no_sibling_calls(u); }
   if no_sse { be::no_implicit_simd(u); }
+  if opt < 2 or not tu.env.vectorize_loops { be::no_loop_simd(u); }
   if tu.env.arm_pac != 0 { be::return_signing(u, tu.env.arm_pac); }
   if x64 and tu.env.code_bits == 64 and (opt >= 2 or (kernel_model and opt == 1)) {
     be::pointer_tables(u);

@@ -361,9 +361,10 @@ def test_loop_flags():
     with tempfile.TemporaryDirectory() as td:
         obj = os.path.join(td, "loop.o")
         # The scalar recurrence multiplies once per iteration. Unrolling
-        # copies it. Only the vectorized mix loop uses vector registers.
+        # copies it. Check both the front end and backend vectorizers.
         for filename, function, op, scalar_count, disable, enable in (
                 ("73_counted_loops.c", "total", "imul", 1, "-fno-unroll-loops", "-funroll-loops"),
+                ("78_byte_loads.c", "sum", "paddq", 0, "-fno-vectorize", "-ftree-loop-vectorize"),
                 ("69_word_vectors.c", "mix", "xmm", 0, "-fno-tree-vectorize", "-fvectorize")):
             src = os.path.join(TESTS_DIR, filename)
             for opts, enabled in (((), True), ((disable,), False), ((disable, enable), True)):

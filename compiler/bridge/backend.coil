@@ -685,6 +685,10 @@
   (set! (.return-signing (.ta (get-unit h))) mode)
   0)
 
+(defn no-loop-simd [(h i64)] (-> void)
+  (set! (.no-loop-simd (.ta (get-unit h))) true)
+  0)
+
 (defn no-implicit-simd [(h i64)] (-> void)
   (set! (.no-implicit-simd (.ta (get-unit h))) true)
   0)

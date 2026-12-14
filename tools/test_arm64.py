@@ -183,11 +183,16 @@ def main():
                             TESTS / "70_unsigned_division.c", TESTS / "71_narrow_arithmetic.c",
                             TESTS / "72_membership.c", TESTS / "73_counted_loops.c",
                             TESTS / "74_word_factors.c", TESTS / "76_word_masks.c",
-                            TESTS / "77_inline_loops.c"):
+                            TESTS / "77_inline_loops.c", TESTS / "78_byte_loads.c"):
                     run(*cc, opt, src, "-o", src.stem)
                     run(*runner, f"./{src.stem}")
                     print(f"PASS {opt} {src.name}")
                 if opt == "-O2":
+                    for flags in ([], ["-mgeneral-regs-only"], ["-fno-vectorize"]):
+                        run(*cc, opt, *flags, "-c", TESTS / "78_byte_loads.c", "-o", "bytes.o")
+                        code = run("aarch64-linux-gnu-objdump", "--disassemble=sum", "bytes.o")
+                        if ("zip1" in code) != (not flags):
+                            raise RuntimeError(f"wrong SIMD selection for word sum with {flags}\n{code}")
                     run(*cc, opt, TESTS / "gnu/disabled.c", "-o", "disabled")
                     run(*runner, "./disabled")
                     for name in ("add32", "sub32", "mul32"):
