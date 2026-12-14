@@ -61,7 +61,8 @@ static unsigned local_bits(void) {
     unsigned bits = 0;
     set_bit(&bits, 5);
     set_bit(&bits, 6);
-#ifdef __OPTIMIZE__
+#if defined(__OPTIMIZE__) && !defined(TEST_OUT_OF_LINE)
+    // Constant propagation through the writes needs set_bit in this body.
     if (!__builtin_constant_p(bits)) return 0;
 #endif
     return bits;

@@ -265,21 +265,38 @@ def test_inlining(flags=()):
     with tempfile.TemporaryDirectory() as td:
         binary = os.path.join(td, "inline")
         obj = binary + ".o"
-        for opt in ("-O0", "-O2"):
-            for cmd in ([STOGIR_CC, *flags, opt, "-fno-pie", "-c", src, "-o", obj],
+        separate = {"once", "forward", "set_bit"}
+        for options, no_inline, kept in (
+                (("-O0",), True, separate),
+                (("-O2",), False, set()),
+                (("-O2", "-fno-inline"), True, separate),
+                (("-O2", "-fno-inline-functions"), False, separate),
+                (("-O2", "-fno-inline-functions-called-once"), False, {"once"}),
+                (("-O2", "-fno-inline", "-finline-functions"), True, separate),
+                (("-O2", "-fno-inline", "-finline"), False, set()),
+                (("-O2", "-fno-inline-functions-called-once", "-finline-functions-called-once"),
+                 False, set())):
+            opt = " ".join(options)
+            cc = [STOGIR_CC, *flags, *options]
+            r = run_cmd([*cc, "-E", "-dM", src])
+            if r.returncode or ("#define __NO_INLINE__ 1" in r.stdout) != no_inline:
+                return False, f"FAIL inline {opt} __NO_INLINE__\n{r.stderr}"
+            if "set_bit" in kept:
+                cc.append("-DTEST_OUT_OF_LINE")
+            for cmd in ([*cc, "-fno-pie", "-c", src, "-o", obj],
                         [CLANG, *flags, "-DDRIVER", "-no-pie", src, obj, "-o", binary],
                         [binary]):
                 r = run_cmd(cmd)
                 if r.returncode:
                     return False, f"FAIL inline {opt} {cmd} rc={r.returncode}\n{r.stderr}"
-            expected = {"run": 3, "force_call": 0}
-            if opt == "-O2":
-                expected.update(once_call=0, many_calls=6, taken_call=1,
+            r = run_cmd(["nm", obj])
+            symbols = {line.split()[-1] for line in r.stdout.splitlines() if line.strip()}
+            if r.returncode or symbols & separate != kept:
+                return False, f"FAIL inline {opt} expected {kept} out of line\n{r.stdout}{r.stderr}"
+            expected = {"run": 3, "force_call": 0, "once_call": int("once" in kept)}
+            if options[0] == "-O2":
+                expected.update(many_calls=6, taken_call=1,
                                 shared_calls=2, alias_call=1, used_call=1)
-                r = run_cmd(["nm", obj])
-                symbols = {line.split()[-1] for line in r.stdout.splitlines() if line.strip()}
-                if r.returncode or "once" in symbols or "forward" in symbols:
-                    return False, f"FAIL inline single-use bodies\n{r.stdout}{r.stderr}"
             for name, count in expected.items():
                 r = run_cmd(["objdump", "-d", "--no-show-raw-insn", "--disassemble=" + name, obj])
                 # Include tail calls. The wrappers are straight-line code.
@@ -295,7 +312,31 @@ def test_inlining(flags=()):
         r = run_cmd([*cmd, "-DINVALID"])
         if r.returncode <= 0 or "error: call to 'bad_width'" not in r.stderr or "invalid width" not in r.stderr:
             return False, f"FAIL missing error attribute diagnostic\n{r.stderr}"
-    return True, "PASS inline attributes, strong override, expression cost and single-use chains"
+    return True, "PASS inline flags, attributes, strong override, expression cost and single-use chains"
+
+
+def test_loop_flags():
+    """Check the two independent controls and last-option wins."""
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        return True, "SKIP loop flags (requires Linux x86-64)"
+    with tempfile.TemporaryDirectory() as td:
+        obj = os.path.join(td, "loop.o")
+        # The scalar recurrence multiplies once per iteration. Unrolling
+        # copies it. Only the vectorized mix loop uses vector registers.
+        for filename, function, op, scalar_count, disable, enable in (
+                ("73_counted_loops.c", "total", "imul", 1, "-fno-unroll-loops", "-funroll-loops"),
+                ("69_word_vectors.c", "mix", "xmm", 0, "-fno-tree-vectorize", "-fvectorize")):
+            src = os.path.join(TESTS_DIR, filename)
+            for opts, enabled in (((), True), ((disable,), False), ((disable, enable), True)):
+                r = run_cmd([STOGIR_CC, "-O2", *opts, "-c", src, "-o", obj])
+                if r.returncode:
+                    return False, f"FAIL loop flags {opts} {filename}\n{r.stderr}"
+                r = run_cmd(["objdump", "-d", "--no-show-raw-insn", "--disassemble=" + function, obj])
+                count = r.stdout.count(op)
+                valid = count > scalar_count if enabled else count == scalar_count
+                if r.returncode or f"<{function}>:" not in r.stdout or not valid:
+                    return False, f"FAIL loop flags {opts} in {function}\n{r.stdout}{r.stderr}"
+    return True, "PASS scalar unrolling and loop vectorization flags"
 
 
 def test_x64_elf_cross():
@@ -1519,7 +1560,8 @@ def main():
             test_abi_crosslink, test_array_abi, test_half_abi, test_multi_tu, test_cmdline_macros, test_dialects,
             test_builtin_flags, test_macro_dumps, test_physical_lines, test_large_macros, test_translation_limits,
             test_source_locations, test_asm_preprocessor, test_assembly, test_link_order, test_visibility, test_private_addresses,
-            test_x64_elf_cross, test_ifunc, test_elf_tls, test_segments, test_inlining, test_gnu_functions, test_i386, test_i386_hosted,
+            test_x64_elf_cross, test_ifunc, test_elf_tls, test_segments, test_inlining, test_loop_flags,
+            test_gnu_functions, test_i386, test_i386_hosted,
             test_sse, test_flexible_sizes, test_unsigned_streams, test_unsigned_division, test_narrow_arithmetic, test_membership,
             test_x86_kernel_flags, test_kernel_branches, test_trace_pc, test_fortify, test_stdin_deps, test_debug_info, test_fenv,
             test_errors,

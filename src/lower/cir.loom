@@ -2694,9 +2694,9 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
     }
     SFor(init, cond, step, body, _) => {
       if be::terminated?(u) { return; }
-      if try_fixed_for(lo, init, cond, step, body) { return; }
-      if not vector_prefix(lo, init, cond, step, body) {
-        if try_lower_unrolled_for(lo, init, cond, step, body) { return; }
+      if lo.env.unroll_loops and try_fixed_for(lo, init, cond, step, body) { return; }
+      if not lo.env.vectorize_loops or not vector_prefix(lo, init, cond, step, body) {
+        if lo.env.unroll_loops and try_lower_unrolled_for(lo, init, cond, step, body) { return; }
         if let Some(is) = init { lower_stmt(lo, is); }
       }
       let b_cond = be::new_block(u);
@@ -3572,6 +3572,7 @@ fn fold_call(lo: Lowerer, callee: Expr, args: List[Expr]) -> kconst::ConstVal {
   let name = match callee { EVar(n, id, true, true, false, _, _) if id != -2 => n, _ => return kconst::cv_fail() };
   let f = match lo.fn_defs.find(name) { Some(func) => func, None => return kconst::cv_fail() };
   if not f.is_static or not f.is_inline or len(args) > 5 { return kconst::cv_fail(); }
+  if not lo.env.inline_functions and not force_inline(lo.tu, f) { return kconst::cv_fail(); }
   if let Some(attr) = lo.tu.symbol_attrs.find(name) {
     if attr.weak or attr.noinline { return kconst::cv_fail(); }
   }
@@ -5651,6 +5652,7 @@ fn trivial_call(lo: Lowerer, f: FuncDef, args: List[Expr]) -> i64 {
   if f.returns_twice or len(args) < len(f.params) or (not f.is_variadic and len(f.params) != len(args)) { return -1; }
   let body = match f.body { SBlock(ss, _) => ss, _ => return -1 };
   if len(body) > 1 { return -1; }
+  if len(body) != 0 and not lo.env.inline_functions and not force_inline(lo.tu, f) { return -1; }
   if let Some(attr) = lo.tu.symbol_attrs.find(f.name) {
     // Removing a completely empty stub leaves only argument side effects.
     // Keep a noinline function that computes a result out of line.

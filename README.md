@@ -75,6 +75,20 @@ The compiler finds its own headers in `include/` from where its executable
 really is (`out/bin/stogir-cc`, symlinks followed), so it can be run from
 `PATH`; without them it stops with an error.
 
+At `-O2` the C inliner can expand a private single-use function beyond
+the usual size limit. Use `-fno-inline-functions-called-once` to apply
+the usual limit to those calls too. Linux requests this when checking
+for section mismatches. Both `-fno-inline` and `-fno-inline-functions`
+disable discretionary inlining. Eligible `always_inline` calls still
+expand. `-O0` and `-fno-inline` also define `__NO_INLINE__`. See the
+[inlining experiments](EXPERIMENTS.md#does-the-c-inliner-duplicate-large-bodies)
+for the cost model, exclusions and measurements.
+
+Use `-fno-unroll-loops` to turn off the C front end's scalar loop
+unrolling. `-fno-vectorize`, `-fno-tree-vectorize` and
+`-fno-tree-loop-vectorize` turn off its loop vectorizer. Explicit
+vector operations remain available.
+
 Atomic objects of 1, 2, 4 or 8 bytes are done inline. Other sizes (`long
 double` on x86-64, `__int128`, most records) go through the generic `__atomic_*`
 routines: macOS has them in libSystem, and on Linux they are in libatomic, so

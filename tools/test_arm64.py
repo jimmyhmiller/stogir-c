@@ -49,18 +49,23 @@ def test_tls(cc, ref, runner):
 
 def test_inlining(cc, ref, runner, opt):
     src = TESTS / "gnu/inline-policy.c"
-    run(*cc, opt, "-fno-pie", "-c", src, "-o", "inline.o")
-    run(*ref, "-no-pie", "-DDRIVER", src, "inline.o", "-o", "inline")
-    run(*runner, "./inline")
-    expected = {"run": 3, "force_call": 0}
+    modes = [((), opt == "-O0")]
     if opt == "-O2":
-        expected.update(once_call=0, many_calls=6, taken_call=1,
-                        shared_calls=2, alias_call=1, used_call=1)
-    for name, count in expected.items():
-        code = run("aarch64-linux-gnu-objdump", "-d", "--no-show-raw-insn",
-                   f"--disassemble={name}", "inline.o")
-        if f"<{name}>:" not in code or len(re.findall(r"\sbl?\s", code)) != count:
-            raise RuntimeError(f"expected {count} calls in {name}\n{code}")
+        modes.extend([(("-fno-inline", "-DTEST_OUT_OF_LINE"), True),
+                      (("-fno-inline-functions-called-once",), True)])
+    for flags, kept_once in modes:
+        run(*cc, opt, *flags, "-fno-pie", "-c", src, "-o", "inline.o")
+        run(*ref, "-no-pie", "-DDRIVER", src, "inline.o", "-o", "inline")
+        run(*runner, "./inline")
+        expected = {"run": 3, "force_call": 0, "once_call": int(kept_once)}
+        if opt == "-O2":
+            expected.update(many_calls=6, taken_call=1,
+                            shared_calls=2, alias_call=1, used_call=1)
+        for name, count in expected.items():
+            code = run("aarch64-linux-gnu-objdump", "-d", "--no-show-raw-insn",
+                       f"--disassemble={name}", "inline.o")
+            if f"<{name}>:" not in code or len(re.findall(r"\sbl?\s", code)) != count:
+                raise RuntimeError(f"expected {count} calls in {name} with {opt} {flags}\n{code}")
     if opt == "-O2":
         check = [*cc, opt, "-c", TESTS / "gnu/error-attribute.c", "-o", "check.o"]
         run(*check)

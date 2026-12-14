@@ -135,7 +135,14 @@ fn evaluate(f: Frame, e: Expr, query: bool) -> Value {
     ECall(EVar(name, id, true, true, false, _, _), args, _, _) if id != -2 and not query => {
       let d = match st.defs.find(name) { Some(x) => x, None => return Unknown };
       if not d.is_inline or not d.is_static or len(args) != len(d.params) { return Unknown; }
-      if let Some(a) = st.tu.symbol_attrs.find(name) { if a.weak or a.noinline { return Unknown; } }
+      let force = match st.tu.symbol_attrs.find(name) {
+        Some(a) => {
+          if a.weak or a.noinline { return Unknown; }
+          a.always_inline
+        }
+        None => false
+      };
+      if not force and not st.tu.env.inline_functions { return Unknown; }
       let inputs = List[Value]();
       for arg in args {
         // Do not choose an order for interacting arguments.

@@ -441,6 +441,7 @@ fn can_inline_func(tu: TransUnit, defs: Map[Text, FuncDef], stack: List[Text], f
     for name in stack { if f.name == name { return false; } }
     return true;
   }
+  if not force and not tu.env.inline_functions { return false; }
   if not f.has_body or f.is_variadic or f.returns_twice or len(stack) >= 24 { return false; }
   // Dynamic stack allocation belongs to the callee's lifetime.
   if f.has_alloca and not force { return false; }
@@ -449,7 +450,7 @@ fn can_inline_func(tu: TransUnit, defs: Map[Text, FuncDef], stack: List[Text], f
   for nm in stack {
     if nm == f.name { return false; }
   }
-  let once = one_copy(defs, stack, f);
+  let once = tu.env.inline_once and one_copy(defs, stack, f);
   if not (force or once) and len(stack) >= 4 {
     if len(stack) >= 12 or not f.is_inline or inline_cost(tu, f) > 36 { return false; }
   }
