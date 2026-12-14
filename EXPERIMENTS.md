@@ -149,6 +149,19 @@ relocation. Changed relocations and data references can still contribute.
 The reported difference is baseline minus disabled. A negative value means
 the optimization helped.
 
+Use `--off 63` to disable combining equality tests into a range,
+bit test or switch. The tool converts this to the signed decimal mask
+used by the backend. You can also try it on the membership regression
+without the SQLite harness.
+
+```sh
+cc=out/bin/stogir-cc
+"$cc" -O2 -c tests/72_membership.c -o out/member.o
+DECLARATIVE_OFF=-9223372036854775808 DECLARATIVE_OFF_FOR=member \
+  "$cc" -O2 -c tests/72_membership.c -o out/separate.o
+objdump -d --disassemble=member out/member.o out/separate.o
+```
+
 In the initial interpreter trial, 64 builds produced 46 distinct objects.
 No removal saved cycles at every placement. Disabling promotion added
 47.4 million cycles, disabling jump tables added 26.8 million and disabling
@@ -286,6 +299,8 @@ the original scalar operation.
 ```sh
 python3 tools/check_word_loops.py --clang clang-20 --cases 65536 \
   --i386 --arm64 "$SYSROOT"
+python3 tools/check_branches.py --clang clang-20 --cases 131072 \
+  --i386 --arm64 "$SYSROOT"
 ```
 
 Omit either optional target if its runtime is unavailable. The Arm64
@@ -297,6 +312,15 @@ the active range. The 84 combinations exercise zero lengths, unaligned
 vector accesses, tails, exact groups, equal words, odd factors, zeroes
 and isolated bits. All three targets use little-endian words.
 Use `--seed N --cases 1` to repeat a reported mismatch.
+
+The second checker generates equality and inequality tests on signed and
+unsigned integers of four widths. It covers ranges with holes, repeated
+values after narrowing, writes between tests, volatile accesses and
+different destinations for matching cases. Each function runs on 1,024
+inputs around the tested constants and with higher bits set. It checks
+the result and a count of side effects against the same Clang oracle.
+With C `3891070` and backend `e13b4ca`, all three targets matched for
+branch seeds 0–131071 and loop seeds 131072–262143.
 
 ## Does an object help on more than one workload?
 
@@ -438,3 +462,48 @@ spans alone took 5.83 and 95.41 seconds. Compiling SQLite with the
 resulting executables took 1032.02 and 886.98 ms of CPU time over 13
 pairs, a 16.4% runtime gap. Simplification still accounted for 25.70 ms
 of extra wall time in the median paired steps.
+
+### Why does a series of equality tests matter?
+
+The native compiler's `x64.cfg.blocks` read the same 16-bit opcode
+repeatedly to test for 1, 3, 4, 6, 7, 9 or 10. Short-circuit joins
+hid the shared load from forwarding. Forwarding the pointer also left
+two equivalent index expressions with different node IDs. Backend
+`e13b4ca` routes the known Boolean value through a join earlier, reuses
+the load and combines cases with a common destination. On x86-64 the
+hot sequence now has one opcode load, a bounds check and a register
+`bt` with mask `0x6da`. For the SQLite compile, Callgrind counted
+249.2 M instructions in this function before and 175.8 M after.
+The LLVM build used 138.8 M. These profiles cover successive versions
+of the compiler, including frontend changes.
+
+A separate experiment kept the compiler sources fixed at C `718a16a`
+and backend `2276187`. Only the backend used to build that executable
+changed. Over 21 rounds all three compilers emitted byte-identical
+objects on each input. These are medians in millions of user cycles.
+
+| Input | Native 2276187 | Native e13b4ca | LLVM 21 |
+|---|---:|---:|---:|
+| SQLite `-O2` | 5,736 | 5,592 | 4,937 |
+| SQLite `-O0` | 1,436 | 1,440 | 1,265 |
+| CPython ceval.c | 881 | 859 | 738 |
+| Linux x86-64 mm/filemap.c | 1,063 | 1,058 | 925 |
+| Linux arm64 mm/filemap.c | 1,523 | 1,516 | 1,319 |
+| Linux i386 mm/filemap.c | 1,079 | 1,067 | 951 |
+
+The optimized SQLite compile executed 352 M fewer instructions. A
+standalone C lookup with the same constants and roughly 60% zero tags
+fell from 12.20 to 5.41 cycles per call including driver overhead.
+Clang measured 5.06. The driver checked the sum over 512 passes through
+4,096 inputs, with 19 rounds at four code placements. The gain did
+not extend to SQLite execution. Across 27 rounds at four placements,
+the main workload moved from 526.6 to 529.2 M cycles, ORM from 207.3
+to 206.5 M and floating point from 1,298.9 to 1,309.3 M. Clang 20
+measured 500.0, 186.4 and 1,212.3 M respectively.
+
+Finally, building C `3891070` and backend `e13b4ca` from the same
+LLVM-enabled Coil host took 14.17 seconds with native and 100.85
+seconds with LLVM. Lowering plus code generation took 4.10 and 90.09
+seconds. In 17 pairs the resulting executables compiled SQLite in
+1,280.22 and 1,124.31 ms of CPU time, a 13.9% gap. Other builds were
+running during this trial. Use comparisons within each run.

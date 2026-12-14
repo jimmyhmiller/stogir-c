@@ -926,7 +926,7 @@ def test_i386_hosted():
                      "60_library_builtins.c", "61_bitfield_promotions.c",
                      "62_bitfield_width.c", "63_packed.c", "65_narrow_return.c",
                      "68_unsigned_streams.c", "69_word_vectors.c", "70_unsigned_division.c",
-                     "71_narrow_arithmetic.c"):
+                     "71_narrow_arithmetic.c", "72_membership.c"):
             ok, msg = test_single(os.path.join(TESTS_DIR, name), flags=flags)
             if not ok:
                 return False, "FAIL i386 " + msg
@@ -1053,6 +1053,22 @@ def test_narrow_arithmetic():
             if dis.returncode or f"<{name}>:" not in dis.stdout or dis.stdout.split().count("movslq") > 1:
                 return False, f"FAIL {name} should extend only the result\n{dis.stdout}{dis.stderr}"
     return True, "PASS narrow arithmetic"
+
+
+def test_membership():
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        return True, "SKIP membership code generation (requires Linux x86-64)"
+    with tempfile.TemporaryDirectory() as td:
+        obj = os.path.join(td, "sets.o")
+        src = os.path.join(TESTS_DIR, "72_membership.c")
+        r = run_cmd([STOGIR_CC, "-O2", "-c", src, "-o", obj])
+        if r.returncode:
+            return False, f"FAIL membership\n{r.stderr}"
+        for name, op, count in (("member", "bt", 1), ("dense", "cmp", 1), ("mixed", "bt", 2)):
+            dis = run_cmd(["objdump", f"--disassemble={name}", obj])
+            if dis.returncode or dis.stdout.split().count(op) != count:
+                return False, f"FAIL expected {count} {op} in {name}\n{dis.stdout}{dis.stderr}"
+    return True, "PASS membership ranges and bit tests"
 
 
 def test_kernel_branches():
@@ -1396,7 +1412,7 @@ def main():
             test_builtin_flags, test_macro_dumps, test_physical_lines, test_large_macros, test_translation_limits,
             test_source_locations, test_asm_preprocessor, test_assembly, test_link_order, test_visibility,
             test_x64_elf_cross, test_ifunc, test_elf_tls, test_gnu_functions, test_i386, test_i386_hosted,
-            test_sse, test_flexible_sizes, test_unsigned_streams, test_unsigned_division, test_narrow_arithmetic,
+            test_sse, test_flexible_sizes, test_unsigned_streams, test_unsigned_division, test_narrow_arithmetic, test_membership,
             test_x86_kernel_flags, test_kernel_branches, test_trace_pc, test_fortify, test_stdin_deps, test_debug_info, test_fenv,
             test_errors,
         ):

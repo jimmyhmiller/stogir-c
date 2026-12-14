@@ -17,13 +17,15 @@ BLOCK = re.compile(rb'^\.section \.text,"ax",@progbits\n\.balign \d+\n'
 
 def masks(options):
     if not options:
-        return {str(bit): 1 << bit for bit in range(63)}
+        options = map(str, range(64))
     result = {}
     for spec in options:
         bits = sorted({int(b) for b in spec.split(",")})
-        if min(bits) < 0 or max(bits) > 62:
-            raise ValueError("Pass numbers must be between 0 and 62")
-        result["+".join(map(str, bits))] = sum(1 << bit for bit in bits)
+        if min(bits) < 0 or max(bits) > 63:
+            raise ValueError("Pass numbers must be between 0 and 63")
+        # The backend parses DECLARATIVE_OFF as a signed 64-bit integer.
+        mask = sum(1 << bit for bit in bits)
+        result["+".join(map(str, bits))] = mask - (1 << 64) if 63 in bits else mask
     return result
 
 

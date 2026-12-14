@@ -12,6 +12,7 @@ import unittest
 
 from ablate_sqlite import anchored, functions, masks
 from bench import STOGIR_CC
+import check_branches
 from check_word_loops import SEEDS, SIZES, WORDS, check, verify
 import compare_cpython as cpython
 from compare_host import phases, read_steps
@@ -29,6 +30,18 @@ CLANG = os.getenv("CLANG", "clang")
 
 
 class Analysis(unittest.TestCase):
+    def test_branch_mismatch(self):
+        seeds = range(99, 101)
+        expected = bytes(len(seeds) * check_branches.INPUTS * 4)
+        actual = bytearray(expected)
+        actual[-1] = 1
+        _, low = check_branches.generate(100, 1)
+        value = low - 150 + 511 + (1 << 48)
+        with self.assertRaisesRegex(ValueError, f"seed 100, input {value:#x}"):
+            check_branches.verify(seeds, "native", expected, actual)
+        with self.assertRaisesRegex(ValueError, "expected .* bytes"):
+            check_branches.verify(seeds, "native", expected, actual[1:])
+
     def test_loop_mismatch(self):
         seeds = range(321, 323)
         expected = bytes(len(seeds) * len(SEEDS) * len(SIZES) * WORDS * 4)
@@ -144,7 +157,10 @@ class Analysis(unittest.TestCase):
 
     def test_masks(self):
         self.assertEqual(masks(["15", "3,1,1"]), {"15": 32768, "1+3": 10})
-        for value in ("-1", "63", ""):
+        self.assertEqual(len(masks(None)), 64)
+        self.assertEqual(masks(None)["63"], -(1 << 63))
+        self.assertEqual(masks(["63,1"]), {"1+63": -(1 << 63) + 2})
+        for value in ("-1", "64", ""):
             with self.assertRaises(ValueError):
                 masks([value])
 
@@ -244,6 +260,19 @@ class Compiled(unittest.TestCase):
         self.assertEqual(compile_for(off, "hot, cold"), both)
         self.assertEqual(compile_for(off, "hotter"), base)
 
+        # Check that the signed mask for the top bit reaches only the
+        # requested function and leaves the independent switch intact.
+        ladder = """
+        __attribute__((noinline,section(".text.hot"))) int hot(int x, int a, int b) {
+            if (x == 1 || x == 4 || x == 9 || x == 20 || x == 42) return a;
+            return b;
+        }"""
+        self.src.write_text(ladder + switch.replace("NAME", "cold"))
+        base = compile_for(0, "")
+        modified = compile_for(masks(None)["63"], "hot")
+        self.assertNotEqual(base[0], modified[0])
+        self.assertEqual(base[1], modified[1])
+
     def test_exchange(self):
         self.src.write_text("""
             static int shared;
@@ -328,6 +357,9 @@ class Compiled(unittest.TestCase):
 
     def test_loop_batch(self):
         check(self.work, [4833, 4952, 5305, 5736, 5776], CLANG, [("native", [CC, "-O2"], [])])
+
+    def test_branch_batch(self):
+        check_branches.check(self.work, range(-2, 15), CLANG, [("native", [CC, "-O2"], [])])
 
     def test_probe(self):
         driver = self.work / "driver.o"
