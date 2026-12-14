@@ -620,6 +620,26 @@ class Compiled(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unused private helper"):
             revision_layout(assembly[::2], objects[::2])
 
+    def test_reordered_definitions(self):
+        self.src.write_text("int f(int x){return x+1;} int g(int x){return x-1;}\n")
+        asm = run([CC, "-O2", "-fPIC", "-S", self.src, "-o", "-"])
+        first, second = functions(asm).values()
+        data = (b'.section .data,"aw",@progbits\n.balign 8\n.type value, @object\n'
+                b'value:\n.quad f\n.size value, . - value\n')
+        other = data.replace(b"value", b"other").replace(b".quad f", b".quad g")
+        base = asm + data + other
+        moved = asm.replace(first, b"").replace(second, second + first) + other + data
+        objects = [self.work / f"reordered{i}.o" for i in range(2)]
+        for obj, src in zip(objects, (base, moved)):
+            run(["as", "--64", "-o", obj], stdin=src)
+        layout, _, _ = revision_layout([base, moved], objects)
+        self.assertEqual(layout.changed, set())
+        self.assertEqual(layout.render(set()), layout.render({"f", "g"}))
+        for trial in (moved.replace(b".quad f", b".quad g"),
+                      moved.replace(b".balign 8\n.type value", b".balign 4\n.type value")):
+            with self.assertRaisesRegex(ValueError, "shared data"):
+                revision_layout([base, trial], objects)
+
     def test_linked_revisions(self):
         driver = self.work / "driver.o"
         run([CLANG, "-xc", "-c", "-", "-o", driver], stdin=b"""

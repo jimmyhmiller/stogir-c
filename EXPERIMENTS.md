@@ -400,9 +400,12 @@ python3 tools/compare_revisions.py --cpu 11 --cc "$before" --candidate "$after" 
   --repeat 27 --perf --json out/experiments/decimal.json
 ```
 
-Both compilers emit assembly. The tool checks that the common functions' order,
-shared data and jump-table ownership agree. It carries local jump targets
-with the selected body, and reserves enough space for either version of
+Both compilers emit assembly. For fixed layouts the tool uses the first
+build's order of functions and data. It checks complete named data
+definitions, including section, alignment and relocations, even when the
+compiler discovers them in a different order. It also checks jump-table
+ownership. It carries local jump targets with the selected body and
+reserves enough space for either version of
 every function. For each layout it verifies all function addresses and
 the **complete linked text** against the corresponding byte ranges of
 the two controls. The Clang executable supplies the expected verification hash.
@@ -419,8 +422,18 @@ uses the reserved slots. Each `add` row changes just the selected bodies
 on the old build. Each `drop` row restores just those old bodies on the
 new build. Positive numbers favor the new code in either direction.
 
-Before the change, Callgrind counted 4,748,805 unsigned hardware divides
-in Stogir's executable. Of those, 2,431,202 were in `sqlite3Int64ToText`
+For example, the public inlining change at `82636a2` changed 332 of 1,444
+functions compiled with `--no-semantic-interposition`. On `orm`, 25 rounds
+at four placements measured 4.35 million fewer instructions. Swapping only
+`columnMem`, `sqlite3_column_text`, `sqlite3_column_type` and
+`sqlite3_column_bytes` accounted for 3.86 million in both directions.
+Adding those bodies saved 3.48 million cycles. Restoring the old ones
+cost 1.37 million. The full change saved 5.46 million cycles with fixed
+addresses and 3.77 million with ordinary layouts. A swap measures an
+effect in a particular build. The separate effects need not add up.
+
+Before the earlier decimal conversion change, Callgrind counted 4,748,805
+unsigned hardware divides in Stogir's executable. Of those, 2,431,202 were in `sqlite3Int64ToText`
 and 2,274,576 in `sqlite3FpDecode`. Clang's executable used 5,342 in
 total. Decimal digit extraction requested both quotient and remainder by
 ten. Using a shared reciprocal product removed every divide in these two

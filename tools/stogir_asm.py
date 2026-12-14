@@ -25,8 +25,11 @@ SLOT = re.compile(rb"\x00(\w+)\x00|\x01(\w+)\x01")
 LITERAL = re.compile(rb'^\.section \.rodata,"a",@progbits\n(\.balign \d+)\n'
                      rb'\.type (L\.str\.\d+), @object\n\2:\n((?:\.byte [0-9,]+\n)+)'
                      rb'\.size \2, \. - \2\n', re.M)
+# File-scope objects have ordinary names. Function-scope statics have
+# generated names. Compare the entire definition in either case, including
+# section, alignment, relocations and size. Leave jump tables in place.
 STATIC = re.compile(rb'^\.section \.(?:data(?:\.rel\.ro)?|rodata),"aw?",@progbits\n'
-                    rb'\.balign \d+\n\.type (__stogir_static_\w+), @object\n\1:\n'
+                    rb'\.balign \d+\n\.type ((?!L__stogir_)\w+), @object\n\1:\n'
                     rb'(?:\.(?:byte|quad|long|fill) [^\n\x01]+\n)+\.size \1, \. - \1\n', re.M)
 TABLE = re.compile(rb"^\.type (L__stogir_\d+), @object$", re.M)
 GENERATED = re.compile(rb"(?<![\w.$])(?:L\.str\.\d+|L__stogir_\d+)(?![\w.$])")

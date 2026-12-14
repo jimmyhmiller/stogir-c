@@ -69,13 +69,14 @@ def revision_layout(assembly, objects):
              for obj, source in zip(objects, sources)]
     unused = [sorted(other.blocks.keys() - source.blocks.keys())
               for source, other in ((before, after), (after, before))]
-    if any(unused):
+    if before.template != after.template:
         after = Assembly(match_symbols(*assembly))
         sources[1] = after
-        common = before.blocks.keys() & after.blocks.keys()
-        if ([n for n in before.blocks if n in common] != [n for n in after.blocks if n in common]
-                or shared_data(before.template) != shared_data(after.template)):
-            raise ValueError("Function order, jump-table ownership or shared data changed")
+        # Lowering can discover functions and static objects in a different
+        # order. Keep the original slots for both controls. A jump table
+        # still has to belong to the same function and have the same size.
+        if shared_data(before.template) != shared_data(after.template):
+            raise ValueError("Jump-table ownership or shared data changed")
         # A symbol absent from one set of bodies might still be a reference
         # to a different definition. Reject that case and all public helpers.
         kinds = [symbol_kinds(obj) for obj in objects]
