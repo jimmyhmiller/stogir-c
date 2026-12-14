@@ -47,6 +47,16 @@ int main(void) {
             print("PASS", *args, flush=True)
         subprocess.run([root / "linked"], check=True)
 
+        # Grow the input and expansion buffers past the point where retiring
+        # a buffer can release pages. Check every token across each boundary.
+        tokens = [str(i) for i in range(12000)]
+        text = "#define MANY(x) x x x x\n" + "\n".join(f"MANY({x})" for x in tokens)
+        result = subprocess.run([*command, "-E", "-P", "-x", "c", "-"], cwd=root,
+                                input=text + "\n", text=True, stdout=subprocess.PIPE, check=True)
+        if result.stdout.split() != [x for x in tokens for _ in range(4)]:
+            raise AssertionError("wrong token sequence after expanding a large input")
+        print("PASS large preprocessed input")
+
 
 if __name__ == "__main__":
     check()

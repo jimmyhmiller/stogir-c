@@ -78,6 +78,7 @@
 ;;; go, so what it held is the system's again at once (freed to malloc, it
 ;;; stayed resident, in regions malloc kept for itself).
 (extern loom.rt.c-mmap :as "mmap" :cc (cc/C) [(ptr u8) i64 i32 i32 i32 i64] (-> (ptr u8)))
+(extern loom.rt.c-getpagesize :as "getpagesize" :cc (cc/C) [] (-> i32))
 (extern loom.rt.c-madvise :as "madvise" :cc (cc/C) [(ptr u8) i64 i32] (-> i32))
 (extern loom.rt.c-munmap :as "munmap" :cc (cc/C) [(ptr u8) i64] (-> i32))
 
@@ -146,6 +147,15 @@
           o (load (field old bytes))
           p (arena-take! self n (load (field new align)))]
       (mem/copy [u8] (primitive/cast (ptr u8) p) (primitive/cast (ptr u8) memory) (if (< o n) o n))
+      ;; A growing token list can leave megabytes of old backing storage.
+      ;; On Linux discard only complete pages of the retired buffer. The
+      ;; chunk stays mapped until the arena closes and may contain neighbors.
+      (when (and (os/os-pick true false false) (>= o 131072))
+        (let [page (cast i64 (loom.rt.c-getpagesize))
+              addr (primitive/cast i64 memory)
+              lo (& (+ addr (- page 1)) (- 0 page))
+              hi (& (+ addr o) (- 0 page))]
+          (when (< lo hi) (loom.rt.c-madvise (primitive/cast (ptr u8) lo) (- hi lo) 4)))) ; MADV_DONTNEED
       (Some p)))
   (deallocate [(self (ptr HeapArena)) (memory (ptr i8)) (request (ref alloc/AllocRequest))] (-> i64)
     0))
