@@ -33,8 +33,12 @@ required.
 Use a recent Coil with the sibling backend checkout (tested with Coil
 d77d62), a host C toolchain, Python 3, and the normal kernel build
 prerequisites. These include make, flex, bison, bc, perl, OpenSSL, libelf
-and compression tools. Large configs may also require development libraries
-for host tools. Allow tens of GiB of space per large build and sufficient
+and compression tools. Configurations with `CONFIG_AIC7XXX_BUILD_FIRMWARE`
+or `CONFIG_AIC79XX_BUILD_FIRMWARE` also need Berkeley DB development
+files for the host tool `aicasm` (`libdb-dev` on Ubuntu). Its makefile
+looks for `db_185.h` under `/usr/include`. A missing `aicdb.h` after
+`Install db development libraries` means that probe failed.
+Allow tens of GiB of space per large build and sufficient
 RAM for parallel jobs. In particular, objtool on an allyesconfig vmlinux
 can exceed a 12 GiB virtual memory limit. Boot tests use qemu-system-x86_64,
 and IMA appraisal of signed modules requires evmctl. Omit `--accel kvm`
@@ -120,6 +124,36 @@ i386 paths, and a jump out of a GNU statement expression in arm64
 `flow_classify`. See C revisions `0a0e982`, `b8b8e26`, `ee1450b` and
 `0b848a3`. Some configurations require extra compression tools such
 as `lz4` on the host.
+
+Two more x86-64 cases showed where the optimizer needs to prove a
+branch unreachable even when it leaves a loop or call intact.
+
+* With IA32 emulation disabled, a local flag masked by zero guards a
+  call to the unavailable `convert_to_fxsr`. C `57b56d5` tracks the zero
+  through the short-circuit test and preserves the assignment. See
+  [kernel_masks.c](tests/coverage/kernel_masks.c).
+* Seed `0x6a17` selects `CONFIG_CC_OPTIMIZE_FOR_SIZE`. Turning off loop
+  unrolling at `-Os` exposed the fixed-counter range check in KVM's
+  `pmu_intel.c`. C `493483d` propagates the counter bound into the
+  inlined check. See [kernel_index.c](tests/coverage/kernel_index.c).
+  A fresh replay using the fix linked `bzImage` after 9,264 CC and
+  56 HOSTCC steps. The saved configuration has neither modules nor
+  initramfs support, so this is a link check only.
+
+To test size optimization through userspace, copy a defconfig build's
+`.config` into an empty output directory and run
+
+```sh
+"$KERNEL/scripts/config" --file "$BUILD/.config" \
+  -d CC_OPTIMIZE_FOR_PERFORMANCE -e CC_OPTIMIZE_FOR_SIZE
+python3 tools/kernel.py --kernel "$KERNEL" --build "$BUILD" --resume \
+  --arch x86_64 --config defconfig --stogir-hostcc --gnuc-version 14.2.0 \
+  -j8 --boot --accel kvm --cpus 4 --compat --module-test
+```
+
+With C `811bf4f` and backend `5749156`, both x86-64 and i386 booted
+with `-Os`, executed the 32-bit vDSO clock test, loaded and unloaded
+`xt_mark` and rebooted. The builds verified 12 linked modules each.
 
 ## Cross-compiling for Linux arm64
 
@@ -557,6 +591,29 @@ one strict match of 46 diagnostics. The other two reported the warning at
 both kernels rebooted in both pairs, with one strict match and one
 similar task difference. All five successful Stogir guests passed the
 391,544 signed module checks and the 32-bit clock test.
+
+The build with C `3d56eb7` and backend `8a6723a` verified 11,171
+modules after 38,059 CC and 64 HOSTCC steps. In the first two pairs with
+eight CPUs, 3,072 MiB and `preempt=lazy`, both kernels completed KCOV
+and rebooted twice. One pair matched all 46 diagnostics. The other
+reported `lib/refcount.c:28` from a different task.
+
+A separate series varied CPU count and memory independently. It used
+`highres=off nohz=off ftrace=nop kgdbts=V1 preempt=lazy kfence.sample_interval=0`
+in every guest and left KCOV enabled. It repeated each combination
+three times, running GCC first in each pair.
+
+| CPUs | Memory, MiB | GCC boots reaching PID 1 | Stogir boots reaching PID 1 | Strict matches |
+|---:|---:|---:|---:|---:|
+| 4 | 1,024 | 0/3 | 1/3 | 0 |
+| 4 | 3,072 | 0/3 | 1/3 | 0 |
+| 8 | 1,024 | 1/3 | 1/3 | 1 |
+| 8 | 3,072 | 1/3 | 1/3 | 0 |
+
+All 18 failed boots in this series panicked during the KCOV test.
+Only one pair supplied two successful logs to compare. Each of the four
+successful Stogir boots passed the signed module and 32-bit clock tests.
+Neither resource setting reliably prevented the failure.
 
 ### Investigating arm64 allyesconfig on 7.3
 
