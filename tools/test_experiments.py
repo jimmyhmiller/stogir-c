@@ -363,6 +363,8 @@ class Compiled(unittest.TestCase):
     def test_small_cases(self):
         compilers = {"clang": CLANG, "stogir": CC}
         for case, expected in (("return", "2886310405"), ("lookup", "771750000"),
+                               ("shift", "3535830113"),
+                               ("compare", "156"),
                                ("dispatch", "3370797866"), ("mixed", "3661506623")):
             with self.subTest(case=case):
                 paths, data = bench_small.build(self.work, case, compilers, [16])

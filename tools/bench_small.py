@@ -23,6 +23,8 @@ DISPATCH = {"for": [], "while": ["-DWHILE"], "goto": ["-DTHREADED"]}
 CASES = {
     "return": {"assigned": [], "initialized": ["-DINIT"], "direct": ["-DDIRECT"]},
     "lookup": {"joined": [], "split": ["-DSPLIT"]},
+    "shift": {"loop": [], "last": ["-DLAST"]},
+    "compare": {"logical": [], "bitwise": ["-DBITWISE"], "single": ["-DSINGLE"]},
     "dispatch": DISPATCH,
     "mixed": DISPATCH,
 }

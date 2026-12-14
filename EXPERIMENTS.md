@@ -40,8 +40,8 @@ trees did not recur. Both executables matched their earlier hashes.
 Each [source](benchmarks/small) contains a small function named `run`
 and a separate driver selected by `-DDRIVER`. No interpreter, application
 source or library download is needed. On Linux x86-64, run all cases
-or select one with `--case return`, `--case lookup`, `--case dispatch`
-or `--case mixed`.
+or select any combination of `--case return`, `--case lookup`, `--case shift`,
+`--case compare`, `--case dispatch` and `--case mixed`.
 
 ```sh
 python3 tools/bench_small.py --clang clang-20 --cpu 3 --repeat 25 --builds 25 \
@@ -91,6 +91,16 @@ ratios before drawing conclusions about small functions.
   and changed the median from 32.03 to 29.34 ms. The change came mainly
   from one placement. Both versions were 20% slower than Clang at
   offset 48.
+* [shift.c](benchmarks/small/shift.c) computes `x = (x << 22) + p[i]`
+  with 32-bit unsigned arithmetic. A term shifted twice contributes
+  nothing, so `-DLAST` skips to the last two elements. The driver
+  checks every length from 0 through 1,024 against a running reference
+  and then calls the function 1.8 million times with varying lengths.
+  Look for a loop that counts through the input without reading it.
+* [compare.c](benchmarks/small/compare.c) tests an unsigned word with
+  `x != 0 && x < 2`. The two controls use `&` between the comparisons
+  or just `x == 1`. All three write the same 4,096 words. Look for
+  scalar branches or two vector comparisons where one suffices.
 * [dispatch.c](benchmarks/small/dispatch.c) runs the same short stream
   with a `for (;;)` switch, a `while (1)` switch and computed goto.
   Changing how `continue` works in a loop with no step removed 97.5
@@ -110,6 +120,25 @@ predictable dispatch. For a less predictable input, `--case mixed`
 changes only the driver. It generates a fixed sequence of 4,096
 operations before entering the loop. The two drivers run different
 numbers of operations, so compare the compilers within each case.
+
+Backend `a46f96e` omits the range test when a mask proves that the
+index is in the table. Holes still reach the default. Backend
+`f4eee31` lets each handler end with its own fetch and indirect jump
+on x86-64, sharing the table. On the same host with C `f700bd0`, 25
+shuffled rounds gave these medians. CPU times are in milliseconds.
+
+| Stream and source | Backend `47cb0f9` | Backend `f4eee31` | Clang 20 | New CPU / Clang, min–max across offsets |
+| --- | ---: | ---: | ---: | ---: |
+| Repeating switch | 32.48 | 23.77 | 23.77 | 0.995–1.006 |
+| Repeating computed goto | 32.48 | 23.79 | 23.68 | 1.003–1.009 |
+| Mixed switch | 27.86 | 24.70 | 25.67 | 0.946–0.991 |
+| Mixed computed goto | 26.93 | 24.05 | 23.89 | 0.999–1.043 |
+
+The switch grew from 125 to 278 bytes including its table, compared
+with 286 for Clang. Computed goto grew from 211 to 316 bytes, compared
+with 232 for Clang. Across 25 builds the switch took 1.43 ms of CPU
+time with Stogir and 27.14 ms with Clang. Startup dominates at this
+size. These results measure a short dispatch loop with tiny handlers.
 
 As a cross-check, rebuild only Lua 5.4.7's `lvm.c` with
 `-DLUA_USE_JUMPTABLE=0` or `=1`, or CPython 3.12.8's `Python/ceval.c`
