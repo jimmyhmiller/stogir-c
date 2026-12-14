@@ -2722,18 +2722,16 @@ fn assign_constraint_error(env: TypeEnv, target: CType, e: Expr) -> Text {
   let to = unqual(target);
   let from = decay(expr_ty(e));
   if is_void_ty(to) or is_va_list_ty(to) or is_va_list_ty(from) { return ""; }
-  let to_s = type_name(env, to);
-  let from_s = type_name(env, from);
   if is_nullptr_ty(to) {
     if is_nullptr_ty(from) or is_null_ptr_const(env, e) { return ""; }
-    return "cannot convert '{from_s}' to 'nullptr_t'";
+    return "cannot convert '{type_name(env, from)}' to 'nullptr_t'";
   }
   if is_nullptr_ty(from) {
     if is_bool_target(integer_storage(env, to)) or is_ptr_ty(to) { return ""; }
-    return "cannot convert 'nullptr_t' to '{to_s}'";
+    return "cannot convert 'nullptr_t' to '{type_name(env, to)}'";
   }
   if is_void_ty(from) {
-    return "void value used where '{to_s}' is required";
+    return "void value used where '{type_name(env, to)}' is required";
   }
   if is_vector_ty(to) {
     if types_compat(env, to, from) { return ""; }
@@ -2746,33 +2744,33 @@ fn assign_constraint_error(env: TypeEnv, target: CType, e: Expr) -> Text {
         _ => {}
       }
     }
-    return "incompatible vector conversion from '{from_s}' to '{to_s}'";
+    return "incompatible vector conversion from '{type_name(env, from)}' to '{type_name(env, to)}'";
   }
   if is_arithmetic(to) {
     if is_arithmetic(from) { return ""; }
     if is_ptr_ty(from) {
       // A pointer converts to _Bool (§6.5.16.1p1, last bullet).
       if is_bool_target(integer_storage(env, to)) or (env.allow_int_conversion and is_integer(to)) { return ""; }
-      return "incompatible pointer to integer conversion from '{from_s}' to '{to_s}'";
+      return "incompatible pointer to integer conversion from '{type_name(env, from)}' to '{type_name(env, to)}'";
     }
-    return "incompatible type: cannot convert '{from_s}' to '{to_s}'";
+    return "incompatible type: cannot convert '{type_name(env, from)}' to '{type_name(env, to)}'";
   }
   if is_ptr_ty(to) {
     if is_ptr_ty(from) {
       if segment_of(pointee_of(to)) != segment_of(pointee_of(from)) and not is_null_ptr_const(env, e) {
-        return "incompatible address spaces in conversion from '{from_s}' to '{to_s}'";
+        return "incompatible address spaces in conversion from '{type_name(env, from)}' to '{type_name(env, to)}'";
       }
       return "";
     }
     if is_integer(from) {
       if is_null_ptr_const(env, e) or env.allow_int_conversion { return ""; }
-      return "incompatible integer to pointer conversion from '{from_s}' to '{to_s}'";
+      return "incompatible integer to pointer conversion from '{type_name(env, from)}' to '{type_name(env, to)}'";
     }
-    return "incompatible type: cannot convert '{from_s}' to '{to_s}'";
+    return "incompatible type: cannot convert '{type_name(env, from)}' to '{type_name(env, to)}'";
   }
   if is_record_ty(to) {
     if record_tag_id(to) == record_tag_id(from) { return ""; }
-    return "incompatible type: cannot convert '{from_s}' to '{to_s}'";
+    return "incompatible type: cannot convert '{type_name(env, from)}' to '{type_name(env, to)}'";
   }
   ""
 }
