@@ -1177,7 +1177,8 @@ def test_gnu_functions(flags=()):
     """Run self-checking cases for GNU extensions and link-time assertions."""
     with tempfile.TemporaryDirectory() as td:
         cases = [(name, ["-O0", "-O2"]) for name in (
-            "nested.c", "arg-pack.c", "variable-record.c", "vla-bounds.c", "powi.c", "context.c", "designators.c", "shuffle.c", "stack.c", "predicates.c")]
+            "nested.c", "arg-pack.c", "variable-record.c", "vla-bounds.c", "powi.c", "context.c", "designators.c",
+            "shuffle.c", "stack.c", "predicates.c", "tgmath.c")]
         if sys.platform == "linux" and platform.machine() == "x86_64":
             cases.append(("prefetch.c", ["-O0", "-O2"]))
             cases.append(("checks.c", ["-O2"]))
@@ -1235,6 +1236,7 @@ def test_gnu_functions(flags=()):
                                 ["-mms-bitfields", "-mno-ms-bitfields"]],
                 "instrument.c": [["-finstrument-functions"]],
                 "c23.c": [["-std=c23", "-fsignaling-nans"]],
+                "tgmath.c": [["-std=c99"], ["-std=c23"]],
                 "protector.c": [
                     [mode, "-mstack-protector-guard=global", "-DCHECK_GLOBAL"]
                     for mode in ("-fstack-protector", "-fstack-protector-all",

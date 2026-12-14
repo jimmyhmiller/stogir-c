@@ -221,6 +221,9 @@ def main():
                 run(*cc, opt, *fold, TESTS / "gnu/half-math.c", "-lm", "-o", "half-math")
                 run(*runner, "./half-math")
                 print(f"PASS {opt} binary16 math builtins")
+                run(*cc, opt, TESTS / "gnu/tgmath.c", "-lm", "-o", "tgmath")
+                run(*runner, "./tgmath")
+                print(f"PASS {opt} type-generic math")
                 for name, modes in (("compare", ["-ftrapping-math"]), ("signaling", ["-fsignaling-nans"]),
                                     ("magnitude", [])):
                     run(*cc, opt, *modes, TESTS / f"fp/{name}.c", "-lm", "-o", name)
