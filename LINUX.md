@@ -298,6 +298,37 @@ remaining mismatches were attributable to inlining.
   removed the limit. The trace recorded the expansion and the separate
   `expire_timers` symbol disappeared from the object.
 
+### Three Linux 7.3 allmodconfig builds
+
+I repeated the builds with the compiler sources in C `0f81ee5`
+(two comments were in different positions) and backend `4d77bb8`.
+Each build used eight jobs, `--stogir-hostcc`, and a separate clean
+output directory. The CC and HOSTCC columns count Kbuild steps.
+The module check verified the architecture and ELF type of every
+linked module listed in `modules.order`.
+
+| Target | `--gnuc-version` | CC | HOSTCC | Modules | `test_bitmap` checks |
+| --- | --- | ---: | ---: | ---: | ---: |
+| x86-64 | 14.2.0 | 38,063 | 64 | 11,171 | 391,544 |
+| arm64 | 13.3.0 | 36,162 | 60 | 10,731 | 391,544 |
+| i386 | 14.2.0 | 37,019 | 65 | 11,047 | 208,664 |
+
+All three kernels reached userspace, loaded and unloaded the signed
+module, passed the checks above and rebooted. The four-CPU arm64 run
+used the semihosting settings below. Its 33 diagnostics matched GCC.
+The four-CPU i386 KVM run used
+`kfence.sample_interval=0 ftrace=nop initcall_blacklist=init_kgdbts`.
+Its 39 diagnostics also matched GCC.
+
+On x86-64 I ran three pairs on four KVM CPUs with 1,024 MiB and
+`highres=off nohz=off ftrace=nop kgdbts=V1 preempt=full kfence.sample_interval=0 initcall_blacklist=kcov_init`.
+Stogir reached userspace three times. In the first pair two extra
+`lib/refcount.c` diagnostics appeared in delayed kobject cleanup.
+The second pair matched all 46 diagnostics. In the third pair GCC
+stopped before userspace. All three Stogir logs matched the second
+GCC log, so only one of the three original pairs was a strict match.
+The KCOV startup test was disabled for this series.
+
 ### Compiler and kernel features
 
 The x86-64 defconfig build was also repeated with Stogir as both
