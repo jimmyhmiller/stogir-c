@@ -480,6 +480,39 @@ def test_dialects():
     return True, "PASS GNU89 promotions, inline linkage and GNU conversions"
 
 
+def test_conditional_directives():
+    src = os.path.join(TESTS_DIR, "cmdline", "pp_conditions.c")
+    with tempfile.TemporaryDirectory() as td:
+        exe = os.path.join(td, "conditions")
+        for opts in (["-std=c11"], ["-std=c2x", "-DC23", "-DEXTENSIONS"],
+                     ["-std=gnu11", "-DGNU_MODE", "-DEXTENSIONS"],
+                     ["-std=gnu23", "-DGNU_MODE", "-DC23", "-DEXTENSIONS"]):
+            r = run_cmd([STOGIR_CC, *opts, "-Achoice=first", "-A", "choice(second)",
+                         "-A-choice=second", "-I", os.path.dirname(src), "-O2", src, "-o", exe])
+            if r.returncode or run_cmd([exe]).returncode:
+                return False, f"FAIL conditional directives {opts}\n{r.stderr}"
+        invalid = os.path.join(td, "invalid.c")
+        for text, message in (
+            ("#elifdef A", "#elifdef without #if"),
+            ("#if 0\n#elifndef 7\n#endif", "macro names must be identifiers"),
+            ("#if 1\n#else\n#elifdef B\n#endif", "#elifdef after #else"),
+            ("#ifdef X\n#else\n#else\n#endif", "#else after #else"),
+            ("#if 0", "unterminated conditional"),
+            ("#if 1 && (0 ? 1 : 2 / 0)\n#endif", "division by zero"),
+            ("#if 0 && (1 + )\n#endif", "preprocessor expression"),
+            ("#if defined(3)\n#endif", "defined requires a macro name"),
+            ("#define BAD(x) x ##", "'##' cannot appear"),
+            ("#define BAD(x) # missing", "not followed by a macro parameter"),
+            ("#define JOIN(x,y) x ## y\nJOIN(+,*)", "valid preprocessing token"),
+        ):
+            with open(invalid, "w") as f:
+                f.write(text + "\n")
+            r = run_cmd([STOGIR_CC, "-E", "-std=c23", invalid])
+            if not r.returncode or message not in r.stderr:
+                return False, f"FAIL expected {message!r} for {text!r}\n{r.stderr}"
+    return True, "PASS conditional directives, macro rescan and paste diagnostics"
+
+
 def test_builtin_flags():
     src = os.path.join(TESTS_DIR, "cmdline", "builtins.c")
     with tempfile.TemporaryDirectory() as td:
@@ -1807,7 +1840,8 @@ def main():
     if len(sys.argv) <= 1:
         for extra in (
             test_abi_crosslink, test_array_abi, test_half_abi, test_multi_tu, test_cmdline_macros, test_dialects,
-            test_builtin_flags, test_macro_dumps, test_physical_lines, test_large_macros, test_translation_limits,
+            test_conditional_directives, test_builtin_flags, test_macro_dumps, test_physical_lines,
+            test_large_macros, test_translation_limits,
             test_source_locations, test_asm_preprocessor, test_assembly, test_temporary_files,
             test_link_order, test_visibility, test_private_addresses,
             test_x64_elf_cross, test_ifunc, test_elf_tls, test_segments, test_qualified_members, test_inlining, test_loop_flags,

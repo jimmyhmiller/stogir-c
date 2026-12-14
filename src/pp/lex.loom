@@ -206,7 +206,8 @@ record LexMode {
   dollars: bool,
   strict_pre_c99: bool,
   digraphs: bool,
-  utf8_char: bool,
+  c23: bool,
+  gnu: bool,
 }
 
 fn tokenize(raw: Text, file: Text, mode: LexMode, system: bool) -> List[Token] {
@@ -291,7 +292,7 @@ fn tokenize(raw: Text, file: Text, mode: LexMode, system: bool) -> List[Token] {
           has_space = false;
           continue;
         }
-        if c1 == '\'' or (mode.utf8_char and c == 'u' and c1 == '8' and i + 2 < n and src[i + 2] == '\'') {
+        if c1 == '\'' or (mode.c23 and c == 'u' and c1 == '8' and i + 2 < n and src[i + 2] == '\'') {
           let lo = i;
           i += if c1 == '8' { 3 } else { 2 };
           while i < n and src[i] != '\'' and src[i] != '\n' {
@@ -402,7 +403,8 @@ fn tokenize(raw: Text, file: Text, mode: LexMode, system: bool) -> List[Token] {
       '/' => if c1 == '=' { ptxt = "/="; pstep = 2; } else { ptxt = "/"; }
       '^' => if c1 == '=' { ptxt = "^="; pstep = 2; } else { ptxt = "^"; }
       '#' => if c1 == '#' { ptxt = "##"; pstep = 2; } else { ptxt = "#"; }
-      ':' => if mode.digraphs and c1 == '>' { ptxt = "]"; pstep = 2; } else { ptxt = ":"; }
+      ':' => if (mode.c23 or mode.gnu) and c1 == ':' { ptxt = "::"; pstep = 2; }
+             else if mode.digraphs and c1 == '>' { ptxt = "]"; pstep = 2; } else { ptxt = ":"; }
       '+' => if c1 == '+' { ptxt = "++"; pstep = 2; }
              else if c1 == '=' { ptxt = "+="; pstep = 2; }
              else { ptxt = "+"; }

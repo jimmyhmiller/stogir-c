@@ -5862,13 +5862,17 @@ fn parse_asm(p: Parser) -> Stmt {
   let template = parse_string_text(p);
   p.asm_templates.push(template);
   let a = InlineAsm {
-    template: template, basic: not is_tok(p, ":"), outputs: 0, names: List[Text](),
+    template: template, basic: not (is_tok(p, ":") or is_tok(p, "::")), outputs: 0, names: List[Text](),
     constraints: List[Text](), args: List[Expr](), clobbers: List[Text](), labels: List[Text](), label_names: List[Text](),
     file: start.file, line: start.line,
   };
+  // In GNU and C23 modes a single :: token opens two groups.
+  var second_colon = false;
   for group in 0..4 {
-    if not eat(p, ":") { break; }
-    if is_tok(p, ":") or is_tok(p, ")") { continue; }
+    if second_colon { second_colon = false; }
+    else if eat(p, "::") { second_colon = true; continue; }
+    else if not eat(p, ":") { break; }
+    if is_tok(p, ":") or is_tok(p, "::") or is_tok(p, ")") { continue; }
     loop {
       if group < 2 {
         var name = "";
