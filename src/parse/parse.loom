@@ -1472,6 +1472,11 @@ fn parse_struct_or_union(p: Parser) -> CType {
   }
   let ms_layout = if attrs.ms_layout == 0 { p.env.ms_bitfields } else { attrs.ms_layout == 1 };
   layout_record(p.env, tid, members, attrs.packed, p.cur_pack, attrs.align, ms_layout);
+  let size = p.env.tags[tid].size;
+  if size < 0 or size > object_limit(p.env) {
+    p_err(p, start, "record is too large");
+    p.env.tags[tid].size = 0;
+  }
   if p.env.gnu_mode and p.in_func and len(p.proto_stack) <= p.vla_eval_protos {
     for m in members { if has_runtime_size(p.env, m.ty) { dynamic_layout = true; break; } }
     if dynamic_layout { variable_layout(p, start, tid, members, ms_layout); }
@@ -1736,6 +1741,31 @@ data DeclSuffix {
           params_pos: i64, has_vla: bool),
 }
 
+// Object sizes and the difference between the ends of an array must
+// fit the target's ptrdiff_t. Check every dimension before multiplying,
+// including arrays behind a pointer in a grouped declarator.
+fn object_limit(env: TypeEnv) -> i64 {
+  if env.code_bits < 64 { 2147483647 } else { 9223372036854775807 }
+}
+
+fn checked_array_size(env: TypeEnv, t: CType, limit: i64) -> i64 {
+  match unqual(t) {
+    TyArray(elem, n, known, _, _) => {
+      let size = checked_array_size(env, elem, limit);
+      if size < 0 { return -1; }
+      if not known { return 0; }
+      if size > 0 and n > limit / size { return -1; }
+      size * n
+    }
+    TyPtr(to) => {
+      if checked_array_size(env, to, limit) < 0 { return -1; }
+      type_size(env, t)
+    }
+    TyFunc(ret, _, _, _, _) => if checked_array_size(env, ret, limit) < 0 { -1 } else { 1 }
+    _ => type_size(env, t)
+  }
+}
+
 fn apply_suffixes(base: CType, sufs: List[DeclSuffix]) -> CType {
   var ty = base;
   var i = len(sufs) - 1;
@@ -1830,7 +1860,10 @@ fn parse_suffixes(p: Parser) -> List[DeclSuffix] {
         expect(p, "]");
         let cv = kconst::eval_const(p.env, e);
         if cv.ok and not cv.is_addr and not cv.is_float {
-          sufs.push(SufArray(cv.iv, true, false, -1));
+          if cv.iv < 0 or (is_int128(expr_ty(e)) and cv.hi != 0) {
+            p_err(p, et, "array size is negative or too large");
+            sufs.push(SufArray(1, true, false, -1));
+          } else { sufs.push(SufArray(cv.iv, true, false, -1)); }
         } else {
           sufs.push(SufArray(0, false, true, vla_bound_var(p, et, e)));
         }
@@ -2007,11 +2040,13 @@ fn parse_declarator(p: Parser, base: CType, allow_abstract: bool) -> DeclResult 
   var params_have_vla = false;
   var depth = len(levels);
   var final_ty = ptr_ty;
+  var array = false;
   while true {
     let sufs = parse_suffixes(p);
     // In T (*f(params))[N] the first (innermost) parameters belong to f.
     for s in sufs {
       match s {
+        SufArray(_, _, _, _) => { array = true; }
         SufFunc(_, _, kr, ppos, hv) => {
           if params_pos < 0 { is_kr = kr; params_pos = ppos; params_have_vla = hv; }
         }
@@ -2026,6 +2061,9 @@ fn parse_declarator(p: Parser, base: CType, allow_abstract: bool) -> DeclResult 
     levels[depth] = final_ty;
   }
   for level in levels { final_ty = subst_placeholder(level, final_ty); }
+  if array and checked_array_size(p.env, final_ty, object_limit(p.env)) < 0 {
+    p_err(p, t, "array is too large");
+  }
   let ms = leading.ms_abi;
   DeclResult {
     ms_abi: ms,
@@ -2191,7 +2229,12 @@ fn parse_initializer(p: Parser, ty: CType) -> ParsedInit {
     has_map: false,
     off_map: Map[i64, i64](),
   };
+  let start = peek(p);
   let inf_ty = parse_init_into(p, ty, 0, ib, true);
+  if ib.flex_bytes > 0 and type_size(p.env, inf_ty) > object_limit(p.env) - ib.flex_bytes {
+    p_err(p, start, "initialized object with flexible array member is too large");
+    ib.flex_bytes = 0;
+  }
   if ib.shared { finish_ranges(p, ib); }
   ParsedInit { flex_bytes: ib.flex_bytes, items: ib.items, inferred_ty: inf_ty }
 }
@@ -2481,6 +2524,18 @@ fn finish_ranges(p: Parser, ib: InitBuilder) {
   }
 }
 
+fn designator_index(p: Parser) -> i64 {
+  let t = peek(p);
+  let e = parse_cond_expr(p);
+  let cv = kconst::eval_const(p.env, e);
+  if not is_integer(expr_ty(e)) or not cv.ok or cv.is_addr or cv.is_float {
+    p_err(p, t, "array designator must be an integer constant");
+    return 0;
+  }
+  if is_int128(expr_ty(e)) and cv.hi != 0 { return -1; }
+  cv.iv
+}
+
 fn parse_aggregate(p: Parser, ty: CType, base_off: i64, ib: InitBuilder, braced: bool) -> CType {
   match unqual(ty) {
     TyArray(el, cnt, has_len, _, _) => {
@@ -2489,19 +2544,16 @@ fn parse_aggregate(p: Parser, ty: CType, base_off: i64, ib: InitBuilder, braced:
       var max_idx = 0;
       while not at_eof(p) and not is_tok(p, "}") {
         let designated = eat(p, "[");
-        if designated {
-          let ie = parse_cond_expr(p);
-          idx = kconst::eval_const(p.env, ie).iv;
-        }
+        if designated { idx = designator_index(p); }
         var hi = idx;
         if designated {
-          if eat(p, "...") {
-            let he = parse_cond_expr(p);
-            hi = kconst::eval_const(p.env, he).iv;
-          }
+          if eat(p, "...") { hi = designator_index(p); }
           expect(p, "]");
         }
-        if designated and (idx < 0 or hi < idx or (has_len and hi >= cnt)) {
+        // An ordinary element after a high designator can also exceed
+        // the limit when the declaration leaves the length implicit.
+        if (designated and (idx < 0 or hi < idx or (has_len and hi >= cnt)))
+            or (not has_len and (hi == 9223372036854775807 or (esz > 0 and hi >= object_limit(p.env) / esz))) {
           p_err(p, peek(p), "invalid array designator range");
           idx = 0;
           hi = 0;
@@ -2878,7 +2930,14 @@ fn parse_expr(p: Parser) -> Expr {
   while eat(p, ",") {
     let ln = peek(p).line;
     let r = parse_assign_expr(p);
-    e = EComma(e, r, decay(expr_ty(r)), ln);
+    // Before C99 the array-to-pointer conversion applied only to
+    // lvalues. A member of a returned record is not an lvalue.
+    let ty = expr_ty(r);
+    let preserve = p.env.pre_c99 and is_array_ty(ty) and match r {
+      EMember(_, _, _, _, _, _, _, _, _, _) | EComma(_, _, _, _) => not_lvalue_reason(r) != ""
+      _ => false
+    };
+    e = EComma(e, r, if preserve { ty } else { decay(ty) }, ln);
   }
   e
 }

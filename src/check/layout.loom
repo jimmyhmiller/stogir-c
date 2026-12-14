@@ -88,6 +88,8 @@ fn layout_record(env: TypeEnv, tag_id: i64, members: List[RawMember], packed: bo
   var used = 0;
   var max_al = 1;
   for m in members {
+    // Preserve the overflow until the parser diagnoses the record.
+    if cursor < 0 { break; }
     let fal = member_align(env, m, packed, pack_max, ms);
 
     if m.is_bitfield {
@@ -168,7 +170,7 @@ fn layout_record(env: TypeEnv, tag_id: i64, members: List[RawMember], packed: bo
   if explicit_align > max_al { max_al = explicit_align; }
   d.fields = fields;
   d.align = max_al;
-  d.size = align_to(cursor + (if bits == 0 { 0 } else { 1 }), max_al);
+  d.size = if cursor < 0 { -1 } else { align_to(cursor + (if bits == 0 { 0 } else { 1 }), max_al) };
   d.is_complete = true;
 }
 

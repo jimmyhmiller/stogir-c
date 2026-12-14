@@ -1333,6 +1333,39 @@ def test_i386_hosted():
     return True, "PASS i386 hosted, mixed TLS and atomics"
 
 
+def test_object_limits():
+    # Syntax only. The largest valid examples must never be materialized.
+    cases = (
+        ("char a[-1];", "array size is negative"),
+        ("char a[(__int128)1 << 82];", "too large"),
+        ("long long a[__PTRDIFF_MAX__ / 8 + 1];", "array is too large"),
+        ("typedef char (*p)[__PTRDIFF_MAX__ + 1ULL];", "too large"),
+        ("int (*p(int))[1000000000][1000000000][100];", "array is too large"),
+        ("struct A { char a[__PTRDIFF_MAX__]; int b; };", "record is too large"),
+        ("struct A { char a[__PTRDIFF_MAX__]; char b[]; } x = {{0}, {1}};",
+         "flexible array member is too large"),
+        ("char a[] = {[__PTRDIFF_MAX__ - 1] = 1, 2};", "invalid array designator"),
+        ("long a[] = {[__PTRDIFF_MAX__ / sizeof(long)] = 1};", "invalid array designator"),
+        ("int a[] = {[(void *)0] = 1};", "array designator must be an integer constant"),
+        ("void f(int n) { int a[] = {[n] = 1}; }", "array designator must be an integer constant"),
+        ("typedef char Huge[__PTRDIFF_MAX__]; Huge *ptr;", ""),
+        ("struct A { char a[__PTRDIFF_MAX__]; };", ""),
+        ("char a[] = {[__PTRDIFF_MAX__ - 1] = 1};", ""),
+        ("void f(int n) { int a[n][32]; }", ""),
+    )
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "limit.c")
+        for bits in (32, 64):
+            matrix = ("int a[65536][65536];", "array is too large" if bits == 32 else "")
+            for code, error in (*cases, matrix):
+                with open(src, "w") as f:
+                    f.write(code + "\n")
+                r = run_cmd([STOGIR_CC, f"-m{bits}", "-fsyntax-only", src])
+                if r.returncode != int(bool(error)) or error not in r.stderr:
+                    return False, f"FAIL -m{bits} {code} expected {error!r}, got {r.returncode}\n{r.stderr}"
+    return True, "PASS array, record and initialized object limits on -m32 and -m64"
+
+
 def test_flexible_sizes():
     """Reading a missing zero sentinel can appear to work because of linker padding."""
     if sys.platform != "linux" or platform.machine() != "x86_64":
@@ -1925,7 +1958,7 @@ def main():
             test_link_order, test_visibility, test_private_addresses,
             test_x64_elf_cross, test_ifunc, test_elf_tls, test_segments, test_qualified_members, test_inlining, test_loop_flags,
             test_gnu_functions, test_i386, test_i386_hosted,
-            test_sse, test_flexible_sizes, test_unsigned_streams, test_unsigned_division, test_narrow_arithmetic, test_rotates, test_membership,
+            test_sse, test_object_limits, test_flexible_sizes, test_unsigned_streams, test_unsigned_division, test_narrow_arithmetic, test_rotates, test_membership,
             test_x86_kernel_flags, test_kernel_masks, test_kernel_index, test_kernel_branches,
             test_trace_pc, test_fortify, test_stdin_deps, test_debug_info, test_fenv,
             test_errors,

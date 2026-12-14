@@ -5,6 +5,11 @@
 #ifdef __STDC_VERSION__
 #error unexpected C99 version in GNU89 mode
 #endif
+struct record { char bytes[17]; };
+extern struct record object, make_record(void);
+/* Only the lvalue array decays in the right operand of a C90 comma. */
+typedef char check_lvalue[sizeof(0, object.bytes) == sizeof(char *) ? 1 : -1];
+typedef char check_rvalue[sizeof(0, make_record().bytes) == 17 ? 1 : -1];
 #endif
 
 /* GNU inline supplies an external definition, even for an address-taken
