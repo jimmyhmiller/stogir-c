@@ -52,28 +52,35 @@ def matching_inputs(roots):
     return inputs[0]
 
 
-def code_size(obj):
+def code_size(obj, *, merged=False):
     rows = run(["objdump", "-h", obj]).decode().splitlines()
     sections = [section.split() for section, flags in zip(rows, rows[1:])
                 if "CODE" in flags.split(", ")]
-    if len(sections) != 1 or sections[0][1] != ".text" or sections[0][-1] not in {
-            "2**0", "2**1", "2**2", "2**3", "2**4"}:
-        raise ValueError(f"Expected one code section with alignment at most 16 in {obj}")
-    return int(sections[0][2], 16)
+    if not sections or any((s[1] != ".text" and not s[1].startswith(".text.")) or
+                           s[-1] not in {"2**0", "2**1", "2**2", "2**3", "2**4"}
+                           for s in sections):
+        raise ValueError(f"Expected .text or .text.* with alignment at most 16 in {obj}")
+    if merged:
+        if len(sections) != 1 or sections[0][1] != ".text":
+            raise ValueError(f"Expected a single merged .text in {obj}")
+        return int(sections[0][2], 16)
+    # Clang can split cold paths into .text.unlikely. Reserve space for
+    # alignment between sections even if the two compilers split differently.
+    return sum((int(s[2], 16) + 15) & ~15 for s in sections)
 
 
 def reserve(work, index, pair):
     """Give either version of the object the same space in the final text."""
-    size = (max(map(code_size, pair)) + 15) & ~15
+    size = max(map(code_size, pair))
     marker = f"__trial_start_{index}"
     script = work / f"slot{index}.ld"
     script.write_text("SECTIONS { .text : ALIGN(16) { HIDDEN(" + marker +
-                      " = .); *(.text) FILL(0x90909090) . = " + str(size) + "; } }\n")
+                      " = .); *(.text .text.*) FILL(0x90909090) . = " + str(size) + "; } }\n")
     result = []
     for n, source in enumerate(pair):
         obj = work / f"slot{index}-{n}.o"
         run(["ld", "-r", "-T", script, "-o", obj, source])
-        if code_size(obj) != size:
+        if code_size(obj, merged=True) != size:
             raise ValueError(f"Wrong size after padding {source}")
         result.append(obj)
     return marker, size, result

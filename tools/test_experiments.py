@@ -401,7 +401,12 @@ class Compiled(unittest.TestCase):
                 "tail.o": f"int tail(void) {{ return {20+i}; }}",
             }
             if i:
-                sources["choice.o"] += "int extra(void) { return 42; }"
+                sources["choice.o"] = """
+                    static volatile int value = 11;
+                    __attribute__((noinline, section(".text.unlikely.")))
+                    int extra(void) { return value; }
+                    int choice(void) { return extra(); }
+                """
             for name, src in sources.items():
                 self.src.write_text(src)
                 run([CLANG if i else CC, "-O2", "-c", self.src, "-o", root / name])
@@ -426,6 +431,14 @@ class Compiled(unittest.TestCase):
             (roots[0] / "make.log").write_text(other)
             with self.assertRaises(ValueError):
                 cpython.objects(roots[0])
+
+    def test_interpreter_slot_rejects_unplaced_code(self):
+        obj = self.work / "bad.o"
+        for attrs in ('section(".special")', 'section(".text.extra"), aligned(64)'):
+            self.src.write_text(f"__attribute__(({attrs})) int extra(void) {{ return 1; }}")
+            run([CLANG, "-O2", "-c", self.src, "-o", obj])
+            with self.assertRaisesRegex(ValueError, "alignment at most 16"):
+                cpython.code_size(obj)
 
     def test_filter(self):
         # Keep identical switch functions in different sections. Verify their

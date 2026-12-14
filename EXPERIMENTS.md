@@ -661,7 +661,9 @@ python3 tools/compare_cpython.py --linker "$clang" --cpu 11 --perf \
 The tool accepts the default static interpreter link with `-ldl -lm`,
 matching ordered object lists and matching `pyconfig.h` except for
 `PY_SUPPORT_TIER`. It uses GNU binutils to reserve a common text slot
-for each selected object and verifies the slot addresses and all symbol
+for each selected object, including cold paths emitted into `.text.*`.
+It rejects other code sections and alignments above 16 bytes.
+The tool verifies the slot addresses and all symbol
 addresses in the rest of `.text`. Data, relocations and the order of
 functions within a slot can change. All temporary interpreters use the
 same standard library and extensions in the Stogir build directory.
