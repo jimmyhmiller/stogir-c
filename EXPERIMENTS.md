@@ -59,6 +59,31 @@ bridge submits one function at a time to the backend. Module clients of
 the backend have separate controls for forbidden and requested inlining
 and a separate single-use budget.
 
+### How does compilation scale with a single large helper?
+
+Run `python3 tools/probe_inlining.py --clang clang-20 --large 512 4096 16384 --repeat 5`.
+Each size gets a separate translation unit and an external caller with an
+unknown argument. The probe times compilation, then links the last object
+with a driver, checks the result and reports whether the helper remains.
+The table gives median compiler CPU time in milliseconds on a Ryzen AI
+Max+ 395 running Linux. Stogir used the same C frontend (`6097d44`) with
+two versions of the backend.
+
+| Assignments | Before (`4dfc241`) | After (`77885f2`) | After, single-use rule off | Clang 20 |
+| ---: | ---: | ---: | ---: | ---: |
+| 512 | 7.24 | 5.00 | 5.00 | 47.22 |
+| 4,096 | 184.84 | 28.76 | 28.58 | 251.94 |
+| 16,384 | 2,870.23 | 146.29 | 137.50 | 2,813.24 |
+
+Both Stogir versions removed the helper at all three sizes. Disabling
+the single-use rule retained all three. Clang removed only the smallest.
+The old backend slowed down even with inlining disabled. It searched
+every access to the same local for each load and repeatedly rewired dead
+control edges. The backend now sorts the accesses by control position,
+disconnects dead edges immediately and shortens chains of copies.
+Its `tests/scale.coil` checks growth in compiler instructions directly
+where hardware counters are available.
+
 ### Effect on SQLite
 
 For a controlled comparison, compile the SQLite 3.47.2 amalgamation with

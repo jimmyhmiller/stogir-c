@@ -3,6 +3,8 @@
 import argparse
 import os
 from pathlib import Path
+import resource
+from statistics import median
 import tempfile
 
 from bench import STOGIR_CC
@@ -14,12 +16,12 @@ STEPS = (*range(2, 32, 2), 36, 42, 48, 64, 96)
 MODES = ("sequence", "expression", "inline_sequence", "inline_expression")
 
 
-def generate():
+def generate(calls_list=CALLS, modes=MODES, sizes=STEPS):
     bodies, driver, checks, groups = [], [], [], {}
-    for calls in CALLS:
-        for mode in MODES:
+    for calls in calls_list:
+        for mode in modes:
             helpers = groups[calls, mode] = {}
-            for steps in STEPS:
+            for steps in sizes:
                 name = f"fn_{calls}_{mode}_{steps}"
                 helpers[steps] = name
                 spec = "static inline" if mode.startswith("inline_") else "static"
@@ -42,14 +44,53 @@ def generate():
     return "\n".join(bodies), "\n".join(driver), groups
 
 
+def child_time():
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return usage.ru_utime + usage.ru_stime
+
+
+def measure(work, cc, clang, flags=(), repeat=1):
+    obj, exe = work / "probe.o", work / "probe"
+    times = []
+    for _ in range(repeat):
+        before = child_time()
+        run([cc, "-O2", "-fno-pie", "-fno-pic", *flags, "-c", work / "probe.c", "-o", obj])
+        times.append(1000 * (child_time() - before))
+    run([clang, "-no-pie", work / "driver.c", obj, "-o", exe])
+    run([exe])
+    names = {s.split()[-1] for s in run(["nm", "--defined-only", obj]).decode().splitlines() if s.strip()}
+    return names, median(times)
+
+
+def large(work, args):
+    print("steps  compiler  flags  helper  median compile CPU ms")
+    for steps in args.large:
+        bodies, checks, groups = generate((1,), ("sequence",), (steps,))
+        name = groups[1, "sequence"][steps]
+        (work / "probe.c").write_text(bodies + "\n")
+        (work / "driver.c").write_text(checks + "\n")
+        off = ("-fno-inline-functions-called-once",)
+        for cc, flags in ((args.cc, ()), (args.cc, off), (args.clang, ())):
+            names, ms = measure(work, cc, args.clang, flags, args.repeat)
+            state = "retained" if name in names else "removed"
+            print(steps, Path(cc).name, flags[0] if flags else "default", state, f"{ms:.2f}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cc", default=os.getenv("STOGIR_CC", STOGIR_CC))
     parser.add_argument("--clang", default=os.getenv("CLANG", "clang"))
+    parser.add_argument("--large", nargs="+", type=int, metavar="STEPS",
+                        help="time individual single-use helpers at the requested sizes")
+    parser.add_argument("--repeat", type=int, default=1, help="compiles per measurement with --large")
     args = parser.parse_args()
-    bodies, checks, groups = generate()
+    if args.repeat < 1 or (args.large and min(args.large) < 1):
+        parser.error("repeat and step counts must be positive")
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
+        if args.large:
+            return large(work, args)
+        bodies, checks, groups = generate()
         src, driver = work / "probe.c", work / "driver.c"
         src.write_text(bodies + "\n")
         driver.write_text(checks + "\n")
@@ -57,11 +98,7 @@ def main():
         print("A dash means all sampled helpers disappeared.")
         print("compiler  calls", *MODES)
         for cc in (args.cc, args.clang):
-            obj, exe = work / "probe.o", work / "probe"
-            run([cc, "-O2", "-fno-pie", "-fno-pic", "-c", src, "-o", obj])
-            run([args.clang, "-no-pie", driver, obj, "-o", exe])
-            run([exe])
-            names = {s.split()[-1] for s in run(["nm", "--defined-only", obj]).decode().splitlines() if s.strip()}
+            names, _ = measure(work, cc, args.clang)
             for calls in CALLS:
                 row = []
                 for mode in MODES:

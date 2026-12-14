@@ -295,6 +295,17 @@ class Compiled(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "STOGIR_INLINE_LIMIT"):
                 run(cmd, env=dict(env, STOGIR_INLINE_LIMIT=invalid))
 
+    def test_large_single_use(self):
+        probe = Path(__file__).with_name("probe_inlining.py")
+        output = run([sys.executable, probe, "--cc", CC, "--clang", CLANG,
+                      "--large", "512", "--repeat", "2"]).decode()
+        _, default, disabled, reference = output.splitlines()
+        self.assertIn(" default removed ", default)
+        self.assertIn(" -fno-inline-functions-called-once retained ", disabled)
+        for line in (default, disabled, reference):
+            self.assertTrue(line.startswith("512 "))
+            self.assertGreaterEqual(float(line.split()[-1]), 0)
+
     def test_inline_frame(self):
         self.src.write_text("""
             extern void touch(unsigned *);
