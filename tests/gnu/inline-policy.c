@@ -7,6 +7,10 @@
 
 #ifdef DRIVER
 unsigned optional(unsigned x) { return x + 7; }
+long recurse(long x) { return 100 + x; }
+long accumulate(long x) { return 100 + x; }
+long original_recurse(long);
+long original_accumulate(long);
 unsigned run(unsigned);
 unsigned force_call(unsigned);
 unsigned once_call(unsigned);
@@ -34,6 +38,7 @@ int main(void) {
     if (result_bits() != 96) return 8;
     unsigned count = 0;
     if (config_call(&count) != 23 || count != 1) return 9;
+    if (original_recurse(3) != 102 || original_accumulate(3) != 104) return 10;
     unsigned y = x;
     for (int i = 0; i < 6; ++i) y = LONG(y);
     return many_calls(x) != y;
@@ -44,6 +49,19 @@ static unsigned pinned(unsigned x) { return STEP(x); }
 static __attribute__((noinline)) unsigned fixed(void) { return 13; }
 __attribute__((weak, always_inline)) unsigned optional(unsigned x) { return x; }
 unsigned run(unsigned x) { return optional(x) + pinned(x) + fixed(); }
+
+// Enter the weak body through a second name. Its call still names
+// the strong definition, even when the call looks like recursion.
+__attribute__((weak)) long recurse(long x) {
+    if (!x) return 1;
+    return recurse(x - 1);
+}
+__attribute__((weak)) long accumulate(long x) {
+    if (!x) return 1;
+    return accumulate(x - 1) + 2;
+}
+long original_recurse(long) __attribute__((alias("recurse")));
+long original_accumulate(long) __attribute__((alias("accumulate")));
 
 // The attribute by itself applies even without the inline keyword.
 __attribute__((always_inline)) unsigned required(unsigned x) { return LONG(x); }

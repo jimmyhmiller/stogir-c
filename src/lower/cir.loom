@@ -1090,6 +1090,7 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
 
   let bind = if f.is_static { 0 } else { 1 };
   let fsym = be::sym_intern(u, f.name, bind);
+  let weak = match lo.tu.symbol_attrs.find(f.name) { Some(a) => a.weak, None => false };
   be::func_begin(u, f.name);
   if lo.env.debug_level != 0 { be::set_location(u, dwarf::line(f.body)); }
   if f.returns_twice { be::func_mark_returns_twice(u); }
@@ -1326,7 +1327,9 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
   }
 
   // 4b. Associative recursive tail-call accumulation loop header
-  let ta_op = detect_tail_acc_op(lo, f, taken);
+  // An alias can enter this body even if the linker replaces its
+  // public name. Recursive calls must still go to that definition.
+  let ta_op = if weak { 0 } else { detect_tail_acc_op(lo, f, taken) };
   if ta_op != 0 {
     let acc_slot = be::alloca(u, 8, 8);
     be::store_mem(u, acc_slot, be::iconst(u, if ta_op == BIN_MUL { 1 } else { 0 }), 0, 8, false);
@@ -1358,6 +1361,7 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
   for le in f.addr_labels {
     if let Some(b) = lo.label_blocks.find(le.name) { be::close_unused_target(u, b); }
   }
+  if weak { be::sym_weak(u, fsym); }
   if lo.env.debug_level != 0 {
     be::func_debug_compile(u, fsym);
     dwarf::capture(lo.assembly.debug, lo.env, u, f, fsym, lo.local_slots);
