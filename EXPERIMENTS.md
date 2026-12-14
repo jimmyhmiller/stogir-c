@@ -378,6 +378,13 @@ includes startup. Use real translation units to measure build speed.
 * Replay a prior search directory to verify and rerun the saved source,
   or use its `cases.json` to regenerate the reduced programs from seeds.
   The latter checks that each expression is a pruning of the original.
+  Add `--original` to replay the programs before reduction. A search
+  directory preserves the exact original source and checks it against
+  the first confirmation run. A JSON corpus uses the current generator.
+* Use `--against-flag unroll-loops` or `--against-flag vectorize` to
+  compare Stogir with itself after disabling one C optimization. Clang
+  remains in the measurements. As with `--against-off`, identical
+  objects cannot qualify as regressions.
 * Add `--baseline path/to/older-stogir-cc` to time an earlier compiler
   in the same rotation. Use `--fail-slow --ratio 1.5` on replay to return
   a failure if any case meets that threshold across all four layouts.
@@ -385,8 +392,8 @@ includes startup. Use real translation units to measure build speed.
 * Run `python3 tools/test_experiments.py` to test the harness without a
   SQLite download. Use `CLANG=clang-20` if needed.
 
-The [small corpus](tools/perf_cases.json) preserves 38 reductions from
-four searches. In a replay of the first eight cases, the
+The [small corpus](tools/perf_cases.json) preserves 38 expression loops,
+three register-pressure cases and five sums. In a replay of the first eight cases, the
 pre-vectorization compiler took 4.09–7.46× Clang's CPU time. With unsigned
 word expressions and reductions, the median ratios across layouts ranged
 from 0.91 to 1.10×. Individual placements still reached 1.39×. On a
@@ -501,10 +508,58 @@ disabled in all four layouts. The Clang comparison found a different
 issue. Three reductions, including seed 98023, boil down to
 `acc = (acc << k) + x[i]` on 32-bit words with `k >= 16`. Two shifts
 discard the entire incoming value. Clang unrolled the loop and computed
-the required values for the final group after the loop. Stogir still
-processed each word. The original seed also had a mask that discarded
+the required values for the final group after the loop. At that point
+Stogir processed each word. The original seed also had a mask that discarded
 all shifted bits. Check the original and reduced sources separately
 when testing a fix.
+
+### What changed after unrolling unsigned loops?
+
+```sh
+replay_loops() {
+  name=$1
+  shift
+  taskset -c 3 python3 tools/fuzz_perf.py --clang clang-20 --perf \
+    --replay tools/perf_cases.json --reps 1920 --confirm 9 \
+    --baseline "$old_cc" --out "out/experiments/$name" "$@"
+}
+replay_loops reduced
+replay_loops original --original
+taskset -c 11 python3 tools/fuzz_perf.py --clang clang-20 --perf \
+  --family sums --seed 98000 --cases 240 --reps 1200 --repeat 4 \
+  --against-flag unroll-loops --ratio 1.09 --reduce 5 --confirm 7 \
+  --out out/experiments/unroll
+```
+
+Set `old_cc` to a build of C `8267f6a` with backend `703b123`. The
+comparison below used C `a323a2a` with backend `bcc4e19` for the new
+compiler. Each entry is the median of four layout medians, in millions
+of user cycles. Each layout used nine interleaved rounds on the same
+core. The five selected sums all ran faster, but their reductions
+did not always capture the same cause.
+
+| Seed | Original before | After | Clang 20 | Reduced before | After | Clang 20 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 98023 | 33.32 | 7.70 | 7.75 | 17.69 | 4.01 | 3.96 |
+| 98041 | 49.06 | 26.06 | 29.53 | 25.45 | 17.67 | 17.68 |
+| 98044 | 57.59 | 33.32 | 33.36 | 10.07 | 5.92 | 6.86 |
+| 98106 | 64.88 | 33.35 | 33.37 | 17.74 | 4.05 | 3.95 |
+| 98123 | 80.64 | 17.61 | 17.63 | 17.67 | 4.05 | 3.94 |
+
+Unrolling exposes adjacent shifts to the backend. It can remove shifted
+bits discarded by every user, combine successive shifts, and distribute
+a logical right shift across a private bitwise expression. On the
+original 98041, an independent trial held the unroller fixed. It took
+38.76 million cycles before the shift and scheduling changes, 31.84 with
+the shift change alone, 31.38 with scheduling alone and 24.64 with both.
+The combined version retired **more** instructions than the first.
+
+Across all 46 cases the geometric mean of the four-layout median cycle
+ratios to Clang was 0.91 for the reductions and 1.12 for the originals.
+For instance, reducing 5289 discarded a loop-invariant comparison.
+The second search also found five cases that ran faster with unrolling
+disabled, including 98210. These searches select difficult cases.
+They do not estimate whole-program performance.
 
 ### Check correctness on a larger sample
 

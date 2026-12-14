@@ -222,7 +222,7 @@ def is_pruning(original, expr):
                 and is_pruning(left, expr[1]) and is_pruning(right, expr[2])))
 
 
-def corpus(path):
+def corpus(path, *, originals=False):
     for seed, expr in json.loads(path.read_text()).items():
         if isinstance(expr, dict) and "sums" in expr:
             original = generate(int(seed), "sums")
@@ -232,27 +232,28 @@ def corpus(path):
                     or not isinstance(value, list) or not is_pruning(original.expr, value)
                     or "acc" not in inputs(value) or not inputs(value) & {"x[i]", "y[i]"}):
                 raise ValueError(f"Invalid sum reduction for seed {seed}")
-            yield seed, replace(original, expr=value, shared=shared).source().encode()
-            continue
-        if isinstance(expr, dict):
+            reduced = replace(original, expr=value, shared=shared)
+        elif isinstance(expr, dict):
             # Recover the actual integers from this seed. Only dropping
             # recurrences or the conditional call is a valid reduction.
-            original = iter(generate(int(seed), "pressure").lanes)
+            original = generate(int(seed), "pressure")
+            remaining = iter(original.lanes)
             lanes = expr.get("pressure")
             if not isinstance(lanes, list) or not lanes or not isinstance(expr.get("cold"), bool):
                 raise ValueError(f"Invalid pressure case for seed {seed}")
             selected = []
             for lane in lanes:
-                found = next((x for x in original if list(x) == lane), None)
+                found = next((x for x in remaining if list(x) == lane), None)
                 if found is None:
                     raise ValueError(f"Invalid pressure reduction for seed {seed}")
                 selected.append(found)
-            yield seed, Pressure(tuple(selected), expr["cold"]).source().encode()
-            continue
-        kernel = generate(int(seed))
-        if not isinstance(expr, list) or not is_pruning(kernel.expr, expr):
-            raise ValueError(f"Invalid reduction for seed {seed}")
-        yield seed, replace(kernel, expr=expr).source().encode()
+            reduced = Pressure(tuple(selected), expr["cold"])
+        else:
+            original = generate(int(seed))
+            if not isinstance(expr, list) or not is_pruning(original.expr, expr):
+                raise ValueError(f"Invalid reduction for seed {seed}")
+            reduced = replace(original, expr=expr)
+        yield seed, (original if originals else reduced).source().encode()
 
 
 def invoke(exe, reps, expected=None, perf=False):
@@ -276,6 +277,9 @@ def probe(args, source, directory, driver, *, confirm=False, controls=False):
     if args.against_off is not None:
         against = "off"
         flags[against] = flags["stogir"]
+    elif args.against_flag:
+        against = args.against_flag
+        flags[against] = [args.cc, "-O2", "-fno-" + against]
     if controls:
         flags["no_vec"] = [args.clang, "-O2", "-fno-vectorize", "-fno-slp-vectorize"]
         flags["no_unroll"] = [args.clang, "-O2", "-fno-unroll-loops"]
@@ -323,22 +327,32 @@ def qualifies(result, args):
     # Reject essentially empty loops (e.g. x ^ x folded to zero) that only
     # measure the common outer call. Check the slowest-to-confirm layout.
     against = result.get("against", "clang")
-    if against == "off" and result["compile"]["stogir"]["sha256"] == result["compile"]["off"]["sha256"]:
+    if against != "clang" and result["compile"]["stogir"]["sha256"] == result["compile"][against]["sha256"]:
         return False
     return (min(result["ratios"]) >= args.ratio
             and all(median(t["cpu_ms"] for t in row[against]) >= args.reps * 0.0001
                     for row in result["samples"].values()))
 
 
-def saved_cases(path):
+def saved_cases(path, *, originals=False):
     if path.is_file():
-        yield from corpus(path)
+        yield from corpus(path, originals=originals)
         return
     previous = json.loads((path / "results.json").read_text())
     for seed, record in previous["reductions"].items():
         if not record.get("confirmed"):
             continue
-        source = path / f"seed-{int(seed)}" / "reduced.c"
+        folder = path / f"seed-{int(seed)}"
+        if originals:
+            # The first confirmation precedes every pruning step. Compare
+            # to that exact input even if the generator has changed since.
+            code = (folder / "original.c").read_bytes()
+            attempts = record.get("attempts")
+            if not attempts or attempts[0]["source"].encode() != code:
+                raise ValueError(f"Modified or missing original for seed {seed}")
+            yield seed, code
+            continue
+        source = folder / "reduced.c"
         if digest(source) != record["source_sha256"]:
             raise ValueError(f"Modified reproducer for seed {seed}")
         yield seed, source.read_bytes()
@@ -346,10 +360,10 @@ def saved_cases(path):
 
 def replay(args, out, driver):
     results = {}
-    for seed, code in saved_cases(args.replay):
+    for seed, code in saved_cases(args.replay, originals=args.original):
         case = out / f"seed-{int(seed)}"
         case.mkdir()
-        source = case / "reduced.c"
+        source = case / ("original.c" if args.original else "reduced.c")
         source.write_bytes(code)
         trial = results[seed] = probe(args, source, case, driver, confirm=True, controls=True)
         trial["source_sha256"] = digest(source)
@@ -447,8 +461,11 @@ def main():
     p.add_argument("--clang", default=os.getenv("CLANG", "clang"))
     p.add_argument("--baseline", help="earlier compiler to include in final comparisons")
     p.add_argument("--family", choices=("expressions", "pressure", "sums"), default="expressions")
-    p.add_argument("--against-off", metavar="BIT[,BIT...]",
-                   help="search for slowdowns against Stogir with these passes off in kernel")
+    against = p.add_mutually_exclusive_group()
+    against.add_argument("--against-off", metavar="BIT[,BIT...]",
+                         help="search for slowdowns against Stogir with these passes off in kernel")
+    against.add_argument("--against-flag", choices=("unroll-loops", "vectorize"),
+                         help="compare to Stogir with the specified loop optimization disabled")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--cases", type=int, default=64)
     p.add_argument("--reps", type=int, default=1500, help="kernel invocations per process")
@@ -458,6 +475,7 @@ def main():
     p.add_argument("--ratio", type=float, default=1.5, help="minimum Stogir / comparison CPU time")
     p.add_argument("--perf", action="store_true", help="whole-process user counters for finalists")
     p.add_argument("--replay", type=Path, help="rerun a cases.json file or a prior output directory")
+    p.add_argument("--original", action="store_true", help="replay each original program before reduction")
     p.add_argument("--fail-slow", action="store_true", help="fail when a replay meets the slowdown threshold")
     p.add_argument("--out", type=Path, required=True, help="new directory for results and reproductions")
     args = p.parse_args()
@@ -467,6 +485,8 @@ def main():
         p.error("Counts must be positive, --reduce nonnegative, --ratio greater than one")
     if args.fail_slow and not args.replay:
         p.error("--fail-slow requires --replay")
+    if args.original and not args.replay:
+        p.error("--original requires --replay")
     os.environ["LC_ALL"] = "C"
     try:
         if args.against_off is not None:

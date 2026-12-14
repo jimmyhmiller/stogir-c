@@ -145,6 +145,7 @@ class Analysis(unittest.TestCase):
             path = Path(tmp) / "cases.json"
             path.write_text(json.dumps({64002: reduced.record()}))
             self.assertEqual(dict(saved_cases(path)), {"64002": reduced.source().encode()})
+            self.assertEqual(dict(saved_cases(path, originals=True)), {"64002": original.source().encode()})
             invalid = json.loads(path.read_text())
             invalid["64002"]["pressure"][0][2] = 32
             path.write_text(json.dumps(invalid))
@@ -161,6 +162,7 @@ class Analysis(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "cases.json"
             path.write_text(json.dumps({98002: reduced.record()}))
+            self.assertEqual(dict(saved_cases(path, originals=True)), {"98002": original.source().encode()})
             self.assertEqual(dict(saved_cases(path)), {"98002": reduced.source().encode()})
             for bad in (["+", "acc", "x[i]"], [">>", "acc", "6u"],
                         ["+", ["*", "acc", "27983u"], "untrusted"]):
@@ -169,7 +171,11 @@ class Analysis(unittest.TestCase):
                     list(saved_cases(path))
 
     def test_replay(self):
-        cases = dict(saved_cases(DRIVER.with_name("perf_cases.json")))
+        corpus = DRIVER.with_name("perf_cases.json")
+        cases = dict(saved_cases(corpus))
+        originals = dict(saved_cases(corpus, originals=True))
+        self.assertEqual(originals["47"], generate(47).source().encode())
+        self.assertNotEqual(originals["98041"], cases["98041"])
         self.assertIn(b"acc += (y[i] << 13u);", cases["47"])
         self.assertFalse(is_pruning(generate(47).expr, ["<<", "y[i]", "33u"]))
         with tempfile.TemporaryDirectory() as tmp:
@@ -177,9 +183,16 @@ class Analysis(unittest.TestCase):
             (path / "seed-47").mkdir()
             source = path / "seed-47" / "reduced.c"
             source.write_bytes(cases["47"])
-            record = {"47": {"confirmed": True, "source_sha256": digest(source)}}
+            original = source.with_name("original.c")
+            original.write_bytes(originals["47"])
+            record = {"47": {"confirmed": True, "source_sha256": digest(source),
+                             "attempts": [{"source": original.read_text()}]}}
             (path / "results.json").write_text(json.dumps({"reductions": record}))
             self.assertEqual(dict(saved_cases(path)), {"47": cases["47"]})
+            self.assertEqual(dict(saved_cases(path, originals=True)), {"47": originals["47"]})
+            original.write_text("changed")
+            with self.assertRaisesRegex(ValueError, "Modified"):
+                list(saved_cases(path, originals=True))
             source.write_text("changed")
             with self.assertRaisesRegex(ValueError, "Modified"):
                 list(saved_cases(path))
@@ -514,7 +527,8 @@ class Compiled(unittest.TestCase):
         driver = self.work / "driver.o"
         run([CLANG, "-O2", "-std=c11", "-c", DRIVER, "-o", driver])
         self.src.write_text(generate(47).source())
-        args = SimpleNamespace(clang=CLANG, cc=CC, baseline=None, against_off=None, reps=8, seed=2, perf=False,
+        args = SimpleNamespace(clang=CLANG, cc=CC, baseline=None, against_off=None, against_flag=None,
+                               reps=8, seed=2, perf=False,
                                repeat=1, confirm=1)
         result = probe(args, self.src, self.work, driver, confirm=True, controls=True)
         self.assertEqual(len(result["ratios"]), 4)
@@ -527,6 +541,12 @@ class Compiled(unittest.TestCase):
         self.assertEqual(set(result["samples"][0]), {"stogir", "clang", "off"})
         times = result["samples"][0]
         self.assertEqual(result["median"], times["stogir"][0]["cpu_ms"] / times["off"][0]["cpu_ms"])
+        args.against_off = None
+        args.against_flag = "unroll-loops"
+        self.src.write_text(generate(98041, "sums").source())
+        result = probe(args, self.src, self.work, driver)
+        self.assertEqual(result["against"], "unroll-loops")
+        self.assertEqual(set(result["samples"][0]), {"stogir", "clang", "unroll-loops"})
 
     def test_instruction_resync(self):
         obj = self.work / "jump.o"
