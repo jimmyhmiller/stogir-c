@@ -610,6 +610,8 @@ python3 tools/check_word_loops.py --clang clang-20 --family sums \
   --seed 98000 --cases 32768 --batch 128 --i386 --arm64 "$SYSROOT"
 python3 tools/check_branches.py --clang clang-20 --cases 131072 \
   --i386 --arm64 "$SYSROOT"
+python3 tools/check_fields.py --clang clang-20 --cases 131072 --batch 128 \
+  --seed 8192 --i386 --arm64 "$SYSROOT"
 ```
 
 Omit either optional target if its runtime is unavailable. The Arm64
@@ -630,6 +632,60 @@ inputs around the tested constants and with higher bits set. It checks
 the result and a count of side effects against the same Clang oracle.
 With C `3891070` and backend `e13b4ca`, all three targets matched for
 branch seeds 0–131071 and loop seeds 131072–262143.
+
+The field checker updates bytes of 16-, 32- and 64-bit local integers
+across branches, switch fallthroughs and loop back edges. It includes
+unaligned copies, repeated writes to the same byte and whole-value
+replacements. Each function runs on 36 combinations of inputs and loop
+counts. With C `7adab88` and backend `06af7ec`, all three targets
+matched for field seeds 8192–139263. C `599109f` passed the next 65,536
+seeds with the same backend.
+
+## What costs time in Lua dispatch?
+
+Use two clean copies of Lua 5.4.7 and the same build flags. On Linux
+with the Readline development files installed, run the following from
+this repository. Use absolute paths for the two source directories.
+
+```sh
+make -C "$lua_stogir/src" -j4 CC="$PWD/out/bin/stogir-cc" linux-readline
+make -C "$lua_clang/src" -j4 CC=clang-20 linux-readline
+python3 tools/bench_lua.py --stogir "$lua_stogir/src/lua" \
+  --clang "$lua_clang/src/lua" --perf --cpu 3 --repeat 27 --json lua.json
+```
+
+Add `--before /path/to/older/lua` for a third interpreter. Each program
+runs in a fresh process. The tool compares stdout against the Clang
+warmup, shuffles the order for each round and records every sample.
+The JSON includes the exact Lua programs and executable hashes.
+Use `--case number` or `--case float` to isolate a loop.
+
+With C `c90cc3e` and backend `06af7ec`, the ten programs had geometric
+mean ratios of 0.989× Clang's CPU time, 0.989× its cycles and 1.031×
+its instructions. The range matters. Integer arithmetic took 0.838×
+Clang's CPU time, sorting 1.094× and parsing 1.128×. All ten results
+matched. The Lua 5.4.7 test suite also passed on the Stogir build.
+The same trial gave 0.857× the CPU time of a build from before the
+following dispatch and inlining changes.
+
+To isolate dispatch, use the integer and float programs with 10,000
+iterations each and count instructions exclusive to `luaV_execute`
+under Callgrind. Link each interpreter without PIE for address matching.
+The two changes remove work repeated at every dispatch.
+
+| Code in the interpreter loop | Integer | Float |
+| --- | ---: | ---: |
+| Original | 2,190,449 | 5,320,656 |
+| Direct dispatch through a constant array of label pointers | 1,890,380 | 4,660,550 |
+| Also move a conversion into just the switch arms that use it | 1,590,321 | 4,000,461 |
+| Clang 20 | 1,750,337 | 4,090,486 |
+
+The original code loaded a label from the array and then mapped the
+label back to a destination. C `8d0b6e4` uses the array index directly.
+The second saving came from backend `aa0831c`. Integer-to-float conversion
+for a few handlers had been scheduled before every switch. Sorting had
+a different cause. Inlining just the decision tree in `index2value`
+reproduced the improvement from the more general rule in C `7adab88`.
 
 ## Does an object help on more than one workload?
 
@@ -701,6 +757,49 @@ The Clang body measured 262.94 M. Those counts include a share of startup.
 Using `-fgnuc-version=4.5.0` on the new body also let the headers select
 `__builtin_unreachable` and measured 259.73 M. That changes the input
 seen by the compiler and is a separate experiment.
+
+### Does fixing a short-input hash help the parser?
+
+```sh
+python3 tools/compare_cpython.py --linker "$clang" --cpu 3 --perf \
+  --stogir "$work/stogir" --clang "$work/clang" --test parse_compile \
+  --iterations 2 --repeat 17 --layouts 4 --group hash=Python/pyhash.o \
+  --json "$work/hash.json"
+```
+
+Exchanging just `Python/pyhash.o` identified a large instruction gap in
+`parse_compile`. Two patterns in `siphash13` accounted for most of it.
+A rotate with a count written as a subtraction survived as two shifts
+and an OR. Also, the short tail was assembled with overlapping byte
+and word writes to a stack slot before a wide read. Backend `4c8859d`
+recognizes complementary shifts after folding. Backend `06af7ec`
+updates the fields of a private integer in registers.
+
+In an isolated loop over 4,095 inputs of lengths 1–16, repeated 1,300
+times, these were the medians across four placements with 23 randomized
+rounds each. The driver used the same input and checked the output
+against Clang at `-O0` with trapping UBSan. The changes had quite
+different effects on the two counters.
+
+| Hash loop | M instructions | M cycles |
+| --- | ---: | ---: |
+| Before either change | 1,149.54 | 446.82 |
+| With rotates | 704.34 | 340.35 |
+| Also with field updates | 700.35 | 240.94 |
+| Clang 20 at `-O2` | 719.00 | 266.97 |
+
+In CPython the Stogir object's excess over Clang fell from 36.96 to
+0.28 M instructions in the Stogir host and from 32.91 to 3.81 M in
+the Clang host. These are separate trials, with nine and 17 rounds
+respectively, each with two measured iterations per process.
+
+For a direct comparison, put the older Stogir `pyhash.o` in a copy of
+the Clang build tree and use that copy as `--clang`. Keep the newer
+Stogir object in the Stogir tree. With three iterations, 23 rounds
+and four placements, changing just this object saved 51.23 and 58.35 M
+instructions per process in the two hosts. The cycle differences
+disagreed in sign. The full interpreter has no reliable timing win from
+this swap on this machine under concurrent load.
 
 ## How fast is the compiler itself?
 

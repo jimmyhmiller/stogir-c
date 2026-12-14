@@ -4,16 +4,20 @@ import json
 import os
 from pathlib import Path
 import platform
+import random
 import shutil
 import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from ablate_sqlite import anchored, common_helpers, inline_limits, masks
 from bench import STOGIR_CC
+import bench_lua
 import check_branches
+import check_fields
 from check_word_loops import SEEDS, SIZES, WORDS, check, verify
 import compare_cpython as cpython
 from compare_host import phases, read_steps
@@ -32,6 +36,29 @@ CLANG = os.getenv("CLANG", "clang")
 
 
 class Analysis(unittest.TestCase):
+    def test_lua_every_output(self):
+        paths = {"clang": "a", "stogir": "b"}
+        ok = ({"cpu_s": 0.125}, "42\n", "")
+        with patch.object(bench_lua, "run", return_value=ok) as run_lua:
+            result = bench_lua.measure(paths, "number", 2, False, random.Random(0))
+            self.assertEqual(run_lua.call_count, 6)
+            self.assertEqual(result["samples"]["stogir"], [{"cpu_ms": 125}] * 2)
+        for output in ("", "41\n"):
+            with patch.object(bench_lua, "run", side_effect=[ok] * 5 + [({}, output, "")]):
+                with self.assertRaisesRegex(ValueError, "number produced"):
+                    bench_lua.measure(paths, "number", 2, False, random.Random(0))
+
+    def test_field_mismatch(self):
+        seeds = range(814, 816)
+        expected = bytes(len(seeds) * len(check_fields.VALUES) * len(check_fields.COUNTS) * 8)
+        actual = bytearray(expected)
+        actual[-8] = 5
+        with self.assertRaisesRegex(ValueError, r"native seed 815, input 0xffffffffffffffff, "
+                                               r"count 13, expected 0x0, got 0x5"):
+            check_fields.verify(seeds, "native", expected, actual)
+        with self.assertRaisesRegex(ValueError, "expected .* bytes"):
+            check_fields.verify(seeds, "native", expected, actual[:-1])
+
     def test_branch_mismatch(self):
         seeds = range(99, 101)
         expected = bytes(len(seeds) * check_branches.INPUTS * 4)
@@ -605,6 +632,9 @@ class Compiled(unittest.TestCase):
 
     def test_branch_batch(self):
         check_branches.check(self.work, range(-2, 15), CLANG, [("native", [CC, "-O2"], [])])
+
+    def test_field_batch(self):
+        check_fields.check(self.work, range(32), CLANG, [("native", [CC, "-O2"], [])])
 
     def test_probe(self):
         driver = self.work / "driver.o"
