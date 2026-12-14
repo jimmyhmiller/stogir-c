@@ -41,6 +41,35 @@
 (check-sat)
 (pop)
 
+; A zero-or-one multiplier selects a subset of the other word's bits.
+(push)
+(assert (= hiB #x00000001))
+(assert (not (fits (bvmul a b) #x00000000 hiA)))
+(check-sat)
+(pop)
+
+; Boundaries between C's predicate values and full-width SIMD masks.
+(define-fun bit ((p Bool)) W (ite p #x00000001 #x00000000))
+(push)
+(assert (bvule b #x00000001))
+(assert (distinct (bit (bvult a b)) (bvmul (bit (= a #x00000000)) b)))
+(check-sat)
+(pop)
+(push)
+(assert (bvule b #x00000001))
+(assert (distinct (bvmul a b) (bvand a (bvneg b))))
+(check-sat)
+(pop)
+(push)
+(assert (bvule a #x00000001))
+(assert (bvule b #x00000001))
+(assert (or (distinct (bvneg (bvmul a b)) (bvand (bvneg a) (bvneg b)))
+            (distinct (bvneg (bvand a b)) (bvand (bvneg a) (bvneg b)))
+            (distinct (bvneg (bvor a b)) (bvor (bvneg a) (bvneg b)))
+            (distinct (bvneg (bvxor a b)) (bvxor (bvneg a) (bvneg b)))))
+(check-sat)
+(pop)
+
 ; A subset of a word cannot exceed it, even at the unsigned boundary.
 (declare-const c W)
 (push)

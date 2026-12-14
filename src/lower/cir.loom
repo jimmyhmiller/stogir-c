@@ -1957,8 +1957,9 @@ fn word_vector(lo: Lowerer, word: i64) -> i64 {
   be::load_mem(lo.u, T_V128, be::sym_addr(lo.u, sym, 0), 0, 16, false, false)
 }
 
-// A comparison used directly by a sum can keep its all-ones mask:
-// subtracting that mask adds one. Everywhere else use C's zero or one.
+// Predicates use all-ones masks in reductions, in combinations with
+// other predicates and when selecting an entire word. Elsewhere return
+// C's zero or one.
 fn vector_word(lo: Lowerer, p: vec::Plan, e: Expr, off: i64, disp: i64, mask: bool) -> i64 {
   let u = lo.u;
   match e {
@@ -1976,12 +1977,24 @@ fn vector_word(lo: Lowerer, p: vec::Plan, e: Expr, off: i64, disp: i64, mask: bo
       if n == 0 { a } else { be::op1(u, code, T_V128, a, n, 0) }
     }
     EBin(op, x, y, _, _) => {
-      if op == BIN_MUL and (vec::comparison(x) or vec::comparison(y)) {
-        // Multiplication by C's zero or one selects zero or the entire word.
-        let left = vec::comparison(x);
-        let bits = vector_word(lo, p, if left { x } else { y }, off, disp, true);
-        let value = vector_word(lo, p, if left { y } else { x }, off, disp, false);
-        return be::op2(u, OP_VAND, T_V128, bits, value, 0, 0);
+      if op == BIN_MUL or op == BIN_BAND or op == BIN_BOR or op == BIN_BXOR {
+        let left = vec::mask_word(x);
+        let right = vec::mask_word(y);
+        if left and right {
+          // Products of predicates are conjunctions. Keep full masks
+          // through the whole tree, including counts and reductions.
+          let a = vector_word(lo, p, x, off, disp, true);
+          let b = vector_word(lo, p, y, off, disp, true);
+          let code = if op == BIN_BXOR { OP_VXOR } else if op == BIN_BOR { OP_VOR } else { OP_VAND };
+          let bits = be::op2(u, code, T_V128, a, b, 0, 0);
+          return if mask { bits } else { be::op2(u, OP_VAND, T_V128, bits, word_vector(lo, 1), 0, 0) };
+        }
+        if op == BIN_MUL and (left or right) {
+          // Multiplication by C's zero or one selects zero or the entire word.
+          let bits = vector_word(lo, p, if left { x } else { y }, off, disp, true);
+          let value = vector_word(lo, p, if left { y } else { x }, off, disp, false);
+          return be::op2(u, OP_VAND, T_V128, bits, value, 0, 0);
+        }
       }
       let a = vector_word(lo, p, x, off, disp, false);
       let b = vector_word(lo, p, y, off, disp, false);
@@ -2022,24 +2035,35 @@ fn vector_word(lo: Lowerer, p: vec::Plan, e: Expr, off: i64, disp: i64, mask: bo
 
 // If a whole group suffices to determine the result, skip all remaining
 // iterations on that path. The original loop handles short and empty ranges.
-fn word_shortcut(lo: Lowerer, p: vec::Plan, lanes: i64, ok: i64, limit: i64, remaining: i64) -> bool {
+fn word_shortcut(lo: Lowerer, p: vec::Plan, lanes: i64, ok: i64, start: i64, limit: i64, remaining: i64) -> bool {
   let u = lo.u;
   let op = p.combine;
   let k = vec::literal(p.expression);
   // A product of at least 'lanes' multiples of 2^(32/lanes) has no low
   // 32 bits left. Do not assume this for shorter inputs.
   let zero = op == BIN_MUL and (vec::possible_bits(p.expression) & ((1 << (32 / lanes)) - 1)) == 0;
+  // A library fill covers the entire remaining range, including the
+  // last partial vector. Avoid calling a user definition recursively.
+  let fill = op == 0 and k >= 0 and k == (k & 255) * 16843009
+    and lo.env.library_builtins and not lo.env.disabled_builtins.has?("memset")
+    and not lo.fn_defs.has?("memset");
   if op == 0 {
-    if vec::stream(p.expression, p.index, lo.taken) != p.dest { return false; }
+    if not fill and vec::stream(p.expression, p.index, lo.taken) != p.dest { return false; }
   } else if not zero {
     if not vec::invariant_word(p.expression) { return false; }
-    if op == BIN_MUL and k != 1 and not vec::comparison(p.expression) { return false; }
+    if op == BIN_MUL and k != 1 and not vec::mask_word(p.expression) { return false; }
   }
   let done = be::new_block(u);
   let tail = be::new_block(u);
   be::condbr(u, ok, done, tail);
   be::set_block(u, done);
-  if zero {
+  if fill {
+    let scale = be::iconst(u, 4);
+    let off = be::op2(u, OP_MUL, T_I64, start, scale, 0, 0);
+    let dest = be::op2(u, OP_ADD, T_I64, vector_pointer(lo, p.dest), off, 0, 0);
+    let bytes = be::op2(u, OP_MUL, T_I64, remaining, scale, 0, 0);
+    be::op3(u, OP_MEMSETV, T_VOID, dest, be::iconst(u, k & 255), bytes, 0, 0);
+  } else if zero {
     be::store_mem(u, lo.local_slots[p.dest], be::iconst(u, 0), 0, 8, false);
   } else if op != 0 and (op != BIN_MUL or k != 1) {
     let value = lower_expr(lo, p.expression);
@@ -2122,10 +2146,11 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
       ok = be::op2(u, OP_AND, T_I64, ok, safe, 0, 0);
     }
   }
-  if p.words and word_shortcut(lo, p, lanes, ok, limit, remaining) { return true; }
+  if p.words and word_shortcut(lo, p, lanes, ok, start, limit, remaining) { return true; }
   let factors = List[Expr]();
   if p.combine == BIN_ADD { p.expression = vec::sum_term(p.expression, factors); }
-  let bit = if p.combine == BIN_MUL and not vec::comparison(p.expression) and vec::possible_bits(p.expression) == 1 {
+  let test = p.words and vec::mask_word(p.expression);
+  let bit = if p.combine == BIN_MUL and not test and vec::possible_bits(p.expression) == 1 {
     vec::product_bit(p, 0)
   } else { -1 };
   let head = be::new_block(u);
@@ -2135,7 +2160,6 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
   let sums = List[i64]();
   // A product of comparison results keeps the seed exactly when every
   // comparison succeeds. Combine full-width masks, including the seed.
-  let test = p.words and bit < 0 and vec::comparison(p.expression);
   let all_true = test and p.combine == BIN_MUL;
   let count = test and p.combine == BIN_ADD;
   let op = if all_true or bit >= 0 { BIN_BAND } else { p.combine };

@@ -1237,6 +1237,19 @@ def test_unsigned_streams():
             return False, f"FAIL expected packed shifts\n{dis.stderr}"
         if {"pmuludq", "pmulld"}.intersection(dis.stdout.split()):
             return False, "FAIL full-width multiply by a shifted comparison"
+        dis = run_cmd(["objdump", "--disassemble=selected", obj])
+        ops = set(dis.stdout.split())
+        if dis.returncode or "pand" not in ops or {"pmuludq", "pmulld"}.intersection(ops):
+            return False, f"FAIL expected a mask for the product of combined predicates\n{dis.stderr}"
+        for name in ("clear_high", "fill_bytes"):
+            dis = run_cmd(["objdump", "-dr", f"--disassemble={name}", obj])
+            if dis.returncode or "memset" not in dis.stdout:
+                return False, f"FAIL expected a byte fill in {name}\n{dis.stderr}"
+        for flag in ("-ffreestanding", "-fno-builtin", "-fno-builtin-memset"):
+            r = run_cmd([STOGIR_CC, "-O2", flag, "-c", src, "-o", obj])
+            symbols = run_cmd(["nm", "-u", obj])
+            if r.returncode or symbols.returncode or "memset" in symbols.stdout.split():
+                return False, f"FAIL word fills with {flag}\n{r.stderr}{symbols.stdout}{symbols.stderr}"
     return True, "PASS packed floating-point streams, word operations and reductions"
 
 

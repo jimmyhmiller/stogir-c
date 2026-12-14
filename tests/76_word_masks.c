@@ -66,6 +66,49 @@ KEEP unsigned shifted(const unsigned *x, const unsigned *y, unsigned seed, size_
     return acc;
 }
 
+// Negating the ordering test must preserve equality as a distinct case.
+KEEP void inverted(unsigned *out, const unsigned *x, const unsigned *y, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        out[i] = (unsigned)(0u == (unsigned)(y[i] < x[i]))
+               | (((unsigned)(x[i] <= y[i]) ^ 1u) << 1)
+               | ((unsigned)((unsigned)(x[i] > y[i]) != 1u) << 2)
+               | ((unsigned)((unsigned)(x[i] >= y[i]) == 0u) << 3)
+               | (((unsigned)(x[i] == y[i]) ^ 1u) << 4)
+               | ((unsigned)((unsigned)(x[i] != y[i]) == 0u) << 5);
+}
+
+KEEP unsigned selected(const unsigned *x, const unsigned *y, unsigned m, size_t n) {
+    unsigned acc = m;
+    for (size_t i = 0; i < n; ++i)
+        acc += x[i] * (((unsigned)(y[i] != 0) & (unsigned)(x[i] <= m))
+                      ^ (unsigned)(m < (unsigned)(x[i] == y[i])));
+    return acc;
+}
+
+KEEP unsigned product(const unsigned *x, const unsigned *y, unsigned m, size_t n) {
+    unsigned acc = m;
+    for (size_t i = 0; i < n; ++i)
+        acc *= (unsigned)(x[i] <= m) | (unsigned)(y[i] > (m ^ 3u));
+    return acc;
+}
+
+KEEP void clear_high(unsigned *out, const unsigned *x, const unsigned *y, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        out[i] = ((unsigned)(x[i] != 0) * (unsigned)(y[i] < x[i])) >> 5;
+}
+
+KEEP size_t fill_bytes(unsigned *out, size_t start, size_t end) {
+    size_t i;
+    for (i = start; i < end; ++i)
+        out[i] = 0x81818181u;
+    return i;
+}
+
+KEEP void scaled_words(unsigned *out, const unsigned *x, unsigned m, unsigned n, size_t end) {
+    for (size_t i = 0; i < end; ++i)
+        out[i] = n * (x[i] * m);
+}
+
 int main(void) {
     const unsigned edge[] = {0, 1, 2, 3, 7, 0x7fffffffu, 0x80000000u, ~1u, ~0u};
     unsigned x[80], y[80], out[80];
@@ -97,6 +140,26 @@ int main(void) {
             if (shifted(x, y, m, n) != scaled) return 5;
             if (tests(x, y, m, n) != flags) return 6;
             if (gated(x, m, n) != count) return 7;
+            inverted(out, x, y, n);
+            unsigned total = m, kept = m;
+            for (size_t i = 0; i < n; ++i) {
+                unsigned v = a[i], w = b[i];
+                if (out[i] != (v == w ? 37u : v < w ? 29u : 18u)) return 8;
+                if ((w != 0 && v <= m) != (m == 0 && v == w)) total += v;
+                if (v > m && w <= (m ^ 3u)) kept = 0;
+            }
+            if (selected(x, y, m, n) != total) return 9;
+            if (product(x, y, m, n) != kept) return 10;
+            scaled_words(out, x, m, m + 1, n);
+            for (size_t i = 0; i < n; ++i)
+                if (out[i] != a[i] * m * (m + 1)) return 11;
+            clear_high(out, x, y, n);
+            if (out[n] != 123) return 12;
+            for (size_t i = 0; i < n; ++i)
+                if (out[i] != 0) return 13;
+            if (fill_bytes(out, j, n) != (n > j ? n : j) || out[n] != 123) return 14;
+            for (size_t i = 0; i < n; ++i)
+                if (out[i] != (i < j ? 0 : 0x81818181u)) return 15;
         }
     }
     puts("word masks ok");

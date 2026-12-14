@@ -113,6 +113,20 @@ fn comparison(e: Expr) -> bool {
   }
 }
 
+// Comparisons and combinations of comparison results can use all-ones
+// masks until C needs their numerical values. Bound each query.
+fn mask_word(e: Expr) -> bool { mask_tree(e, 6) }
+
+fn mask_tree(e: Expr, depth: i64) -> bool {
+  if comparison(e) { return true; }
+  if depth == 0 { return false; }
+  match e {
+    EBin(op, x, y, _, _) if op == BIN_MUL or op == BIN_BAND or op == BIN_BOR or op == BIN_BXOR =>
+      mask_tree(x, depth - 1) and mask_tree(y, depth - 1)
+    _ => false
+  }
+}
+
 // Simplify only after word_expr has checked the complete tree. All reads
 // are then pure and every result has the same low 32 bits as in C.
 fn literal(e: Expr) -> i64 {
@@ -152,6 +166,11 @@ fn covers(p: Plan, sup: Expr, sub: Expr, taken: List[bool], depth: i64) -> bool 
     }
   }
   if let EBin(op, x, y, _, _) = sub {
+    // A multiplier in {0, 1} can only clear bits in the other word.
+    if op == BIN_MUL {
+      if possible_bits(x) == 1 { return covers(p, sup, y, taken, depth - 1); }
+      if possible_bits(y) == 1 { return covers(p, sup, x, taken, depth - 1); }
+    }
     if op == BIN_BAND {
       return covers(p, sup, x, taken, depth - 1) or covers(p, sup, y, taken, depth - 1);
     }
@@ -229,7 +248,13 @@ fn limited_bits(e: Expr, depth: i64) -> WordBits {
       let b = limited_bits(y, depth - 1);
       if op == BIN_ADD { return sum_bits(a, b, 0); }
       if op == BIN_SUB { return sum_bits(a, bits(4294967295 ^ b.may, 4294967295 ^ b.must), 1); }
-      if op == BIN_MUL { return bits(0, product_bits(a.may, b.may)); }
+      if op == BIN_MUL {
+        // A zero-or-one multiplier can only clear bits. In particular,
+        // a right shift of a product of comparisons always yields zero.
+        if a.may == 1 { return bits(0, b.may); }
+        if b.may == 1 { return bits(0, a.may); }
+        return bits(0, product_bits(a.may, b.may));
+      }
       if op == BIN_BAND { return bits(a.must & b.must, a.may & b.may); }
       if op == BIN_BOR { return bits(a.must | b.must, a.may | b.may); }
       if op == BIN_BXOR {
@@ -244,17 +269,34 @@ fn limited_bits(e: Expr, depth: i64) -> WordBits {
 
 fn possible_bits(e: Expr) -> i64 { word_bits(e).may }
 
+// A comparison is already a zero or one. Preserve its mask form for
+// a surrounding reduction or a conditionally selected product.
+fn invert_test(e: Expr) -> Expr {
+  match e {
+    EBin(op, x, y, ty, ln) => {
+      let inverse = if op == BIN_EQ { BIN_NE } else if op == BIN_NE { BIN_EQ }
+        else if op == BIN_LT { BIN_GE } else if op == BIN_LE { BIN_GT }
+        else if op == BIN_GT { BIN_LE } else { BIN_LT };
+      EBin(inverse, x, y, ty, ln)
+    }
+    _ => e
+  }
+}
+
 // Odd factors are invertible modulo 2^32. Each step doubles the number
 // of correct low bits in the inverse. Even factors cannot be cancelled.
 fn equal_word(op: i64, v: Expr, k: i64, ty: CType, ln: i64) -> Expr {
   // An equality is impossible when the constant requires a bit
   // excluded by an earlier shift or mask, even if it is in range.
+  let n = literal(v);
+  if n >= 0 { return EInt(if (op == BIN_EQ) == (n == k) { 1 } else { 0 }, TyUInt, ln); }
   let bits = possible_bits(v);
   if (k & bits) != k {
     return EInt(if op == BIN_EQ { 0 } else { 1 }, TyUInt, ln);
   }
-  if k <= 1 and bits == 1 and not comparison(v) {
+  if k <= 1 and bits == 1 {
     if (op == BIN_EQ) == (k == 1) { return v; }
+    if comparison(v) { return invert_test(v); }
     return EBin(BIN_BXOR, v, EInt(1, TyUInt, ln), TyUInt, ln);
   }
   match v {
@@ -309,8 +351,13 @@ fn below(env: TypeEnv, p: Plan, x: Expr, y: Expr, taken: List[bool], ln: i64) ->
   if let EBin(op, a, b, _, _) = y {
     if op == BIN_SHR and covers(p, x, a, taken, 2) { return Some(EInt(0, TyUInt, ln)); }
   }
-  if comparison(y) and invariant_word(y) {
-    return Some(EBin(BIN_MUL, equal_word(BIN_EQ, x, 0, TyInt, ln), y, TyUInt, ln));
+  if possible_bits(y) == 1 {
+    let zero = equal_word(BIN_EQ, x, 0, TyInt, ln);
+    if literal(y) == 1 { return Some(zero); }
+    // x < bit holds exactly when x == 0 and bit == 1. Multiplying
+    // by a comparison uses its full-width mask in the vector loop.
+    let op = if comparison(zero) or comparison(y) { BIN_MUL } else { BIN_BAND };
+    return Some(EBin(op, zero, y, TyUInt, ln));
   }
   None
 }
@@ -422,6 +469,21 @@ fn compare_word(env: TypeEnv, p: Plan, op: i64, x: Expr, y: Expr, taken: List[bo
   EBin(op, x, y, ty, ln)
 }
 
+// Reassociate adjacent factors so the product of invariant words
+// is available outside the loop. Leave predicates as selectors.
+fn invariant_product(term: Expr, factor: Expr, ln: i64) -> Option[Expr] {
+  if let EBin(op, a, b, _, _) = term {
+    if op != BIN_MUL or not invariant_tree(factor, 6) or mask_word(factor) { return None; }
+    let left = invariant_tree(a, 6);
+    if left == invariant_tree(b, 6) { return None; }
+    let other = if left { a } else { b };
+    if mask_word(other) { return None; }
+    let product = EBin(BIN_MUL, other, factor, TyUInt, ln);
+    return Some(EBin(BIN_MUL, if left { b } else { a }, product, TyUInt, ln));
+  }
+  None
+}
+
 fn multiply_word(p: Plan, x: Expr, y: Expr, taken: List[bool], want: i64, ln: i64) -> Expr {
   let l = literal(x);
   let r = literal(y);
@@ -467,6 +529,8 @@ fn multiply_word(p: Plan, x: Expr, y: Expr, taken: List[bool], want: i64, ln: i6
   if let EBin(sh, v, n, _, _) = y {
     if sh == BIN_SHL { return EBin(BIN_SHL, EBin(BIN_MUL, x, v, TyUInt, ln), n, TyUInt, ln); }
   }
+  if let Some(v) = invariant_product(x, y, ln) { return v; }
+  if let Some(v) = invariant_product(y, x, ln) { return v; }
   EBin(BIN_MUL, x, y, TyUInt, ln)
 }
 
@@ -475,6 +539,13 @@ fn cancel_word(p: Plan, op: i64, x: Expr, y: Expr, taken: List[bool], ln: i64) -
   if same_word(p, x, y, taken) { return EInt(0, TyUInt, ln); }
   let group = if op == BIN_SUB { BIN_ADD } else { BIN_BXOR };
   if let Some(v) = without_term(p, group, x, y, taken) { return v; }
+  if op == BIN_SUB {
+    if let EBin(inner, a, b, _, _) = x {
+      if inner == BIN_SUB and same_word(p, a, y, taken) {
+        return EBin(BIN_SUB, EInt(0, TyUInt, ln), b, TyUInt, ln);
+      }
+    }
+  }
   if let EBin(inner, first, last, _, _) = y {
     // x - (x - b) and x ^ (x ^ b) leave just b.
     if inner == op and same_word(p, x, first, taken) { return last; }
@@ -547,6 +618,7 @@ fn fold_bits(env: TypeEnv, p: Plan, e: Expr, taken: List[bool], want: i64) -> Ex
           if op == BIN_BOR { return EInt(n, TyUInt, ln); }
           if op == BIN_BAND { return other; }
         }
+        if op == BIN_BXOR and (n & want) == 1 and comparison(other) { return invert_test(other); }
         if op == BIN_BOR and (n & 1) != 0 and comparison(other) { return EInt(n, TyUInt, ln); }
       }
       if op == BIN_BAND or op == BIN_BOR {
@@ -569,7 +641,12 @@ fn fold_bits(env: TypeEnv, p: Plan, e: Expr, taken: List[bool], want: i64) -> Ex
       if op == BIN_ADD and l == 0 { return y; }
       if (op == BIN_ADD or op == BIN_SUB) and r == 0 { return x; }
       if op == BIN_ADD {
-        if same and want == 1 { return EInt(0, TyUInt, ln); }
+        // The low bit of addition is XOR. Two equal addends cancel.
+        if want == 1 {
+          if same { return EInt(0, TyUInt, ln); }
+          if let Some(v) = without_term(p, BIN_ADD, x, y, taken) { return v; }
+          if let Some(v) = without_term(p, BIN_ADD, y, x, taken) { return v; }
+        }
         if same { return EBin(BIN_SHL, x, EInt(1, TyInt, ln), TyUInt, ln); }
         if let EBin(sub, v, w, _, _) = x {
           if sub == BIN_SUB and same_word(p, w, y, taken) { return v; }
@@ -598,10 +675,15 @@ fn fold_word(env: TypeEnv, p: Plan, e: Expr, taken: List[bool]) -> Expr {
 
 // After word_expr has checked every operand, only a stream load
 // can change from one iteration to the next.
-fn invariant_word(e: Expr) -> bool {
+fn invariant_word(e: Expr) -> bool { invariant_tree(e, -1) }
+
+// Reassociation queries each subtree. Bound its lookahead to avoid
+// repeatedly walking long products. A single whole-loop query uses -1.
+fn invariant_tree(e: Expr, depth: i64) -> bool {
+  if depth == 0 { return false; }
   match e {
     EInt(_, _, _) | EVar(_, _, _, _, _, _, _) => true
-    EBin(_, x, y, _, _) => invariant_word(x) and invariant_word(y)
+    EBin(_, x, y, _, _) => invariant_tree(x, depth - 1) and invariant_tree(y, depth - 1)
     _ => false
   }
 }

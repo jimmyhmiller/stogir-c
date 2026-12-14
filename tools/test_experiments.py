@@ -194,7 +194,7 @@ class Analysis(unittest.TestCase):
     def test_word_facts(self):
         facts = DRIVER.with_name("word_facts.smt2")
         result = run(["z3", facts])
-        self.assertEqual(result.splitlines(), [b"unsat"] * 9)
+        self.assertEqual(result.splitlines(), [b"unsat"] * 13)
 
     def test_pressure_reductions(self):
         original = generate(64002, "pressure")
@@ -233,10 +233,11 @@ class Analysis(unittest.TestCase):
                     list(saved_cases(path))
 
     def test_replay(self):
-        words = DRIVER.with_name("word_cases.json")
-        reduced_words = dict(saved_cases(words))
-        self.assertEqual(len(reduced_words), 24)
-        self.assertEqual(reduced_words.keys(), dict(saved_cases(words, originals=True)).keys())
+        for filename, count in (("word_cases.json", 24), ("mask_cases.json", 32)):
+            words = DRIVER.with_name(filename)
+            reduced_words = dict(saved_cases(words))
+            self.assertEqual(len(reduced_words), count)
+            self.assertEqual(reduced_words.keys(), dict(saved_cases(words, originals=True)).keys())
         corpus = DRIVER.with_name("perf_cases.json")
         cases = dict(saved_cases(corpus))
         originals = dict(saved_cases(corpus, originals=True))

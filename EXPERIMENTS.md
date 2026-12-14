@@ -795,7 +795,7 @@ both required and possible bits through unsigned arithmetic and combines
 comparisons of the same operands. It bounds the depth of each query.
 On x86-64 a product shifted left by at least 16 only needs the low
 halfword of each 32-bit product. The backend uses `pmullw` when no other
-use needs the full product. Run `z3 tools/word_facts.smt2` for nine
+use needs the full product. Run `z3 tools/word_facts.smt2` for thirteen
 bit-vector checks. All should print `unsat`. The cross-target checker
 below tests generated code, including the scalar tails and whole arrays.
 
@@ -805,6 +805,40 @@ bytes. Compiling SQLite at `-O2 -fPIC` over 23 shuffled rounds changed
 compiler instructions by +0.02% and paired median cycles by +0.19%
 (bootstrap 95% interval −1.60% to +1.04%). The SQLite object matched the
 one produced with just the floating-point change in backend `73468a5`.
+
+### When does a predicate need to become zero or one?
+
+The vector comparison instructions produce all ones in a true lane.
+Combining predicates with AND, OR and XOR can use those bits directly.
+Multiplication of two predicates is AND. Multiplication of a predicate
+by an arbitrary word selects that word or zero. A sum can subtract the
+mask. A store of a comparison result still needs C's zero or one.
+
+The first attempt made seed 953015 slower. Shifting a product of two
+comparison results right by five always gives zero. Tracking the bits
+that a zero-or-one multiplier can set exposes a constant fill. A hosted
+build may use `memset` when the four bytes match. Freestanding builds,
+disabled builtins and translation units defining `memset` keep the loop.
+Separate cases benefit from multiplying two invariant factors once.
+
+Repeat the preceding commands with `tools/mask_cases.json` and
+`--reps 5200`. This second search screened 4,096 expressions starting
+at 771000. It retained 32 slow cases. The last row uses 192 consecutive
+seeds starting at 953000. Seed 953015 from that group guided the fix,
+so the last row includes a known regression. All rows use nine rounds
+and four layouts, with the same CPU-time aggregation as above.
+
+| Corpus | Before / Clang | After / Clang | Slow before | Slow after |
+| --- | ---: | ---: | ---: | ---: |
+| 32 original programs | 2.257× | 1.899× | 32 | 24 |
+| 32 reductions | 1.922× | 1.496× | 32 | 22 |
+| 192 consecutive programs | 1.013× | 0.998× | 6 | 5 |
+
+The objects changed for 17 original programs and 19 reductions. Every
+changed case in those two groups got faster in the replay. The original
+case at 953015 went from 3.094× to 0.995×. On 65,536 expression loops,
+32,768 pressure loops and 32,768 sums, all 84 inputs per loop matched
+the reference on x86-64, i386 and Arm64.
 
 ### Check correctness on a larger sample
 
