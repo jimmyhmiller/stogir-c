@@ -122,11 +122,68 @@ class Pressure:
         return {"pressure": self.lanes, "cold": self.cold}
 
 
+@dataclass(frozen=True)
+class ReadSum:
+    """A running sum with dependent arithmetic and independent array reads."""
+    expr: tuple
+    width: int
+    shared: bool
+    kind = "sums"
+
+    def source(self, name="kernel"):
+        word = f"uint{self.width}_t"
+        high = " ^ (acc >> 32) ^ (carry >> 32)" if self.width == 64 else ""
+        return ("#include <stddef.h>\n#include <stdint.h>\n"
+                f"uint32_t {name}(uint32_t *restrict x, const uint32_t *restrict y,\n"
+                "                size_t n, uint32_t seed) {\n"
+                f"    {word} acc = seed, carry = ~seed;\n"
+                "    for (size_t i = 0; i < n; ++i) {\n"
+                f"        {word} sum = {expression(self.expr)};\n"
+                f"        carry = {'sum ^ (acc >> 7)' if self.shared else 'acc'};\n"
+                "        acc = sum;\n"
+                "    }\n"
+                f"    return (uint32_t)(acc ^ (carry * 31u){high});\n}}\n")
+
+    def reductions(self):
+        if self.shared:
+            yield replace(self, shared=False)
+        for smaller_sum in Kernel("fold", self.expr).reductions():
+            yield replace(self, expr=smaller_sum.expr)
+
+    def description(self):
+        return f"u{self.width} {'shared' if self.shared else 'single'} {expression(self.expr)}"
+
+    def record(self):
+        return {"sums": self.expr, "shared": self.shared}
+
+
 def generate(seed, family="expressions"):
     rng = random.Random(seed)
     if family == "pressure":
         return Pressure(tuple((rng.getrandbits(32), rng.getrandbits(16) | 3, rng.randrange(1, 32))
                               for _ in range(rng.randint(3, 15))))
+    if family == "sums":
+        width = rng.choice((32, 64))
+        shared = rng.choice((False, True))
+        value = "acc"
+        for _ in range(rng.randint(1, 3)):
+            op = rng.choice(("^", ">>", "<<", "*", "|"))
+            if op in SHIFTS:
+                rhs = f"{rng.randint(1, 31)}u"
+            elif op == "*":
+                rhs = f"{rng.getrandbits(16) | 3}u"
+            else:
+                rhs = ">>", "acc", f"{rng.randint(1, 31)}u"
+            value = op, value, rhs
+        value = "+", "carry", value
+        if rng.getrandbits(1):
+            value = "+", value, (">>", "carry", f"{rng.randint(1, 31)}u")
+        streams = rng.sample(["x[i]", "y[i]"], rng.randint(1, 2))
+        for stream in streams:
+            if rng.randrange(4) == 0:
+                value = "&", value, rng.choice(("255u", "65535u", "4294967295u"))
+            value = "+", value, stream
+        return ReadSum(value, width, shared)
     kind = rng.choice(("map", "map", "sum", "fold"))
     leaves = ("x[i]", "y[i]", "seed", f"{rng.getrandbits(32)}u")
 
@@ -167,6 +224,16 @@ def is_pruning(original, expr):
 
 def corpus(path):
     for seed, expr in json.loads(path.read_text()).items():
+        if isinstance(expr, dict) and "sums" in expr:
+            original = generate(int(seed), "sums")
+            shared = expr.get("shared")
+            value = expr["sums"]
+            if (not isinstance(shared, bool) or (shared and not original.shared)
+                    or not isinstance(value, list) or not is_pruning(original.expr, value)
+                    or "acc" not in inputs(value) or not inputs(value) & {"x[i]", "y[i]"}):
+                raise ValueError(f"Invalid sum reduction for seed {seed}")
+            yield seed, replace(original, expr=value, shared=shared).source().encode()
+            continue
         if isinstance(expr, dict):
             # Recover the actual integers from this seed. Only dropping
             # recurrences or the conditional call is a valid reduction.
@@ -379,7 +446,7 @@ def main():
     p.add_argument("--cc", default=os.getenv("STOGIR_CC", STOGIR_CC))
     p.add_argument("--clang", default=os.getenv("CLANG", "clang"))
     p.add_argument("--baseline", help="earlier compiler to include in final comparisons")
-    p.add_argument("--family", choices=("expressions", "pressure"), default="expressions")
+    p.add_argument("--family", choices=("expressions", "pressure", "sums"), default="expressions")
     p.add_argument("--against-off", metavar="BIT[,BIT...]",
                    help="search for slowdowns against Stogir with these passes off in kernel")
     p.add_argument("--seed", type=int, default=0)

@@ -73,7 +73,7 @@ def check(work, seeds, clang, targets, family="expressions"):
 
 def main():
     check_batches.run(__doc__, check, "loops", len(SEEDS) * len(SIZES),
-                      families=("expressions", "pressure"))
+                      families=("expressions", "pressure", "sums"))
 
 
 if __name__ == "__main__":

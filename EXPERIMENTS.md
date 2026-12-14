@@ -461,6 +461,51 @@ the multiply change affected 14 functions and had no measurable effect
 on instruction count. At fixed function addresses the difference was
 under 0.1% over 27 rounds and four placements.
 
+### Can independent reads shorten a loop's dependency chain?
+
+The `sums` generator mixes one or two array reads with a recurrence
+using shifts, multiplies and bit operations. It varies the accumulator
+width, masks intermediate values and sometimes makes the final sum
+feed two expressions. The reducer can remove a use or prune the expression
+while preserving an array read and a dependence on the previous result.
+
+```sh
+taskset -c 3 python3 tools/fuzz_perf.py --clang clang-20 --family sums \
+  --against-off 43 --seed 98000 --cases 180 --reps 925 --ratio 1.12 \
+  --perf --out out/experiments/sums-off
+taskset -c 3 python3 tools/fuzz_perf.py --clang clang-20 --family sums \
+  --seed 98000 --cases 150 --reps 1150 --repeat 4 --ratio 1.25 \
+  --reduce 5 --perf --out out/experiments/sums-clang
+python3 tools/compare.py --clang clang-20 --repeat 53 --keep out/examples
+```
+
+On x86-64, bit 43 controls both signed-load ordering and the scheduling
+of loop sums. Starting a sum with the available reads lets the processor
+work on them while the previous result is still in flight. An intermediate
+sum with another user must retain its value. A mask on an intermediate
+sum can only be crossed here if the result has the same mask.
+
+The SHA-256 program from `compare.py` processes 16 MiB. Over 23 interleaved
+rounds at offsets 0, 16, 32 and 48 on the Ryzen machine, the median
+millions of user cycles were 219.40 before, 208.44 with one read moved
+ahead of the dependent term, 187.63 with both, and 201.11 with Clang 20.
+Disabling bit 43 on backend `703b123` reproduced the original object
+from `2e6a21a` byte for byte, both with C `36be231`. The last
+two Stogir schedules retired the same 1,154 million instructions. Their
+different runtimes show why counting instructions alone missed this gain.
+Only one SQLite function changed and no consistent speedup was measurable
+on `main`, `orm` or `fp`.
+
+None of the 180 generated cases reproduced a 12% slowdown against bit 43
+disabled in all four layouts. The Clang comparison found a different
+issue. Three reductions, including seed 98023, boil down to
+`acc = (acc << k) + x[i]` on 32-bit words with `k >= 16`. Two shifts
+discard the entire incoming value. Clang unrolled the loop and computed
+the required values for the final group after the loop. Stogir still
+processed each word. The original seed also had a mask that discarded
+all shifted bits. Check the original and reduced sources separately
+when testing a fix.
+
 ### Check correctness on a larger sample
 
 ```sh
@@ -468,6 +513,8 @@ python3 tools/check_word_loops.py --clang clang-20 --cases 65536 \
   --i386 --arm64 "$SYSROOT"
 python3 tools/check_word_loops.py --clang clang-20 --family pressure \
   --seed 64000 --cases 32768 --batch 128 --i386 --arm64 "$SYSROOT"
+python3 tools/check_word_loops.py --clang clang-20 --family sums \
+  --seed 98000 --cases 32768 --batch 128 --i386 --arm64 "$SYSROOT"
 python3 tools/check_branches.py --clang clang-20 --cases 131072 \
   --i386 --arm64 "$SYSROOT"
 ```

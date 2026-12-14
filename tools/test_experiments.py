@@ -151,6 +151,23 @@ class Analysis(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Invalid pressure reduction"):
                 list(saved_cases(path))
 
+    def test_sum_reductions(self):
+        original = generate(98002, "sums")
+        self.assertEqual(original.width, 64)
+        self.assertTrue(original.shared)
+        reduced = minimize(original, lambda k: "27983u" in k.source())
+        self.assertEqual(reduced.expr, ("+", ("*", "acc", "27983u"), "y[i]"))
+        self.assertFalse(reduced.shared)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cases.json"
+            path.write_text(json.dumps({98002: reduced.record()}))
+            self.assertEqual(dict(saved_cases(path)), {"98002": reduced.source().encode()})
+            for bad in (["+", "acc", "x[i]"], [">>", "acc", "6u"],
+                        ["+", ["*", "acc", "27983u"], "untrusted"]):
+                path.write_text(json.dumps({98002: {"sums": bad, "shared": False}}))
+                with self.assertRaisesRegex(ValueError, "Invalid sum reduction"):
+                    list(saved_cases(path))
+
     def test_replay(self):
         cases = dict(saved_cases(DRIVER.with_name("perf_cases.json")))
         self.assertIn(b"acc += (y[i] << 13u);", cases["47"])
@@ -488,6 +505,7 @@ class Compiled(unittest.TestCase):
     def test_loop_batch(self):
         check(self.work, [4833, 4952, 5305, 5736, 5776], CLANG, [("native", [CC, "-O2"], [])])
         check(self.work, [64016, 64043, 64048], CLANG, [("native", [CC, "-O2"], [])], "pressure")
+        check(self.work, [98000, 98001, 98002, 98023], CLANG, [("native", [CC, "-O2"], [])], "sums")
 
     def test_branch_batch(self):
         check_branches.check(self.work, range(-2, 15), CLANG, [("native", [CC, "-O2"], [])])
