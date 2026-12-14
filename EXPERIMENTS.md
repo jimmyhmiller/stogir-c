@@ -1229,8 +1229,21 @@ operands are unsigned 32-bit words. Each comparison gives zero or one.
 * In seed 772213, `((x >> 6) << 30) >> 26` moves the surviving bits
   right by two. Only input bits six and seven reach the result.
 
+Separately, changing the order of loads and stores matters even when
+the instruction count stays the same. Once the overlap checks succeed,
+the vector loop can store each result before loading the next pair of
+vectors. In 13 rounds at four offsets with 13,500 repetitions, this
+changed 772941 from 3.88 to 3.29 ms, against Clang's 3.21 ms. On all 32
+reductions, the median CPU ratio changed from 0.996 to 0.985. Nine
+cases at or above 1.18× fell to seven. On the separate 24 reductions
+in `tools/word_cases.json`, the ratio changed from 0.924 to 0.926 with
+two above the threshold in both builds. These are selected slow cases.
+They do not estimate how often an application will benefit.
+
 The generator exercises all comparison orders and both sides of
 power-of-two boundaries, including pairs that use different inputs.
+The overlap test in `tests/68_unsigned_streams.c` also checks two sources
+that can each read a previous store.
 
 ```sh
 python3 tools/check_word_loops.py --family fixed --cases 7680 --i386 --arm64 "$SYSROOT"

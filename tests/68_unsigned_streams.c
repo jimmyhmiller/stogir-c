@@ -55,6 +55,41 @@ unsigned count(const unsigned *src, size_t end)
     return n;
 }
 
+__attribute__((noinline))
+void mix(unsigned *dst, const unsigned *x, const unsigned *y, size_t n)
+{
+    for (size_t i = 0; i < n; ++i)
+        dst[i] = (x[i] + 11u) ^ (y[i] << 1);
+}
+
+/* Either input can read an earlier store. Check the distances around
+ * each vector and group boundary, including two overlapping inputs. */
+static int check_overlap(void)
+{
+    static const int offsets[] = {
+        -33, -17, -16, -15, -8, -7, -4, -3, -1, 0,
+        1, 3, 4, 7, 8, 15, 16, 17, 33
+    };
+    unsigned data[160];
+    volatile unsigned ref[160];
+    for (size_t a = 0; a < sizeof offsets / sizeof *offsets; ++a) {
+        for (size_t b = 0; b < sizeof offsets / sizeof *offsets; ++b) {
+            for (size_t n = 0; n <= 67; ++n) {
+                size_t dst = 40 + n % 4;
+                size_t x = dst + offsets[a], y = dst + offsets[b];
+                for (unsigned i = 0; i < 160; ++i)
+                    data[i] = ref[i] = i * 0x928121bdu;
+                for (size_t i = 0; i < n; ++i)
+                    ref[dst + i] = (ref[x + i] + 11u) ^ (ref[y + i] << 1);
+                mix(data + dst, data + x, data + y, n);
+                for (unsigned i = 0; i < 160; ++i)
+                    if (data[i] != ref[i]) return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 static int check_words(void)
 {
     unsigned data[160];
@@ -115,6 +150,7 @@ int main(void)
         }
     }
     if (check_words()) return 4;
+    if (check_overlap()) return 5;
     puts("unsigned streams passed");
     return 0;
 }

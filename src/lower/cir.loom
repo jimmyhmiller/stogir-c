@@ -2283,13 +2283,10 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
     }
   } else {
     let at = be::op2(u, OP_ADD, T_I64, vector_pointer(lo, p.dest), off, 0, 0);
-    let parts = List[i64]();
     for k in 0..(group / 16) {
-      parts.push(if fill { filled } else if p.words { vector_word(lo, p, p.expression, off, k * 16, false) }
-                 else { vector_fp(lo, p, p.expression, off, k * 16) });
-    }
-    for k in 0..len(parts) {
-      be::store_mem(u, at, parts[k], k * 16, 16, false);
+      let value = if fill { filled } else if p.words { vector_word(lo, p, p.expression, off, k * 16, false) }
+                  else { vector_fp(lo, p, p.expression, off, k * 16) };
+      be::store_mem(u, at, value, k * 16, 16, false);
     }
   }
   be::def_var(u, iter, next);
