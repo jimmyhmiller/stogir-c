@@ -97,7 +97,7 @@ def revision_layout(assembly, objects):
 def compare(args, work, driver):
     assembly, objects = [], []
     for label, compiler in (("before", args.cc), ("after", args.candidate)):
-        asm = run([compiler, "-O2", "-fPIC", "-S", args.sqlite, "-o", "-"])
+        asm = run([compiler, *args.sqlite_flags, "-S", args.sqlite, "-o", "-"])
         obj = work / f"{label}.o"
         run(["as", "--64", "-o", obj], stdin=asm)
         assembly.append(asm)
@@ -116,7 +116,7 @@ def compare(args, work, driver):
     driver = unique_driver(driver, layout.names, work)
     paths = {"clang": work / "clang"}
     clang = work / "clang.o"
-    run([args.clang, "-O2", "-fPIC", "-c", args.sqlite, "-o", clang])
+    run([args.clang, *args.sqlite_flags, "-c", args.sqlite, "-o", clang])
     link(args.clang, driver, [clang], paths["clang"])
     variants = {"before": set(), "after": layout.changed}
     for label, group in groups.items():

@@ -20,12 +20,23 @@ from user_counters import parse_counters, perf_command
 
 
 MODES = ("stogir", "clang")
+DEFAULT_FLAGS = ["-O2", "-fPIC"]
 CONTROLS = {
     "no_vec": ["-fno-vectorize", "-fno-slp-vectorize"],
     "no_unroll": ["-fno-unroll-loops"],
     "neither": ["-fno-vectorize", "-fno-slp-vectorize", "-fno-unroll-loops"],
     "no_inline": ["-fno-inline-functions"],
 }
+
+
+def add_interposition_options(parser):
+    parser.set_defaults(sqlite_flags=DEFAULT_FLAGS)
+    options = parser.add_mutually_exclusive_group()
+    for prefix in ("", "no-"):
+        flag = f"{prefix}semantic-interposition"
+        options.add_argument(f"--{flag}", action="store_const", dest="sqlite_flags",
+                             const=[*DEFAULT_FLAGS, f"-f{flag}"],
+                             help=f"compile both SQLite libraries with -f{flag}")
 
 
 def run(argv, *, env=None):
@@ -212,14 +223,14 @@ def compare(args, work):
     driver = work / "speedtest1.o"
     run([args.clang, "-O2", "-I", args.sqlite.parent, "-c", args.speedtest, "-o", driver])
     obj = {m: work / f"{m}.o" for m in modes}
-    compile_cmd = {m: [cc, "-O2", "-fPIC", *CONTROLS.get(m, ()), "-c", args.sqlite, "-o", obj[m]]
+    compile_cmd = {m: [cc, *args.sqlite_flags, *CONTROLS.get(m, ()), "-c", args.sqlite, "-o", obj[m]]
                    for m, cc in ccs.items()}
     test_cmd = {m: [work / m, "--memdb", "--size", str(args.size), "--verify"]
                 for m in modes}
     if args.testset:
         for cmd in test_cmd.values():
             cmd.extend(("--testset", args.testset))
-    results = {"versions": versions,
+    results = {"versions": versions, "sqlite_flags": args.sqlite_flags,
                "sources": {str(p): hashlib.sha256(p.read_bytes()).hexdigest()
                            for p in (args.sqlite, args.speedtest, args.sqlite.with_name("sqlite3.h"))},
                "commands": {m: [list(map(str, cmd[m])) for cmd in (compile_cmd, test_cmd)]
@@ -289,6 +300,7 @@ def report(results):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    add_interposition_options(parser)
     parser.add_argument("--sqlite", type=Path, required=True, help="sqlite3.c beside sqlite3.h")
     parser.add_argument("--speedtest", type=Path, required=True, help="matching test/speedtest1.c")
     parser.add_argument("--cc", default=os.getenv("STOGIR_CC", STOGIR_CC))

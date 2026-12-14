@@ -10,13 +10,14 @@ import sys
 import tempfile
 
 from bench import STOGIR_CC
-from compare_sqlite import MODES, verified
+from compare_sqlite import MODES, add_interposition_options, verified
 from hybrid import digest, run
 from user_counters import perf_command, parse_counters
 
 
 def parser(description, layouts=(1, 2, 4)):
     p = argparse.ArgumentParser(description=description)
+    add_interposition_options(p)
     p.add_argument("--sqlite", type=Path, required=True, help="sqlite3.c beside sqlite3.h")
     p.add_argument("--speedtest", type=Path, required=True, help="matching test/speedtest1.c")
     p.add_argument("--cc", default=os.getenv("STOGIR_CC", STOGIR_CC))
@@ -53,6 +54,7 @@ def experiment(p, compare):
             args.sqlite = args.sqlite.resolve()
             args.speedtest = args.speedtest.resolve()
             common = {
+                "sqlite_flags": args.sqlite_flags,
                 "compilers": {m: [cc, run([cc, "--version"]).decode().splitlines()[0]]
                               for m, cc in zip(MODES, (args.cc, args.clang))},
                 "sources": {str(s): digest(s) for s in

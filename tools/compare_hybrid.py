@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import re
 
-from compare_sqlite import MODES, callgrind_counts, verified
+from compare_sqlite import DEFAULT_FLAGS, MODES, callgrind_counts, verified
 from hybrid import Exchange, digest, link, run
 import sqlite_trials as trials
 
@@ -43,6 +43,8 @@ def groups(args, functions):
             raise ValueError("Regenerate the profile from the same SQLite sources and driver")
         if any(cmd != trials.workload(args) for cmd in commands):
             raise ValueError("Profile and experiment workloads differ. Check --size and --testset.")
+        if profile.get("sqlite_flags", DEFAULT_FLAGS) != args.sqlite_flags:
+            raise ValueError("Profile and experiment use different SQLite compiler flags")
         # A function inlined by one side may have zero exclusive instructions.
         hot = functions.intersection(a.keys() | b.keys())
         ranking = sorted(hot, key=lambda n: (-max(a.get(n, 0), b.get(n, 0)), n))
@@ -130,8 +132,8 @@ def summarize(results, offsets, targets):
 
 def compare(args, work, driver):
     source = work / "preprocessed.c"
-    run([args.clang, "-O2", "-fPIC", "-E", args.sqlite, "-o", source])
-    exchange = Exchange(work, args.cc, args.clang, driver, source)
+    run([args.clang, *args.sqlite_flags, "-E", args.sqlite, "-o", source])
+    exchange = Exchange(work, args.cc, args.clang, driver, source, flags=args.sqlite_flags)
     interface = exchange.interface
     targets = groups(args, interface.functions)
     paths = {}
@@ -143,7 +145,7 @@ def compare(args, work, driver):
             obj = exchange.objects[host]
             if src:
                 obj = exe.with_suffix(".o")
-                run([cc, "-O2", "-fPIC", "-c", src, "-o", obj])
+                run([cc, *args.sqlite_flags, "-c", src, "-o", obj])
             link(args.clang, driver, [obj], exe)
             paths[f"{stage}/{mode}"] = exe
     selections = {"base": set(), **targets}

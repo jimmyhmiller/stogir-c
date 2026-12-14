@@ -241,7 +241,8 @@ class Analysis(unittest.TestCase):
             root = Path(tmp)
             args = SimpleNamespace(profile=root / "profile.json", sqlite=root / "sql.c",
                                    speedtest=root / "driver.c", group=[], top=0,
-                                   cover=[50, 100], all_functions=True, size=10, testset=None)
+                                   cover=[50, 100], all_functions=True, size=10, testset=None,
+                                   sqlite_flags=["-O2", "-fPIC"])
             sources = (args.sqlite, args.sqlite.with_suffix(".h"), args.speedtest)
             for path in sources:
                 path.write_text(path.name)
@@ -254,6 +255,12 @@ class Analysis(unittest.TestCase):
             functions = {"a", "b", "c", "cold"}
             self.assertEqual(groups(args, functions), {"cover50": {"a", "c"},
                              "cover100": {"a", "b", "c"}, "all": functions})
+            args.sqlite_flags.append("-fno-semantic-interposition")
+            with self.assertRaisesRegex(ValueError, "compiler flags"):
+                groups(args, functions)
+            profile["sqlite_flags"] = args.sqlite_flags
+            args.profile.write_text(json.dumps(profile))
+            self.assertEqual(groups(args, functions)["cover50"], {"a", "c"})
             args.size = 20
             with self.assertRaisesRegex(ValueError, "workload"):
                 groups(args, functions)

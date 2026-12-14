@@ -96,7 +96,7 @@ def build(args, work, label, setting):
     else:
         env.update(DECLARATIVE_OFF=str(setting), DECLARATIVE_OFF_FOR=args.function)
         options = {"mask": setting}
-    run([args.cc, "-O2", "-fPIC", "-S", args.sqlite, "-o", asm], env=env)
+    run([args.cc, *args.sqlite_flags, "-S", args.sqlite, "-o", asm], env=env)
     run(["as", "--64", asm, "-o", obj])
     size = symbols(obj, names={args.function})[args.function][2]
     return {**options, "bytes": size, "sha256": digest(obj)}
@@ -155,11 +155,11 @@ def compare(args, work, driver):
     reserve = (max(row["bytes"] for row in rows.values()) + extra + 63) & ~63
     paths = {}
     clang_obj = work / "clang.o"
-    run([args.clang, "-O2", "-fPIC", "-c", args.sqlite, "-o", clang_obj])
+    run([args.clang, *args.sqlite_flags, "-c", args.sqlite, "-o", clang_obj])
     paths["clang"] = work / "clang"
     link(args.clang, driver, [clang_obj], paths["clang"])
     paths["original"] = work / "original"
-    run([args.cc, "-O2", "-fPIC", "-c", args.sqlite, "-o", work / "original.o"])
+    run([args.cc, *args.sqlite_flags, "-c", args.sqlite, "-o", work / "original.o"])
     link(args.clang, driver, [work / "original.o"], paths["original"])
     addresses = {}
     linked = {}

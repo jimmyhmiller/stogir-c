@@ -157,6 +157,25 @@ workload went from 527.3 to 528.5 million. These results compare two
 sets of binding assumptions. Programs that rely on symbol replacement
 need the interposable version.
 
+Use `--semantic-interposition` or `--no-semantic-interposition` with
+`compare_sqlite.py`, `compare_hybrid.py`, `ablate_sqlite.py` or
+`compare_revisions.py` to pass the corresponding `-f` flag to both
+compilers for the library. The driver stays fixed. Leaving both out
+uses each compiler's default. Use the same setting when collecting a
+profile and running a swap. The hybrid tool checks the flags in the
+profile and treats older profiles as `-O2 -fPIC`.
+
+In a second run at C `82636a2`, each row below uses matching flags for
+Stogir and Clang 20.1.8. Values are median millions of cycles over 21
+rounds at four placements with `--memdb --size 10 --verify`. The smaller
+gap on `orm` persisted. Neither setting brought SQLite to runtime parity.
+
+| Workload | Stogir, interposable | Clang, interposable | Stogir, local | Clang, local |
+| --- | ---: | ---: | ---: | ---: |
+| orm | 204.4 | 183.7 | 199.3 | 186.6 |
+| main | 541.9 | 511.0 | 544.5 | 515.4 |
+| fp | 1,334.3 | 1,260.7 | 1,329.9 | 1,251.2 |
+
 ## Which functions matter in SQLite?
 
 First measure the original programs. Callgrind supplies **exclusive**

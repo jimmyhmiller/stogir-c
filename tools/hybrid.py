@@ -166,11 +166,11 @@ def symbols(path, *, exported=False, names=None):
     return result
 
 
-def build_object(cc, source, interface, obj, *, clang):
+def build_object(cc, source, interface, obj, *, clang, flags):
     """Promote internal functions only after the compiler finishes inlining."""
     assembly = obj.with_suffix(".s")
     extra = ["-fno-addrsig", "-ffunction-sections"] if clang else []
-    run([cc, "-O2", "-fPIC", *extra, "-S", source, "-o", assembly])
+    run([cc, *flags, *extra, "-S", source, "-o", assembly])
     with assembly.open("a") as f:
         for name in sorted(interface.private):
             f.write(f"\n.globl {name}\n.hidden {name}\n")
@@ -258,7 +258,7 @@ def unique_driver(driver, names, work):
 class Exchange:
     """Link two complete copies, then check every symbol against both controls."""
 
-    def __init__(self, work, cc, clang, driver, source):
+    def __init__(self, work, cc, clang, driver, source, *, flags=("-O2", "-fPIC")):
         self.work = work
         self.clang = clang
         prepared = work / "exposed.c"
@@ -269,7 +269,7 @@ class Exchange:
         self.driver = unique_driver(driver, self.names, work)
         self.objects = (work / "stogir.o", work / "clang.o")
         self.definitions = [
-            build_object(tool, prepared, iface, obj, clang=i == 1)
+            build_object(tool, prepared, iface, obj, clang=i == 1, flags=flags)
             for i, (tool, obj) in enumerate(zip((cc, clang), self.objects))]
         a, b = self.definitions
         aligns = [data_alignments(obj.with_suffix(".s"), iface.data) for obj in self.objects]
