@@ -42,7 +42,7 @@ and a separate driver selected by `-DDRIVER`. No interpreter, application
 source or library download is needed. On Linux x86-64, run all cases
 or select any combination of `--case return`, `--case lookup`, `--case shift`,
 `--case compare`, `--case decode`, `--case sum`, `--case parse`, `--case parse-short`,
-`--case parse-medium`, `--case parse-long`, `--case columns`, `--case dispatch`
+`--case parse-medium`, `--case parse-long`, `--case columns`, `--case heap`, `--case dispatch`
 and `--case mixed`.
 
 ```sh
@@ -309,6 +309,45 @@ python3 tools/bench_small.py --case columns --variant one --all-offsets \
 python3 tools/check_byte_updates.py --family countdowns --seed 147456 \
   --cases 32768 --batch 96 --i386 --arm64 /path/to/sysroot --clang clang-20
 ```
+
+### Is a shorter heap loop faster?
+
+[Heap removal](benchmarks/small/heap.c) compares two children and then
+checks the smaller child against its parent. Stogir already had both
+child values in registers. After choosing the index it loaded the child
+again. That put the load between two comparisons on the critical path.
+Backend revision `f309e97` selects the value too. It requires both reads
+on the same path, with no intervening write, call or volatile access.
+
+```sh
+python3 tools/bench_small.py --case heap --cpu 11 --repeat 23 --perf \
+  --clang clang-20 --before "$BEFORE" --json heap.json
+```
+
+The driver drains a 127-element heap 16,384 times. Both variants work
+on identical data. One takes the base address directly, the other
+chooses between two pointers. Each run interleaved the builds at four
+offsets. The table gives median CPU milliseconds on x86-64.
+
+| Base | Rounds per offset | Before | Select the value | Clang 20 |
+| --- | ---: | ---: | ---: | ---: |
+| Selected | 17 | 26.09 | 21.41 | 25.16 |
+| Selected | 23 | 27.72 | 21.26 | 23.94 |
+| Direct | 17 | 26.95 | 21.55 | 25.20 |
+| Direct | 23 | 27.92 | 25.48 | 23.62 |
+
+The same objects ran in both trials. The direct variant improved in
+both, but its position relative to Clang changed. The selected variant
+retired 334 million instructions after the change, up from 316 million.
+A separate experiment that folded address calculations reduced that
+count to 228 million and took slightly longer than the original.
+
+SQLite's `checkTreePage` uses this pattern. Replacing only that
+function at a fixed address saved 12.21 and 13.06 ms in two diagnostic
+runs of `speedtest1` with the integrity check repeated 64 times at
+size 5. Reversing the swap cost 11.59 and 6.52 ms respectively. Some
+layouts regressed. A regular main run at size 10 did not establish a
+repeatable improvement for the full workload.
 
 ### How much does dispatch depend on placement?
 

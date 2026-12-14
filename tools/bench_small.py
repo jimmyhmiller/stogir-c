@@ -29,6 +29,7 @@ CASES = {
     "decode": {"locals": [], "direct": ["-DDIRECT"]},
     "sum": {"index": [], "countdown": ["-DCOUNTDOWN"], "end": ["-DLIMIT"]},
     "columns": {"four": [], "skip": ["-DSKIP"], "one": ["-DONE"]},
+    "heap": {"selected": [], "direct": ["-DDIRECT"]},
     "parse": PARSE,
     "parse-short": PARSE,
     "parse-medium": PARSE,
