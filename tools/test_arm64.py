@@ -77,6 +77,12 @@ def test_inlining(cc, ref, runner, opt):
             if f"<{name}>:" not in code or len(re.findall(r"\sbl?\s", code)) != count:
                 raise RuntimeError(f"expected {count} calls in {name} with {opt} {flags}\n{code}")
     if opt == "-O2":
+        run(*cc, "-Os", "-fno-inline-functions-called-once", "-c",
+            TESTS / "coverage/kernel_bounds.c", "-o", "bounds.o")
+        symbols = run("aarch64-linux-gnu-nm", "bounds.o")
+        names = set(symbols.split())
+        if "invalid" in names or not {"allocate", "fault", "alternative", "after_store", "escaped"} <= names:
+            raise RuntimeError(f"wrong out-of-line kernel checks\n{symbols}")
         check = [*cc, opt, "-c", TESTS / "gnu/error-attribute.c", "-o", "check.o"]
         for opts, invalid in (((), "-DINVALID"), (("-fno-inline-functions-called-once",), "-DINVALID_COPY")):
             run(*check, *opts)

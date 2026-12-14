@@ -1581,6 +1581,17 @@ fn constant_load(lo: Lowerer, e: Expr) -> kconst::ConstVal {
 fn to_bool_cond(lo: Lowerer, e: Expr) -> i64 {
   let u = lo.u;
   let ty = decay(expr_ty(e));
+  // A private helper may be called with zero in every configuration
+  // path, even when the helper stays out of line. A nonnegative upper
+  // bound of zero proves the condition false. Only skip a plain read.
+  if lo.opt >= 2 and lo.cur_fn.is_static {
+    if let EVar(_, id, false, false, false, _, _) = e {
+      if id >= 0 and id < len(lo.cur_fn.params) and not lo.written[id]
+         and limits::known(lo.ranges, lo.cur_fn, lo.written, e) == 0 {
+        return be::iconst(u, 0);
+      }
+    }
+  }
   if lo.opt > 0 and is_ptr_ty(ty) {
     if local_address(lo, e) { return be::iconst(u, 1); }
     let cv = constant_load(lo, e);

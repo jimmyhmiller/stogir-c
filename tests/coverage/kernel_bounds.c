@@ -77,6 +77,57 @@ unsigned measure(int large)
     return large ? forward_count(3) : forward_count(0);
 }
 
+/* When huge pages are disabled, both the initial order and every
+   fallback order are zero. The unavailable helper must disappear even
+   if the allocator and its caller remain separate functions. */
+static int first_order(unsigned mask) { return 0; }
+static int next_order(unsigned *mask, int previous) { return 0; }
+static __attribute__((noinline)) int allocate(unsigned order, int pages)
+{
+    if (order) invalid();
+    return pages;
+}
+int allocate_pages(unsigned mask, int pages)
+{
+    int order = first_order(mask);
+    do {
+        pages = allocate(order, pages);
+        if (!order) break;
+        order = next_order(&mask, order);
+    } while (mask);
+    return pages;
+}
+
+static __attribute__((noinline)) int fault(_Bool huge, int page)
+{
+    if (huge) invalid();
+    return page;
+}
+int small_page(int page) { return fault(0, page); }
+
+extern void alternative(void), after_store(void), escaped(void), modify(unsigned *);
+static __attribute__((noinline)) void two_callers(unsigned flag)
+{
+    if (flag) alternative();
+}
+static __attribute__((noinline)) void by_address(unsigned flag)
+{
+    modify(&flag);
+    if (flag) after_store();
+}
+static __attribute__((noinline)) void by_pointer(unsigned flag)
+{
+    if (flag) escaped();
+}
+void (*call_flag)(unsigned) = by_pointer;
+void exercise_flags(int n)
+{
+    two_callers(0);
+    if (n) two_callers(1);
+    by_address(0);
+    by_pointer(0);
+}
+
 extern void via_pointer(void), changed(void), truncated(void);
 static __attribute__((noinline)) unsigned indirect(unsigned n)
 {

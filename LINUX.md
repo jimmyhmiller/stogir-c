@@ -20,6 +20,10 @@ code and modules. Pass `--stogir-hostcc` to use the same Stogir
 executable for native host C tools, including Kconfig, objtool and
 modpost. This leaves the host ABI unchanged when targeting i386 or arm64.
 Without that flag Kbuild chooses its usual compiler for host programs.
+
+For a large build, check space on both the output and temporary volumes.
+Set `TMPDIR` to an existing writable directory to place Stogir's assembly
+and link intermediates there. An unset or empty `TMPDIR` uses `/tmp`.
 Stogir preprocesses .S inputs and invokes GNU as on Linux. The
 driver also uses the assembler for C output that requires GNU assembly.
 Kbuild still runs binutils, objtool, modpost
@@ -88,7 +92,7 @@ compiler feature probes and Kconfig environment. Keep the generated
 output directory and pass `--resume` without `--seed`. Kbuild can still
 change settings when compiler capabilities differ.
 
-During development, seeds `0xc013` and `0x1517` each produced linked images
+During development, seeds `0xc013`, `0x1517` and `0x8891` produced linked images
 on x86-64, i386 and arm64 with Stogir as both CC and HOSTCC. The x86 builds
 used GNU C compatibility version 14.2.0 and arm64 used 13.3.0. These
 were build checks. A random configuration can lack a serial console,
@@ -98,6 +102,17 @@ initramfs support or the drivers needed to boot a particular guest.
 | --- | ---: | ---: | ---: |
 | `0xc013` | 1,448 | 1,460 | 1,165 |
 | `0x1517` | 0 | 0 | 2,287 |
+| `0x8891` | 1,174 | 1,375 | 0 |
+
+On arm64, `0x8891` enables DAX and disables transparent huge pages.
+The first link failed with references to `vmf_insert_folio_pmd` in
+`fs/dax.o` and `vma_thp_gfp_mask` in `mm/swap_state.o`. Kbuild passes
+`-fno-inline-functions-called-once`. The compiler now proves the
+corresponding parameters are zero across all direct calls, including
+the two assignments to the allocation order. Both private functions
+remain out of line. A fresh build with the same `.config` linked
+the image after 5,649 CC and 51 HOSTCC steps. The small regression
+case is in [kernel_bounds.c](tests/coverage/kernel_bounds.c).
 
 The failures included absolute references to string literals in early
 boot code, references to unavailable driver routines on unreachable
