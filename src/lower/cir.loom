@@ -2034,6 +2034,23 @@ fn vector_word(lo: Lowerer, p: vec::Plan, e: Expr, off: i64, disp: i64, mask: bo
       if n == 0 { a } else { be::op1(u, code, T_V128, a, n, 0) }
     }
     EBin(op, x, y, _, _) => {
+      if op == BIN_ADD or op == BIN_SUB {
+        // A full mask is the negation of C's comparison result.
+        // Reverse the arithmetic instead of extracting its low bit.
+        if vec::mask_word(y) {
+          let both = op == BIN_SUB and vec::mask_word(x);
+          let a = vector_word(lo, p, x, off, disp, both);
+          let b = vector_word(lo, p, y, off, disp, true);
+          if both { return be::op2(u, OP_VSUB32, T_V128, b, a, 0, 0); }
+          let code = if op == BIN_SUB { OP_VADD32 } else { OP_VSUB32 };
+          return be::op2(u, code, T_V128, a, b, 0, 0);
+        }
+        if op == BIN_ADD and vec::mask_word(x) {
+          let a = vector_word(lo, p, x, off, disp, true);
+          let b = vector_word(lo, p, y, off, disp, false);
+          return be::op2(u, OP_VSUB32, T_V128, b, a, 0, 0);
+        }
+      }
       if op == BIN_MUL or op == BIN_BAND or op == BIN_BOR or op == BIN_BXOR {
         let left = vec::mask_word(x);
         let right = vec::mask_word(y);
@@ -2071,6 +2088,18 @@ fn vector_word(lo: Lowerer, p: vec::Plan, e: Expr, off: i64, disp: i64, mask: bo
           let value = vector_word(lo, p, if left { y } else { x }, off, disp, false);
           let code = if inverse { OP_VANDNOT } else { OP_VAND };
           return be::op2(u, code, T_V128, bits, value, 0, 0);
+        }
+      }
+      if op == BIN_BAND {
+        if let Some(v) = vec::complemented(x) {
+          let a = vector_word(lo, p, v, off, disp, false);
+          let b = vector_word(lo, p, y, off, disp, false);
+          return be::op2(u, OP_VANDNOT, T_V128, a, b, 0, 0);
+        }
+        if let Some(v) = vec::complemented(y) {
+          let a = vector_word(lo, p, v, off, disp, false);
+          let b = vector_word(lo, p, x, off, disp, false);
+          return be::op2(u, OP_VANDNOT, T_V128, a, b, 0, 0);
         }
       }
       let a = vector_word(lo, p, x, off, disp, false);
@@ -2251,6 +2280,10 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
   }
   let factors = List[Expr]();
   if p.combine == BIN_ADD { p.expression = vec::sum_term(p.expression, factors); }
+  let filters = List[Expr]();
+  if p.words and (p.combine == BIN_BXOR or p.combine == BIN_BAND or p.combine == BIN_BOR) {
+    p.expression = vec::bit_term(p.expression, p.combine, filters);
+  }
   let test = p.words and vec::mask_word(p.expression);
   let bit = if p.combine == BIN_MUL and not test and vec::possible_bits(p.expression) == 1 {
     vec::product_bit(p, 0)
@@ -2317,7 +2350,7 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
     let at = if p.words { -1 } else { be::op2(u, OP_ADD, T_I64, vector_pointer(lo, p.sources[0]), off, 0, 0) };
     for k in 0..(group / 16) {
       let partial = if p.words {
-        vector_word(lo, p, p.expression, off, k * 16, count or all_true)
+        vector_word(lo, p, p.expression, off, k * 16, test)
       } else {
         let x = be::load_mem(u, T_V128, at, k * 16, 16, false, false);
         let mask = be::op2(u, OP_VCEQ8, T_V128, x, identity, 0, 0);
@@ -2354,6 +2387,23 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
       let a = be::op2(u, OP_LSHR, T_I64, low, be::iconst(u, 32), 0, 0);
       let b = be::op2(u, OP_LSHR, T_I64, high, be::iconst(u, 32), 0, 0);
       var reduced = be::op2(u, scalar, T_I64, total, be::op2(u, scalar, T_I64, a, b, 0, 0), 0, 0);
+      // Bitwise reductions of comparisons can keep the full masks.
+      // Restore C's zero or one just once before combining the seed.
+      if test and not count and not all_true {
+        reduced = be::op2(u, OP_AND, T_I64, reduced, be::iconst(u, 1), 0, 0);
+      }
+      for f in filters {
+        if let EBin(op, _, value, _, _) = f {
+          // A right shift could pull bits from the packed upper word
+          // or from a preceding scalar left shift into the result.
+          if op == BIN_SHR {
+            reduced = be::op2(u, OP_AND, T_I64, reduced, be::iconst(u, 4294967295), 0, 0);
+          }
+          let code = if op == BIN_SHL { OP_SHL } else if op == BIN_SHR { OP_LSHR }
+                     else if op == BIN_BOR { OP_OR } else { OP_AND };
+          reduced = be::op2(u, code, T_I64, reduced, lower_expr(lo, value), 0, 0);
+        }
+      }
       for factor in factors {
         if vec::comparison(factor) { continue; }
         reduced = be::op2(u, OP_MUL, T_I64, reduced, lower_expr(lo, factor), 0, 0);

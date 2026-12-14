@@ -1214,7 +1214,7 @@ both required and possible bits through unsigned arithmetic and combines
 comparisons of the same operands. It bounds the depth of each query.
 On x86-64 a product shifted left by at least 16 only needs the low
 halfword of each 32-bit product. The backend uses `pmullw` when no other
-use needs the full product. Run `z3 tools/word_facts.smt2` for thirty-one
+use needs the full product. Run `z3 tools/word_facts.smt2` for thirty-five
 bit-vector checks. All should print `unsat`. The cross-target checker
 below tests generated code, including the scalar tails and whole arrays.
 
@@ -1355,6 +1355,7 @@ python3 tools/check_word_loops.py --family masks --seed 1632768 --cases 65536 --
 python3 tools/check_word_loops.py --family carry --seed 0 --cases 4536 --i386 --arm64 "$SYSROOT"
 python3 tools/check_word_loops.py --family partitions --seed 0 --cases 5184 --i386 --arm64 "$SYSROOT"
 python3 tools/check_word_loops.py --family shift-pairs --seed 0 --cases 4960 --i386 --arm64 "$SYSROOT"
+python3 tools/check_word_loops.py --family bit-folds --seed 0 --cases 10368 --i386 --arm64 "$SYSROOT"
 ```
 
 ### What did reducing the loop remove?
@@ -1426,6 +1427,32 @@ no common set bit, so equality requires `(seed | k) == 0`. Eliminating
 the scan left 2.16 million instructions including the driver, the same
 as Clang. Both function bodies consisted of a move and a return. Ratios
 of such short timings are particularly sensitive to noise.
+
+### Which operations can leave a bitwise reduction?
+
+Every vector prefix contains an even number of elements. A fixed
+XOR cancels in an XOR reduction and each bit forced by OR cancels to
+zero. Shifts and fixed AND masks can also be applied after reducing
+the words. Zero the upper 32 bits before each logical right shift,
+then combine the seed and process the scalar tail as written. In a
+subtraction, adding the all-ones comparison mask directly avoids
+converting it to a C integer first.
+
+These are selected cases from the preceding 256 inputs. The baseline
+used C `4b57ec8` and both compilers used backend `4d77bb8`. The times
+are medians in milliseconds for 17,800 calls over 15 shuffled rounds
+at each of four code offsets, with identical checksums.
+
+| Seed | Operation | Before | After | Clang 20 |
+| --- | --- | ---: | ---: | ---: |
+| 1598043 | XOR of shifted and masked equalities | 6.76 | 4.18 | 4.64 |
+| 1598197 | XOR of shifted equalities | 5.57 | 4.17 | 4.28 |
+| 1598165 | Subtract a comparison before XOR | 5.23 | 4.20 | 4.20 |
+| 1598245 | Product gated by a seed bit | 16.46 | 16.45 | 13.02 |
+
+The last loop writes an array. Clang branches on the seed bit before
+the loop, avoiding the multiply on one path. Stogir computes the
+product and masks it. The reduction change leaves that gap open.
 
 ### Check correctness on a larger sample
 

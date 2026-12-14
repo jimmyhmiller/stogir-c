@@ -296,3 +296,48 @@
 (assert (= (bvshl a n) a))
 (check-sat)
 (pop)
+
+; Split OR into two disjoint parts. Subtraction may cancel one addend.
+(push)
+(assert (or
+  (distinct (bvadd (bvxor a b) (bvand b a)) (bvor a b))
+  (distinct (bvsub (bvor a b) (bvadd c a)) (bvsub (bvand b (bvnot a)) c))))
+(check-sat)
+(pop)
+
+; A positive even prefix is made of pairs. A constant XOR or a bit
+; forced by OR contributes zero to the XOR reduction of each pair.
+(push)
+(assert (or
+  (distinct (bvxor (bvxor a c) (bvxor b c)) (bvxor a b))
+  (distinct (bvxor (bvor a c) (bvor b c)) (bvand (bvxor a b) (bvnot c)))
+  (distinct (bvxor (bvand a c) (bvand b c)) (bvand (bvxor a b) c))
+  (distinct (bvor (bvand a c) (bvand b c)) (bvand (bvor a b) c))
+  (distinct (bvand (bvor a c) (bvor b c)) (bvor (bvand a b) c))))
+(check-sat)
+(pop)
+
+; Shifts distribute over bitwise reductions in the width of the C word.
+(push)
+(assert (bvult n #x00000020))
+(assert (or
+  (distinct (bvshl (bvand a b) n) (bvand (bvshl a n) (bvshl b n)))
+  (distinct (bvshl (bvor a b) n) (bvor (bvshl a n) (bvshl b n)))
+  (distinct (bvshl (bvxor a b) n) (bvxor (bvshl a n) (bvshl b n)))
+  (distinct (bvlshr (bvand a b) n) (bvand (bvlshr a n) (bvlshr b n)))
+  (distinct (bvlshr (bvor a b) n) (bvor (bvlshr a n) (bvlshr b n)))
+  (distinct (bvlshr (bvxor a b) n) (bvxor (bvlshr a n) (bvlshr b n)))))
+(check-sat)
+(pop)
+
+; Use all-ones comparison masks directly in additions and subtractions.
+(declare-const p Bool)
+(declare-const q Bool)
+(define-fun full ((v Bool)) W (ite v #xffffffff #x00000000))
+(push)
+(assert (or
+  (distinct (bvadd a (bit p)) (bvsub a (full p)))
+  (distinct (bvsub a (bit p)) (bvadd a (full p)))
+  (distinct (bvsub (bit p) (bit q)) (bvsub (full q) (full p)))))
+(check-sat)
+(pop)

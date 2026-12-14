@@ -49,6 +49,11 @@ PARTITIONS = tuple(product(("&", "|", "^"), ("&", "|", "^"), ("==", "!=", "+", "
 SHIFT_PAIRS = tuple(product(range(1, 32), ("<<", ">>"), ("==", "!="),
                             (False, True), ("x[i]", "y[i]", "seed", "(x[i] ^ seed)"),
                             ("single", "same", "shorter", "longer", "zero")))
+BIT_FOLDS = tuple(product(("&", "|", "^"), ("&", "|", "^"), (False, True),
+                          ("x[i]", "(x[i] - y[i])", "(uint32_t)(x[i] < y[i])",
+                           "((uint32_t)(x[i] == seed) ^ (uint32_t)(y[i] != x[i]))"),
+                          ("seed", "(seed * 3u)", "0xa555555au", "y[i]"),
+                          (0, 1, 5, 16, 30, 31), (0, 1, 7, 16, 30, 31)))
 
 
 def prefix(seed):
@@ -149,6 +154,11 @@ def selector(seed):
 
 
 def kernel(seed, family):
+    if family == "bit-folds":
+        combine, op, swap, term, mask, left, right = BIT_FOLDS[seed % len(BIT_FOLDS)]
+        term = f"({term} << {left})"
+        a, b = (mask, term) if swap else (term, mask)
+        return Kernel("fold", (combine, "acc", f"(({a} {op} {b}) >> {right})"))
     if family == "partitions":
         f, g, op, swap, flip, x, y, other = PARTITIONS[seed % len(PARTITIONS)]
         a, b = (y, x) if swap else (x, y)
@@ -315,7 +325,7 @@ def main():
                       families=("expressions", "pressure", "sums", "comparisons", "bounds",
                                 "demand", "fixed", "gated", "shift-tests", "shift-runs",
                                 "selectors", "wrap", "thresholds", "prefixes", "masks", "carry",
-                                "partitions", "shift-pairs"))
+                                "partitions", "shift-pairs", "bit-folds"))
 
 
 if __name__ == "__main__":

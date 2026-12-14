@@ -756,6 +756,23 @@ fn compare_word(env: TypeEnv, p: Plan, op: i64, x: Expr, y: Expr, taken: List[bo
   EBin(op, x, y, ty, ln)
 }
 
+// Place an invariant sum outside the per-element work. A carry test
+// on the result can then recognize the input as one of the addends.
+fn invariant_sum(term: Expr, factor: Expr, ln: i64) -> Option[Expr] {
+  if let EBin(op, x, y, _, _) = term {
+    if op != BIN_ADD or not invariant_tree(factor, 6) { return None; }
+    let fixed = invariant_tree(x, 6);
+    if fixed == invariant_tree(y, 6) { return None; }
+    let a = if fixed { x } else { y };
+    let b = if fixed { y } else { x };
+    let sum = if literal(a) >= 0 and literal(factor) >= 0 {
+      EInt((literal(a) + literal(factor)) & 4294967295, TyUInt, ln)
+    } else { EBin(BIN_ADD, a, factor, TyUInt, ln) };
+    return Some(EBin(BIN_ADD, b, sum, TyUInt, ln));
+  }
+  None
+}
+
 // Reassociate adjacent factors so the product of invariant words
 // is available outside the loop. Leave predicates as selectors.
 fn invariant_product(term: Expr, factor: Expr, ln: i64) -> Option[Expr] {
@@ -861,11 +878,32 @@ fn multiply_word(p: Plan, x: Expr, y: Expr, taken: List[bool], ln: i64) -> Expr 
   EBin(BIN_MUL, x, y, TyUInt, ln)
 }
 
+// (a | b) is the sum of a and the bits of b missing from a.
+fn cancel_term(p: Plan, group: i64, whole: Expr, term: Expr, taken: List[bool], ln: i64) -> Option[Expr] {
+  if group == BIN_ADD {
+    if let Some(other) = without_term(p, BIN_BOR, whole, term, taken) {
+      let inverse = EBin(BIN_BXOR, term, EInt(4294967295, TyUInt, ln), TyUInt, ln);
+      return Some(EBin(BIN_BAND, inverse, other, TyUInt, ln));
+    }
+  }
+  without_term(p, group, whole, term, taken)
+}
+
+fn complemented(e: Expr) -> Option[Expr] {
+  if let EBin(op, x, y, _, _) = e {
+    if op == BIN_BXOR {
+      if literal(y) == 4294967295 { return Some(x); }
+      if literal(x) == 4294967295 { return Some(y); }
+    }
+  }
+  None
+}
+
 // Cancel shared terms in subtraction and XOR.
 fn cancel_word(p: Plan, op: i64, x: Expr, y: Expr, taken: List[bool], ln: i64) -> Expr {
   if same_word(p, x, y, taken) { return EInt(0, TyUInt, ln); }
   let group = if op == BIN_SUB { BIN_ADD } else { BIN_BXOR };
-  if let Some(v) = without_term(p, group, x, y, taken) { return v; }
+  if let Some(v) = cancel_term(p, group, x, y, taken, ln) { return v; }
   if op == BIN_SUB {
     if let EBin(inner, a, b, _, _) = x {
       // Make the invariant factor of x*k - k visible to an
@@ -896,11 +934,11 @@ fn cancel_word(p: Plan, op: i64, x: Expr, y: Expr, taken: List[bool], ln: i64) -
     if inner == op and op == BIN_BXOR and same_word(p, x, last, taken) { return first; }
     // Cancel a shared term in (a + b) - (a +/- c) or two XORs.
     if inner == group or inner == op {
-      if let Some(v) = without_term(p, group, x, first, taken) {
+      if let Some(v) = cancel_term(p, group, x, first, taken, ln) {
         return EBin(if inner == BIN_SUB { BIN_ADD } else { op }, v, last, TyUInt, ln);
       }
       if inner == group {
-        if let Some(v) = without_term(p, group, x, last, taken) { return EBin(op, v, first, TyUInt, ln); }
+        if let Some(v) = cancel_term(p, group, x, last, taken, ln) { return EBin(op, v, first, TyUInt, ln); }
       }
     }
   }
@@ -1066,6 +1104,18 @@ fn fold_bits(env: TypeEnv, p: Plan, e: Expr, taken: List[bool], want: i64) -> Ex
         if let EBin(sub, v, w, _, _) = y {
           if sub == BIN_SUB and same_word(p, w, x, taken) { return v; }
         }
+        // XOR and AND have no common set bit. Adding both
+        // components of a word pair therefore only needs OR.
+        if let EBin(f, a, b, _, _) = x {
+          if let EBin(g, c, d, _, _) = y {
+            if ((f == BIN_BXOR and g == BIN_BAND) or (f == BIN_BAND and g == BIN_BXOR))
+               and same_pair(p, a, b, c, d, taken) {
+              return EBin(BIN_BOR, a, b, TyUInt, ln);
+            }
+          }
+        }
+        if let Some(v) = invariant_sum(x, y, ln) { return v; }
+        if let Some(v) = invariant_sum(y, x, ln) { return v; }
       }
       if op == BIN_SUB or op == BIN_BXOR { return cancel_word(p, op, x, y, taken, ln); }
       if op == BIN_BAND and (excludes(p, x, y, taken) or excludes(p, y, x, taken)) {
@@ -1137,6 +1187,35 @@ fn invariant_tree(e: Expr, depth: i64) -> bool {
     EBin(_, x, y, _, _) => invariant_tree(x, depth - 1) and invariant_tree(y, depth - 1)
     _ => false
   }
+}
+
+// Bitwise reductions commute with fixed shifts and AND masks. The
+// vector prefix always contains a positive even number of words. For
+// XOR, a fixed XOR cancels and each bit forced by OR cancels to zero.
+// Apply the outer operations inside out before combining the seed.
+fn bit_term(e: Expr, combine: i64, filters: List[Expr]) -> Expr {
+  if let EBin(op, x, y, ty, ln) = e {
+    if op == BIN_SHL or op == BIN_SHR {
+      let inner = bit_term(x, combine, filters);
+      filters.push(e);
+      return inner;
+    }
+    if op == BIN_BAND or op == BIN_BOR or (op == BIN_BXOR and combine == BIN_BXOR) {
+      let left = invariant_tree(x, 6);
+      if left == invariant_tree(y, 6) { return e; }
+      let fixed = if left { x } else { y };
+      let value = if left { y } else { x };
+      let inner = bit_term(value, combine, filters);
+      if op == BIN_BOR and combine == BIN_BXOR {
+        let keep = EBin(BIN_BXOR, fixed, EInt(4294967295, TyUInt, ln), TyUInt, ln);
+        filters.push(EBin(BIN_BAND, value, keep, ty, ln));
+      } else if op != BIN_BXOR {
+        filters.push(EBin(op, value, fixed, ty, ln));
+      }
+      return inner;
+    }
+  }
+  e
 }
 
 // For sums, apply loop-invariant factors to the horizontal sum once.

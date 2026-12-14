@@ -67,6 +67,36 @@ KEEP unsigned enabled(const unsigned *x, unsigned k, size_t n) {
     return acc;
 }
 
+// A complete vector prefix has even length. The scalar remainder can
+// still contribute the fixed XOR, including when there was no prefix.
+KEEP unsigned masked_xor(const unsigned *x, const unsigned *y, unsigned k, size_t n) {
+    unsigned acc = k;
+    for (size_t i = 0; i < n; ++i)
+        acc ^= (((unsigned)(x[i] == y[i]) << 17) & (k << 16)) << 14;
+    return acc;
+}
+
+KEEP unsigned shifted_xor(const unsigned *x, unsigned k, size_t n) {
+    unsigned acc = k;
+    for (size_t i = 0; i < n; ++i)
+        acc ^= ((((x[i] << 11) ^ k) | (k >> 3)) >> 9);
+    return acc;
+}
+
+KEEP unsigned subtract_test(const unsigned *x, const unsigned *y, unsigned k, size_t n) {
+    unsigned acc = k;
+    for (size_t i = 0; i < n; ++i)
+        acc ^= (x[i] & LIMIT) - (unsigned)(y[i] == LIMIT);
+    return acc;
+}
+
+KEEP void partition(unsigned *out, const unsigned *x, const unsigned *y, unsigned k, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        out[i] = ((x[i] ^ y[i]) + (y[i] & x[i]))
+               ^ ((y[i] | x[i]) - (k + x[i]))
+               ^ ((unsigned)(x[i] < y[i]) - (unsigned)(y[i] == k));
+}
+
 int main(void) {
     const unsigned edge[] = {0, 1, 2, ~0u, 0x80000000u, 0x7fffffffu, ~1u, LIMIT,
                              ~LIMIT, 0u - LIMIT, 0u - 1555601639u, 0x8fffffffu,
@@ -122,6 +152,20 @@ int main(void) {
         }
         if (impossible(x, k, n) != k) return 11;
         if (enabled(x, k, n) != k + (k < 7 ? count * 64 : 0)) return 12;
+        unsigned masked = k, shifted = k, sub = k;
+        partition(out, x, y, k, n);
+        if (out[n] != 99) return 13;
+        for (size_t i = 0; i < n; ++i) {
+            unsigned v = a[i], w = b[i];
+            if (v == w && (k & 2)) masked ^= 0x80000000u;
+            shifted ^= (((v << 11) ^ k) | (k >> 3)) >> 9;
+            sub ^= (v & LIMIT) - (w == LIMIT);
+            if (out[i] != ((v | w) ^ ((w & ~v) - k)
+                           ^ ((unsigned)(v < w) - (unsigned)(w == k)))) return 14;
+        }
+        if (masked_xor(x, y, k, n) != masked) return 15;
+        if (shifted_xor(x, k, n) != shifted) return 16;
+        if (subtract_test(x, y, k, n) != sub) return 17;
     }
     puts("word guards ok");
 }
