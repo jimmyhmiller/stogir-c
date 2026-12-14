@@ -344,12 +344,13 @@ def test_inlining(flags=()):
                     return False, f"FAIL inline {opt} expected {count} calls in {name}\n{r.stdout}{r.stderr}"
         src = os.path.join(TESTS_DIR, "gnu", "error-attribute.c")
         cmd = [STOGIR_CC, *flags, "-O2", "-c", src, "-o", obj]
-        r = run_cmd(cmd)
-        if r.returncode:
-            return False, f"FAIL diagnostic for a discarded call or an address use\n{r.stderr}"
-        r = run_cmd([*cmd, "-DINVALID"])
-        if r.returncode <= 0 or "error: call to 'bad_width'" not in r.stderr or "invalid width" not in r.stderr:
-            return False, f"FAIL missing error attribute diagnostic\n{r.stderr}"
+        for opts, invalid in (((), "-DINVALID"), (("-fno-inline-functions-called-once",), "-DINVALID_COPY")):
+            r = run_cmd([*cmd, *opts])
+            if r.returncode:
+                return False, f"FAIL unexpected error attribute diagnostic {opts}\n{r.stderr}"
+            r = run_cmd([*cmd, *opts, invalid])
+            if r.returncode <= 0 or "error: call to 'bad_width'" not in r.stderr or "invalid width" not in r.stderr:
+                return False, f"FAIL missing error attribute diagnostic {invalid}\n{r.stderr}"
     return True, "PASS inline flags, attributes, strong override, expression cost and single-use chains"
 
 

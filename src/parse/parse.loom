@@ -6842,7 +6842,7 @@ fn parse_unit(toks: List[Token], env: TypeEnv, filename: Text) -> TransUnit {
     }
   }
   TransUnit {
-    fn_defs: Map[Text, FuncDef](), cost_depth: 0, expansion_credit: 0,
+    fn_defs: Map[Text, FuncDef](), cost_depth: 0, expansion_credit: 0, omit_expansions: false,
     inline_trial: None,
     next_label_id: p.next_label_id,
     filename: filename,

@@ -294,10 +294,28 @@ fn diagnostic_call(tu: TransUnit, s: Stmt) -> bool {
   }
 }
 
+// A conditional error call in a private inline helper can require
+// substitution even when its other work (such as a fortified copy)
+// would exceed the ordinary budget. Look through statement macros.
+fn guarded_diagnostic(tu: TransUnit, s: Stmt) -> bool {
+  match s {
+    SBlock(ss, _) => {
+      for part in ss {
+        if guarded_diagnostic(tu, part) { return true; }
+      }
+      false
+    }
+    SDoWhile(body, EInt(0, _, _), _) => guarded_diagnostic(tu, body)
+    SIf(_, y, None, _) => diagnostic_call(tu, y)
+    _ => false
+  }
+}
+
 // Inlining a wrapper also duplicates the mandatory expansions it
 // contains. Charge their bodies to the wrapper, even through other
 // mandatory wrappers. This never changes the forced call's own policy.
 fn expansion_cost(tu: TransUnit, name: Text) -> i64 {
+  if tu.omit_expansions { return 0; }
   if tu.cost_depth >= 24 { return INLINE_HINT_LIMIT + 1; }
   let f = match tu.fn_defs.find(name) { Some(def) => def, None => return 10 };
   tu.cost_depth += 1;
@@ -419,8 +437,17 @@ fn function_cost(tu: TransUnit, f: FuncDef, limit: i64) -> i64 {
   let saved = tu.expansion_credit;
   // Charge nested mandatory calls at full cost. Only the outer
   // discretionary caller gets a discount for folding arguments.
-  tu.expansion_credit = if force_inline(tu, f) { 0 } else { 2 * INLINE_FREQUENT_LIMIT };
-  let cost = estimate_body(tu, f, limit);
+  let forced = force_inline(tu, f);
+  tu.expansion_credit = if forced { 0 } else { 2 * INLINE_FREQUENT_LIMIT };
+  var cost = estimate_body(tu, f, limit);
+  // A compile-time check can depend on constants supplied by each caller.
+  // Keep the normal limit on the wrapper's own work. During this second
+  // estimate no mandatory call recurses into another function_cost.
+  if cost > INLINE_HINT_LIMIT and f.is_static and f.is_inline and not forced and guarded_diagnostic(tu, f.body) {
+    tu.omit_expansions = true;
+    cost = estimate_body(tu, f, limit);
+    tu.omit_expansions = false;
+  }
   tu.expansion_credit = saved;
   cost
 }

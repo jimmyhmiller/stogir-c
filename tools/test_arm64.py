@@ -78,10 +78,11 @@ def test_inlining(cc, ref, runner, opt):
                 raise RuntimeError(f"expected {count} calls in {name} with {opt} {flags}\n{code}")
     if opt == "-O2":
         check = [*cc, opt, "-c", TESTS / "gnu/error-attribute.c", "-o", "check.o"]
-        run(*check)
-        bad = subprocess.run([*check, "-DINVALID"], text=True, capture_output=True, timeout=60)
-        if bad.returncode <= 0 or "error: call to 'bad_width'" not in bad.stderr or "invalid width" not in bad.stderr:
-            raise RuntimeError(f"missing error attribute diagnostic\n{bad.stderr}")
+        for opts, invalid in (((), "-DINVALID"), (("-fno-inline-functions-called-once",), "-DINVALID_COPY")):
+            run(*check, *opts)
+            bad = subprocess.run([*check, *opts, invalid], text=True, capture_output=True, timeout=60)
+            if bad.returncode <= 0 or "error: call to 'bad_width'" not in bad.stderr or "invalid width" not in bad.stderr:
+                raise RuntimeError(f"missing error attribute diagnostic {invalid}\n{bad.stderr}")
     print(f"PASS {opt} inline attributes, strong override and code size policy")
 
 

@@ -26,6 +26,25 @@ unsigned sum(unsigned v) {
     return pair(v) + pair(v >> 16);
 }
 
+// As in a fortified copy, a small wrapper checks a constant supplied by
+// each caller and then expands a large always_inline helper. The wrapper
+// must still be eligible with -fno-inline-functions-called-once.
+#define STEP(x) (((x) * 23u) ^ 593u)
+#define MIX4(x) STEP(STEP(STEP(STEP(x))))
+#define MIX16(x) MIX4(MIX4(MIX4(MIX4(x))))
+static __attribute__((always_inline)) inline unsigned mix(unsigned x) {
+    return MIX16(MIX16(MIX16(MIX16(x))));
+}
+static inline unsigned checked(unsigned x, unsigned n) {
+    do { if (n % 8) bad_width(); } while (0);
+    return mix(x) + n;
+}
+unsigned one_word(unsigned x) { return checked(x, 8); }
+unsigned two_words(unsigned x) { return checked(x, 16); }
+#ifdef INVALID_COPY
+unsigned partial_word(unsigned x) { return checked(x, 15); }
+#endif
+
 // The range crosses a call boundary even if the helper stays out of line.
 // Include the loop exit value and an unsigned comparison, as in Linux.
 static __attribute__((noinline)) unsigned limited(int tier) {

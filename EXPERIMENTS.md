@@ -122,6 +122,21 @@ SQLite 3.47.2 at `-O2 -fPIC` went from 888,558 to 888,430 bytes of
 expansion dominated. The direct-call cutoffs in the table above still
 apply.
 
+One exception matters for Linux compile-time checks. With i386
+`allmodconfig`, `u64_stats_copy` tests whether the length is a multiple
+of the counter size, then does a fortified copy. Counting the mandatory
+expansion raised the cost from 75 to 136 against a limit of 100. Keeping
+the helper out of line lost the constant lengths and triggered a false
+`BUILD_BUG_ON` in the bridge, VXLAN and MACsec drivers. MACsec has three
+call sites. This configuration also disables the single-use rule.
+
+For an over-budget private inline helper with a conditional GNU `error`
+call, the estimator retries with just the wrapper and its argument
+expressions. The normal size and eligibility checks still apply. All
+five calls now fold the check. In a sample of 96 other i386 Kbuild
+objects, the generated files stayed byte-identical. The regression in
+`tests/gnu/error-attribute.c` checks both accepted and rejected lengths.
+
 ### Does the smaller encoder run faster?
 
 Use an x86-64 kernel output tree built with Stogir or GCC that contains
@@ -162,8 +177,9 @@ trip count and keeping the bitstream state in registers accounted for
 most of the improvement.
 
 In a separate 25-round run, C `ee1450b` and backend `cfeb25c` took
-34.32–34.58 ms. The candidate eliminated redundant sign extensions of
-guarded indices and folded displacements into indexed loads. It took
+34.32–34.58 ms. Backend `478a9ea` eliminated redundant sign extensions of
+guarded indices and `5ba0942` folded displacements into indexed loads.
+Together they took
 27.38–27.51 ms, still 4.2–5.4% behind Clang across these placements.
 User instruction counts fell from 1,003 M to 816 M. Clang used 720 M.
 This experiment covers only Huffman encoding with a prepared table.
