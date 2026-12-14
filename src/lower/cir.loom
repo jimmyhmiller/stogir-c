@@ -556,8 +556,8 @@ fn emit_anon_global(lo: Lowerer, ty: CType, sz0: i64, items: List[InitItem]) -> 
     if it.is_bitfield {
       kconst::init_bitfield(buf, it, cv.iv, cv.hi);
     } else if cv.is_addr {
-      let target_sym = if cv.is_str {
-        intern_bytes_const(lo, cv.str_bytes, cv.str_elem_size)
+      let target_sym = if kconst::cv_is_str(cv) {
+        intern_bytes_const(lo, kconst::cv_bytes(cv), kconst::cv_elem_size(cv))
       } else {
         be::sym_intern(lo.u, cv.sym, -1)
       };
@@ -767,8 +767,8 @@ fn emit_global(lo: Lowerer, g: GlobalVar) {
     if it.is_bitfield {
       kconst::init_bitfield(buf, it, cv.iv, cv.hi);
     } else if cv.is_addr {
-      let target_sym = if cv.is_str {
-        intern_bytes_const(lo, cv.str_bytes, cv.str_elem_size)
+      let target_sym = if kconst::cv_is_str(cv) {
+        intern_bytes_const(lo, kconst::cv_bytes(cv), kconst::cv_elem_size(cv))
       } else {
         be::sym_intern(lo.u, cv.sym, -1)
       };
@@ -2528,7 +2528,7 @@ fn direct_condition(lo: Lowerer, cond: Expr) -> i64 {
     EInt(n, _, _) => if n == 0 { 0 } else { 1 }
     EBuiltin(19, args, _, _) => {
       let cv = kconst::eval_const(lo.env, substitute_args(lo, args[0]));
-      if cv.ok and (not cv.is_addr or cv.is_str) { 1 } else { 0 }
+      if cv.ok and (not cv.is_addr or kconst::cv_is_str(cv)) { 1 } else { 0 }
     }
     _ => -1
   }
@@ -3457,7 +3457,7 @@ fn describe_table(lo: Lowerer, sym: i64, name: Text) {
     if not fp and not fold::small(lo.env, it.ty) { return; }
     if it.offset < 0 or it.offset + n > size { return; }
     let cv = kconst::eval_const(lo.env, it.expr);
-    if not cv.ok or cv.is_addr or cv.is_ld { return; }
+    if not cv.ok or cv.is_addr or kconst::cv_is_ld(cv) { return; }
     if fp {
       let fv = if cv.is_float { cv.fv } else { cv.iv as f64 };
       write_le_bytes(bytes, it.offset, if n == 4 { kconst::literal_f32_bits(fv) } else { be::f64_bits(fv) }, n);
@@ -6061,8 +6061,8 @@ fn lower_call_scalar(lo: Lowerer, e: Expr, pass_through: bool) -> i64 {
               let v = kconst::math_constant(lo.env, stem, args, ret_ty);
               if v.ok {
                 if not v.is_float { return be::iconst(lo.u, v.iv); }
-                if is_quad_ty(ret_ty) { return quad_const(lo, v.ld); }
-                if is_x87_ty(lo.env, ret_ty) { return x87_const(lo, v.ld); }
+                if is_quad_ty(ret_ty) { return quad_const(lo, kconst::cv_extended(v)); }
+                if is_x87_ty(lo.env, ret_ty) { return x87_const(lo, kconst::cv_extended(v)); }
                 return lower_expr(lo, EFloat(v.fv, "", ret_ty, expr_line(e)));
               }
             }
@@ -6859,7 +6859,7 @@ fn lower_builtin(lo: Lowerer, op: i64, args: List[Expr], ty: CType) -> i64 {
         return be::op1(u, OP_ISCONST, T_I64, lower_expr(lo, args[0]), 0, 0);
       }
     }
-    return be::iconst(u, if cv.ok and (not cv.is_addr or cv.is_str) { 1 } else { 0 });
+    return be::iconst(u, if cv.ok and (not cv.is_addr or kconst::cv_is_str(cv)) { 1 } else { 0 });
   }
   if op == BI_PREFETCH {
     let ptr = lower_expr(lo, args[0]);
@@ -7070,10 +7070,10 @@ fn lower_asm(lo: Lowerer, a: InlineAsm, fallthrough: Text) {
         lower_expr(lo, a.args[i]);
       }
     }
-    if cv.ok and cv.is_str and (ia::contains(a.constraints[i], 'i') or ia::contains(a.constraints[i], 's')) {
-      let sym = intern_bytes_const(lo, cv.str_bytes, cv.str_elem_size);
+    if cv.ok and kconst::cv_is_str(cv) and (ia::contains(a.constraints[i], 'i') or ia::contains(a.constraints[i], 's')) {
+      let sym = intern_bytes_const(lo, kconst::cv_bytes(cv), kconst::cv_elem_size(cv));
       cv.sym = be::symbol_name(u, sym);
-      cv.is_str = false;
+      cv.payload = kconst::PlainValue;
     }
     constants.push(cv);
   }

@@ -945,6 +945,36 @@ resulting executables took 1032.02 and 886.98 ms of CPU time over 13
 pairs, a 16.4% runtime gap. Simplification still accounted for 25.70 ms
 of extra wall time in the median paired steps.
 
+### Does keeping optimizer storage cost memory?
+
+Compile SQLite 3.47.2 with `-O2 -fPIC -c` and the LLVM-built release
+compiler. The first change lets one backend worker reuse its pass tables
+across functions. On this input Valgrind counted 2,519,951,553 bytes
+allocated through the heap before the change and 315,366,814 after it.
+This measures cumulative allocation. Large tables kept for later functions
+still raised peak resident memory by 6.6%.
+
+The front end can save more space than that increase. Its arena now
+returns complete pages of retired large buffers to Linux after a resize.
+Ordinary constants also used to allocate an empty byte list and an
+extended floating-point value. Only string literals and long doubles
+now carry those payloads.
+
+| C and backend | Peak RSS (KiB) | User instructions (B) | User cycles (B) |
+| --- | ---: | ---: | ---: |
+| C `6ea6425`, backend `06af7ec` | 501,592 | 7.823 | 5.851 |
+| Same C, backend `1f1eaab` | 534,948 | 7.350 | 5.291 |
+| Plus page release and compact constants | 480,576 | 7.324 | 5.221 |
+
+The table gives medians across 13 rounds using GNU time (`-f %M`) and
+27 separate rounds using `perf stat`. Each round ran all three compilers
+in shuffled order on one pinned CPU after a warmup. All objects were
+byte-identical. The median paired cycle reduction from the first to the
+last row was 9.8% (95% bootstrap interval 8.5–11.2%). The front-end
+changes alone reduced peak RSS by 10.2% and cycles by 1.8% (0.6–2.2%).
+Run `STOGIR_CC="$cc" python3 tools/check_memory.py` for the Valgrind
+checks, including a 48,000-token expansion that crosses buffer boundaries.
+
 ### Why does a series of equality tests matter?
 
 The native compiler's `x64.cfg.blocks` read the same 16-bit opcode

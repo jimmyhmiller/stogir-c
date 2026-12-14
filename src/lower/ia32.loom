@@ -229,7 +229,7 @@ fn record_source(f: Frame, e: Expr) -> k::ConstVal {
     EVar(_, id, false, false, _, _, _) => match f.records.find(id) { Some(x) => x, None => k::cv_fail() }
     _ => k::eval_addr_of(f.env, bound_expr(f.env, f.bindings, e))
   };
-  if not src.ok or not src.is_addr or src.is_str or src.addend < 0 { return k::cv_fail(); }
+  if not src.ok or not src.is_addr or k::cv_is_str(src) or src.addend < 0 { return k::cv_fail(); }
   let g = match f.globals.find(src.sym) { Some(x) => x, None => return k::cv_fail() };
   if g.is_const_sec and not g.is_tls and src.addend <= storage_bytes(f.env, g.sym_name, g.ty) - type_size(f.env, t) {
     return src;
@@ -316,7 +316,7 @@ fn compare_bound(f: Frame, op: i64, x: Expr, y: Expr) -> i64 {
 fn constant_query(f: Frame, x: Expr) -> i64 {
   let a = bound_expr(f.env, f.bindings, x);
   let v = k::eval_const(f.env, a);
-  if v.ok { return if v.is_addr and not v.is_str { 0 } else { 1 }; }
+  if v.ok { return if v.is_addr and not k::cv_is_str(v) { 0 } else { 1 }; }
   match a {
     EBin(op, l, r, _, _) if op >= BIN_EQ and op <= BIN_GE and compare_bound(f, op, l, r) >= 0 => 1
     _ => 0
@@ -337,7 +337,7 @@ fn nonnull(f: Frame, e: Expr) -> bool {
     _ => k::eval_const(f.env, e)
   };
   if not v.ok or not v.is_addr { return false; }
-  if v.is_str { return v.addend >= 0 and v.addend <= len(v.str_bytes); }
+  if k::cv_is_str(v) { return v.addend >= 0 and v.addend <= len(k::cv_bytes(v)); }
   if v.addend != 0 or not f.defs.has?(v.sym) { return false; }
   match f.tu.symbol_attrs.find(v.sym) { Some(a) => not a.weak, None => true }
 }
@@ -351,7 +351,7 @@ fn predict(f: Frame, e: Expr) -> Expr {
       EBuiltin(op, [predict(f, args[0])], t, l)
     EVar(_, _, true, false, false, ty, l) if is_floating(ty) and type_size(f.env, ty) == 8 and not f.env.strict_fp => {
       let v = fold::fp_operand(f.env, f.globals, e);
-      if v.ok and v.is_float and not v.is_ld { EFloat(v.fv, "", ty, l) } else { e }
+      if v.ok and v.is_float and not k::cv_is_ld(v) { EFloat(v.fv, "", ty, l) } else { e }
     }
     EVar(name, _, true, false, false, ty, l) if fold::small(f.env, ty) =>
       fact(f, fold::read(f.env, f.globals, k::cv_addr(name, 0), 0, ty), ty, l, e)
@@ -1314,7 +1314,7 @@ fn into_reg(f: Frame, e: Expr, reg: Text) -> Text {
   let cv = known(f, e);
   if not cv.ok or cv.is_float { return ""; }
   if cv.is_addr {
-    if cv.is_str or f.pic { return ""; }
+    if k::cv_is_str(cv) or f.pic { return ""; }
     f.asm.refs.push(cv.sym);
     return "movl ${cv.sym}{gas::plus_offset(cv.addend)},{reg}";
   }
@@ -2658,7 +2658,7 @@ fn inline_call(f: Frame, name: Text, args: List[Expr], specialized: Option[Stmt]
     if not written[param.id] and is_ptr_ty(param.ty) and is_func_ty(pointee_of(param.ty))
         and not is_volatile_ty(param.ty) and not is_atomic_object_ty(param.ty) {
       let cv = known(f, args[i]);
-      if cv.ok and cv.is_addr and not cv.is_str and cv.addend == 0 {
+      if cv.ok and cv.is_addr and not k::cv_is_str(cv) and cv.addend == 0 {
         if let Some(cb) = f.defs.find(cv.sym) {
           if cb.is_static and types_compat(f.env, cb.ty, pointee_of(param.ty)) {
             callbacks.put(param.id, cb.name);
@@ -4056,9 +4056,9 @@ fn assembly(f: Frame, a: InlineAsm) {
   let constants = List[k::ConstVal]();
   for i in 0..len(a.args) {
     let cv = known(f, a.args[i]);
-    if cv.ok and cv.is_str and (ia::contains(a.constraints[i], 'i') or ia::contains(a.constraints[i], 's')) {
-      cv.sym = string_name(f, cv.str_bytes, cv.str_elem_size);
-      cv.is_str = false;
+    if cv.ok and k::cv_is_str(cv) and (ia::contains(a.constraints[i], 'i') or ia::contains(a.constraints[i], 's')) {
+      cv.sym = string_name(f, k::cv_bytes(cv), k::cv_elem_size(cv));
+      cv.payload = k::PlainValue;
     }
     constants.push(cv);
   }
@@ -4822,7 +4822,7 @@ fn stmt(f: Frame, s: Stmt) {
               if let ECall(EVar(name, n, true, true, false, _, _), args, _, _) = items[0].expr {
                 if n != -2 {
                   let src = predicted_call(f, name, args);
-                  if src.ok and src.is_addr and not src.is_str { f.records.put(id, src); }
+                  if src.ok and src.is_addr and not k::cv_is_str(src) { f.records.put(id, src); }
                 }
               }
             }

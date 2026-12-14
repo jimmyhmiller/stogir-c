@@ -12,6 +12,13 @@ use c.pp as pp;
 use stogir_c.backend as be;
 use stogir_c.mpfr as mp;
 
+// Keep literal bytes and exact long doubles only on constants that need them.
+data ConstPayload {
+  PlainValue,
+  StringValue(bytes: List[i64], width: i64),
+  ExtendedValue(value: X80),
+}
+
 record ConstVal {
   ok: bool,
   is_float: bool,
@@ -21,29 +28,45 @@ record ConstVal {
   fv: f64,
   sym: Text,
   addend: i64,
-  str_bytes: List[i64],
-  str_elem_size: i64,
-  is_str: bool,
-  // A long double in the x87's format (x86-64), exactly; fv is then unused.
-  is_ld: bool,
-  ld: X80,
+  // ExtendedValue holds the exact x87 value in place of fv.
+  payload: ConstPayload,
   // For a complex constant the ordinary value fields hold the real part.
   imag: Option[ConstVal],
+}
+
+fn cv_is_str(v: ConstVal) -> bool {
+  match v.payload { StringValue(_, _) => true, _ => false }
+}
+
+fn cv_bytes(v: ConstVal) -> List[i64] {
+  match v.payload { StringValue(bytes, _) => bytes, _ => List[i64]() }
+}
+
+fn cv_elem_size(v: ConstVal) -> i64 {
+  match v.payload { StringValue(_, size) => size, _ => 1 }
+}
+
+fn cv_is_ld(v: ConstVal) -> bool {
+  match v.payload { ExtendedValue(_) => true, _ => false }
+}
+
+fn cv_extended(v: ConstVal) -> X80 {
+  match v.payload { ExtendedValue(x) => x, _ => x80_zero(false) }
 }
 
 fn cv_fail() -> ConstVal {
   ConstVal {
     ok: false, is_float: false, is_addr: false, iv: 0, fv: 0.0,
-    sym: "", addend: 0, str_bytes: List[i64](), str_elem_size: 1, is_str: false,
-    hi: 0, imag: None, is_ld: false, ld: x80_zero(false),
+    sym: "", addend: 0, payload: PlainValue,
+    hi: 0, imag: None,
   }
 }
 
 fn cv_int(v: i64) -> ConstVal {
   ConstVal {
     ok: true, is_float: false, is_addr: false, iv: v, fv: 0.0,
-    sym: "", addend: 0, str_bytes: List[i64](), str_elem_size: 1, is_str: false,
-    hi: 0, imag: None, is_ld: false, ld: x80_zero(false),
+    sym: "", addend: 0, payload: PlainValue,
+    hi: 0, imag: None,
   }
 }
 
@@ -132,23 +155,23 @@ fn quiet_nan() -> f64 { be::f64_from_bits(0x7ff8000000000000) }
 fn cv_float(v: f64) -> ConstVal {
   ConstVal {
     ok: true, is_float: true, is_addr: false, iv: 0, fv: v,
-    sym: "", addend: 0, str_bytes: List[i64](), str_elem_size: 1, is_str: false,
-    hi: 0, imag: None, is_ld: false, ld: x80_zero(false),
+    sym: "", addend: 0, payload: PlainValue,
+    hi: 0, imag: None,
   }
 }
 
 fn cv_ld(x: X80) -> ConstVal {
   ConstVal {
     ok: true, is_float: true, is_addr: false, iv: 0, fv: 0.0,
-    sym: "", addend: 0, str_bytes: List[i64](), str_elem_size: 1, is_str: false,
-    hi: 0, imag: None, is_ld: true, ld: x,
+    sym: "", addend: 0, payload: ExtendedValue(x),
+    hi: 0, imag: None,
   }
 }
 
 // A constant arithmetic value of type `from` as an x87 long double: exactly,
 // as every double and every 64-bit integer is one.
 fn cv_to_x80(env: TypeEnv, v: ConstVal, from: CType) -> X80 {
-  if v.is_ld { return v.ld; }
+  if let ExtendedValue(ld) = v.payload { return ld; }
   if v.is_float { return x80_from_f64(v.fv); }
   if is_int128(from) {
     let neg = v.hi < 0 and not is_unsigned_int(unqual(from));
@@ -160,7 +183,7 @@ fn cv_to_x80(env: TypeEnv, v: ConstVal, from: CType) -> X80 {
 fn cv_truth(v: ConstVal) -> bool {
   if let Some(i) = v.imag { if cv_truth(i) { return true; } }
   if v.is_addr { return true; }
-  if v.is_ld { return not x80_is_zero(v.ld); }
+  if let ExtendedValue(ld) = v.payload { return not x80_is_zero(ld); }
   if v.is_float { return v.fv != 0.0; }
   v.iv != 0 or v.hi != 0
 }
@@ -168,26 +191,37 @@ fn cv_truth(v: ConstVal) -> bool {
 fn cv_addr(sym: Text, addend: i64) -> ConstVal {
   ConstVal {
     ok: true, is_float: false, is_addr: true, iv: 0, fv: 0.0,
-    sym: sym, addend: addend, str_bytes: List[i64](), str_elem_size: 1, is_str: false,
-    hi: 0, imag: None, is_ld: false, ld: x80_zero(false),
+    sym: sym, addend: addend, payload: PlainValue,
+    hi: 0, imag: None,
   }
 }
 
 // Like the literal pool, merge only whole strings of the same element
 // width, including any embedded nulls and the final terminator.
 fn same_base(a: ConstVal, b: ConstVal) -> bool {
-  if not a.is_str and not b.is_str { return a.sym == b.sym; }
-  if not a.is_str or not b.is_str or a.str_elem_size != b.str_elem_size
-      or len(a.str_bytes) != len(b.str_bytes) { return false; }
-  for i in 0..len(a.str_bytes) { if a.str_bytes[i] != b.str_bytes[i] { return false; } }
-  true
+  if let StringValue(x, xs) = a.payload {
+    if let StringValue(y, ys) = b.payload {
+      if xs != ys or len(x) != len(y) { return false; }
+      for i in 0..len(x) { if x[i] != y[i] { return false; } }
+      return true;
+    }
+    return false;
+  }
+  not cv_is_str(b) and a.sym == b.sym
+}
+
+fn cv_offset(addr: ConstVal, delta: i64) -> ConstVal {
+  match addr.payload {
+    StringValue(bytes, width) => cv_str(bytes, width, addr.addend + delta)
+    _ => cv_addr(addr.sym, addr.addend + delta)
+  }
 }
 
 fn cv_str(bytes: List[i64], esz: i64, addend: i64) -> ConstVal {
   ConstVal {
     ok: true, is_float: false, is_addr: true, iv: 0, fv: 0.0,
-    sym: "", addend: addend, str_bytes: bytes, str_elem_size: esz, is_str: true,
-    hi: 0, imag: None, is_ld: false, ld: x80_zero(false),
+    sym: "", addend: addend, payload: StringValue(bytes, esz),
+    hi: 0, imag: None,
   }
 }
 
@@ -327,7 +361,7 @@ fn cv_cast(env: TypeEnv, v: ConstVal, from_ty: CType, to_ty: CType) -> ConstVal 
   if not v.ok { return cv_fail(); }
   if v.is_addr {
     if (match unqual(to_ty) { TyBool => true, _ => false }) {
-      if v.is_str { return cv_int(1); }
+      if cv_is_str(v) { return cv_int(1); }
       return cv_fail();
     }
     if is_ptr_ty(to_ty) or is_integer(to_ty) { return v; }
@@ -336,7 +370,7 @@ fn cv_cast(env: TypeEnv, v: ConstVal, from_ty: CType, to_ty: CType) -> ConstVal 
   if is_decimal(to_ty) or is_decimal(from_ty) { return decimal_cast(env, v, from_ty, to_ty); }
   if is_int128(to_ty) {
     if is_int128(from_ty) { return v; }
-    if v.is_float or v.is_ld {
+    if v.is_float or cv_is_ld(v) {
       let x = cv_to_x80(env, v, from_ty);
       if x80_is_nan(x) or x80_is_inf(x) { return cv_fail(); }
       let parts = x80_parts(x);
@@ -350,12 +384,12 @@ fn cv_cast(env: TypeEnv, v: ConstVal, from_ty: CType, to_ty: CType) -> ConstVal 
   if is_x87_ty(env, to_ty) { return cv_ld(narrow_x80(cv_to_x80(env, v, from_ty))); }
   let to_bool = match unqual(to_ty) { TyBool => true, _ => false };
   // §6.3.1.2: any nonzero value, however small, converts to 1.
-  if to_bool and (v.is_float or v.is_ld or is_int128(from_ty)) { return cv_int(if cv_truth(v) { 1 } else { 0 }); }
-  if v.is_ld {
-    if let TyHalf(bf) = unqual(to_ty) { return cv_float(x80_to_half(v.ld, bf)); }
+  if to_bool and (v.is_float or cv_is_ld(v) or is_int128(from_ty)) { return cv_int(if cv_truth(v) { 1 } else { 0 }); }
+  if let ExtendedValue(ld) = v.payload {
+    if let TyHalf(bf) = unqual(to_ty) { return cv_float(x80_to_half(ld, bf)); }
     let as_float = match unqual(to_ty) { TyFloat | TyFloat32 => true, _ => false };
-    if is_floating(to_ty) { return cv_float(x80_to_f64(v.ld, as_float)); }
-    return fp_integer(env, v.ld, to_ty);
+    if is_floating(to_ty) { return cv_float(x80_to_f64(ld, as_float)); }
+    return fp_integer(env, ld, to_ty);
   }
   if is_floating(to_ty) {
     if v.is_float { return rounded(v.fv, to_ty); }
@@ -398,7 +432,7 @@ fn cv_bin(env: TypeEnv, op: i64, lv: ConstVal, rv: ConstVal, lty: CType, rty: CT
     }
     return compared(op, dec::compare(a, b));
   }
-  if lv.is_ld or rv.is_ld {
+  if cv_is_ld(lv) or cv_is_ld(rv) {
     let quad = is_quad_ty(lty) or is_quad_ty(rty);
     let a = cv_to_x80(env, lv, lty);
     let b = cv_to_x80(env, rv, rty);
@@ -475,7 +509,7 @@ fn cv_complex(re: ConstVal, im: ConstVal) -> ConstVal {
 
 fn cv_neg(env: TypeEnv, x: ConstVal, t: CType) -> ConstVal {
   if is_int128(t) { return neg128(x); }
-  if x.is_ld { return cv_ld(x80_neg(x.ld)); }
+  if let ExtendedValue(ld) = x.payload { return cv_ld(x80_neg(ld)); }
   if x.is_float { return cv_float(x.fv * (0.0 - 1.0)); }
   cv_int(trunc_to_ty(env, 0 - x.iv, t))
 }
@@ -511,7 +545,7 @@ fn cv_complex_op(env: TypeEnv, op: i64, a: ConstVal, b: ConstVal, c: ConstVal, d
 // Byte reads and string builtins can inspect a function-name array
 // without losing its identity in address expressions and relocations.
 fn string_contents(env: TypeEnv, addr: ConstVal) -> ConstVal {
-  if addr.ok and addr.is_addr and not addr.is_str {
+  if addr.ok and addr.is_addr and not cv_is_str(addr) {
     if let Some(bytes) = env.function_strings.find(addr.sym) { return cv_str(bytes, 1, addr.addend); }
   }
   addr
@@ -582,13 +616,14 @@ fn literal_load(env: TypeEnv, p: Expr, off: i64, ty: CType) -> ConstVal {
 
 fn read_string(env: TypeEnv, base: ConstVal, off: i64, t: CType) -> ConstVal {
   let addr = string_contents(env, base);
-  if not addr.ok or not addr.is_str or not is_integer(t) or is_volatile_ty(t)
+  if not addr.ok or not cv_is_str(addr) or not is_integer(t) or is_volatile_ty(t)
       or is_atomic_object_ty(t) { return cv_fail(); }
   let size = type_size(env, t);
   let pos = addr.addend + off;
-  if size < 1 or size > 8 or pos < 0 or pos > len(addr.str_bytes) - size { return cv_fail(); }
+  let bytes = cv_bytes(addr);
+  if size < 1 or size > 8 or pos < 0 or pos > len(bytes) - size { return cv_fail(); }
   var value = 0;
-  for i in 0..size { value = value * 256 + addr.str_bytes[pos + size - 1 - i]; }
+  for i in 0..size { value = value * 256 + bytes[pos + size - 1 - i]; }
   cv_int(trunc_to_ty(env, value, t))
 }
 
@@ -603,16 +638,16 @@ fn fp_class(env: TypeEnv, op: i64, args: List[Expr]) -> ConstVal {
   let x = eval_const(env, args[0]);
   if not x.ok or not x.is_float { return cv_fail(); }
   let t = expr_ty(args[0]);
-  let neg = if x.is_ld { x.ld.neg } else { be::f64_bits(x.fv) < 0 };
+  let neg = if let ExtendedValue(ld) = x.payload { ld.neg } else { be::f64_bits(x.fv) < 0 };
   if op == BI_COPYSIGN or op == BI_FABS {
     var other = false;
     if op == BI_COPYSIGN {
       let y = eval_const(env, args[1]);
       if not y.ok or not y.is_float { return cv_fail(); }
-      other = if y.is_ld { y.ld.neg } else { be::f64_bits(y.fv) < 0 };
+      other = if let ExtendedValue(ld) = y.payload { ld.neg } else { be::f64_bits(y.fv) < 0 };
     }
     if neg == other { return x; }
-    if x.is_ld { return cv_ld(x80_neg(x.ld)); }
+    if let ExtendedValue(ld) = x.payload { return cv_ld(x80_neg(ld)); }
     return cv_float(be::f64_from_bits(be::f64_bits(x.fv) ^ be::bit_shl(1, 63)));
   }
   if op == BI_SIGNBIT { return cv_int(if neg { 1 } else { 0 }); }
@@ -621,7 +656,7 @@ fn fp_class(env: TypeEnv, op: i64, args: List[Expr]) -> ConstVal {
   let yes = if op == BI_ISSIGNALING { x80_is_nan(value) and (value.mant & 0x4000000000000000) == 0 }
       else if op == BI_ISNAN { x80_is_nan(value) } else if op == BI_ISFINITE { finite }
       else if op == BI_ISNORMAL {
-        let nonzero = if x.is_ld { x.ld.exp != 0 } else if is_half(t) {
+        let nonzero = if let ExtendedValue(ld) = x.payload { ld.exp != 0 } else if is_half(t) {
           let mask = match unqual(t) { TyHalf(true) => 0x7f80, _ => 0x7c00 };
           (half_bits(x.fv, t) & mask) != 0
         } else if type_size(env, t) == 4 {
@@ -824,15 +859,17 @@ fn eval_const(env: TypeEnv, e: Expr) -> ConstVal {
     ECall(EVar(name, id, true, true, false, _, _), args, _, _)
         if id == -2 and ((name == "strlen" and len(args) == 1) or (name == "strnlen" and len(args) == 2)) => {
       let ptr = string_contents(env, eval_const(env, args[0]));
-      if not ptr.ok or not ptr.is_str or ptr.addend < 0 or ptr.addend >= len(ptr.str_bytes) { return cv_fail(); }
+      if not ptr.ok or not cv_is_str(ptr) or ptr.addend < 0 { return cv_fail(); }
+      let bytes = cv_bytes(ptr);
+      if ptr.addend >= len(bytes) { return cv_fail(); }
       var limit = -1;
       if len(args) == 2 {
         let n = eval_const(env, args[1]);
         if not n.ok or n.is_float or n.is_addr { return cv_fail(); }
         limit = n.iv;
       }
-      for i in ptr.addend..len(ptr.str_bytes) {
-        if i - ptr.addend == limit or ptr.str_bytes[i] == 0 { return cv_int(i - ptr.addend); }
+      for i in ptr.addend..len(bytes) {
+        if i - ptr.addend == limit or bytes[i] == 0 { return cv_int(i - ptr.addend); }
       }
       cv_fail()
     }
@@ -841,8 +878,10 @@ fn eval_const(env: TypeEnv, e: Expr) -> ConstVal {
           ((name == "strncmp" or name == "memcmp") and len(args) == 3)) => {
       let a = string_contents(env, eval_const(env, args[0]));
       let b = string_contents(env, eval_const(env, args[1]));
-      if not a.ok or not b.ok or not a.is_str or not b.is_str or a.addend < 0 or b.addend < 0
-          or a.addend > len(a.str_bytes) or b.addend > len(b.str_bytes) { return cv_fail(); }
+      if not a.ok or not b.ok or not cv_is_str(a) or not cv_is_str(b) or a.addend < 0 or b.addend < 0 { return cv_fail(); }
+      let left = cv_bytes(a);
+      let right = cv_bytes(b);
+      if a.addend > len(left) or b.addend > len(right) { return cv_fail(); }
       var limit = -1;
       if len(args) == 3 {
         let n = eval_const(env, args[2]);
@@ -851,9 +890,9 @@ fn eval_const(env: TypeEnv, e: Expr) -> ConstVal {
       }
       var i = 0;
       while i != limit {
-        if a.addend + i >= len(a.str_bytes) or b.addend + i >= len(b.str_bytes) { return cv_fail(); }
-        let x = a.str_bytes[a.addend + i] & 255;
-        let y = b.str_bytes[b.addend + i] & 255;
+        if a.addend + i >= len(left) or b.addend + i >= len(right) { return cv_fail(); }
+        let x = left[a.addend + i] & 255;
+        let y = right[b.addend + i] & 255;
         if x != y { return cv_int(if x < y { -1 } else { 1 }); }
         if x == 0 and name != "memcmp" { break; }
         i += 1;
@@ -1004,13 +1043,13 @@ fn eval_const(env: TypeEnv, e: Expr) -> ConstVal {
         if op == UN_BITNOT { return cv_int128(be::bit_not(v.iv), be::bit_not(v.hi)); }
         return v;
       }
-      if v.ok and v.is_str and op == UN_NOT { return cv_int(0); }
+      if v.ok and cv_is_str(v) and op == UN_NOT { return cv_int(0); }
       if not v.ok or v.is_addr { return cv_fail(); }
-      if v.is_ld {
+      if let ExtendedValue(ld) = v.payload {
         return match op {
           1 => v
-          2 => cv_ld(x80_neg(v.ld))
-          3 => cv_int(if x80_is_zero(v.ld) { 1 } else { 0 })
+          2 => cv_ld(x80_neg(ld))
+          3 => cv_int(if x80_is_zero(ld) { 1 } else { 0 })
           _ => cv_fail()
         };
       }
@@ -1044,7 +1083,7 @@ fn eval_const(env: TypeEnv, e: Expr) -> ConstVal {
               and eval_const(env, l).ok and eval_const(env, r).ok => {
             let a = eval_const(env, y);
             let b = eval_const(env, n);
-            if a.ok and b.ok and a.is_addr and b.is_addr and not a.is_str and not b.is_str
+            if a.ok and b.ok and a.is_addr and b.is_addr and not cv_is_str(a) and not cv_is_str(b)
                 and a.sym == b.sym and a.addend == b.addend { return a; }
           }
           _ => {}
@@ -1093,12 +1132,10 @@ fn eval_const(env: TypeEnv, e: Expr) -> ConstVal {
           _ => 1
         };
         if op == BIN_ADD {
-          if lv.is_str { return cv_str(lv.str_bytes, lv.str_elem_size, lv.addend + rv.iv * scale); }
-          return cv_addr(lv.sym, lv.addend + rv.iv * scale);
+          return cv_offset(lv, rv.iv * scale);
         }
         if op == BIN_SUB {
-          if lv.is_str { return cv_str(lv.str_bytes, lv.str_elem_size, lv.addend - rv.iv * scale); }
-          return cv_addr(lv.sym, lv.addend - rv.iv * scale);
+          return cv_offset(lv, -rv.iv * scale);
         }
         return cv_fail();
       }
@@ -1109,11 +1146,10 @@ fn eval_const(env: TypeEnv, e: Expr) -> ConstVal {
           TyArray(elem, _, _, _, _) => type_size(env, elem)
           _ => 1
         };
-        if rv.is_str { return cv_str(rv.str_bytes, rv.str_elem_size, rv.addend + lv.iv * scale); }
-        return cv_addr(rv.sym, rv.addend + lv.iv * scale);
+        return cv_offset(rv, lv.iv * scale);
       }
       // The unknown link address cancels for offsets into one object.
-      if lv.is_addr and rv.is_addr and not lv.is_str and not rv.is_str and lv.sym == rv.sym {
+      if lv.is_addr and rv.is_addr and not cv_is_str(lv) and not cv_is_str(rv) and lv.sym == rv.sym {
         if op == BIN_LT { return cv_int(if lv.addend < rv.addend { 1 } else { 0 }); }
         if op == BIN_GT { return cv_int(if lv.addend > rv.addend { 1 } else { 0 }); }
         if op == BIN_LE { return cv_int(if lv.addend <= rv.addend { 1 } else { 0 }); }
@@ -1156,8 +1192,7 @@ fn eval_addr_of(env: TypeEnv, x: Expr) -> ConstVal {
       let bv = if is_arrow { eval_const(env, base) } else { eval_addr_of(env, base) };
       if not bv.ok or bv.is_float { return cv_fail(); }
       if not bv.is_addr { return cv_int(bv.iv + offset); }
-      if bv.is_str { cv_str(bv.str_bytes, bv.str_elem_size, bv.addend + offset) }
-      else { cv_addr(bv.sym, bv.addend + offset) }
+      cv_offset(bv, offset)
     }
     _ => cv_fail()
   }
@@ -1237,9 +1272,10 @@ fn duplicate_size(env: TypeEnv, args: List[Expr], mode: i64) -> i64 {
     let bound = eval_const(env, args[1]);
     if bound.ok and not bound.is_float and not bound.is_addr and bound.iv >= 0 { cap = bound.iv; }
   }
-  if ptr.ok and ptr.is_str and ptr.addend >= 0 {
-    for i in ptr.addend..len(ptr.str_bytes) {
-      if i - ptr.addend == cap or ptr.str_bytes[i] == 0 {
+  if ptr.ok and cv_is_str(ptr) and ptr.addend >= 0 {
+    let bytes = cv_bytes(ptr);
+    for i in ptr.addend..len(bytes) {
+      if i - ptr.addend == cap or bytes[i] == 0 {
         if len(args) == 2 and cap < 0 and i > ptr.addend {
           if (mode & SIZE_DYNAMIC) != 0 { return -1; }
           if (mode & 2) != 0 { return 1; }

@@ -66,7 +66,7 @@ fn read(env: TypeEnv, globals: Map[Text, GlobalVar], addr: k::ConstVal, off: i64
       or not (small(env, t) or is_ptr_ty(t)) { return k::cv_fail(); }
   let pos = addr.addend + off;
   let size = type_size(env, t);
-  if addr.is_str { return k::read_string(env, addr, off, t); }
+  if k::cv_is_str(addr) { return k::read_string(env, addr, off, t); }
   let g = match globals.find(addr.sym) { Some(x) => x, None => return k::cv_fail() };
   if not g.is_const_sec or g.is_tls { return k::cv_fail(); }
   // Later designators override earlier ones. Do not read across
@@ -92,9 +92,10 @@ fn read(env: TypeEnv, globals: Map[Text, GlobalVar], addr: k::ConstVal, off: i64
 // This also bounds the work for large, sparsely initialized arrays.
 fn string_length(env: TypeEnv, globals: Map[Text, GlobalVar], addr: k::ConstVal) -> i64 {
   if not addr.ok or not addr.is_addr or addr.addend < 0 { return -1; }
-  if addr.is_str {
-    for i in addr.addend..len(addr.str_bytes) {
-      if addr.str_bytes[i] == 0 { return i - addr.addend; }
+  if k::cv_is_str(addr) {
+    let bytes = k::cv_bytes(addr);
+    for i in addr.addend..len(bytes) {
+      if bytes[i] == 0 { return i - addr.addend; }
     }
     return -1;
   }
@@ -135,7 +136,7 @@ fn subst(f: Frame, e: Expr) -> Expr {
       EBuiltin(op, [subst(f, args[0])], t, l)
     EBuiltin(19, args, ty, line) => {
       let v = k::eval_const(f.env, subst(f, args[0]));
-      if v.ok and (not v.is_addr or v.is_str) { EInt(1, ty, line) } else { e }
+      if v.ok and (not v.is_addr or k::cv_is_str(v)) { EInt(1, ty, line) } else { e }
     }
     EBuiltin(21, args, _, _) if len(args) == 3 => subst(f, args[2])
     EBuiltin(21, args, ty, line) => {
@@ -260,7 +261,7 @@ fn run(f: Frame, s: Stmt) -> bool {
     // by its caller. Keep its address solely as the source of the copy.
     SReturn(Some(EDeref(p, t, _)), _) if is_record_ty(t) => {
       let src = k::eval_const(f.env, subst(f, p));
-      if not src.ok or not src.is_addr or src.is_str { return false; }
+      if not src.ok or not src.is_addr or k::cv_is_str(src) { return false; }
       let g = match f.globals.find(src.sym) { Some(x) => x, None => return false };
       if not g.is_const_sec or g.is_tls or is_volatile_ty(t) { return false; }
       f.result = src;

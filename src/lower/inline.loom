@@ -200,7 +200,7 @@ fn plan(env: TypeEnv, a: InlineAsm, id: i64, constants: List[kconst::ConstVal], 
         or (contains(c, 'N') and cv.iv >= 0 and cv.iv <= 255)
         or (contains(c, 'Z') and cv.iv >= 0 and cv.iv <= 4294967295);
     let reg = contains(c, 'X') or contains(c, 'r') or contains(c, 'q') or contains(c, 'g') or contains(c, 'Q') or contains(c, 'R');
-    if immediate and not o.write and cv.ok and not cv.is_float and not cv.is_str {
+    if immediate and not o.write and cv.ok and not cv.is_float and not kconst::cv_is_str(cv) {
       if cv.is_addr { o.imm = "{cv.sym}{gas::plus_offset(cv.addend)}"; }
       else { o.imm = "{cv.iv}"; }
       continue;
@@ -272,7 +272,7 @@ fn plan(env: TypeEnv, a: InlineAsm, id: i64, constants: List[kconst::ConstVal], 
       // gives patchable indirect calls their architectural RIP-relative form.
       if direct {
         let addr = kconst::eval_addr_of(env, e);
-        if addr.ok and addr.is_addr and not addr.is_str and len(addr.sym) > 0
+        if addr.ok and addr.is_addr and not kconst::cv_is_str(addr) and len(addr.sym) > 0
           and addr.sym[0] != '%' and addr.addend >= -2147483648 and addr.addend <= 2147483647 {
           o.imm = "{addr.sym}{gas::plus_offset(addr.addend)}";
           continue;

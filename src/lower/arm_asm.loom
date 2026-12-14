@@ -71,7 +71,7 @@ fn plan(env: TypeEnv, a: InlineAsm, id: i64, values: List[k::ConstVal]) -> ia::P
       }
       if o.reg < 0 { ia::error(p, "out of SIMD registers"); }
     } else {
-      let constant = v.ok and not v.is_float and not v.is_str;
+      let constant = v.ok and not v.is_float and not k::cv_is_str(v);
       let reg = ia::contains(c, 'p') or ia::contains(c, 'r') or ia::contains(c, 'g') or ia::contains(c, 'X');
       let immediate = ia::contains(c, 'i') or ia::contains(c, 'g') or ia::contains(c, 's')
         or ia::contains(c, 'S') or (not v.is_addr and (ia::contains(c, 'n') or (v.iv == 0 and ia::contains(c, 'Z'))

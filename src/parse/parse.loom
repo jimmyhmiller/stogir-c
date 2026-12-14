@@ -2689,7 +2689,7 @@ fn check_static_init(p: Parser, t: Token, name: Text, items: List[InitItem]) {
         p.env.reading_constants = true;
         let v = kconst::eval_const(p.env, it.expr);
         p.env.reading_constants = false;
-        if v.ok and v.is_float and not v.is_ld {
+        if v.ok and v.is_float and not kconst::cv_is_ld(v) {
           it.expr = EFloat(v.fv, "", ty, expr_line(it.expr));
           continue;
         }
@@ -4972,7 +4972,7 @@ fn try_parse_builtin(p: Parser) -> Option[Expr] {
     let x = parse_assign_expr(p);
     expect(p, ")");
     let cv = kconst::eval_const(p.env, x);
-    if cv.ok { return Some(EInt(if not cv.is_addr or cv.is_str { 1 } else { 0 }, TyInt, ln)); }
+    if cv.ok { return Some(EInt(if not cv.is_addr or kconst::cv_is_str(cv) { 1 } else { 0 }, TyInt, ln)); }
     if p.in_func { return Some(EBuiltin(BI_CONSTANT, [x], TyInt, ln)); }
     return Some(EInt(0, TyInt, ln));
   }

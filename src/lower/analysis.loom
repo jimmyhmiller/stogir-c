@@ -634,7 +634,7 @@ fn substitute(env: TypeEnv, bindings: Map[i64, Expr], queries: bool, e: Expr) ->
       let cv = kconst::eval_const(env, x);
       // i386 can prove range comparisons after applying the bindings.
       if not cv.ok and env.code_bits < 64 { return EBuiltin(BI_CONSTANT, [x], TyInt, l); }
-      EInt(if cv.ok and (not cv.is_addr or cv.is_str) { 1 } else { 0 }, TyInt, l)
+      EInt(if cv.ok and (not cv.is_addr or kconst::cv_is_str(cv)) { 1 } else { 0 }, TyInt, l)
     }
     EBuiltin(op, args, t, l) if op == BI_FFS or op == BI_POPCNT or op == BI_CTZ or op == BI_CLZ or op == BI_BSWAP =>
       EBuiltin(op, [substitute(env, bindings, queries, args[0])], t, l)
