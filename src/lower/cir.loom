@@ -2223,6 +2223,16 @@ fn has_iterations(lo: Lowerer, start: i64, limit: i64, remaining: i64, count: i6
   ok
 }
 
+fn vector_stores(lo: Lowerer, p: vec::Plan, expr: Expr, off: i64, group: i64, filled: i64) {
+  let u = lo.u;
+  let at = be::op2(u, OP_ADD, T_I64, vector_pointer(lo, p.dest), off, 0, 0);
+  for k in 0..(group / 16) {
+    let value = if filled >= 0 { filled } else if p.words { vector_word(lo, p, expr, off, k * 16, false) }
+                else { vector_fp(lo, p, expr, off, k * 16) };
+    be::store_mem(u, at, value, k * 16, 16, false);
+  }
+}
+
 // Consume a multiple of a whole vector group. The ordinary scalar loop
 // below handles short inputs, unsafe overlaps, and any remaining elements.
 fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Option[Expr], body: Stmt) -> LoopCoverage {
@@ -2250,7 +2260,9 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
   let reduction = p.bytes == 1 or p.combine != 0;
   // Four vectors amortize the loop branch without spilling on common
   // two-stream loops. Use fewer when many streams compete for registers.
-  let group = if len(p.sources) <= 2 { 64 } else { 32 };
+  let gate = if p.words and not reduction and len(p.sources) <= 2 { vec::store_gate(p.expression) } else { None };
+  let split = match gate { Some(_) => true, None => false };
+  let group = if not split and len(p.sources) <= 2 { 64 } else { 32 };
   let lanes = group / p.bytes;
   let start = vector_pointer(lo, index);
   let limit = be::addi(u, lower_expr(lo, p.bound), if p.inclusive { 1 } else { 0 });
@@ -2321,7 +2333,24 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
   var guarded = false;
   for f in factors { if vec::comparison(f) { guarded = true; } }
   var filled = -1;
-  if fill or guarded {
+  if let Some(g) = gate {
+    // The alias check covers every source used by either version.
+    // Both leave the original scalar remainder to process the tail.
+    let pre = be::new_block(u);
+    let off_head = be::new_block(u);
+    be::condbr(u, ok, pre, tail);
+    be::set_block(u, pre);
+    be::condbr(u, lower_expr(lo, g.flag), head, off_head);
+    be::set_block(u, off_head);
+    let cur = be::use_var(u, iter);
+    let off = be::op2(u, OP_MUL, T_I64, cur, be::iconst(u, 4), 0, 0);
+    let value = vec::fold_word(lo.env, p, g.no, lo.taken);
+    vector_stores(lo, p, value, off, group, -1);
+    let next = be::addi(u, cur, lanes);
+    be::def_var(u, iter, next);
+    be::condbr(u, be::op2(u, OP_ICMP, T_I64, next, end, P_NE, 0), off_head, done);
+    p.expression = g.yes;
+  } else if fill or guarded {
     let pre = be::new_block(u);
     be::condbr(u, ok, pre, tail);
     be::set_block(u, pre);
@@ -2361,12 +2390,7 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
       be::def_var(u, s, be::op2(u, update, T_V128, be::use_var(u, s), partial, 0, 0));
     }
   } else {
-    let at = be::op2(u, OP_ADD, T_I64, vector_pointer(lo, p.dest), off, 0, 0);
-    for k in 0..(group / 16) {
-      let value = if fill { filled } else if p.words { vector_word(lo, p, p.expression, off, k * 16, false) }
-                  else { vector_fp(lo, p, p.expression, off, k * 16) };
-      be::store_mem(u, at, value, k * 16, 16, false);
-    }
+    vector_stores(lo, p, p.expression, off, group, filled);
   }
   be::def_var(u, iter, next);
   let more = be::op2(u, OP_ICMP, T_I64, next, end, P_NE, 0);

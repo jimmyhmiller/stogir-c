@@ -1189,6 +1189,46 @@ fn invariant_tree(e: Expr, depth: i64) -> bool {
   }
 }
 
+// Specialize a word store when a fixed bit determines whether an
+// entire multiply is needed. Keep the two versions within the usual
+// unroll budget and only look one level below the outer operation.
+record StoreGate {
+  flag: Expr,
+  yes: Expr,
+  no: Expr,
+}
+
+fn gated_product(e: Expr) -> Option[StoreGate] {
+  if let EBin(op, x, y, _, ln) = e {
+    if op != BIN_MUL { return None; }
+    let left = invariant_tree(x, 6);
+    if left == invariant_tree(y, 6) { return None; }
+    let k = if left { x } else { y };
+    let value = if left { y } else { x };
+    if literal(k) >= 0 or possible_bits(k) != 1 { return None; }
+    if let EBin(mul, a, b, _, _) = value {
+      if mul == BIN_MUL and possible_bits(a) > 1 and possible_bits(b) > 1 {
+        return Some(StoreGate { flag: k, yes: value, no: EInt(0, TyUInt, ln) });
+      }
+    }
+  }
+  None
+}
+
+fn store_gate(e: Expr) -> Option[StoreGate] {
+  if let EBin(op, x, y, ty, ln) = e {
+    if op == BIN_MUL { return gated_product(e); }
+    if not word_op(op) { return None; }
+    if let Some(g) = gated_product(x) {
+      return Some(StoreGate { flag: g.flag, yes: EBin(op, g.yes, y, ty, ln), no: EBin(op, g.no, y, ty, ln) });
+    }
+    if let Some(g) = gated_product(y) {
+      return Some(StoreGate { flag: g.flag, yes: EBin(op, x, g.yes, ty, ln), no: EBin(op, x, g.no, ty, ln) });
+    }
+  }
+  None
+}
+
 // Bitwise reductions commute with fixed shifts and AND masks. The
 // vector prefix always contains a positive even number of words. For
 // XOR, a fixed XOR cancels and each bit forced by OR cancels to zero.

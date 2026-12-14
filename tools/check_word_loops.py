@@ -58,6 +58,14 @@ LOW_PRODUCTS = tuple(product((0, 1, 14, 15, 16, 17, 20, 23, 30, 31),
                              ("*", "+", "-", "^", "&", "|"), (0, 1, 16, 31),
                              (False, True), (False, True), (False, True),
                              ("seed", "x[i]", "620666361u", "(y[i] ^ seed)")))
+STORE_OPS = ((None, False, None),) + tuple(product(("+", "-", "^", "&", "|", "*"),
+                                                 (False, True),
+                                                 ("x[i]", "(y[i] ^ seed)", "(x[i] - y[i])", "seed")))
+STORE_GATES = tuple(product(STORE_OPS,
+                            ("(seed & 1u)", "(seed >> 31)", "(uint32_t)(seed > 1u)",
+                             "((seed ^ 5u) & 1u)", "(seed & 3u)", "(seed >> 30)",
+                             "(x[i] & 1u)", "(y[i] >> 31)"),
+                            (False, True), (False, True), (1, 14, 30)))
 
 
 def prefix(seed):
@@ -158,6 +166,15 @@ def selector(seed):
 
 
 def kernel(seed, family):
+    if family == "store-gates":
+        (op, order, rest), gate, flip, swap, shift = STORE_GATES[seed % len(STORE_GATES)]
+        x, y = ("x[i]", "y[i]") if flip else ("y[i]", "x[i]")
+        part = f"(({x} & seed) * ({y} >> {shift}))"
+        value = f"({gate} * {part})" if swap else f"({part} * {gate})"
+        if op:
+            a, b = (rest, value) if order else (value, rest)
+            value = f"({a} {op} {b})"
+        return Kernel("map", value)
     if family == "low-products":
         shift, op, right, shared, swap, store, factor = LOW_PRODUCTS[seed % len(LOW_PRODUCTS)]
         x = "(x[i] * y[i])"
@@ -339,7 +356,7 @@ def main():
                       families=("expressions", "pressure", "sums", "comparisons", "bounds",
                                 "demand", "fixed", "gated", "shift-tests", "shift-runs",
                                 "selectors", "wrap", "thresholds", "prefixes", "masks", "carry",
-                                "partitions", "shift-pairs", "bit-folds", "low-products"))
+                                "partitions", "shift-pairs", "bit-folds", "low-products", "store-gates"))
 
 
 if __name__ == "__main__":

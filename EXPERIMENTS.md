@@ -1479,6 +1479,36 @@ python3 tools/check_word_loops.py --family low-products --seed 0 --cases 7680 \
   --i386 --arm64 "$SYSROOT"
 ```
 
+### When can a store loop skip a product?
+
+In seed 1598245 the low bit of `seed` multiplies a product of two
+changing factors. The vector loop used to compute both multiplies
+on every iteration. Testing the bit once makes the product disappear
+when it is zero. With the bit set, the loop needs just the product.
+Each version handles two vectors at a time, sharing the original
+overlap check and scalar tail. A factor such as `seed & 3u` or
+`y[i] >> 31` cannot serve as that fixed flag.
+
+At 20,300 calls and 23 rounds per layout, the loop fell from 16.82
+to 10.82 ms on x86-64. Clang 20 took 12.17 ms. The new Stogir code
+ranged from 0.71 to 1.04 times Clang's time by offset. A separate
+run with 4,099 elements held the bit fixed throughout the process.
+The change saved 0.63 ms with the bit set and 9.05 ms with it clear.
+
+```sh
+mkdir -p out
+PYTHONPATH=tools python3 - <<'PY' > out/store-gate.json
+import json
+from fuzz_perf import generate
+print(json.dumps({1598245: generate(1598245).record()}))
+PY
+python3 tools/fuzz_perf.py --cc out/bin/stogir-cc --baseline "$BEFORE" \
+  --clang clang-20 --reps 20300 --confirm 23 --perf \
+  --replay out/store-gate.json --out out/store-gate
+python3 tools/check_word_loops.py --family store-gates --seed 0 --cases 4704 \
+  --i386 --arm64 "$SYSROOT"
+```
+
 ### Check correctness on a larger sample
 
 ```sh
