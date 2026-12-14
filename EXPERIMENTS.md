@@ -1214,7 +1214,7 @@ both required and possible bits through unsigned arithmetic and combines
 comparisons of the same operands. It bounds the depth of each query.
 On x86-64 a product shifted left by at least 16 only needs the low
 halfword of each 32-bit product. The backend uses `pmullw` when no other
-use needs the full product. Run `z3 tools/word_facts.smt2` for twenty-one
+use needs the full product. Run `z3 tools/word_facts.smt2` for twenty-two
 bit-vector checks. All should print `unsat`. The cross-target checker
 below tests generated code, including the scalar tails and whole arrays.
 
@@ -1304,6 +1304,37 @@ four code offsets on x86-64. The baseline used C `a54dfdb` and backend
 | 208810 | 12.22 | 7.99 | 7.97 | 7.48 |
 | 208723 | 6.72 | 6.70 | 4.64 | 4.71 |
 
+### When does a comparison need the whole word?
+
+For an unsigned comparison `v < k`, a boundary divisible by four makes
+the low two bits of `v` irrelevant. In seed 772453 the loop compares
+`y ^ (x & (seed == k))` with `k = 3613540140u`. The second term can
+only flip bit zero. Removing it saves the entire load of `x`. For
+`v <= k`, use the boundary `k + 1` in 33 bits. Equality can observe
+every bit, and an addition can carry into the bits being compared.
+
+Seed 771199 adds `(y == x) < (x == k)` to a running count. This needs
+`x == k` and `y != k`. Full vector masks are zero or minus one, so a
+signed comparison can combine two masks when one is inverted. Reusing
+the guard's constant in both equalities also lets them run independently.
+
+| Change to seed 771199 | Median CPU ms | Million retired instructions |
+| --- | ---: | ---: |
+| Before | 6.88 | 190.93 |
+| Compare masks | 5.70 | 168.87 |
+| Also substitute the constant | 5.12 | 152.36 |
+| Clang 20 | 5.10 | 168.22 |
+
+These runs used 21,500 calls, 23 shuffled rounds at four offsets and
+the same driver. In the same experiment, 772453 took 7.57 ms before
+and 4.89 ms after, against 5.04 ms for Clang. In a separate 15-round
+replay of 32 saved reductions with 15,000 calls, only these two objects
+changed. The worst median went from 1.508× to 1.144× Clang and the
+median across all 32 moved from 0.954× to 0.960×. Individual offsets
+can still be slower. Use `--original` to check the complete inputs
+separately. For example, the original 772539 still took 3.41× Clang's
+time even though its reduction took 0.80×.
+
 The generator exercises all comparison orders and both sides of
 power-of-two boundaries, including pairs that use different inputs.
 It also includes two-bit factors and comparisons against unrelated
@@ -1318,6 +1349,7 @@ python3 tools/check_word_loops.py --family shift-tests --cases 10416 --i386 --ar
 python3 tools/check_word_loops.py --family shift-runs --cases 32768 --i386 --arm64 "$SYSROOT"
 python3 tools/check_word_loops.py --family selectors --seed 49152 --cases 32768 --i386 --arm64 "$SYSROOT"
 python3 tools/check_word_loops.py --family wrap --seed 0 --cases 7776 --i386 --arm64 "$SYSROOT"
+python3 tools/check_word_loops.py --family thresholds --seed 0 --cases 13824 --i386 --arm64 "$SYSROOT"
 ```
 
 ### Check correctness on a larger sample

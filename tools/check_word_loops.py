@@ -33,6 +33,31 @@ WRAP = tuple(product(("+", "-", "^"), TESTS, (True, False), (True, False),
                      ("y[i]", "seed", "0u", "1u", "2u", "0x7fffffffu",
                       "0x80000000u", "4294967295u", "(x[i] + 1u)"),
                      ("x[i]", "seed", None)))
+THRESHOLDS = tuple(product(range(32), TESTS, (False, True), (0, 1, 0xb3570593),
+                           (0, 1), ("^", "|", "&", "+", "-", "bit")))
+
+
+def threshold(seed):
+    shift, test, swap, base, extra, op = THRESHOLDS[seed % len(THRESHOLDS)]
+    # Place the unsigned boundary at a multiple of 2^shift. Vary the
+    # low bits alone and then include the first bit that can matter.
+    limit = (base << shift) & 0xffffffff
+    upper = test in (">", "<=") if not swap else test in ("<", ">=")
+    n = (limit - int(upper)) & 0xffffffff
+    mask = (1 << (shift + extra)) - 1
+    # Center a stream on the boundary. Arithmetic can carry into a
+    # significant bit even when the second operand cannot reach it.
+    x = f"(x[i] + {limit}u)"
+    y = f"((y[i] ^ seed) & {mask}u)"
+    if op == "bit":
+        bit = "(uint32_t)(seed == 0u)"
+        value = f"({x} ^ (y[i] & ({bit} << {shift if extra else 0})))"
+    elif op == "&":
+        value = f"({x} & ({y} | {0xffffffff ^ mask}u))"
+    else:
+        value = f"({x} {op} {y})"
+    a, b = (f"{n}u", value) if swap else (value, f"{n}u")
+    return Kernel("map", f"(uint32_t)({a} {test} {b})")
 
 
 def selector(seed):
@@ -61,6 +86,8 @@ def selector(seed):
 
 
 def kernel(seed, family):
+    if family == "thresholds":
+        return threshold(seed)
     if family == "wrap":
         op, test, flip, swap, x, y, other = WRAP[seed % len(WRAP)]
         a, b = (y, x) if flip else (x, y)
@@ -137,7 +164,8 @@ def program(seeds, family="expressions"):
     names = ", ".join(f"fn{i}" for i in range(len(seeds)))
     sizes = ", ".join(map(str, SIZES))
     values = ", ".join(f"{v}u" for v in SEEDS)
-    pattern = "((i & 1 ? 0x80000000u : 0u) + i / 2 - 5u)" if family == "bounds" else "(a | 1u)"
+    pattern = ("((i & 1 ? 0x80000000u : 0u) + i / 2 - 5u)"
+               if family in ("bounds", "thresholds") else "(a | 1u)")
     return "\n".join(kernels) + f"""
 #include <stdio.h>
 typedef uint32_t (*Fn)(uint32_t *, const uint32_t *, size_t, uint32_t);
@@ -198,7 +226,7 @@ def main():
     check_batches.run(__doc__, check, "loops", len(SEEDS) * len(SIZES),
                       families=("expressions", "pressure", "sums", "comparisons", "bounds",
                                 "demand", "fixed", "gated", "shift-tests", "shift-runs",
-                                "selectors", "wrap"))
+                                "selectors", "wrap", "thresholds"))
 
 
 if __name__ == "__main__":

@@ -288,6 +288,13 @@ fn limited_bits(e: Expr, depth: i64) -> WordBits {
 
 fn possible_bits(e: Expr) -> i64 { word_bits(e).may }
 
+fn inverted_comparison(e: Expr) -> bool {
+  match e {
+    EBin(op, _, _, _, _) => op == BIN_NE or op == BIN_LE or op == BIN_GE
+    _ => false
+  }
+}
+
 // A comparison is already a zero or one. Preserve its mask form for
 // a surrounding reduction or a conditionally selected product.
 fn invert_test(e: Expr) -> Expr {
@@ -420,6 +427,10 @@ fn below(env: TypeEnv, p: Plan, x: Expr, y: Expr, taken: List[bool], ln: i64) ->
     // x < bit holds exactly when x == 0 and bit == 1. Multiplying
     // by a comparison uses its full-width mask in the vector loop.
     let op = if comparison(zero) or comparison(y) { BIN_MUL } else { BIN_BAND };
+    // In (y == x) < (x == n), both comparisons can use n directly.
+    if comparison(zero) and comparison(y) {
+      if let Some(v) = fixed_test(p, op, y, zero, taken, ln) { return Some(v); }
+    }
     return Some(EBin(op, zero, y, TyUInt, ln));
   }
   None
@@ -519,9 +530,11 @@ fn gated_test(p: Plan, op: i64, product: Expr, y: Expr, reverse: bool, taken: Li
   None
 }
 
-// (x == n) & f(x, seed) can use f(n, seed) for the whole loop.
-// With OR this only works for predicates. Bits above bit zero of
-// a general word still matter even when x != n is true.
+// (x == n) & f(x, y) can use f(n, y). For invariant y this hoists
+// the whole expression. Otherwise specialize comparisons to allow
+// them to run in parallel with the guard using its constant.
+// With OR this only works for predicates. A general word's high
+// bits still matter even when x != n is true.
 fn fixed_test(p: Plan, op: i64, guard: Expr, test: Expr, taken: List[bool], ln: i64) -> Option[Expr] {
   if let EBin(eq, x, n, _, _) = guard {
     let needs_equal = op == BIN_BAND or op == BIN_MUL;
@@ -530,7 +543,7 @@ fn fixed_test(p: Plan, op: i64, guard: Expr, test: Expr, taken: List[bool], ln: 
     if let EBin(cmp, a, b, ty, line) = test {
       let swap = same_word(p, x, b, taken);
       if not swap and not same_word(p, x, a, taken) { return None; }
-      if not invariant_tree(if swap { a } else { b }, 6) { return None; }
+      if not comparison(test) and not invariant_tree(if swap { a } else { b }, 6) { return None; }
       let fixed = if swap { EBin(cmp, a, n, ty, line) } else { EBin(cmp, n, b, ty, line) };
       return Some(EBin(op, guard, fixed, TyUInt, ln));
     }
@@ -779,9 +792,19 @@ fn shift_run(env: TypeEnv, p: Plan, e: Expr, taken: List[bool], want: i64, ln: i
   Some(EBin(BIN_BAND, shifted, EInt(mask, TyUInt, ln), TyUInt, ln))
 }
 
+// For unsigned x < n and x >= n, the low zero bits of n cannot
+// affect the answer. The other two orderings split at n + 1.
+// Both ends of the range (0 and 2^32) give a constant result.
+fn comparison_bits(op: i64, n: i64, reverse: bool) -> i64 {
+  if n < 0 or op == BIN_EQ or op == BIN_NE { return 4294967295; }
+  let advance = op == BIN_GT or op == BIN_LE;
+  let limit = if advance != reverse { n + 1 } else { n };
+  if limit == 0 or limit == 4294967296 { return 0; }
+  4294967296 - (limit & (0 - limit))
+}
+
 // The parent observes only the bits in want. Propagate that mask through
-// shifts, bitwise operators and arithmetic. Only comparisons may depend
-// on all bits of either input.
+// shifts, bitwise operators, arithmetic and comparisons with constants.
 fn fold_bits(env: TypeEnv, p: Plan, e: Expr, taken: List[bool], want: i64) -> Expr {
   if want == 0 or ((want & 1) == 0 and comparison(e)) { return EInt(0, TyUInt, expr_line(e)); }
   match e {
@@ -794,23 +817,25 @@ fn fold_bits(env: TypeEnv, p: Plan, e: Expr, taken: List[bool], want: i64) -> Ex
       if op == BIN_SHL or op == BIN_SHR {
         if let Some(v) = shift_run(env, p, e, taken, want, ln) { return v; }
       }
+      let cmp = comparison(e);
       let bitwise = op == BIN_BAND or op == BIN_BOR or op == BIN_BXOR;
       let need = if op == BIN_SHL { want >> shift_count(b) }
                  else if op == BIN_SHR { (want << shift_count(b)) & 4294967295 }
-                 else if bitwise { want } else if comparison(e) { 4294967295 } else { low_bits(want) };
+                 else if bitwise { want } else if cmp { 4294967295 } else { low_bits(want) };
       // A known zero in AND or a known one in OR fixes that bit.
       // Use the simplified left operand to decide what the right
       // must keep, so the two sides cannot both drop a required bit.
-      let left_need = if op == BIN_BAND { need & possible_bits(b) }
+      let left_need = if cmp { comparison_bits(op, literal(b), false) }
+                      else if op == BIN_BAND { need & possible_bits(b) }
                       else if op == BIN_BOR { need & (4294967295 ^ word_bits(b).must) } else { need };
       let x = fold_bits(env, p, a, taken, left_need);
       let right_need = if op == BIN_SHR or op == BIN_SHL { 4294967295 }
+                       else if cmp and literal(b) < 0 { comparison_bits(op, literal(x), true) }
                        else if op == BIN_BAND { need & possible_bits(x) }
                        else if op == BIN_BOR { need & (4294967295 ^ word_bits(x).must) } else { need };
       let y = fold_bits(env, p, b, taken, right_need);
       let l = literal(x);
       let r = literal(y);
-      let cmp = comparison(e);
       let same = (cmp or op == BIN_ADD) and same_word(p, x, y, taken);
       // Equal operands give the same comparison result as two zeroes.
       if (l >= 0 and r >= 0) or (cmp and same) {

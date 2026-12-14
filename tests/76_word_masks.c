@@ -183,6 +183,20 @@ KEEP void wrapped(unsigned *out, const unsigned *x, const unsigned *y,
                | ((unsigned)(x[i] - y[i] > y[i]) << 5);
 }
 
+// Check both orders at an aligned boundary. The low two bits cannot
+// change the order, but they affect equality and can cause a carry.
+KEEP void boundaries(unsigned *out, const unsigned *x, const unsigned *y,
+                     unsigned m, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        out[i] = (unsigned)(((x[i] & (unsigned)(m == 0)) ^ y[i]) < 4u)
+               | ((unsigned)(3u < ((x[i] & 3u) ^ y[i])) << 1)
+               | ((unsigned)(((x[i] & 7u) ^ y[i]) <= 3u) << 2)
+               | ((unsigned)(((x[i] & 3u) + y[i]) >= 4u) << 3)
+               | ((unsigned)(((x[i] & 3u) ^ y[i]) == 4u) << 4)
+               | ((unsigned)((unsigned)(x[i] == y[i]) < (unsigned)(x[i] == 1u)) << 5)
+               | (((unsigned)(y[i] == 2u) & (unsigned)(x[i] != y[i])) << 6);
+}
+
 int main(void) {
     static const unsigned zeros[80] = {0};
     const unsigned edge[] = {0, 1, 2, 3, 7, 0x7fffffffu, 0x80000000u, ~1u, ~0u};
@@ -240,6 +254,16 @@ int main(void) {
                 unsigned expected = 3u * (v > ~m) + 4u * (v >= m) + 8u * (w < v)
                                   + 16u * (v <= ~w) + 32u * (v - w > w);
                 if (out[i] != expected) return 30;
+            }
+            boundaries(out, x, y, m, n);
+            if (out[n] != 123) return 31;
+            for (size_t i = 0; i < n; ++i) {
+                unsigned v = a[i], w = b[i];
+                unsigned expected = (w < 4) + 2u * (w >= 4)
+                                  + 4u * ((w ^ (v & 7)) < 4) + 8u * (w + (v & 3) >= 4)
+                                  + 16u * ((w ^ (v & 3)) == 4) + 32u * (v == 1 && w != 1)
+                                  + 64u * (w == 2 && v != 2);
+                if (out[i] != expected) return 32;
             }
             predicates(out, x, y, m, n);
             if (out[n] != 123) return 25;

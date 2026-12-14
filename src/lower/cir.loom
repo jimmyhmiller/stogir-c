@@ -2051,10 +2051,17 @@ fn vector_word(lo: Lowerer, p: vec::Plan, e: Expr, off: i64, disp: i64, mask: bo
         if left and right {
           // Products of predicates are conjunctions. Keep full masks
           // through the whole tree, including counts and reductions.
-          let a = vector_word(lo, p, x, off, disp, true);
-          let b = vector_word(lo, p, y, off, disp, true);
-          let code = if op == BIN_BXOR { OP_VXOR } else if op == BIN_BOR { OP_VOR } else { OP_VAND };
-          let bits = be::op2(u, code, T_V128, a, b, 0, 0);
+          // For full masks, false is 0 and true is -1. Thus
+          // !a && b is exactly the signed comparison a > b.
+          let both = op == BIN_MUL or op == BIN_BAND;
+          let flip_x = both and vec::inverted_comparison(x);
+          let flip_y = both and not flip_x and vec::inverted_comparison(y);
+          let a = vector_word(lo, p, if flip_x { vec::invert_test(x) } else { x }, off, disp, true);
+          let b = vector_word(lo, p, if flip_y { vec::invert_test(y) } else { y }, off, disp, true);
+          let code = if flip_x or flip_y { OP_VCGT32 }
+                     else if op == BIN_BXOR { OP_VXOR } else if op == BIN_BOR { OP_VOR } else { OP_VAND };
+          let bits = if flip_y { be::op2(u, code, T_V128, b, a, 0, 0) }
+                     else { be::op2(u, code, T_V128, a, b, 0, 0) };
           return if mask { bits } else { be::op2(u, OP_VAND, T_V128, bits, word_vector(lo, 1), 0, 0) };
         }
         if op == BIN_MUL and (left or right) {
@@ -2092,7 +2099,7 @@ fn vector_word(lo: Lowerer, p: vec::Plan, e: Expr, off: i64, disp: i64, mask: bo
             be::op2(u, OP_VCGT32, T_V128, left, right, 0, 0)
           }
         };
-        let invert = op == BIN_NE or op == BIN_LE or op == BIN_GE;
+        let invert = vec::inverted_comparison(e);
         if mask {
           if invert { be::op2(u, OP_VXOR, T_V128, test, word_vector(lo, -1), 0, 0) } else { test }
         } else {

@@ -174,10 +174,12 @@
 (check-sat)
 (pop)
 
-; A one-bit word selects either zero or the other factor.
+; Negated predicates can use signed comparison on their full masks.
 (push)
 (assert (bvule a #x00000001))
-(assert (distinct (bvmul a b) (bvand (bvneg a) b)))
+(assert (bvule b #x00000001))
+(assert (distinct (bvneg (bvand (bvxor a #x00000001) b))
+                  (bvneg (bit (bvsgt (bvneg a) (bvneg b))))))
 (check-sat)
 (pop)
 
@@ -199,5 +201,15 @@
 (assert (or (distinct (bvult (bvadd a b) a) (bvugt a (bvnot b)))
             (distinct (bvult (bvadd a b) a) (bvugt b (bvnot a)))
             (distinct (bvult a (bvsub a b)) (bvult a b))))
+(check-sat)
+(pop)
+
+; The bit at the lowest set position of the boundary and all higher
+; bits determine an unsigned ordering. A zero boundary needs no bits.
+(define-fun significant ((t W)) W (bvneg (bvand t (bvneg t))))
+(define-fun agree ((t W)) Bool (= (bvand a (significant t)) (bvand c (significant t))))
+(push)
+(assert (or (and (agree b) (distinct (bvult a b) (bvult c b)))
+            (and (agree (bvadd b #x00000001)) (distinct (bvule a b) (bvule c b)))))
 (check-sat)
 (pop)
