@@ -9,6 +9,7 @@ import sys
 import tempfile
 
 import check_interposition
+import check_sibling_calls
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STOGIR_CC = os.getenv("STOGIR_CC", os.path.join(ROOT, "out", "bin", "stogir-cc"))
@@ -288,8 +289,10 @@ def test_inlining(flags=()):
         return True, "SKIP inline policy (requires Linux x86-64)"
     try:
         check_interposition.check([STOGIR_CC, *flags], [CLANG, *flags])
+        if not flags:
+            check_sibling_calls.check([STOGIR_CC], [CLANG])
     except (subprocess.SubprocessError, RuntimeError) as exc:
-        return False, f"FAIL public inline policy {flags}\n{exc}"
+        return False, f"FAIL inlining or sibling calls {flags}\n{exc}"
     src = os.path.join(TESTS_DIR, "gnu", "inline-policy.c")
     with tempfile.TemporaryDirectory() as td:
         binary = os.path.join(td, "inline")

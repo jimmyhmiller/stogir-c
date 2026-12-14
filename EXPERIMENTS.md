@@ -460,6 +460,32 @@ and identical rounded instruction counts. On SQLite 3.47.2 the stock
 `trigger` driver creates `z1` and `z2` and tries inserting into `t1` and
 `t2`. The Clang reference fails before the timing comparison.
 
+### What do sibling calls save?
+
+SQLite wraps several functions that return a status in functions returning
+`void`. On x86-64 and AArch64, eligible wrappers can jump to the callee
+and let it return directly to their caller. Compare against the preceding
+backend with `--no-semantic-interposition` and
+`--group mutex=pthreadMutexEnter,pthreadMutexLeave`. The change affected
+15 of 1,444 SQLite functions on x86-64.
+
+| Workload | M instructions saved | M cycles saved, fixed | M cycles saved, free |
+| --- | ---: | ---: | ---: |
+| `orm` | 5.67 | 3.67 | 3.78 |
+| `main` | 3.34 | 5.62 | −0.43 |
+| `fp` | 3.71 | −10.52 | 11.18 |
+
+Across 31 rounds and four placements, only `orm` improved consistently
+with both layouts. Changing just the two mutex wrappers saved 3.59 M
+cycles. Putting the original pair back cost 4.27 M. The other two workloads
+illustrate why an instruction count alone can't establish a speedup.
+
+The caller must keep its frame if a local address escaped. Even a callee
+with no arguments can read a local through a global pointer. The regression
+in `tests/visibility/sibling-calls.c` publishes such a pointer and calls a
+separately compiled function that uses its own stack before reading it.
+It checks both returning and discarding the result.
+
 ## Find and reduce slow loops
 
 ```sh

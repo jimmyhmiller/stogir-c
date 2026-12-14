@@ -141,6 +141,7 @@ record TypeEnv {
   fixed_registers: i64,  // physical registers reserved throughout the translation unit
   branch_thunk: i64,
   no_jump_tables: bool,
+  no_sibling_calls: bool,
   return_thunk: bool,
   function_alignment: i64,
   entry_nops: i64,
@@ -227,6 +228,7 @@ fn new_type_env(is_x64: bool, char_signed: bool) -> TypeEnv {
     fixed_registers: 0,
     branch_thunk: 0,
     no_jump_tables: false,
+    no_sibling_calls: false,
     return_thunk: false,
     function_alignment: 0,
     entry_nops: 0,

@@ -270,6 +270,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
   if tu.env.omit_frame { be::omit_frame_pointer(u); }
   if tu.env.fixed_registers != 0 { be::fixed_registers(u, tu.env.fixed_registers); }
   if tu.env.no_jump_tables { be::no_jump_tables(u); }
+  if tu.env.no_sibling_calls { be::no_sibling_calls(u); }
   if no_sse { be::no_implicit_simd(u); }
   if tu.env.arm_pac != 0 { be::return_signing(u, tu.env.arm_pac); }
   if x64 and tu.env.code_bits == 64 and (opt >= 2 or (kernel_model and opt == 1)) {
@@ -990,7 +991,7 @@ fn scan_tail_acc_stmt(s: Stmt, fname: Text, nparams: i64, found_op: List[i64]) -
 }
 
 fn detect_tail_acc_op(lo: Lowerer, f: FuncDef, taken: List[bool]) -> i64 {
-  if lo.opt < 2 or f.is_variadic or f.returns_twice or len(f.addr_labels) > 0 { return 0; }
+  if lo.opt < 2 or lo.env.no_sibling_calls or f.is_variadic or f.returns_twice or len(f.addr_labels) > 0 { return 0; }
   if not is_integer(f.ret_ty) or cir_ty_of(f.ret_ty) != T_I64 { return 0; }
   for lv in f.locals {
     if lv.is_vla or taken[lv.id] or aggregate_storage(lv.ty) { return 0; }
@@ -7138,8 +7139,8 @@ fn lower_asm(lo: Lowerer, a: InlineAsm, fallthrough: Text) {
   let sym = be::sym_fresh_local(u, ".Lstogir_asm{id}");
   state.fragments.put(sym, frag);
   be::keep_branches(u);
-  // Model the label index as a result even when unused. This keeps the
-  // call boundary in the current frame before a void return.
+  // The result is the chosen label for asm goto. The local undefined
+  // symbol and keep_branches preserve a call site even for a void return.
   let results = List[i64]();
   results.push(T_I64);
   let result = be::call(u, sym, -1, args, flags, results, false);

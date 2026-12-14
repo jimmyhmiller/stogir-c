@@ -691,6 +691,10 @@
   (set! (.no-implicit-simd (.ta (get-unit h))) true)
   0)
 
+(defn no-sibling-calls [(h i64)] (-> void)
+  (set! (.no-sibling-calls (.ta (get-unit h))) true)
+  0)
+
 (defn no-jump-tables [(h i64)] (-> void)
   (set! (.no-jump-tables (.ta (get-unit h))) true)
   0)

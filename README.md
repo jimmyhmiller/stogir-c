@@ -84,6 +84,12 @@ expand. `-O0` and `-fno-inline` also define `__NO_INLINE__`. See the
 [inlining experiments](EXPERIMENTS.md#does-the-c-inliner-duplicate-large-bodies)
 for the cost model, exclusions and measurements.
 
+Use `-fno-optimize-sibling-calls` to keep calls in return position and
+disable conversion of tail recursion to loops. This is useful for stack
+traces. To override an earlier setting use `-foptimize-sibling-calls`.
+At `-O2` on x86-64 and Arm64, a void wrapper may jump directly to a
+callee that returns a scalar, provided the caller's frame can be released.
+
 Use `-fno-unroll-loops` to turn off the C front end's scalar loop
 unrolling. `-fno-vectorize`, `-fno-tree-vectorize` and
 `-fno-tree-loop-vectorize` turn off its loop vectorizer. Explicit
