@@ -6,6 +6,22 @@ import subprocess
 import tempfile
 
 
+def check_literal(cc, ref, absolute, runner=()):
+    """Require storage for a private string pointer only if its address escapes."""
+    src = Path(__file__).resolve().parents[1] / "tests/visibility/literal-pointer.c"
+    with tempfile.TemporaryDirectory() as work:
+        obj = Path(work) / "literal.o"
+        exe = Path(work) / "literal"
+        for flags in ([], ["-DEXPOSE"]):
+            subprocess.run([*cc, "-O2", "-fPIE", *flags, "-c", src, "-o", obj],
+                           check=True, timeout=60)
+            relocs = subprocess.check_output(["readelf", "-Wr", obj], text=True, timeout=60)
+            if relocs.split().count(absolute) != int(bool(flags)):
+                raise RuntimeError(f"literal pointer relocations {flags}\n{relocs}")
+            subprocess.run([*ref, "-pie", obj, "-o", exe], check=True, timeout=60)
+            subprocess.run([*runner, exe], check=True, timeout=60)
+
+
 def check(cc, ref, runner=(), objdump="objdump"):
     src = Path(__file__).resolve().parents[1] / "tests/visibility/inline-api.c"
     env = dict(os.environ)

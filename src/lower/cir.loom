@@ -3692,11 +3692,20 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
       be::sym_addr(u, sym, 0)
     }
     EVar(name, vid, is_global, is_func, is_tls, ty, _) => {
-      if is_global and lo.opt > 0 and is_const_ty(ty) and segment_of(ty) == 0 and not is_volatile_ty(ty) and is_integer(ty) and type_size(lo.env, ty) <= 8 {
-        if let Some(g) = lo.static_data.find(name) {
-          if g.is_const_sec and len(g.items) == 1 {
+      if is_global and lo.opt > 0 and is_const_ty(ty) and segment_of(ty) == 0 and not is_volatile_ty(ty)
+          and not is_atomic_object_ty(ty) and (is_ptr_ty(ty) or (is_integer(ty) and type_size(lo.env, ty) <= 8)) {
+        if let Some(g) = lo.readonly_data.find(name) {
+          if g.is_static and len(g.items) == 1 {
             let v = kconst::eval_const(lo.env, g.items[0].expr);
-            if v.ok and not v.is_addr and not v.is_float { return be::iconst(u, kconst::trunc_to_ty(lo.env, v.iv, ty)); }
+            if is_integer(ty) {
+              if v.ok and not v.is_addr and not v.is_float { return be::iconst(u, kconst::trunc_to_ty(lo.env, v.iv, ty)); }
+            } else if v.ok and kconst::cv_is_str(v) {
+              // A private constant pointer to a literal can use the
+              // literal's address directly. Taking the address of the
+              // pointer itself still materializes its storage.
+              let sym = intern_bytes_const(lo, kconst::cv_bytes(v), kconst::cv_elem_size(v));
+              return be::sym_addr(u, sym, v.addend);
+            }
           }
         }
       }

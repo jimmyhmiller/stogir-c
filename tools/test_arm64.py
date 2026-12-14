@@ -161,6 +161,7 @@ def main():
             test_calls(cc, ref, runner, ARM / "calls.c")
             test_calls(cc, ref, runner, TESTS / "abi_cross/half.c")
             test_tls(cc, ref, runner)
+            check_interposition.check_literal(cc, ref, "R_AARCH64_ABS64", runner)
             check_interposition.check(cc, ref, runner, "aarch64-linux-gnu-objdump")
             check_sibling_calls.check(cc, ref, runner, "aarch64-linux-gnu-objdump")
             fold = ["-DFOLD"] if ctypes.util.find_library("mpfr") == "libmpfr.so.6" else []

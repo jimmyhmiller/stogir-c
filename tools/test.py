@@ -826,6 +826,10 @@ def test_private_addresses():
     """A deferred static body still has a local address in a shared object."""
     if sys.platform != "linux" or platform.machine() != "x86_64":
         return True, "SKIP private address relocations (requires Linux x86-64)"
+    try:
+        check_interposition.check_literal([STOGIR_CC], [CLANG], "R_X86_64_64")
+    except (subprocess.SubprocessError, RuntimeError) as exc:
+        return False, f"FAIL private string pointers\n{exc}"
     src = os.path.join(TESTS_DIR, "visibility", "addresses.c")
     with tempfile.TemporaryDirectory() as td:
         obj, lib, exe = (os.path.join(td, name) for name in ("addresses.o", "libaddresses.so", "driver"))
