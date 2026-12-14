@@ -2795,7 +2795,10 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
       }
       let b_cond = be::new_block(u);
       let b_body = be::new_block(u);
-      let b_step = be::new_block(u);
+      // Without an increment, continue and fallthrough go straight to
+      // the test, as in a while loop. An empty step merges the back
+      // edges and leaves a second jump in loops with many continues.
+      let b_step = match step { Some(_) => be::new_block(u), None => b_cond };
       let b_exit = be::new_block(u);
       if not be::terminated?(u) { be::br(u, b_cond); }
       be::set_block(u, b_cond);
@@ -2817,17 +2820,19 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
       lo.cont_stack.pop();
       lo.break_vla.pop();
       lo.cont_vla.pop();
-      be::set_block(u, b_step);
-      let safe_inc = safe_for_inc_vid(lo, cond, step, body);
-      if safe_inc >= 0 {
-        let slot = lo.local_slots[safe_inc];
-        let cur = be::load_mem(u, T_I64, slot, 0, 8, false, false);
-        let nxt = be::op2(u, OP_ADD, T_I64, cur, be::iconst(u, 1), 0, 0);
-        be::store_mem(u, slot, nxt, 0, 8, false);
-      } else if let Some(se) = step {
-        lower_expr(lo, se);
+      if let Some(se) = step {
+        be::set_block(u, b_step);
+        let safe_inc = safe_for_inc_vid(lo, cond, step, body);
+        if safe_inc >= 0 {
+          let slot = lo.local_slots[safe_inc];
+          let cur = be::load_mem(u, T_I64, slot, 0, 8, false, false);
+          let nxt = be::op2(u, OP_ADD, T_I64, cur, be::iconst(u, 1), 0, 0);
+          be::store_mem(u, slot, nxt, 0, 8, false);
+        } else {
+          lower_expr(lo, se);
+        }
+        if not be::terminated?(u) { be::br(u, b_cond); }
       }
-      if not be::terminated?(u) { be::br(u, b_cond); }
       be::set_block(u, b_exit);
     }
     SSwitch(expr, body, cases, has_def, def_id, _) => {

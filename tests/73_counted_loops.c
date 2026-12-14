@@ -42,7 +42,23 @@ KEEP unsigned skipping(uint64_t n) {
     return count;
 }
 
+/* Without a step, every continue must run the condition exactly once. */
+KEEP unsigned no_step(unsigned n) {
+    unsigned sum = 0, i;
+    for (i = 0; i++ < n;) {
+        switch (i % 4) {
+        case 0: continue;
+        case 1: sum += i; continue;
+        case 2: sum += 7; break;
+        default: break;
+        }
+        sum += 3;
+    }
+    return 100 * i + sum;
+}
+
 int main(void) {
+    if (no_step(0) != 100 || no_step(8) != 932) return 4;
     static const uint64_t starts[] = {
         0, 7, UINT64_C(0x7ffffffffffffff8), UINT64_MAX - 19
     };
