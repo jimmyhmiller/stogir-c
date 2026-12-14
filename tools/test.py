@@ -1289,6 +1289,11 @@ def test_unsigned_streams():
         ops = set(dis.stdout.split())
         if dis.returncode or "pand" not in ops or {"pmuludq", "pmulld"}.intersection(ops):
             return False, f"FAIL expected a mask for the product of combined predicates\n{dis.stderr}"
+        for name in ("between", "outside"):
+            dis = run_cmd(["objdump", f"--disassemble={name}", obj])
+            ops = dis.stdout.split()
+            if dis.returncode or "pcmpeqd" not in ops or "pcmpgtd" in ops:
+                return False, f"FAIL expected a packed equality in {name}\n{dis.stdout}{dis.stderr}"
         for name in ("clear_high", "fill_bytes"):
             dis = run_cmd(["objdump", "-dr", f"--disassemble={name}", obj])
             if dis.returncode or "memset" not in dis.stdout:

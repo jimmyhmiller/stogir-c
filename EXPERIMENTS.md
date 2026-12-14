@@ -96,17 +96,48 @@ ratios before drawing conclusions about small functions.
   nothing, so `-DLAST` skips to the last two elements. The driver
   checks every length from 0 through 1,024 against a running reference
   and then calls the function 1.8 million times with varying lengths.
-  Look for a loop that counts through the input without reading it.
+  The backend now skips a loop whose only remaining state is the
+  address of the final read. Stores, volatile reads, early exits and
+  live accumulators prevent this transformation. The entry test still
+  handles an empty range.
 * [compare.c](benchmarks/small/compare.c) tests an unsigned word with
   `x != 0 && x < 2`. The two controls use `&` between the comparisons
-  or just `x == 1`. All three write the same 4,096 words. Look for
-  scalar branches or two vector comparisons where one suffices.
+  or just `x == 1`. All three write the same 4,096 words. The optimizer
+  combines the two predicates into one packed equality. For short-circuit
+  operators the second test must read only values already used by the
+  first. The test suite includes a null pointer on an untaken path.
 * [dispatch.c](benchmarks/small/dispatch.c) runs the same short stream
   with a `for (;;)` switch, a `while (1)` switch and computed goto.
   Changing how `continue` works in a loop with no step removed 97.5
   million instructions in the first version. The two switches then
   emitted identical text. On the Ryzen AI Max+ 395 all three variants
   still varied sharply by placement.
+
+The following medians use 25 shuffled rounds at each of the four
+placements. The baseline is C `59bf71b` with backend `f4eee31`.
+The updated compiler uses backend `4a978a5` and the paired comparison
+rules in the C vectorizer. All times are CPU milliseconds.
+
+| Case | Baseline | Updated | Clang 20.1.8 | Updated instructions, millions |
+| --- | ---: | ---: | ---: | ---: |
+| Shift loop | 68.13 | 3.06 | 67.56 | 70.34 |
+| Shift, final two elements by hand | 2.76 | 2.73 | 2.35 | 63.18 |
+| Two comparisons with `&&` | 99.62 | 13.82 | 16.86 | 391.81 |
+| Two comparisons with `&` | 215.99 | 13.80 | 17.11 | 391.81 |
+| Single equality | 17.20 | 13.76 | 16.88 | 391.81 |
+
+The shift loop won at all four placements. The logical comparison
+took 1.344, 0.724, 0.720 and 0.940 times Clang's CPU time in offset
+order. That first placement still loses. To check the comparison
+rewrite independently, the two families below exhaust the configured
+operator combinations and each runs 84 inputs per generated loop.
+
+```sh
+python3 tools/check_word_loops.py --family comparisons --seed 0 --cases 4320
+python3 tools/check_word_loops.py --family bounds --seed 0 --cases 10368
+```
+
+### How much does dispatch depend on placement?
 
 | Stogir CPU / Clang CPU, 25 rounds | 0 | 16 | 32 | 48 |
 | --- | ---: | ---: | ---: | ---: |

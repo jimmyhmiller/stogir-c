@@ -109,7 +109,33 @@ KEEP void scaled_words(unsigned *out, const unsigned *x, unsigned m, unsigned n,
         out[i] = n * (x[i] * m);
 }
 
+KEEP void between(unsigned *out, const unsigned *x, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        out[i] = x[i] != 0 && x[i] < 2;
+}
+
+KEEP void outside(unsigned *out, const unsigned *x, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        out[i] = x[i] < 0x80000000u || x[i] > 0x80000000u;
+}
+
+/* The second comparison can use a different pointer only on the
+   taken path. Reading it eagerly can access memory outside an array. */
+KEEP void conditional_read(unsigned *out, const unsigned *x, const unsigned *y, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        out[i] = x[i] != 0 && y[i] < 2;
+}
+
+KEEP void ordered_tests(unsigned *out, const unsigned *x, const unsigned *y, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        out[i] = (unsigned)((unsigned)(x[i] < y[i]) < (unsigned)(x[i] == y[i]))
+               | ((unsigned)(x[i] < (unsigned)(y[i] == x[i])) << 1)
+               | ((unsigned)((unsigned)(x[i] < 123) < x[i]) << 2)
+               | ((unsigned)((unsigned)(x[i] == 0) < x[i]) << 3);
+}
+
 int main(void) {
+    static const unsigned zeros[80] = {0};
     const unsigned edge[] = {0, 1, 2, 3, 7, 0x7fffffffu, 0x80000000u, ~1u, ~0u};
     unsigned x[80], y[80], out[80];
     const volatile unsigned *a = x, *b = y;
@@ -118,6 +144,23 @@ int main(void) {
         y[i] = i % 3 ? edge[(i + 4) % 9] : i * 0xc2b2ae35u;
     }
     for (size_t n = 0; n <= 77; ++n) {
+        out[n] = 123;
+        conditional_read(out, zeros, NULL, n);
+        for (size_t i = 0; i < n; ++i)
+            if (out[i] != 0) return 16;
+        between(out, x, n);
+        for (size_t i = 0; i < n; ++i)
+            if (out[i] != (a[i] == 1)) return 17;
+        outside(out, x, n);
+        for (size_t i = 0; i < n; ++i)
+            if (out[i] != (a[i] != 0x80000000u)) return 18;
+        ordered_tests(out, x, y, n);
+        if (out[n] != 123) return 19;
+        for (size_t i = 0; i < n; ++i) {
+            unsigned v = a[i], w = b[i];
+            if (out[i] != (v == w) + 2u * ((v | w) == 0) + 4u * (v > 1) + 8u * (v != 0))
+                return 20;
+        }
         for (unsigned j = 0; j < 9; ++j) {
             unsigned m = edge[j], sum = 9, fold = m, scaled = 0, flags = 0, count = m;
             out[n] = 123;
