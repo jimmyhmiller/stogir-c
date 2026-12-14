@@ -17,6 +17,8 @@ unsigned alias_call(unsigned);
 unsigned other_name(unsigned);
 unsigned used_call(unsigned);
 unsigned result_bits(void);
+unsigned config_call(unsigned *);
+const char section_start[] = "data";
 extern unsigned (*saved)(unsigned);
 
 int main(void) {
@@ -30,6 +32,8 @@ int main(void) {
     if (alias_call(x) != other_name(x) || other_name(x) != first) return 6;
     if (used_call(x) != first) return 7;
     if (result_bits() != 96) return 8;
+    unsigned count = 0;
+    if (config_call(&count) != 23 || count != 1) return 9;
     unsigned y = x;
     for (int i = 0; i < 6; ++i) y = LONG(y);
     return many_calls(x) != y;
@@ -52,6 +56,20 @@ unsigned force_call(unsigned x) { return required(x); }
 static unsigned once(unsigned x) { MANY_STEPS MANY_STEPS return x; }
 static unsigned forward(unsigned x) { return once(x); }
 unsigned once_call(unsigned x) { return forward(x); }
+
+// Linux can disable a feature with a constant early return and omit the
+// corresponding linker symbols. Even under -fno-inline-functions-called-once,
+// the reachable stub fits the ordinary budget. Keep argument side effects.
+extern const char section_start[];
+static unsigned configured(const char *start, unsigned x) {
+    unsigned enabled = x;
+    if (!0) return 23;
+    MANY_STEPS MANY_STEPS
+    return x + start[0] + enabled;
+}
+unsigned config_call(unsigned *counter) {
+    return configured(section_start, ++*counter);
+}
 
 // Inlining must preserve constants computed through private pointers.
 static inline void set_bit(unsigned *bits, unsigned bit) {

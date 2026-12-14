@@ -293,6 +293,8 @@ def test_inlining(flags=()):
             symbols = {line.split()[-1] for line in r.stdout.splitlines() if line.strip()}
             if r.returncode or symbols & separate != kept:
                 return False, f"FAIL inline {opt} expected {kept} out of line\n{r.stdout}{r.stderr}"
+            if "forward" not in kept and "section_start" in symbols:
+                return False, f"FAIL inline {opt} retained unused section reference\n{r.stdout}"
             expected = {"run": 3, "force_call": 0, "once_call": int("once" in kept)}
             if options[0] == "-O2":
                 expected.update(many_calls=6, taken_call=1,

@@ -2447,17 +2447,26 @@ fn sub_sp(f: Frame, n: i64) {
   }
 }
 
-// No parameter is read by a return of a constant, or a direct call
-// taking only constants. Simple local initializers can precede a
-// configuration-dependent early return. We still emit the callee body.
-fn constant_stub(env: TypeEnv, d: FuncDef) -> bool {
-  let body = match d.body { SBlock(xs, _) => xs, _ => return false };
+// A configuration-dependent return can leave references to parameters
+// only in dead code. Track which locals are read by simple initializers
+// before the return. Keep every input (-1) for any unmodelled case.
+// The body still runs, as do all argument expressions with effects.
+fn stub_inputs(env: TypeEnv, d: FuncDef) -> i64 {
+  var used = 0;
+  let body = match d.body { SBlock(xs, _) => xs, _ => return -1 };
   var s = SEmpty(0);
   for stmt in body {
     match stmt {
       SEmpty(_) => {}
       SLocalInit(_, t, items, _, _) if is_integer(t) or is_ptr_ty(t) => {
-        for item in items { if not k::eval_const(env, item.expr).ok { return false; } }
+        for item in items {
+          if not k::eval_const(env, item.expr).ok {
+            match item.expr {
+              EVar(_, id, false, false, false, _, _) if id >= 0 and id < 64 => { used = used | (1 << id); }
+              _ => return -1
+            }
+          }
+        }
       }
       _ => {
         s = selected_stmt(env, stmt, None);
@@ -2465,14 +2474,14 @@ fn constant_stub(env: TypeEnv, d: FuncDef) -> bool {
       }
     }
   }
-  var e = match s { SReturn(Some(x), _) => x, _ => return false };
+  var e = match s { SReturn(Some(x), _) => x, _ => return -1 };
   loop { match e { ECast(x, _, _) => { e = x; }, _ => break } }
   match e {
     ECall(EVar(_, _, true, true, false, _, _), args, _, _) => {
-      for x in args { if not k::eval_const(env, x).ok { return false; } }
-      true
+      for x in args { if not k::eval_const(env, x).ok { return -1; } }
+      used
     }
-    _ => k::eval_const(env, e).ok
+    _ => if k::eval_const(env, e).ok { used } else { -1 }
   }
 }
 
@@ -2592,7 +2601,7 @@ fn inline_call(f: Frame, name: Text, args: List[Expr], specialized: Option[Stmt]
   }
   let slots = List[i64]();
   let written = written_locals(def);
-  let ignores = constant_stub(f.env, def);
+  let inputs = stub_inputs(f.env, def);
   let bindings = Map[i64, Expr]();
   let masks = Map[i64, i64]();
   let ones = Map[i64, i64]();
@@ -2614,7 +2623,8 @@ fn inline_call(f: Frame, name: Text, args: List[Expr], specialized: Option[Stmt]
   for _ in def.locals { slots.push(0); }
   for i in 0..len(args) {
     let param = def.params[i];
-    if (ignores or not param.referenced) and not is_volatile_ty(param.ty) and not is_atomic_object_ty(param.ty)
+    let unused = not param.referenced or (param.id >= 0 and param.id < 64 and (inputs & (1 << param.id)) == 0);
+    if unused and not is_volatile_ty(param.ty) and not is_atomic_object_ty(param.ty)
         and (unused_constant(f, args[i]) or unused_read(args[i])) { continue; }
     if is_record_ty(param.ty) and not written[param.id] and not is_volatile_ty(param.ty) {
       let src = record_source(f, args[i]);

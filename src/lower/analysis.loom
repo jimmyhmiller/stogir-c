@@ -392,10 +392,40 @@ fn body_cost(tu: TransUnit, s: Stmt, left: i64) -> i64 {
   }
 }
 
+// Some configurations turn a large function into a short stub. Charge
+// for the selected early return when only declarations precede it. Stop
+// looking at the first other statement, which might jump past the return.
+fn function_cost(tu: TransUnit, f: FuncDef, limit: i64) -> i64 {
+  if let SBlock(ss, _) = f.body {
+    var k = 0;
+    for s in ss {
+      match s {
+        SLocalInit(_, _, items, _, _) => {
+          k += init_cost(tu, items, limit - k);
+          if k > limit { return k; }
+        }
+        SEmpty(_) => {}
+        SIf(c, y, n, _) => {
+          let v = kconst::eval_const(tu.env, c);
+          if v.ok and not v.is_addr {
+            let arm = if kconst::cv_truth(v) { Some(y) } else { n };
+            if let Some(ret) = arm {
+              if let SReturn(_, _) = ret { return k + body_cost(tu, ret, limit - k); }
+            }
+          }
+          break;
+        }
+        _ => break
+      }
+    }
+  }
+  body_cost(tu, f.body, limit)
+}
+
 const INLINE_HINT_LIMIT: i64 = 100;
 
 fn inline_cost(tu: TransUnit, f: FuncDef) -> i64 {
-  if f.inline_cost < 0 { f.inline_cost = body_cost(tu, f.body, INLINE_HINT_LIMIT); }
+  if f.inline_cost < 0 { f.inline_cost = function_cost(tu, f, INLINE_HINT_LIMIT); }
   f.inline_cost
 }
 
@@ -484,7 +514,7 @@ fn can_inline_func(tu: TransUnit, defs: Map[Text, FuncDef], stack: List[Text], f
       let limit = if trial.limit < 0 { normal } else { trial.limit };
       var cost = inline_cost(tu, f);
       if cost > INLINE_HINT_LIMIT and (trial.trace or limit > INLINE_HINT_LIMIT) {
-        cost = body_cost(tu, f.body, if trial.trace { 4096 } else { limit });
+        cost = function_cost(tu, f, if trial.trace { 4096 } else { limit });
       }
       let take = limit < 0 or (limit > 0 and cost <= limit);
       if trial.trace and depth != 0 {
