@@ -1585,12 +1585,12 @@ def test_debug_info():
                                   "-ex", f"break frames.c:{line}", "-ex", "run",
                                   "-ex", "info args", "-ex", "info locals",
                                   "-ex", "print *node", "-ex", "print total",
-                                  "-ex", "backtrace", exe])
+                                  "-ex", "backtrace", "-ex", "up", "-ex", "info args", exe])
                 if "ptrace: Operation not permitted" in result.stderr:
                     gdb = None
                     continue
                 expected = ["x = 4", "flags = 30", "bits = -20", "kind = NEG",
-                            "$2 = 5", " in outer (", " in main ("]
+                            "$2 = 5", " in outer (", " in main (", "value = 4"]
                 if opt == "-O0":
                     expected.append("y = 8")
                 if result.returncode or not all(word in result.stdout for word in expected):

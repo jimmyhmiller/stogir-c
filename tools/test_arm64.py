@@ -96,6 +96,21 @@ def test_half_conversion(cc, runner, opt):
     print(f"PASS {opt} direct AArch64 binary16 conversions and rounding")
 
 
+def test_large_frame(cc, runner, opt):
+    # GDB's prologue scan needs a frame chain before the first probe.
+    # Also exercise signing and authentication at the caller's original SP.
+    run(*cc, opt, "-g", "-mbranch-protection=standard",
+        TESTS / "debug/frames.c", "-o", "frames")
+    run(*runner, "./frames")
+    code = run("aarch64-linux-gnu-objdump", "-d", "--disassemble=outer", "frames")
+    save = re.search(r"\bstp\s+x29,\s*x30,\s*\[sp", code)
+    frame = re.search(r"\bmov\s+x29,\s*sp\b", code)
+    probe = re.search(r"\bstr\s+xzr,\s*\[sp", code)
+    if not (save and frame and probe and save.start() < frame.start() < probe.start()):
+        raise RuntimeError(f"Expected a frame record before the stack probes at {opt}\n{code}")
+    print(f"PASS {opt} large frame with a signed return address")
+
+
 def test_entry(cc, runner, opt):
     obj = "entry.o"
     # Also check the kernel's privileged system register without trying
@@ -194,6 +209,7 @@ def main():
                 print(f"PASS {opt} quiet and signaling comparisons")
                 test_half_conversion(cc, runner, opt)
                 test_entry(cc, runner, opt)
+                test_large_frame(cc, runner, opt)
         finally:
             os.chdir(old)
 
