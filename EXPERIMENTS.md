@@ -42,6 +42,14 @@ keeps a smaller budget for ordinary functions called from more than four
 sites. In a separate SQLite sweep, increasing that budget from 32 to 40
 grew the code by 17% without a consistent speedup across the three workloads.
 
+There is a narrower exception for small decision trees such as Lua's
+`index2value`. A function with at least three value returns can use the
+`inline` budget if the estimated work averages at most 16 operations per
+return. The analysis excludes loops, calls and nonlocal writes. It counts
+the exits once per candidate. In SQLite 3.47.2 the exception affected
+two helpers and added 2,848 bytes of text (0.32%). The straight-line
+cutoffs in the table were unchanged.
+
 The C inliner estimates work by walking expressions, statements and
 initializers once per candidate. A local assignment can disappear while
 the arithmetic in its right-hand side remains. A conditional call to a

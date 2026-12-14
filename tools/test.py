@@ -265,7 +265,7 @@ def test_inlining(flags=()):
     with tempfile.TemporaryDirectory() as td:
         binary = os.path.join(td, "inline")
         obj = binary + ".o"
-        separate = {"once", "forward", "set_bit"}
+        separate = {"once", "forward", "set_bit", "lookup"}
         for options, no_inline, kept in (
                 (("-O0",), True, separate),
                 (("-O2",), False, set()),

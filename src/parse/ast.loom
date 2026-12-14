@@ -251,6 +251,7 @@ record CallSite {
 }
 
 record FuncDef {
+  inline_tree: bool,  // a frequently called, small decision tree
   inline_cost: i64,  // estimated operations in a reusable body, -1 until queried
   has_alloca: bool,
   apply_id: i64,     // saved incoming arguments or -1

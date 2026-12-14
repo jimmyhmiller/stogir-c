@@ -295,6 +295,36 @@ class Compiled(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "STOGIR_INLINE_LIMIT"):
                 run(cmd, env=dict(env, STOGIR_INLINE_LIMIT=invalid))
 
+    def test_frequent_decision_tree(self):
+        # The normal budget is 32. Extra room for short alternatives
+        # must not also admit calls, loops, global stores or long paths.
+        inputs = {
+            "lookup": ("", 5),
+            "calls": ("x = query(x);", 5),
+            "loop": ("while (x > 120) x -= 121;", 5),
+            "writes": ("counter++;", 5),
+            "long_paths": ("", 10),
+        }
+        source = ["extern unsigned counter, query(unsigned);"]
+        for name, (setup, steps) in inputs.items():
+            expr = "x"
+            for i in range(steps):
+                expr = f"(({expr} * {3 + 2*i}u) ^ {37 + i}u)"
+            source.append(f"""static unsigned {name}(unsigned x) {{
+                {setup}
+                if (x < 32) return {expr} ^ 17u;
+                if (x < 100) return {expr} ^ 19u;
+                return {expr} ^ 23u;
+            }}""")
+            sites = f"x = {name}(x); " * 5
+            source.append(f"unsigned use_{name}(unsigned x) {{ {sites} return x; }}")
+        self.src.write_text("\n".join(source))
+        cmd = [CC, "-O2", "-S", self.src, "-o", "-"]
+        env = {k: v for k, v in os.environ.items() if not k.startswith("STOGIR_INLINE_")}
+        self.assertEqual(functions(run(cmd, env=env)).keys() & inputs.keys(), inputs.keys() - {"lookup"})
+        env.update(STOGIR_INLINE_LIMIT="32", STOGIR_INLINE_FOR="lookup")
+        self.assertIn("lookup", functions(run(cmd, env=env)))
+
     def test_large_single_use(self):
         probe = Path(__file__).with_name("probe_inlining.py")
         output = run([sys.executable, probe, "--cc", CC, "--clang", CLANG,

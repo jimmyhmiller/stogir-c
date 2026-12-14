@@ -245,7 +245,8 @@ fn with_pack(env: TypeEnv, f: FuncDef, args: List[Expr]) -> FuncDef {
   }
   FuncDef {
     apply_id: f.apply_id, pack_start: f.pack_start, references: f.references, callers: f.callers,
-    label_table: f.label_table, used_statics: f.used_statics, direct_calls: f.direct_calls, inline_cost: f.inline_cost,
+    label_table: f.label_table, used_statics: f.used_statics, direct_calls: f.direct_calls,
+    inline_cost: f.inline_cost, inline_tree: f.inline_tree,
     name: f.name, ty: f.ty, ret_ty: f.ret_ty, params: params, locals: locals,
     is_static: f.is_static, is_inline: true, is_gnu_inline: f.is_gnu_inline,
     inline_only: true, has_ext_decl: f.has_ext_decl, is_variadic: false,
@@ -422,10 +423,52 @@ fn function_cost(tu: TransUnit, f: FuncDef, limit: i64) -> i64 {
   body_cost(tu, f.body, limit)
 }
 
+// A lookup with several short returns pays the cost of only one path,
+// even when the total cost of all paths is high. Count value exits in
+// simple decision trees. Use this only to estimate inlining cost.
+fn leaf_exits(s: Stmt) -> i64 {
+  match s {
+    SBlock(ss, _) => {
+      var n = 0;
+      for child in ss {
+        let k = leaf_exits(child);
+        if k < 0 { return -1; }
+        n += k;
+      }
+      n
+    }
+    SIf(c, y, n, _) if not kconst::size_effects(c) => {
+      let a = leaf_exits(y);
+      let b = match n { Some(x) => leaf_exits(x), None => 0 };
+      if a < 0 or b < 0 { -1 } else { a + b }
+    }
+    SReturn(Some(e), _) if not kconst::size_effects(e) => 1
+    SLocalInit(_, _, items, _, _) => {
+      for it in items { if kconst::size_effects(it.expr) { return -1; } }
+      0
+    }
+    SExpr(EAssign(EVar(_, _, false, false, false, t, _), x, _, _), _)
+      if not is_volatile_ty(t) and not is_atomic_object_ty(t) and not kconst::size_effects(x) => 0
+    SExpr(e, _) if not kconst::size_effects(e) => 0
+    SEmpty(_) => 0
+    _ => -1
+  }
+}
+
 const INLINE_HINT_LIMIT: i64 = 100;
+const INLINE_FREQUENT_LIMIT: i64 = 32;
 
 fn inline_cost(tu: TransUnit, f: FuncDef) -> i64 {
-  if f.inline_cost < 0 { f.inline_cost = function_cost(tu, f, INLINE_HINT_LIMIT); }
+  if f.inline_cost < 0 {
+    f.inline_cost = function_cost(tu, f, INLINE_HINT_LIMIT);
+    if f.direct_calls > 4 and not f.is_inline and
+       f.inline_cost > INLINE_FREQUENT_LIMIT and f.inline_cost <= INLINE_HINT_LIMIT {
+      // A long arithmetic expression on each path is still expensive
+      // to copy. Limit the average to half the ordinary helper budget.
+      let exits = leaf_exits(f.body);
+      f.inline_tree = exits >= 3 and f.inline_cost <= exits * (INLINE_FREQUENT_LIMIT / 2);
+    }
+  }
   f.inline_cost
 }
 
@@ -505,8 +548,9 @@ fn can_inline_func(tu: TransUnit, defs: Map[Text, FuncDef], stack: List[Text], f
     }
   }
   if force { return true; }
-  let many = not f.is_inline and f.direct_calls > 4;
-  let normal = if once { -1 } else if many { 32 } else if f.is_inline { INLINE_HINT_LIMIT } else { 80 };
+  let estimate = if once { 0 } else { inline_cost(tu, f) };
+  let normal = if once { -1 } else if f.is_inline or f.inline_tree { INLINE_HINT_LIMIT }
+    else if f.direct_calls <= 4 { 80 } else { INLINE_FREQUENT_LIMIT };
   if let Some(trial) = tu.inline_trial {
     let depth = len(stack);
     let top = if depth == 0 { "" } else { stack[0] };
@@ -526,7 +570,7 @@ fn can_inline_func(tu: TransUnit, defs: Map[Text, FuncDef], stack: List[Text], f
       return take;
     }
   }
-  once or inline_cost(tu, f) <= normal
+  once or estimate <= normal
 }
 
 // Object-size queries do not evaluate the pointer. Substitute the

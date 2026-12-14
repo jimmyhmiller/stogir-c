@@ -343,7 +343,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
       apply_id: -1, pack_start: -1,
       label_table: None,
       used_statics: List[Text](),
-      references: 0, callers: List[CallSite](), direct_calls: 0, inline_cost: -1,
+      references: 0, callers: List[CallSite](), direct_calls: 0, inline_cost: -1, inline_tree: false,
       name: "", ty: TyVoid, ret_ty: TyVoid,
       params: List[LocalVar](), locals: List[LocalVar](),
       is_static: false, is_inline: false, is_gnu_inline: false, inline_only: false, has_ext_decl: false, is_variadic: false,

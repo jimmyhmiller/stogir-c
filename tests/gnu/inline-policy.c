@@ -15,6 +15,7 @@ unsigned run(unsigned);
 unsigned force_call(unsigned);
 unsigned once_call(unsigned);
 unsigned many_calls(unsigned);
+unsigned lookup_calls(unsigned);
 unsigned taken_call(unsigned);
 unsigned shared_calls(unsigned);
 unsigned alias_call(unsigned);
@@ -39,6 +40,12 @@ int main(void) {
     unsigned count = 0;
     if (config_call(&count) != 23 || count != 1) return 9;
     if (original_recurse(3) != 102 || original_accumulate(3) != 104) return 10;
+    for (unsigned i = 0; i < 64; i++) {
+        unsigned v = i;
+        for (int j = 0; j < 5; ++j)
+            v = FOUR(v) ^ ((v & 3) == 0 ? 17u : (v & 3) == 1 ? 19u : 23u);
+        if (lookup_calls(i) != v) return 11;
+    }
     unsigned y = x;
     for (int i = 0; i < 6; ++i) y = LONG(y);
     return many_calls(x) != y;
@@ -66,6 +73,17 @@ long original_accumulate(long) __attribute__((alias("accumulate")));
 // The attribute by itself applies even without the inline keyword.
 __attribute__((always_inline)) unsigned required(unsigned x) { return LONG(x); }
 unsigned force_call(unsigned x) { return required(x); }
+
+// A small decision tree can be profitable even with many callers.
+static unsigned lookup(unsigned x) {
+    unsigned tag = x & 3;
+    if (tag == 0) return FOUR(x) ^ 17u;
+    if (tag == 1) return FOUR(x) ^ 19u;
+    return FOUR(x) ^ 23u;
+}
+unsigned lookup_calls(unsigned x) {
+    return lookup(lookup(lookup(lookup(lookup(x)))));
+}
 
 // More than 90 statements, but no other use needs the original body.
 #define FOUR_STEPS x = STEP(x); x = STEP(x); x = STEP(x); x = STEP(x);

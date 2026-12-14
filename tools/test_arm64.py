@@ -59,6 +59,11 @@ def test_inlining(cc, ref, runner, opt):
         run(*runner, "./inline")
         expected = {"run": 3, "force_call": 0, "once_call": int(kept_once)}
         if opt == "-O2":
+            # Inlining lookup introduces branches inside the wrapper.
+            # Check for the private definition instead of counting jumps.
+            symbols = run("aarch64-linux-gnu-nm", "inline.o")
+            if ("lookup" in symbols.split()) != ("-fno-inline" in flags):
+                raise RuntimeError(f"unexpected lookup inlining with {opt} {flags}")
             expected.update(many_calls=6, taken_call=1,
                             shared_calls=2, alias_call=1, used_call=1)
         for name, count in expected.items():
