@@ -120,7 +120,7 @@ to let it inline small calls to strong definitions in the same file.
 last explicit interposition flag wins. Weak calls remain replaceable
 in every mode. See the [inlining measurements](EXPERIMENTS.md#does-the-c-inliner-duplicate-large-bodies).
 
-On x86-64 and arm64 Linux, `-g` and `-gdwarf-4` emit DWARF 4.
+On x86-64, i386 and arm64 Linux, `-g` and `-gdwarf-4` emit DWARF 4.
 `-g1` and `-gline-tables-only` request line information. Full debug
 information includes types, functions, non-TLS globals and variables with
 known locations. Optimized locations and source lines can be incomplete.

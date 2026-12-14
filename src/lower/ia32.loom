@@ -14,6 +14,7 @@ use c.pp as pp;
 use c.x80 as x80;
 use c.decimal as dec;
 use c.gas as gas;
+use c.dwarf as dwarf;
 use c.inline_asm as ia;
 use stogir_c.backend as be;
 
@@ -47,6 +48,7 @@ record Frame {
   ranges: ranges::Scope,
   peak: i64,
   live_locals: i64,
+  rows: List[dwarf::Row],
   lines: List[Text],
   got_sites: List[i64],
   got_regs: List[Text],
@@ -4717,6 +4719,12 @@ fn track(f: Frame, id: i64, t: CType, x: Expr) {
 
 fn stmt(f: Frame, s: Stmt) {
   if f.failed { return; }
+  if f.env.debug_level != 0 and len(f.calls) == 1 {
+    let n = dwarf::line(s);
+    if n > 0 and (len(f.rows) == 0 or f.rows[len(f.rows) - 1].line != n) {
+      f.rows.push(dwarf::Row { at: len(f.lines), line: n });
+    }
+  }
   match s {
     SBlock(stmts, _) => statement_list(f, stmts, false)
     SEmpty(_) => {}
@@ -4999,7 +5007,7 @@ fn compile(tu: TransUnit, state: gas::Assembly, u: i64, defs: Map[Text, FuncDef]
   let f = Frame {
     tu: tu, env: tu.env, ranges: ranges::scope(program), asm: state, u: u, defs: defs, globals: globals, fn_def: def, emitted_goto: false, dynamic: false,
     calls: [def.name], bindings: Map[i64, Expr](), pointees: Map[i64, Text](), records: Map[i64, k::ConstVal](), written: written, facts: bounds::analyze(tu.env, def, written), peak: 0, live_locals: 0,
-    lines: List[Text](), got_sites: List[i64](), got_regs: List[Text](),
+    rows: List[dwarf::Row](), lines: List[Text](), got_sites: List[i64](), got_regs: List[Text](),
     slots: List[i64](), reusable: List[LocalSlot](), subtree_end: List[i64](), saved: List[bool](),
     bytes: 0, depth: 0, va_offset: 8, done: "", sret: 0, frame_address: false,
     cleanups: List[ExitAction](), cleanup_base: 0, break_scopes: List[i64](), continue_scopes: List[i64](),
@@ -5093,7 +5101,7 @@ fn compile(tu: TransUnit, state: gas::Assembly, u: i64, defs: Map[Text, FuncDef]
   let got = share_got(f);
   let b = loom::text_builder();
   let name = def.name;
-  be::sym_intern(u, name, if def.is_static { 0 } else { 1 });
+  let sym = be::sym_intern(u, name, if def.is_static { 0 } else { 1 });
   // Unlike a native code section the function text is emitted by gas.
   // Keep its binding and visibility directives even without any callers.
   state.refs.push(name);
@@ -5107,6 +5115,7 @@ fn compile(tu: TransUnit, state: gas::Assembly, u: i64, defs: Map[Text, FuncDef]
   if not def.is_static { loom::add_text(b, ".globl {name}\n"); }
   loom::add_text(b, gas::patch_entry(tu, name, true));
   loom::add_text(b, ".type {name},@function\n{name}:\n");
+  if f.env.debug_level != 0 { loom::add_text(b, ".Lstogir_start{sym}:\n"); }
   loom::add_text(b, gas::landing_pad(tu, name));
   loom::add_text(b, gas::patch_entry(tu, name, false));
   loom::add_text(b, gas::profile_entry(tu, name));
@@ -5129,8 +5138,21 @@ fn compile(tu: TransUnit, state: gas::Assembly, u: i64, defs: Map[Text, FuncDef]
     if f.saved[k] { loom::add_text(b, "pushl %{ia::reg_name(k, 4)}\n"); }
   }
   loom::add_text(b, got);
+  // Emit debug labels separately from instructions so they cannot
+  // interrupt adjacent instruction folds or change the generated code.
+  var row = 0;
+  let locations = List[dwarf::Row]();
+  let total = len(f.rows);
   var i = 0;
   while i < len(f.lines) {
+    if row < total and f.rows[row].at <= i {
+      // Statements with no code can share the same address.
+      while row < total and f.rows[row].at <= i { row += 1; }
+      let at = state.count;
+      state.count += 1;
+      loom::add_text(b, ".Lstogir_b{at}:\n");
+      locations.push(dwarf::Row { at: at, line: f.rows[row - 1].line });
+    }
     let line = f.lines[i];
     if i == 0 and len(params) != 0 and params[0] == "%eax" and line == "movl -4(%bp),%eax" {
       i += 1;
@@ -5186,6 +5208,17 @@ fn compile(tu: TransUnit, state: gas::Assembly, u: i64, defs: Map[Text, FuncDef]
   }
   else if memory_result(f, def.ret_ty) and regs == 0 { loom::add_text(b, "retl $4\n"); }
   else { loom::add_text(b, "retl\n"); }
+  if f.env.debug_level != 0 {
+    loom::add_text(b, ".Lstogir_end{sym}:\n");
+    let offsets = List[i64]();
+    if f.env.debug_level >= 2 {
+      for id in 0..len(f.slots) {
+        // Dynamically aligned objects have no fixed offset from EBP.
+        offsets.push(if local_alignment(f, id) == 0 { f.slots[id] } else { 0 });
+      }
+    }
+    dwarf::add_function(state.debug, f.env, def, sym, locations, offsets);
+  }
   loom::add_text(b, ".size {name},.-{name}\n");
   tu.file_asm.push(loom::finish_text(b));
 }

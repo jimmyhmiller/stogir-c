@@ -1195,7 +1195,7 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
       env.ms_bitfields = ms_bitfields;
       env.code_bits = code_bits;
       env.arm_linux = arm_linux;
-      if debug_level != 0 and code_bits == 64 and (is_x64 or arm_linux) {
+      if debug_level != 0 and code_bits >= 32 and (is_x64 or arm_linux) {
         env.debug_level = debug_level;
         env.debug_source = inp;
       }

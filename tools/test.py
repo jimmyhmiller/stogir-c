@@ -1155,6 +1155,10 @@ def test_i386_hosted():
         ok, msg = test_inlining(flags)
         if not ok:
             return False, "FAIL i386 " + msg
+        for regparm in (0, 3):
+            ok, msg = test_debug_info([*flags, f"-mregparm={regparm}"])
+            if not ok:
+                return False, f"FAIL i386 regparm={regparm} {msg}"
     return True, "PASS i386 hosted, mixed TLS and atomics"
 
 
@@ -1562,7 +1566,7 @@ def test_fp_comparisons(flags=()):
     return True, "PASS quiet and signaling comparisons"
 
 
-def test_debug_info():
+def test_debug_info(flags=()):
     """Resolve optimized code labels and recover a caller with a large frame."""
     import shutil
     if not sys.platform.startswith("linux") or platform.machine() not in ("x86_64", "aarch64"):
@@ -1582,7 +1586,7 @@ def test_debug_info():
     with tempfile.TemporaryDirectory() as td:
         exe = os.path.join(td, "frames")
         for opt in ("-O0", "-O2"):
-            result = run_cmd([STOGIR_CC, opt, "-g", src, "-o", exe])
+            result = run_cmd([STOGIR_CC, *flags, opt, "-g", src, "-o", exe])
             if result.returncode or run_cmd([exe]).returncode:
                 return False, f"DWARF {opt} build or execution failed\n{result.stderr}"
             info = run_cmd(["readelf", "--debug-dump=decodedline", exe])
@@ -1609,10 +1613,25 @@ def test_debug_info():
                 if result.returncode or not all(word in result.stdout for word in expected):
                     return False, f"DWARF {opt} debugger output\n{result.stdout}{result.stderr}"
         for level, enabled in [("-g0", False), ("-g1", True)]:
-            result = run_cmd([STOGIR_CC, "-O2", "-g", level, "-c", src, "-o", exe])
+            result = run_cmd([STOGIR_CC, *flags, "-O2", "-g", level, "-c", src, "-o", exe])
             sections = run_cmd(["readelf", "-SW", exe])
             if result.returncode or sections.returncode or (".debug_line " in sections.stdout) != enabled:
                 return False, f"DWARF {level} section selection\n{result.stderr}{sections.stderr}"
+        # Describing each pointer used to walk all of its children again.
+        # Cap the subprocess so a regression cannot exhaust the test host.
+        limit = shutil.which("prlimit")
+        if limit and not flags:
+            deep = os.path.join(td, "deep.c")
+            depth = 10000
+            with open(deep, "w") as source:
+                source.write("int " + "*" * depth + "deep = 0;\n")
+            result = run_cmd([limit, "--as=1073741824", "--", STOGIR_CC,
+                              "-O2", "-g", "-c", deep, "-o", exe])
+            if result.returncode:
+                return False, f"DWARF deep pointer build failed\n{result.stderr}"
+            info = run_cmd(["readelf", "--debug-dump=info", exe])
+            if info.returncode or info.stdout.count("DW_TAG_pointer_type") != depth:
+                return False, f"DWARF incomplete pointer chain\n{info.stderr}"
     if gdb:
         return True, "PASS DWARF line tables, arguments, locals, types and stack walk"
     return True, "PASS DWARF line tables (GDB unavailable)"

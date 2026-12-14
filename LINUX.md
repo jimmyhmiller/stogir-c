@@ -295,6 +295,15 @@ debug information. With GNU compatibility version 14.2.0, GDB reported
 all 20 layout constants. The rebuilt image passed all 2,911 DWARF
 unit checks and booted with four virtual CPUs.
 
+The i386 defconfig build with the same debug settings used Stogir for
+2,924 CC and 32 HOSTCC steps. All 12 modules passed the ELF checks.
+LLVM 21 verified 2,836 compilation units in `vmlinux` and 2,834 in
+`vmlinux.o`. GDB read `swapper` and matched all 21 layout constants.
+The four-CPU KVM guest reached PID 1, forked, waited, ran the i386
+executable, read the vDSO clock and rebooted. The i386 writer uses
+EBP-relative offsets for fixed stack slots and omits locations it
+cannot describe with a fixed offset.
+
 The x86-64 allmodconfig rebuild with GNU compatibility version 13.3.0
 used Stogir for both host and target C, including the generated module
 metadata. The build took 25 minutes 36 seconds with 11 jobs on a Ryzen AI

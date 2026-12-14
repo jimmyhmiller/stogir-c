@@ -52,12 +52,16 @@ fn file_id(d: Info, path: Text) -> i64 {
   i
 }
 
-fn capture(d: Info, env: TypeEnv, u: i64, f: FuncDef, id: i64, slots: List[i64]) {
+fn add_function(d: Info, env: TypeEnv, f: FuncDef, id: i64, rows: List[Row], offsets: List[i64]) {
   if len(d.files) == 0 { file_id(d, env.debug_source); }
   let file = match env.debug_files.find(f.name) {
     Some(name) if name != "" => file_id(d, name)
     _ => 1
   };
+  d.funcs.push(Function { id: id, def: f, file: file, rows: rows, offsets: offsets });
+}
+
+fn capture(d: Info, env: TypeEnv, u: i64, f: FuncDef, id: i64, slots: List[i64]) {
   let offsets = List[i64]();
   let rows = List[Row]();
   if env.debug_level >= 2 {
@@ -73,7 +77,7 @@ fn capture(d: Info, env: TypeEnv, u: i64, f: FuncDef, id: i64, slots: List[i64])
     d.labels.put(at, true);
     rows.push(Row { at: at, line: n });
   }
-  d.funcs.push(Function { id: id, def: f, file: file, rows: rows, offsets: offsets });
+  add_function(d, env, f, id, rows, offsets);
 }
 
 // Quote arbitrary paths for .asciz, including names from #line directives.
@@ -93,9 +97,13 @@ fn asciz(s: Text) -> Text {
   loom::finish_text(b)
 }
 
+fn address(env: TypeEnv) -> Text {
+  if env.code_bits == 32 { ".long" } else { ".quad" }
+}
+
 // GAS associates .loc with the next instruction, which can skip our raw
 // .byte encodings. Emit a separate line sequence for each code range.
-fn lines(d: Info) -> Text {
+fn lines(d: Info, env: TypeEnv) -> Text {
   let b = loom::text_builder();
   loom::add_text(b, ".section .debug_line,\"\",@progbits\n.Lsc_line:\n.long .Lsc_line_end-.Lsc_line_v\n.Lsc_line_v:\n.short 4\n.long .Lsc_prog-.Lsc_header\n.Lsc_header:\n");
   loom::add_text(b, ".byte 1,1,1,-5,14,13\n.byte 0,1,1,1,1,0,0,0,1,0,0,1\n.byte 0\n");
@@ -108,7 +116,7 @@ fn lines(d: Info) -> Text {
     var last = ".Lstogir_start{fnc.id}";
     var n = line(fnc.def.body);
     if n < 1 { n = 1; }
-    loom::add_text(b, ".byte 0,9,2\n.quad {last}\n.byte 4\n.uleb128 {fnc.file}\n.byte 3\n.sleb128 {n - 1}\n.byte 1\n");
+    loom::add_text(b, ".byte 0,{1 + env.code_bits / 8},2\n{address(env)} {last}\n.byte 4\n.uleb128 {fnc.file}\n.byte 3\n.sleb128 {n - 1}\n.byte 1\n");
     var entry = true;
     for row in fnc.rows {
       if n == row.line { continue; }
@@ -162,13 +170,16 @@ record Types {
   env: TypeEnv,
   ids: Map[Text, i64],
   pending: List[CType],
-  aliases: Map[i64, i64],
+  by_handle: Map[i64, i64],
 }
 
 fn type_id(t: Types, ty: CType) -> i64 {
   // A negative id refers to the typedef DIE instead of the underlying
   // type. This also distinguishes pointers and arrays of different aliases.
-  if let Some(i) = t.aliases.find(loom::handle(ty)) { return -1 - i; }
+  // Describing a pointer or array refers to its child again. Reuse
+  // that id without walking the rest of the type each time.
+  let handle = loom::handle(ty);
+  if let Some(id) = t.by_handle.find(handle) { return id; }
   let key = match ty {
     TyStruct(id) | TyUnion(id) | TyEnum(id) => "tag{id}"
     TyPtr(to) => "p{type_id(t, to)}"
@@ -178,7 +189,7 @@ fn type_id(t: Types, ty: CType) -> i64 {
     }
     TyQual(inner, c, v, r, _, _, _) => {
       let id = type_id(t, inner);
-      if not c and not v and not r { return id; }
+      if not c and not v and not r { t.by_handle.put(handle, id); return id; }
       "q{c}{v}{r}{id}"
     }
     TyFunc(ret, params, variadic, _, _) => {
@@ -190,10 +201,16 @@ fn type_id(t: Types, ty: CType) -> i64 {
     }
     _ => type_name(t.env, ty)
   };
-  if let Some(id) = t.ids.find(key) { return id; }
-  let id = len(t.pending);
-  t.pending.push(ty);
-  t.ids.put(key, id);
+  let id = match t.ids.find(key) {
+    Some(previous) => previous
+    None => {
+      let index = len(t.pending);
+      t.pending.push(ty);
+      t.ids.put(key, index);
+      index
+    }
+  };
+  t.by_handle.put(handle, id);
   id
 }
 
@@ -253,7 +270,7 @@ fn record_type(t: Types, tag: TagDef) -> Text {
 fn describe(t: Types, ty: CType) -> Text {
   match ty {
     TyVoid => ".byte 9\n.asciz \"void\"\n"
-    TyPtr(to) => ".byte 10,8\n{type_ref(t, to)}"
+    TyPtr(to) => ".byte 10,{t.env.code_bits / 8}\n{type_ref(t, to)}"
     TyQual(inner, c, v, r, _, _, _) => {
       if c { return ".byte 21\n{type_ref(t, TyQual(inner, false, v, r, false, 0, 0))}"; }
       if v { return ".byte 22\n{type_ref(t, TyQual(inner, false, false, r, false, 0, 0))}"; }
@@ -294,14 +311,15 @@ fn describe(t: Types, ty: CType) -> Text {
 fn subprogram(t: Types, f: Function) -> Text {
   let b = loom::text_builder();
   let name = f.def.name;
-  let frame = if t.env.is_x64 { 86 } else { 109 }; // DW_OP_reg6 (rbp), DW_OP_reg29 (x29)
+  // DW_OP_reg5 (ebp), DW_OP_reg6 (rbp) or DW_OP_reg29 (x29).
+  let frame = if t.env.code_bits == 32 { 85 } else if t.env.is_x64 { 86 } else { 109 };
   let external = if f.def.is_static { 0 } else { 1 };
   var children = false;
   for lv in f.def.locals {
     if lv.name != "" and lv.id >= 0 and lv.id < len(f.offsets) { children = true; break; }
   }
   let sub_code = if children { 2 } else { 31 };
-  loom::add_text(b, ".byte {sub_code}\n{asciz(name)}{type_ref(t, f.def.ret_ty)}.quad .Lstogir_start{f.id}\n.long .Lstogir_end{f.id}-.Lstogir_start{f.id}\n");
+  loom::add_text(b, ".byte {sub_code}\n{asciz(name)}{type_ref(t, f.def.ret_ty)}{address(t.env)} .Lstogir_start{f.id}\n.long .Lstogir_end{f.id}-.Lstogir_start{f.id}\n");
   loom::add_text(b, ".uleb128 {f.file}\n.uleb128 {line(f.def.body)}\n.byte 1,{frame},{external}\n");
   for lv in f.def.locals {
     if lv.name == "" or lv.id < 0 or lv.id >= len(f.offsets) { continue; }
@@ -321,12 +339,12 @@ fn subprogram(t: Types, f: Function) -> Text {
 fn render(d: Info, tu: TransUnit, u: i64) -> Text {
   let b = loom::text_builder();
   let env = tu.env;
-  let t = Types { env: env, ids: Map[Text, i64](), pending: List[CType](), aliases: Map[i64, i64]() };
-  loom::add_text(b, lines(d));
+  let t = Types { env: env, ids: Map[Text, i64](), pending: List[CType](), by_handle: Map[i64, i64]() };
+  loom::add_text(b, lines(d, env));
   loom::add_text(b, abbreviations());
   loom::add_text(b, ".section .debug_ranges,\"\",@progbits\n.Lsc_ranges:\n");
-  for f in d.funcs { loom::add_text(b, ".quad .Lstogir_start{f.id},.Lstogir_end{f.id}\n"); }
-  loom::add_text(b, ".quad 0,0\n.section .debug_info,\"\",@progbits\n.Lsc_cu:\n.long .Lsc_end-.Lsc_version\n.Lsc_version:\n.short 4\n.long .Lsc_abbrev\n.byte 8\n");
+  for f in d.funcs { loom::add_text(b, "{address(env)} .Lstogir_start{f.id},.Lstogir_end{f.id}\n"); }
+  loom::add_text(b, "{address(env)} 0,0\n.section .debug_info,\"\",@progbits\n.Lsc_cu:\n.long .Lsc_end-.Lsc_version\n.Lsc_version:\n.short 4\n.long .Lsc_abbrev\n.byte {env.code_bits / 8}\n");
   let full = env.debug_level >= 2 and (len(d.funcs) > 0 or len(tu.globals) > 0 or len(env.debug_typedefs) > 0);
   loom::add_text(b, if full { ".byte 1\n" } else { ".byte 32\n" });
   loom::add_text(b, asciz(env.debug_source));
@@ -349,7 +367,7 @@ fn render(d: Info, tu: TransUnit, u: i64) -> Text {
         }
       };
       let spelling = loom::handle(alias.spelling);
-      if spelling != loom::handle(alias.target) { t.aliases.put(spelling, which); }
+      if spelling != loom::handle(alias.target) { t.by_handle.put(spelling, -1 - which); }
     }
     for f in d.funcs { loom::add_text(b, subprogram(t, f)); }
     let defined = Map[Text, bool]();
@@ -359,7 +377,7 @@ fn render(d: Info, tu: TransUnit, u: i64) -> Text {
     for g in tu.globals {
       if g.is_tls or not defined.has?(g.sym_name) { continue; }
       let external = if g.is_static { 0 } else { 1 };
-      loom::add_text(b, ".byte 7\n{asciz(g.name)}{type_ref(t, g.ty)}.byte {external},9,3\n.quad {g.sym_name}\n");
+      loom::add_text(b, ".byte 7\n{asciz(g.name)}{type_ref(t, g.ty)}.byte {external},{1 + env.code_bits / 8},3\n{address(env)} {g.sym_name}\n");
     }
     var i = 0;
     while i < len(t.pending) {
