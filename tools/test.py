@@ -1407,6 +1407,26 @@ def test_kernel_branches():
     return True, "PASS kernel jump tables and shared returns"
 
 
+def test_kernel_masks():
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        return True, "SKIP cross-target kernel masks (requires Linux x86-64)"
+    src = os.path.join(TESTS_DIR, "coverage", "kernel_masks.c")
+    required = {"restore", "enabled", "either_used", "right_used", "masked_used",
+                "mutated_used", "jumped_used", "toggled_used", "vol_used", "atomic_used"}
+    with tempfile.TemporaryDirectory() as td:
+        obj = os.path.join(td, "masks.o")
+        for target in ("-m64", "-m32", "--target=aarch64-linux-gnu"):
+            r = run_cmd([STOGIR_CC, target, "-Os", "-fno-inline-functions-called-once",
+                         "-c", src, "-o", obj])
+            if r.returncode:
+                return False, f"FAIL kernel masks {target}\n{r.stderr}"
+            r = run_cmd(["nm", obj])
+            names = set(r.stdout.split())
+            if r.returncode or "unavailable" in names or required - names:
+                return False, f"FAIL kernel masks {target}\n{r.stdout}{r.stderr}"
+    return True, "PASS disabled kernel features in out-of-line helpers"
+
+
 def test_x86_kernel_flags():
     if sys.platform != "linux" or platform.machine() != "x86_64":
         return True, "SKIP x86 kernel flags (requires Linux x86-64)"
@@ -1746,7 +1766,7 @@ def main():
             test_x64_elf_cross, test_ifunc, test_elf_tls, test_segments, test_qualified_members, test_inlining, test_loop_flags,
             test_gnu_functions, test_i386, test_i386_hosted,
             test_sse, test_flexible_sizes, test_unsigned_streams, test_unsigned_division, test_narrow_arithmetic, test_rotates, test_membership,
-            test_x86_kernel_flags, test_kernel_branches, test_trace_pc, test_fortify, test_stdin_deps, test_debug_info, test_fenv,
+            test_x86_kernel_flags, test_kernel_masks, test_kernel_branches, test_trace_pc, test_fortify, test_stdin_deps, test_debug_info, test_fenv,
             test_errors,
         ):
             ok, msg = extra()

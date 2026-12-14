@@ -76,8 +76,14 @@ fn sequence(env: TypeEnv, body: Stmt, written: List[bool]) -> Stmt {
         var v = k::eval_const(env, substitute(env, init, false, c));
         if not v.ok and last >= 0 {
           match c {
+            EVar(_, id, false, false, false, _, _) if id == last => { v = k::cv_int(value); }
+            // Only the left operand sees the incoming value. Skip the
+            // entire test only when it short-circuits before the right.
+            EBin(op, EVar(_, id, false, false, false, _, _), _, _, _)
+                if id == last and ((op == BIN_LAND and value == 0) or (op == BIN_LOR and value != 0)) =>
+              { v = k::cv_int(value); }
             EBin(op, EVar(_, id, false, false, false, t, l), y, ty, loc)
-                if id == last and op >= BIN_EQ and op <= BIN_GE and not is_volatile_ty(t) => {
+                if id == last and op >= BIN_EQ and op <= BIN_GE => {
               v = k::eval_const(env, EBin(op, EInt(value, t, l), y, ty, loc));
             }
             _ => {}
@@ -99,7 +105,19 @@ fn sequence(env: TypeEnv, body: Stmt, written: List[bool]) -> Stmt {
           init.put(id, EInt(k::trunc_to_ty(env, cv.iv, t), t, 0));
         }
       }
-      SExpr(EAssign(EVar(_, id, false, false, false, t, _), x, _, _), _) if is_integer(t) and type_size(env, t) <= 8 and not is_volatile_ty(t) => {
+      // Masking by a disabled configuration flag clears an otherwise
+      // unknown local, including a parameter. Keep the write itself.
+      SExpr(ECompoundAssign(op, EVar(_, id, false, false, false, t, _), x, _, _, _), _)
+          if op == BIN_BAND and is_integer(t) and type_size(env, t) <= 8
+             and not is_volatile_ty(t) and not is_atomic_object_ty(t) => {
+        let v = k::eval_const(env, x);
+        if v.ok and not k::cv_truth(v) {
+          last = id;
+          value = 0;
+        }
+      }
+      SExpr(EAssign(EVar(_, id, false, false, false, t, _), x, _, _), _)
+          if is_integer(t) and type_size(env, t) <= 8 and not is_volatile_ty(t) and not is_atomic_object_ty(t) => {
         let v = k::eval_const(env, x);
         if v.ok and not v.is_float and not v.is_addr {
           last = id;
