@@ -1373,6 +1373,36 @@ def test_object_limits():
     return True, "PASS array, record and initialized object limits on -m32 and -m64"
 
 
+def test_zero_storage():
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        return True, "SKIP ELF zero storage (requires Linux x86-64)"
+    src = os.path.join(TESTS_DIR, "cmdline", "zero_storage.c")
+    off, on = "-fno-zero-initialized-in-bss", "-fzero-initialized-in-bss"
+    with tempfile.TemporaryDirectory() as td:
+        obj = os.path.join(td, "zero.o")
+        for target in ("-m32", "-m64"):
+            for opts, section in (([], "B"), ([off], "D"), ([off, on], "B")):
+                r = run_cmd([STOGIR_CC, target, *opts, "-O2", "-c", src, "-o", obj])
+                if r.returncode:
+                    return False, f"FAIL zero storage {target} {opts}\n{r.stderr}"
+                symbols = {}
+                for row in run_cmd(["nm", "-S", "--defined-only", obj]).stdout.splitlines():
+                    fields = row.split()
+                    if len(fields) == 4:
+                        symbols[fields[3]] = (fields[2], int(fields[1], 16))
+                expected = dict(sparse=section, empty=section, first=section, null_pointer=section,
+                                uninitialized="B", written="D", relocated="D", readonly="R",
+                                negative_zero="D", placed="D")
+                for name, kind in expected.items():
+                    if name not in symbols or symbols[name][0] != kind:
+                        return False, f"FAIL zero storage {target} {opts}, expected {name} in {kind}, got {symbols}"
+                if symbols["sparse"][1] != 1 << 20 or (os.path.getsize(obj) < 1 << 20) != (section == "B"):
+                    return False, f"FAIL sparse zero object extent or file size {target} {opts}"
+                if ".my_data" not in run_cmd(["readelf", "-SW", obj]).stdout:
+                    return False, "FAIL lost explicit section for zero initializer"
+    return True, "PASS sparse zero storage, explicit sections and -fno-zero-initialized-in-bss"
+
+
 def test_flexible_sizes():
     """Reading a missing zero sentinel can appear to work because of linker padding."""
     if sys.platform != "linux" or platform.machine() != "x86_64":
@@ -1973,7 +2003,8 @@ def main():
             test_link_order, test_visibility, test_private_addresses,
             test_x64_elf_cross, test_ifunc, test_elf_tls, test_segments, test_qualified_members, test_inlining, test_loop_flags,
             test_gnu_functions, test_i386, test_i386_hosted,
-            test_sse, test_object_limits, test_flexible_sizes, test_unsigned_streams, test_unsigned_division, test_narrow_arithmetic, test_rotates, test_membership,
+            test_sse, test_object_limits, test_zero_storage, test_flexible_sizes, test_unsigned_streams,
+            test_unsigned_division, test_narrow_arithmetic, test_rotates, test_membership,
             test_x86_kernel_flags, test_kernel_masks, test_kernel_index, test_kernel_branches,
             test_trace_pc, test_fortify, test_stdin_deps, test_debug_info, test_fenv,
             test_errors,

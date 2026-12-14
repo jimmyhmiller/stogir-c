@@ -703,6 +703,25 @@ fn set_visibility(u: i64, tu: TransUnit, live_fns: Map[Text, bool], default_vis:
   }
 }
 
+// A sparse zero initializer need not allocate a byte buffer, even for
+// a very large array. Restrict the test to representations where a zero
+// value implies all-zero bits. Floating negative zero is a counterexample.
+fn use_bss(lo: Lowerer, g: GlobalVar) -> bool {
+  if not g.has_init { return true; }
+  if not lo.env.zero_in_bss or g.is_const_sec { return false; }
+  if len(g.items) == 0 { return true; }
+  if g.is_tls { return false; }
+  if let Some(a) = lo.tu.symbol_attrs.find(g.sym_name) {
+    if a.section != "" { return false; }
+  }
+  for it in g.items {
+    if not is_integer(it.ty) and not is_ptr_ty(it.ty) { return false; }
+    let v = kconst::eval_const(lo.env, it.expr);
+    if not v.ok or v.is_addr or v.is_float or v.iv != 0 or v.hi != 0 { return false; }
+  }
+  true
+}
+
 fn emit_global(lo: Lowerer, g: GlobalVar) {
   // An alias names the target's storage, including a tentative
   // declaration written without an explicit extern.
@@ -736,7 +755,7 @@ fn emit_global(lo: Lowerer, g: GlobalVar) {
     return;
   }
 
-  if not g.has_init or len(g.items) == 0 {
+  if use_bss(lo, g) {
     be::define_bss(lo.u, sym, sz, al);
     return;
   }
