@@ -5697,7 +5697,7 @@ fn lower_call_common(lo: Lowerer, callee_e: Expr, args_e: List[Expr], ret_ty: CT
 // Preserve evaluation of all arguments, including volatile accesses.
 // Only use a body when symbol interposition cannot replace it.
 fn trivial_call(lo: Lowerer, f: FuncDef, args: List[Expr]) -> i64 {
-  if len(f.addr_labels) > 0 or (not f.is_static and not lo.direct_symbols) { return -1; }
+  if len(f.addr_labels) > 0 or not binds_locally(lo.tu, f) { return -1; }
   if f.returns_twice or len(args) < len(f.params) or (not f.is_variadic and len(f.params) != len(args)) { return -1; }
   let body = match f.body { SBlock(ss, _) => ss, _ => return -1 };
   if len(body) > 1 { return -1; }

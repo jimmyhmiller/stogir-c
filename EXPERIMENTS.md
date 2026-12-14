@@ -134,6 +134,28 @@ inlining in individual functions at a cost of 2.4% more text than
 `cdcd582` on this input. All variants passed the same verification hashes
 for `main`, `orm` and `fp`. Code size alone predicted little about runtime.
 
+### Which public calls can disappear?
+
+An ordinary public function still needs a definition for callers in
+other files. Even with one visible call, it gets a cost limit of 16.
+This applies when binding is local or the user requests
+`-fno-semantic-interposition`. With `-fPIC` the default keeps ordinary
+calls to default-visible definitions. The C tests link a shared object
+against an executable that replaces those definitions on x86-64, i386
+and arm64. They also inspect calls to a weak symbol, a `noinline`
+definition and a public non-returning routine. Copying a kernel restart
+routine into its caller lost the frame exemption attached to its name.
+
+On SQLite 3.47.2 with backend `06af7ec`, `-O2 -fPIC` produced the same
+object before and after adding this optimization. Allowing local binding
+raised `.text` from 888,494 to 901,678 bytes. A trial limit of 32 raised it
+to 913,566. In four 192-object Linux samples the smaller limit increased
+code size by 0.55–0.78% versus 1.34–1.99% for the larger limit.
+In 15 rounds across four placements, enabling local binding reduced the
+median cycle count for `orm` from 202.1 to 196.7 million. The `main`
+workload went from 527.3 to 528.5 million. These results compare two
+sets of binding assumptions. Programs that rely on symbol replacement
+need the interposable version.
 
 ## Which functions matter in SQLite?
 

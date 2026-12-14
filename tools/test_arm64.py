@@ -11,6 +11,8 @@ import shutil
 import subprocess
 import tempfile
 
+import check_interposition
+
 
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = ROOT / "tests"
@@ -143,6 +145,7 @@ def main():
             test_calls(cc, ref, runner, ARM / "calls.c")
             test_calls(cc, ref, runner, TESTS / "abi_cross/half.c")
             test_tls(cc, ref, runner)
+            check_interposition.check(cc, ref, runner, "aarch64-linux-gnu-objdump")
             fold = ["-DFOLD"] if ctypes.util.find_library("mpfr") == "libmpfr.so.6" else []
             for opt in ("-O0", "-O2"):
                 test_inlining(cc, ref, runner, opt)

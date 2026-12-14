@@ -162,7 +162,7 @@ fn inline_result(f: Frame, d: FuncDef, args: List[Expr]) -> k::ConstVal {
 
 fn predicted_call(f: Frame, name: Text, args: List[Expr]) -> k::ConstVal {
   let d = match f.defs.find(name) { Some(x) => x, None => return k::cv_fail() };
-  if (not d.is_static and f.pic) or len(args) > 8 { return k::cv_fail(); }
+  if not binds_locally(f.tu, d) or len(args) > 8 { return k::cv_fail(); }
   if let Some(a) = f.tu.symbol_attrs.find(name) { if a.weak { return k::cv_fail(); } }
   let values = List[Expr]();
   for x in args { values.push(bound_expr(f.env, f.bindings, x)); }
@@ -2574,7 +2574,7 @@ fn inline_call(f: Frame, name: Text, args: List[Expr], specialized: Option[Stmt]
   // Empty stubs are common when a feature is disabled. A discarded
   // address constant must not produce a relocation to an absent symbol.
   if def.has_body and is_void_ty(def.ret_ty) and not def.returns_twice
-      and (def.is_static or not f.pic) and (len(def.params) == len(args) or (def.is_variadic and len(args) > len(def.params)))
+      and binds_locally(f.tu, def) and (len(def.params) == len(args) or (def.is_variadic and len(args) > len(def.params)))
       and (match selected_stmt(f.env, def.body, None) { SEmpty(_) => true, _ => false }) {
     // Eliminating a call with no observable effects is also valid for
     // a noinline stub. A weak definition can still be overridden.

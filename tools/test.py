@@ -8,6 +8,8 @@ import subprocess
 import sys
 import tempfile
 
+import check_interposition
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STOGIR_CC = os.getenv("STOGIR_CC", os.path.join(ROOT, "out", "bin", "stogir-cc"))
 TESTS_DIR = os.path.join(ROOT, "tests")
@@ -284,6 +286,10 @@ def test_inlining(flags=()):
     """Check both interposition at link time and the actual calls emitted."""
     if sys.platform != "linux" or platform.machine() != "x86_64":
         return True, "SKIP inline policy (requires Linux x86-64)"
+    try:
+        check_interposition.check([STOGIR_CC, *flags], [CLANG, *flags])
+    except (subprocess.SubprocessError, RuntimeError) as exc:
+        return False, f"FAIL public inline policy {flags}\n{exc}"
     src = os.path.join(TESTS_DIR, "gnu", "inline-policy.c")
     with tempfile.TemporaryDirectory() as td:
         binary = os.path.join(td, "inline")

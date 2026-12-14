@@ -105,6 +105,15 @@ Symbol visibility follows GCC: `-fvisibility=`, `__attribute__((visibility))`
 on any declaration of a symbol (its first one counts), and `#pragma GCC
 visibility push/pop`.
 
+On ELF targets ordinary public functions remain callable across shared
+library boundaries. For `-fPIC`, the optimizer allows an executable to
+override a default-visible definition. Use `-fno-semantic-interposition`
+to let it inline small calls to strong definitions in the same file.
+`-fPIE` and `-fno-pic` also permit this optimization by default.
+`-fsemantic-interposition` keeps these public calls replaceable. The
+last explicit interposition flag wins. Weak calls remain replaceable
+in every mode. See the [inlining measurements](EXPERIMENTS.md#does-the-c-inliner-duplicate-large-bodies).
+
 On x86-64 and arm64 Linux, `-g` and `-gdwarf-4` emit DWARF 4.
 `-g1` and `-gline-tables-only` request line information. Full debug
 information includes types, functions, non-TLS globals and variables with
@@ -120,7 +129,7 @@ libraries a test needs on Linux.
 
 ## Verification
 
-On x86-64 Linux the current release build passed **102/102** checks in
+On x86-64 Linux the current release build passed **118/118** checks in
 `tools/test.py`, including hosted i386 tests, packed loop code generation,
 kernel relocations and the DWARF/GDB checks. `tools/test_arm64.py` also
 passed under QEMU. The [Linux guide](LINUX.md) lists builds completed at

@@ -457,6 +457,7 @@ fn leaf_exits(s: Stmt) -> i64 {
 
 const INLINE_HINT_LIMIT: i64 = 100;
 const INLINE_FREQUENT_LIMIT: i64 = 32;
+const INLINE_PUBLIC_LIMIT: i64 = 16;
 
 fn inline_cost(tu: TransUnit, f: FuncDef) -> i64 {
   if f.inline_cost < 0 {
@@ -476,6 +477,18 @@ fn inline_cost(tu: TransUnit, f: FuncDef) -> i64 {
 // inline definition alone may provide no out-of-line symbol to call.
 fn force_inline(tu: TransUnit, f: FuncDef) -> bool {
   match tu.symbol_attrs.find(f.name) { Some(a) => a.always_inline, None => false }
+}
+
+// A strong definition in the executable or with non-default ELF
+// visibility binds locally. Weak definitions always need a separate check.
+fn binds_locally(tu: TransUnit, f: FuncDef) -> bool {
+  if f.is_static or not tu.env.semantic_interposition { return true; }
+  if not (tu.env.is_x64 or tu.env.arm_linux) { return false; }
+  let vis = match tu.visibility.find(f.name) {
+    Some(v) => v
+    None => tu.env.default_visibility
+  };
+  vis != VIS_DEFAULT
 }
 
 fn single_use(f: FuncDef) -> bool {
@@ -505,6 +518,9 @@ fn can_inline_func(tu: TransUnit, defs: Map[Text, FuncDef], stack: List[Text], f
   let force = match tu.symbol_attrs.find(f.name) {
     Some(a) => {
       if a.noinline or a.weak { return false; }
+      // A public non-returning routine may switch stacks or leave C
+      // through assembly. Its caller lacks any special frame annotation.
+      if a.noreturn and not (a.always_inline or f.is_inline or f.is_static) { return false; }
       a.always_inline
     }
     None => false
@@ -518,7 +534,7 @@ fn can_inline_func(tu: TransUnit, defs: Map[Text, FuncDef], stack: List[Text], f
   if not f.has_body or f.is_variadic or f.returns_twice or len(stack) >= 24 { return false; }
   // Dynamic stack allocation belongs to the callee's lifetime.
   if f.has_alloca and not force { return false; }
-  if not (force or f.is_static or f.is_inline) { return false; }
+  if not (force or f.is_inline or binds_locally(tu, f)) { return false; }
   if nargs != len(f.params) { return false; }
   for nm in stack {
     if nm == f.name { return false; }
@@ -549,7 +565,9 @@ fn can_inline_func(tu: TransUnit, defs: Map[Text, FuncDef], stack: List[Text], f
   }
   if force { return true; }
   let estimate = if once { 0 } else { inline_cost(tu, f) };
-  let normal = if once { -1 } else if f.is_inline or f.inline_tree { INLINE_HINT_LIMIT }
+  // Keep a copy of each exported function for external callers.
+  let normal = if once { -1 } else if not f.is_static and not f.is_inline { INLINE_PUBLIC_LIMIT }
+    else if f.is_inline or f.inline_tree { INLINE_HINT_LIMIT }
     else if f.direct_calls <= 4 { 80 } else { INLINE_FREQUENT_LIMIT };
   if let Some(trial) = tu.inline_trial {
     let depth = len(stack);
