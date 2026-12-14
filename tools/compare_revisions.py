@@ -6,7 +6,7 @@ import shutil
 from compare_hybrid import named_groups
 from hybrid import digest, link, pad, run, symbols, unique_driver
 import sqlite_trials as trials
-from stogir_asm import Assembly, SLOT, linked_text
+from stogir_asm import Assembly, SLOT, linked_text, match_symbols, shared_data
 
 
 class Layout:
@@ -55,17 +55,57 @@ def check_text(layout, reference, candidate, actual, selected):
         raise ValueError("Linked code outside the chosen function slots changed")
 
 
+def symbol_kinds(obj):
+    """Include undefined references and distinguish local from exported text."""
+    rows = run(["nm", "--format=posix", obj]).decode().splitlines()
+    return {fields[0]: fields[1] for fields in map(str.split, rows) if fields}
+
+
+def revision_layout(assembly, objects):
+    """Keep a private helper's slot in both controls when all its calls disappear."""
+    sources = [Assembly(asm) for asm in assembly]
+    before, after = sources
+    sizes = [{n: row[2] for n, row in symbols(obj, names=set(source.blocks)).items()}
+             for obj, source in zip(objects, sources)]
+    unused = [sorted(other.blocks.keys() - source.blocks.keys())
+              for source, other in ((before, after), (after, before))]
+    if any(unused):
+        after = Assembly(match_symbols(*assembly))
+        sources[1] = after
+        common = before.blocks.keys() & after.blocks.keys()
+        if ([n for n in before.blocks if n in common] != [n for n in after.blocks if n in common]
+                or shared_data(before.template) != shared_data(after.template)):
+            raise ValueError("Function order, jump-table ownership or shared data changed")
+        # A symbol absent from one set of bodies might still be a reference
+        # to a different definition. Reject that case and all public helpers.
+        kinds = [symbol_kinds(obj) for obj in objects]
+        for i, missing in enumerate(unused):
+            owner = sources[1 - i]
+            for name in missing:
+                if name in kinds[i] or kinds[1 - i].get(name) != "t" or owner.targets[name]:
+                    raise ValueError(f"Cannot retain {name} as an unused private helper")
+                sources[i].blocks[name] = owner.blocks[name]
+                sources[i].targets[name] = []
+                sizes[i][name] = sizes[1 - i][name]
+        # Both controls use the original data layout. New private helpers
+        # go at the end, where they cannot move existing function slots.
+        before.template += b"".join(b"\0" + n.encode() + b"\0" for n in unused[0])
+        after.template = before.template
+    return Layout(before, after, sizes), sizes, unused
+
+
 def compare(args, work, driver):
-    sources, sizes, objects = [], [], []
+    assembly, objects = [], []
     for label, compiler in (("before", args.cc), ("after", args.candidate)):
         asm = run([compiler, "-O2", "-fPIC", "-S", args.sqlite, "-o", "-"])
-        source = Assembly(asm)
         obj = work / f"{label}.o"
         run(["as", "--64", "-o", obj], stdin=asm)
-        sources.append(source)
-        sizes.append({n: row[2] for n, row in symbols(obj, names=set(source.blocks)).items()})
+        assembly.append(asm)
         objects.append(obj)
-    layout = Layout(*sources, sizes)
+    layout, sizes, unused = revision_layout(assembly, objects)
+    for label, names in zip(("before", "after"), unused):
+        if names:
+            print(f"Unused helpers kept in fixed {label} layout", *names, flush=True)
     groups = named_groups(args.group, layout.names)
     if not layout.changed:
         raise ValueError("No function bodies changed")
@@ -116,6 +156,7 @@ def compare(args, work, driver):
         print(f"{label:24}", trials.display(effects[label]["median"]), " ms by layout",
               " ".join(f"{r['cpu_ms']:+.2f}" for r in rows))
     result.update(effects=effects, addresses=addresses, functions_checked=len(layout.names),
+                  unused_helpers=dict(zip(("before", "after"), unused)),
                   groups={k: sorted(v) for k, v in groups.items()},
                   compiler_sha256={cc: digest(Path(shutil.which(cc))) for cc in (args.cc, args.candidate)},
                   changed={k: [s[k] for s in sizes] for k in sorted(layout.changed)})

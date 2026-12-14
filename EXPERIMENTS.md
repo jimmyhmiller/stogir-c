@@ -333,14 +333,19 @@ python3 tools/compare_revisions.py --cpu 11 --cc "$before" --candidate "$after" 
   --repeat 27 --perf --json out/experiments/decimal.json
 ```
 
-Both compilers emit assembly. The tool checks that the function order,
+Both compilers emit assembly. The tool checks that the common functions' order,
 shared data and jump-table ownership agree. It carries local jump targets
 with the selected body, and reserves enough space for either version of
 every function. For each layout it verifies all function addresses and
 the **complete linked text** against the corresponding byte ranges of
-the two controls. A change to the set of functions, such as inlining a
-function's last call, needs a different experiment. The Clang executable
-supplies the expected verification hash.
+the two controls. The Clang executable supplies the expected verification hash.
+
+If one build inlines the last call to a private helper, the fixed layouts
+keep an unused copy of that helper so the following functions stay put.
+The report lists these copies under `unused_helpers`. The tool rejects
+helpers with shared jump tables, exported definitions or references to
+an external symbol of the same name. The ordinary layouts keep the
+actual code-size difference.
 
 The `free` pair keeps the compilers' internal layouts. The `fixed` pair
 uses the reserved slots. Each `add` row changes just the selected bodies

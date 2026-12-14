@@ -18,7 +18,7 @@ from check_word_loops import SEEDS, SIZES, WORDS, check, verify
 import compare_cpython as cpython
 from compare_host import phases, read_steps
 from compare_hybrid import audit, groups
-from compare_revisions import Layout, check_text
+from compare_revisions import Layout, check_text, revision_layout
 from compare_sqlite import profile
 from fuzz_perf import DRIVER, Kernel, generate, is_pruning, minimize, probe, qualifies, saved_cases
 from hybrid import Exchange, data_alignments, declarations, digest, expose, run, symbols
@@ -501,6 +501,35 @@ class Compiled(unittest.TestCase):
         self.assertEqual(moved[order[0]], table[order[0]])
         with self.assertRaisesRegex(ValueError, "set of emitted"):
             anchored(asm, order[1:], order[1], 128)
+
+    def test_missing_private_helper(self):
+        driver = self.work / "driver.o"
+        run([CLANG, "-xc", "-c", "-", "-o", driver],
+            stdin=b"int f(int); int main(void) { return f(3) != 8; }")
+        assembly, objects = [], []
+        for k, definition in enumerate(("static int inc(int n) { return n+5; }",
+                                        "", "int inc(int n);")):
+            body = "return inc(x);" if definition else "return x+5;"
+            self.src.write_text(definition + " int f(int x) { " + body + " }\n")
+            asm = run([CC, "-O2", "-fPIC", "-fno-inline", "-S", self.src, "-o", "-"])
+            obj = self.work / f"version{k}.o"
+            run(["as", "--64", "-o", obj], stdin=asm)
+            assembly.append(asm)
+            objects.append(obj)
+        for order in ((0, 1), (1, 0)):
+            layout, _, unused = revision_layout([assembly[i] for i in order], [objects[i] for i in order])
+            self.assertEqual(unused, [["inc"] if i else [] for i in order])
+            self.assertEqual(layout.changed, {"f"})
+            rows = []
+            for selection in (set(), {"f"}):
+                obj, exe = self.work / "fixed.o", self.work / "fixed"
+                run(["as", "--64", "-o", obj], stdin=layout.render(selection))
+                run([CLANG, driver, obj, "-o", exe])
+                run([exe])
+                rows.append(linked_text(exe, layout.names))
+            check_text(layout, rows[0], rows[1], rows[1], {"f"})
+        with self.assertRaisesRegex(ValueError, "unused private helper"):
+            revision_layout(assembly[::2], objects[::2])
 
     def test_linked_revisions(self):
         driver = self.work / "driver.o"
