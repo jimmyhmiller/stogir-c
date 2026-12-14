@@ -1848,6 +1848,26 @@ warmup, shuffles the order for each round and records every sample.
 The JSON includes the exact Lua programs and executable hashes.
 Use `--case number` or `--case float` to isolate a loop.
 
+To separate the VM from table operations and garbage collection, keep
+both build directories and their object files. On x86-64 Linux, try
+
+```sh
+python3 tools/compare_lua.py --stogir "$lua_stogir/src" --clang "$lua_clang/src" \
+  --linker clang-20 --cpu 3 --perf --repeat 17 --json lua-swaps.json \
+  --case alloc --case parse --case number --group vm=lvm.o --group gc=lgc.o \
+  --group table=ltable.o --group allocator=ltable.o,lgc.o,lmem.o \
+  --group parser=lparser.o,lcode.o,llex.o
+```
+
+The tool checks the source files, library order and archive members.
+It links the objects directly, reserves a common text slot for each
+selected object and checks the addresses of surrounding functions.
+Each swap runs in both directions at four placements. Every result must
+match the original Clang interpreter, including warmups. A positive
+paired difference means the Clang object was faster. Look for agreement
+across placements and both hosts. The relinked controls can differ from
+the original executables, and the effects of separate swaps can overlap.
+
 With C `c90cc3e` and backend `06af7ec`, the ten programs had geometric
 mean ratios of 0.989× Clang's CPU time, 0.989× its cycles and 1.031×
 its instructions. The range matters. Integer arithmetic took 0.838×

@@ -110,6 +110,22 @@ def placement(path, slots):
 
 
 def build(args, roots, inputs, groups, work, cleanup):
+    def link(objects):
+        # CPython discovers the build directory from the executable.
+        # Keep extension modules and the standard library constant.
+        fd, path = tempfile.mkstemp(dir=roots[0], prefix="python-trial-")
+        os.close(fd)
+        exe = Path(path)
+        cleanup.callback(exe.unlink, missing_ok=True)
+        run([args.linker, "-Xlinker", "-export-dynamic", "-Wl,-Ttext=0x200000",
+             "-o", exe, *objects, "-ldl", "-lm"])
+        return exe
+
+    return build_pairs(roots, inputs, groups, work, args.offsets, link)
+
+
+def build_pairs(roots, inputs, groups, work, offsets, link):
+    """Link both directions of each object swap and check surrounding addresses."""
     selected = sorted(set.union(*groups.values()))
     slots, padded, names = {}, {}, {}
     for i, obj in enumerate(selected):
@@ -119,19 +135,12 @@ def build(args, roots, inputs, groups, work, cleanup):
         names[marker] = obj
     paths, addresses = {}, {}
     for host, label in enumerate(HOSTS):
-        for offset in args.offsets:
+        for offset in offsets:
             control = None
             for group, swap in {"base": set(), **groups}.items():
-                # CPython discovers the build directory from the executable.
-                # Keep extension modules and the standard library constant.
-                fd, path = tempfile.mkstemp(dir=roots[0], prefix="python-trial-")
-                os.close(fd)
-                exe = Path(path)
-                cleanup.callback(exe.unlink, missing_ok=True)
                 objs = [padded[obj][host ^ (obj in swap)] if obj in padded else roots[host] / obj
                         for obj in inputs]
-                run([args.linker, "-Xlinker", "-export-dynamic", "-Wl,-Ttext=0x200000",
-                     "-o", exe, pad(work, offset), *objs, "-ldl", "-lm"])
+                exe = link([pad(work, offset), *objs])
                 key = f"{label}/{group}/{offset}"
                 markers, outside = placement(exe, slots)
                 if control is None:

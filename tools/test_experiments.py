@@ -25,6 +25,7 @@ import check_indices
 from check_word_loops import SEEDS, SIZES, WORDS, check, verify
 import compare
 import compare_cpython as cpython
+import compare_lua
 from compare_host import phases, read_steps
 from compare_hybrid import audit, groups
 from compare_revisions import Layout, check_text, revision_layout
@@ -94,6 +95,29 @@ class Analysis(unittest.TestCase):
             with patch.object(bench_lua, "run", side_effect=[ok] * 5 + [({}, output, "")]):
                 with self.assertRaisesRegex(ValueError, "number produced"):
                     bench_lua.measure(paths, "number", 2, False, random.Random(0))
+
+    def test_lua_archive(self):
+        def archive(cmd):
+            return b"lvm.o\nlapi.o\n" if cmd[1] == "t" else cmd[-1].encode()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            roots = [Path(tmp) / name for name in ("a", "b")]
+            for root in roots:
+                root.mkdir()
+                for name in ("lua.c", "lua.h", "luaconf.h", "lvm.c", "lapi.c", "lvm.o", "lapi.o"):
+                    (root / name).write_bytes(name.encode())
+            with patch.object(compare_lua, "run", side_effect=archive):
+                self.assertEqual(compare_lua.matching_inputs(roots), ["lua.o", "lvm.o", "lapi.o"])
+                (roots[1] / "lvm.c").write_text("different")
+                with self.assertRaisesRegex(ValueError, "sources"):
+                    compare_lua.matching_inputs(roots)
+                (roots[1] / "lapi.o").write_text("stale")
+                with self.assertRaisesRegex(ValueError, "archive member"):
+                    compare_lua.objects(roots[1])
+            for members in (b"", b"../lvm.o", b"lua.o", b"lvm.o\nlvm.o", b"-v.o"):
+                with patch.object(compare_lua, "run", return_value=members):
+                    with self.assertRaises(ValueError):
+                        compare_lua.objects(roots[0])
 
     def test_field_mismatch(self):
         seeds = range(814, 816)
