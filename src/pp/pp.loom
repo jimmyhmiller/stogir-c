@@ -2285,10 +2285,85 @@ fn preprocess_tokens(st: PpState, toks: List[Token], file: Text, dir_idx: i64, s
   st.line_file = saved_file;
 }
 
+// Generated assembly can contain millions of data directives. If the
+// source needs no macro expansion, directly format the runs of adjacent
+// tokens. Fall back to the lexer on directives, splices or uncertain text.
+fn plain_assembly(st: PpState, src: Text) -> Option[Text] {
+  let n = len(src);
+  let out = loom::text_builder();
+  var i = 0;
+  var first = true;
+  var space = false;
+  var bol = false;
+  while i < n {
+    let c = src[i];
+    if c == ' ' or c == '\t' {
+      space = true;
+      i += 1;
+      continue;
+    }
+    if c == '\n' {
+      bol = true;
+      space = false;
+      i += 1;
+      continue;
+    }
+    if c == '/' and i + 1 < n and src[i + 1] == '*' {
+      i += 2;
+      while i + 1 < n and not (src[i] == '*' and src[i + 1] == '/') {
+        if src[i] == '\\' or src[i] == '?' or src[i] == '\r' { return None; }
+        i += 1;
+      }
+      if i + 1 >= n { return None; }
+      i += 2;
+      space = true;
+      continue;
+    }
+    if bol and not first { loom::add_byte(out, '\n'); }
+    else if space { loom::add_byte(out, ' '); }
+    first = false;
+    bol = false;
+    space = false;
+    let start = i;
+    while i < n {
+      let a = src[i];
+      if a == ' ' or a == '\t' or a == '\n' { break; }
+      if a == '/' {
+        if i + 1 < n and src[i + 1] == '*' { break; }
+        return None;
+      }
+      if a == '"' {
+        i += 1;
+        while i < n and src[i] != '"' {
+          if src[i] == '\\' or src[i] == '?' or src[i] == '\r' or src[i] == '\n' { return None; }
+          i += 1;
+        }
+        if i == n { return None; }
+        i += 1;
+      } else if is_digit(a) {
+        i += 1;
+        while i < n and is_alnum(src[i]) and src[i] != '$' { i += 1; }
+      } else if is_alpha(a) and a != '$' {
+        let lo = i;
+        i += 1;
+        while i < n and is_alnum(src[i]) and src[i] != '$' { i += 1; }
+        let name = loom::slice_text(src, lo, i);
+        if macro_defined(st, name) or name == "_Pragma" or query_macro(name) { return None; }
+      } else if a == '.' or a == ',' or a == ':' or a == '(' or a == ')' or a == '+' or a == '-' {
+        i += 1;
+      } else { return None; }
+    }
+    loom::add_text(out, loom::slice_text(src, start, i));
+  }
+  if not first { loom::add_byte(out, '\n'); }
+  Some(loom::finish_text(out))
+}
+
 fn preprocess_file(cfg: PpConfig, path: Text) -> PpResult {
   let st = pp_init(cfg);
   st.cur_file = path;
   let all = st.output;
+  var formatted: Option[Text] = None;
 
   // -D and -U, through the directives they stand for, so that a macro with
   // parameters can be defined there too.
@@ -2323,7 +2398,16 @@ fn preprocess_file(cfg: PpConfig, path: Text) -> PpResult {
     let t_a = if st.do_time { be::now_us() } else { 0 };
     let raw = if path == "-" { be::read_stdin() } else { be::read_file(path) };
     let t_b = if st.do_time { be::now_us() } else { 0 };
-    let ts = tokenize(raw, path, cfg.lex, false);
+    // Forced headers may define macros used in the main input or emit
+    // tokens of their own. Check the final macro table and preserve any
+    // output from those headers before choosing the direct formatter.
+    if cfg.assembler_input and len(all) == 0 and cfg.dump_macros == 0 {
+      formatted = plain_assembly(st, raw);
+    }
+    let ts = match formatted {
+      Some(_) => List[Token]()
+      None => tokenize(raw, path, cfg.lex, false)
+    };
     let t_c = if st.do_time { be::now_us() } else { 0 };
     if st.do_time {
       st.io_us += t_b - t_a;
@@ -2332,7 +2416,7 @@ fn preprocess_file(cfg: PpConfig, path: Text) -> PpResult {
       st.n_bytes += len(raw);
       st.n_raw_toks += len(ts);
     }
-    preprocess_tokens(st, ts, path, -1, false, all);
+    if let None = formatted { preprocess_tokens(st, ts, path, -1, false, all); }
   }
 
   if st.do_time {
@@ -2352,19 +2436,23 @@ fn preprocess_file(cfg: PpConfig, path: Text) -> PpResult {
       }
     }
     defs.push(mk_tok(TkEof, "", path, 1, true, false));
-    return PpResult { tokens: defs, errors: st.errors, deps: st.deps };
+    return PpResult { formatted: None, tokens: defs, errors: st.errors, deps: st.deps };
   }
   all.push(mk_tok(TkEof, "", path, 1, true, false));
-  PpResult { tokens: all, errors: st.errors, deps: st.deps }
+  PpResult { formatted: formatted, tokens: all, errors: st.errors, deps: st.deps }
 }
 
 record PpResult {
+  // For assembler input only, when the main file could be formatted directly.
+  formatted: Option[Text],
   deps: List[Text],
   tokens: List[Token],
   errors: List[Text],
 }
 
-fn format_pp_tokens(toks: List[Token]) -> Text {
+fn format_pp_output(pp: PpResult) -> Text {
+  if let Some(text) = pp.formatted { return text; }
+  let toks = pp.tokens;
   let b = loom::text_builder();
   var line_start = true;
   for t in toks {

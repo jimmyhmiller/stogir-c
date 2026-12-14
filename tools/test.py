@@ -645,6 +645,22 @@ def test_asm_preprocessor():
             r = run_cmd([*opts, *flags, src])
             if r.returncode or "".join(r.stdout.split()) != "#address-cells=<(2+1)>;#size-cells=<2>;":
                 return False, f"FAIL assembler directives {flags}\n{r.stderr}{r.stdout}"
+        # Generated data needs ordinary whitespace and comment handling.
+        # An identifier after a dot can itself name a macro.
+        row = "\t.byte  0x05,/**/0xff, 0x7b\t/* input */\n"
+        with open(src, "w") as f:
+            f.write('.section .rodata, "a"\n\n' + row * 512 +
+                    ' .long _text - . + (3)\n .asciz " keep  /* this */  intact  "\n')
+        header = os.path.join(td, "values.h")
+        with open(header, "w") as f:
+            f.write("#define _text base\n")
+        expected = ('.section .rodata, "a"\n' + '.byte 0x05, 0xff, 0x7b\n' * 512 +
+                    '.long _text - . + (3)\n.asciz " keep  /* this */  intact  "')
+        for flags, want in (([], expected), (["-Dbyte=short"], expected.replace(".byte", ".short")),
+                            (["-include", header], expected.replace("_text", "base"))):
+            r = run_cmd([*opts, *flags, src])
+            if r.returncode or r.stdout.rstrip("\n") != want:
+                return False, f"FAIL generated assembly {flags}\n{r.stderr}{r.stdout[:160]}"
         with open(src, "w") as f:
             f.write("__STDC__ __STDC_HOSTED__ __STDC_VERSION__ __GNUC__ N __ASSEMBLER__\n")
         for flags, version in ((["-x", "c", "-std=c17"], "201710L"),

@@ -112,7 +112,7 @@ fn assemble(cfg: PpConfig, inp: Text, obj: Text, text_only: bool, options: List[
     for err in pp.errors { be::write_stderr(err); }
     if len(pp.errors) != 0 { return false; }
     if deps != "" and not write_deps(deps, if dep_target != "" { dep_target } else { obj }, inp, pp.deps) { return false; }
-    let source = format_pp_tokens(pp.tokens);
+    let source = format_pp_output(pp);
     if text_only {
       if obj == "-" { loom::print_line(source); return true; }
       return be::write_text_file(obj, source);
@@ -1118,7 +1118,7 @@ fn run(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
       let pr = preprocess_file(cfg, inp);
       for err in pr.errors { be::write_stderr(err); }
       let ok = len(pr.errors) == 0 and (dep_file == "" or write_deps(dep_file, if dep_target != "" { dep_target } else { out_path }, inp, pr.deps));
-      let text = if ok { format_pp_tokens(pr.tokens) } else { "" };
+      let text = if ok { format_pp_output(pr) } else { "" };
       let temp = loom::heap_arena_close!(before);
       if ok { loom::add_text(b, text); }
       loom::heap_arena_free!(temp);
