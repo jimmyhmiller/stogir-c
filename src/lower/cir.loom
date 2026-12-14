@@ -2048,6 +2048,19 @@ fn word_shortcut(lo: Lowerer, p: vec::Plan, lanes: i64, ok: i64, limit: i64, rem
   true
 }
 
+fn has_iterations(lo: Lowerer, start: i64, limit: i64, remaining: i64, count: i64, unsigned: bool) -> i64 {
+  let u = lo.u;
+  let pred = if unsigned { P_UGE } else { P_SGE };
+  var ok = be::op2(u, OP_ICMP, T_I64, remaining, be::iconst(u, count), pred, 0);
+  if unsigned {
+    // For start > limit the scalar loop does nothing. The difference
+    // alone can wrap to a value large enough to enter the loop.
+    let ordered = be::op2(u, OP_ICMP, T_I64, limit, start, P_UGE, 0);
+    ok = be::op2(u, OP_AND, T_I64, ok, ordered, 0, 0);
+  }
+  ok
+}
+
 // Consume a multiple of a whole vector group. The ordinary scalar loop
 // below handles short inputs, unsafe overlaps, and any remaining elements.
 fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Option[Expr], body: Stmt) -> bool {
@@ -2080,14 +2093,7 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
   let start = vector_pointer(lo, index);
   let limit = be::addi(u, lower_expr(lo, p.bound), if p.inclusive { 1 } else { 0 });
   let remaining = be::op2(u, OP_SUB, T_I64, limit, start, 0, 0);
-  let pred = if unsigned { P_UGE } else { P_SGE };
-  var ok = be::op2(u, OP_ICMP, T_I64, remaining, be::iconst(u, lanes), pred, 0);
-  if unsigned {
-    // For start > limit the scalar loop does nothing. The difference
-    // alone can wrap to a value large enough to enter the vector loop.
-    let ordered = be::op2(u, OP_ICMP, T_I64, limit, start, P_UGE, 0);
-    ok = be::op2(u, OP_AND, T_I64, ok, ordered, 0, 0);
-  }
+  var ok = has_iterations(lo, start, limit, remaining, lanes, unsigned);
   if p.inclusive {
     let fits = be::op2(u, OP_ICMP, T_I64, limit, be::iconst(u, 2147483647), P_SLE, 0);
     ok = be::op2(u, OP_AND, T_I64, ok, fits, 0, 0);
@@ -2213,27 +2219,61 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
   true
 }
 
+// Keep the cost of copying the body bounded even if it consists of a
+// single large expression. Allow a scalar temporary initialized each
+// iteration when its lifetime cannot be observed outside the iteration.
+fn unsigned_unroll_body(lo: Lowerer, s: Stmt) -> bool {
+  if body_cost(lo.tu, s, 16) > 16 { return false; }
+  match s {
+    SBlock(ss, _) => {
+      for sub in ss {
+        match sub {
+          SLocalInit(id, t, items, true, _) if len(items) == 1 and is_integer(t) => {
+            if lo.taken[id] or is_volatile_ty(t) or is_atomic_object_ty(t)
+              or not is_pure_unroll_expr(items[0].expr) { return false; }
+          }
+          _ => { if not is_simple_unroll_body(sub) { return false; } }
+        }
+      }
+      true
+    }
+    _ => is_simple_unroll_body(s)
+  }
+}
+
 // Try 4x unrolling for simple counted inner loops at -O2 (both unit-step `i++` and variable-step `j += step`).
 fn try_lower_unrolled_for(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Option[Expr], body: Stmt) -> bool {
-  if lo.opt < 2 or not is_simple_unroll_body(body) { return false; }
+  if lo.opt < 2 or stmt_cost(body) > 12 { return false; }
   let u = lo.u;
   let ce = match cond { Some(x) => x, None => return false };
   let se = match step { Some(x) => x, None => return false };
 
-  // Form 1: `for (init; i < bound; i++)` with overflow-free wide `int` counter
-  let safe_inc = safe_for_inc_vid(lo, cond, step, body);
+  // Form 1: a widened signed int or a full-width unsigned counter
+  // incremented up to an exclusive, invariant bound of the same kind.
+  var safe_inc = safe_for_inc_vid(lo, cond, step, body);
+  let unsigned = safe_inc < 0;
+  if unsigned { safe_inc = vec::unsigned_index(lo.env, step, lo.taken); }
   if safe_inc >= 0 {
     let bnd_e = match ce {
       EBin(8, EVar(_, cvid, false, false, false, _, _), rhs, _, _) if cvid == safe_inc and is_inv_bound(lo, rhs, body) => rhs
       _ => return false
     };
+    if unsigned {
+      let id = vec::local(bnd_e, lo.taken);
+      if id < 0 or id == safe_inc or stmt_writes_var(body, safe_inc) { return false; }
+      match unqual(expr_ty(bnd_e)) {
+        TyULong | TyULLong if type_size(lo.env, expr_ty(bnd_e)) == 8 => {}
+        _ => return false
+      }
+      if not unsigned_unroll_body(lo, body) { return false; }
+    } else if not is_simple_unroll_body(body) { return false; }
     if let Some(is) = init { lower_stmt(lo, is); }
     if be::terminated?(u) { return true; }
     let slot_i = lo.local_slots[safe_inc];
     let n0 = be::load_mem(u, T_I64, slot_i, 0, 8, false, false);
     let bnd = lower_expr(lo, bnd_e);
     let rem = be::op2(u, OP_SUB, T_I64, bnd, n0, 0, 0);
-    let has4 = be::op2(u, OP_ICMP, T_I64, rem, be::iconst(u, 4), P_SGE, 0);
+    let has4 = has_iterations(lo, n0, bnd, rem, 4, unsigned);
     let b_u_pre = be::new_block(u);
     let b_u_cond = be::new_block(u);
     let b_u_body = be::new_block(u);
@@ -2251,7 +2291,7 @@ fn try_lower_unrolled_for(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], s
     be::condbr(u, has4, b_u_pre, b_tail_cond);
 
     be::set_block(u, b_u_pre);
-    let cnt4 = be::op2(u, OP_ASHR, T_I64, rem, be::iconst(u, 2), 0, 0);
+    let cnt4 = be::op2(u, OP_LSHR, T_I64, rem, be::iconst(u, 2), 0, 0);
     be::store_mem(u, slot_cnt4, cnt4, 0, 8, false);
     be::store_mem(u, slot_t, be::iconst(u, 0), 0, 8, false);
     be::br(u, b_u_cond);
@@ -2288,7 +2328,7 @@ fn try_lower_unrolled_for(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], s
     be::set_block(u, b_tail_cond);
     let cur_i = be::load_mem(u, T_I64, slot_i, 0, 8, false, false);
     let bnd_t = be::load_mem(u, T_I64, slot_bnd, 0, 8, false, false);
-    let t_ok = be::op2(u, OP_ICMP, T_I64, cur_i, bnd_t, P_SLT, 0);
+    let t_ok = be::op2(u, OP_ICMP, T_I64, cur_i, bnd_t, if unsigned { P_ULT } else { P_SLT }, 0);
     be::condbr(u, t_ok, b_tail_body, b_exit);
 
     be::set_block(u, b_tail_body);
@@ -2301,6 +2341,7 @@ fn try_lower_unrolled_for(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], s
     return true;
   }
 
+  if not is_simple_unroll_body(body) { return false; }
   // Form 2: `for (init; j <= CONST_N; j += step_var)` where `j`, `step_var` are wide `int`s
   var vid = -1;
   var svid = -1;

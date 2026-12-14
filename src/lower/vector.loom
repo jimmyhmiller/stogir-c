@@ -384,8 +384,7 @@ fn word_reduction(p: Plan, op: i64, lhs: Expr, rhs: Expr, taken: List[bool]) -> 
   true
 }
 
-// The scalar unroller assumes a widened signed int. A unit-stride vector
-// stream can also use a full-width unsigned counter and exclusive bound.
+// A full-width unsigned counter for a scalar or vector loop with an exclusive bound.
 fn unsigned_index(env: TypeEnv, step: Option[Expr], taken: List[bool]) -> i64 {
   let inc = match step { Some(x) => x, None => return -1 };
   let counter = match inc {

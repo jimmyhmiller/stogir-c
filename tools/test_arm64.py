@@ -141,7 +141,7 @@ def main():
                             TESTS / "gnu/prefetch.c", TESTS / "fortify/dynamic.c",
                             TESTS / "68_unsigned_streams.c", TESTS / "69_word_vectors.c",
                             TESTS / "70_unsigned_division.c", TESTS / "71_narrow_arithmetic.c",
-                            TESTS / "72_membership.c"):
+                            TESTS / "72_membership.c", TESTS / "73_counted_loops.c"):
                     run(*cc, opt, src, "-o", src.stem)
                     run(*runner, f"./{src.stem}")
                     print(f"PASS {opt} {src.name}")

@@ -1028,7 +1028,7 @@ def test_i386_hosted():
                      "60_library_builtins.c", "61_bitfield_promotions.c",
                      "62_bitfield_width.c", "63_packed.c", "65_narrow_return.c",
                      "68_unsigned_streams.c", "69_word_vectors.c", "70_unsigned_division.c",
-                     "71_narrow_arithmetic.c", "72_membership.c"):
+                     "71_narrow_arithmetic.c", "72_membership.c", "73_counted_loops.c"):
             ok, msg = test_single(os.path.join(TESTS_DIR, name), flags=flags)
             if not ok:
                 return False, "FAIL i386 " + msg
