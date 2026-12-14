@@ -1443,6 +1443,14 @@ def test_unsigned_streams():
         dis = run_cmd(["objdump", "-d", obj])
         if r.returncode or dis.returncode or "%xmm" in dis.stdout:
             return False, f"FAIL word vectors with SSE disabled\n{r.stderr}{dis.stderr}"
+        src = os.path.join(TESTS_DIR, "83_indexed_stores.c")
+        r = run_cmd([STOGIR_CC, "-O2", "-c", src, "-o", obj])
+        if r.returncode:
+            return False, f"FAIL indexed stores\n{r.stderr}"
+        for name in ("mix", "wide", "series", "tags"):
+            dis = run_cmd(["objdump", f"--disassemble={name}", obj])
+            if dis.returncode or "paddd" not in dis.stdout.split():
+                return False, f"FAIL indexed stores, expected packed increments in {name}\n{dis.stderr}"
         src = os.path.join(TESTS_DIR, "76_word_masks.c")
         r = run_cmd([STOGIR_CC, "-O2", "-c", src, "-o", obj])
         if r.returncode:

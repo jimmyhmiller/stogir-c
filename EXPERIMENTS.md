@@ -131,6 +131,9 @@ ratios before drawing conclusions about small functions.
 * [sum.c](benchmarks/small/sum.c) removes byte assembly altogether.
   The same unsigned words go into a 64-bit sum. Change the loop
   control from an index to a decreasing count or an end pointer.
+* [index.c](benchmarks/small/index.c) copies a word and XORs it with
+  its position. The only difference between the two loops is whether
+  the counter has type `int` or `long`. Both take an `int` limit.
 * [dispatch.c](benchmarks/small/dispatch.c) runs the same short stream
   with a `for (;;)` switch, a `while (1)` switch and computed goto.
   Changing how `continue` works in a loop with no step removed 97.5
@@ -1545,6 +1548,45 @@ python3 tools/fuzz_perf.py --cc out/bin/stogir-cc --baseline "$BEFORE" \
   --clang clang-20 --reps 20300 --confirm 23 --perf \
   --replay out/store-gate.json --out out/store-gate
 python3 tools/check_word_loops.py --family store-gates --seed 0 --cases 4704 \
+  --i386 --arm64 "$SYSROOT"
+```
+
+### When the index is also part of the stored value
+
+The inner loop in [index.c](benchmarks/small/index.c) is a
+`do ... while` with one assignment and one increment. The compiler
+used to handle packed stores only in `for` loops with an invariant
+or stream-based right-hand side. The wider version also has an
+implicit conversion from `int` to `long` in the exit test.
+
+The new loop starts each group with four vectors containing consecutive
+indices. Each vector advances by 16. A short range or a dependence on
+an earlier store in the same group takes the scalar path. A post-test
+loop reserves at least one scalar iteration, including when its initial
+counter is already past the end. A signed 64-bit range needs an order
+check because a negative length can wrap to a positive number.
+
+On x86-64 Linux, 27 rounds at each of four code placements gave the
+following CPU times in ms. The driver makes 32,768 calls and varies the
+length from 2,017 to 2,048 words. The baseline is C `8e05346`. Both
+Stogir builds used backend `f309e97`.
+
+| Counter | Before | Packed | Clang 20 | Stogir instructions before / after |
+| --- | ---: | ---: | ---: | ---: |
+| `int` | 29.82 | 3.38 | 5.52 | 467.13 M / 82.58 M |
+| `long` | 15.62 | 3.38 | 5.46 | 400.53 M / 82.46 M |
+
+The extra paths grew the functions from 29 and 26 bytes to 328 and
+342 bytes. Clang used 307 bytes for each. The timing covers long,
+separate arrays. The correctness check also compares empty ranges,
+negative starting indices, short tails and overlaps in both directions
+against an unoptimized Clang build with trapping undefined behavior
+checks. It compares the final index and every array word.
+
+```sh
+python3 tools/bench_small.py --case index --clang clang-20 --before "$BEFORE" \
+  --cpu 3 --repeat 27 --builds 15 --perf
+python3 tools/check_indices.py --clang clang-20 --cases 840 --batch 56 \
   --i386 --arm64 "$SYSROOT"
 ```
 

@@ -21,6 +21,7 @@ import bench_small
 import check_branches
 import check_byte_updates
 import check_fields
+import check_indices
 from check_word_loops import SEEDS, SIZES, WORDS, check, verify
 import compare
 import compare_cpython as cpython
@@ -369,6 +370,7 @@ class Compiled(unittest.TestCase):
                                ("sum", "108302075773679216"),
                                ("columns", "58135838720"),
                                ("heap", "3338665984"),
+                               ("index", "3074555904"),
                                ("parse", "11623626340159285832"),
                                ("parse-short", "3976500000"),
                                ("parse-medium", "14436463565571023422"),
@@ -797,6 +799,10 @@ int main(void) {
             with self.subTest(family=family):
                 check(self.work, [0, 1, 37, 543, 1701, 8849, 10415], CLANG,
                       [("native", [CC, "-O2"], [])], family)
+
+    def test_indexed_stores(self):
+        check_indices.check(self.work, [0, 36, 115, 216, 374, 535, 751, 839], CLANG,
+                            [("native", [CC, "-O2"], [])])
 
     def test_byte_updates(self):
         for family in ("bytes", "countdowns"):

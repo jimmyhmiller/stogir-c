@@ -15,6 +15,7 @@ record Plan {
   sources: List[i64],    // read streams to test for loop-carried dependencies
   invert: bool,
   words: bool,
+  indexed: bool,         // the value being stored reads the induction variable
   combine: i64,          // associative operator for word reductions, zero for stores
 }
 
@@ -1330,12 +1331,24 @@ fn word_expr(p: Plan, e: Expr, taken: List[bool]) -> bool {
   if is_volatile_ty(ty) or is_atomic_object_ty(ty) { return false; }
   match e {
     EInt(_, _, _) => match unqual(ty) { TyInt | TyUInt => true, _ => false }
-    EVar(_, _, _, _, _, _, _) if word(ty) => {
+    EVar(_, _, _, _, _, _, _) => {
       let id = local(e, taken);
-      id >= 0 and id != p.index and id != p.dest
+      if id == p.index {
+        if not (match unqual(ty) { TyInt | TyUInt => true, _ => false }) { return false; }
+        p.indexed = true;
+        return true;
+      }
+      word(ty) and id >= 0 and id != p.dest
     }
     EDeref(_, _, _) if word(ty) => read_stream(p, e, taken)
-    ECast(x, _, _) if word(ty) => word_expr(p, x, taken)
+    ECast(x, _, _) if word(ty) => {
+      if local(x, taken) == p.index {
+        // A full-width index needs an explicit cast before word operations.
+        p.indexed = true;
+        return true;
+      }
+      word_expr(p, x, taken)
+    }
     EBin(op, x, y, _, _) if op == BIN_SHL or op == BIN_SHR =>
       word(ty) and word(expr_ty(x)) and shift_count(y) >= 0 and word_expr(p, x, taken)
     EBin(op, x, y, _, _) => {
@@ -1356,7 +1369,7 @@ fn word_reduction(p: Plan, op: i64, lhs: Expr, rhs: Expr, taken: List[bool]) -> 
   let dest = local(lhs, taken);
   if dest < 0 or dest == p.index or dest == local(p.bound, taken) { return false; }
   p.dest = dest;
-  if not word_expr(p, rhs, taken) or len(p.sources) == 0 { return false; }
+  if not word_expr(p, rhs, taken) or p.indexed or len(p.sources) == 0 { return false; }
   p.expression = rhs;
   p.bytes = 4;
   p.words = true;
@@ -1364,8 +1377,9 @@ fn word_reduction(p: Plan, op: i64, lhs: Expr, rhs: Expr, taken: List[bool]) -> 
   true
 }
 
-// A full-width unsigned counter for a scalar or vector loop with an exclusive bound.
-fn unsigned_index(env: TypeEnv, step: Option[Expr], taken: List[bool]) -> i64 {
+// Scalar unrolling supports full-width unsigned counters in addition to
+// signed int. Vector stores can also use signed 64-bit or unsigned int.
+fn step_index(env: TypeEnv, step: Option[Expr], taken: List[bool], stores: bool) -> i64 {
   let inc = match step { Some(x) => x, None => return -1 };
   let counter = match inc {
     EIncDec(x, true, _, _, _) => x
@@ -1375,6 +1389,8 @@ fn unsigned_index(env: TypeEnv, step: Option[Expr], taken: List[bool]) -> i64 {
   let ty = expr_ty(counter);
   match unqual(ty) {
     TyULong | TyULLong if type_size(env, ty) == 8 => local(counter, taken)
+    TyLong | TyLLong if stores and type_size(env, ty) == 8 => local(counter, taken)
+    TyUInt if stores => local(counter, taken)
     _ => -1
   }
 }
@@ -1418,17 +1434,26 @@ fn paired_tests(p: Plan, e: Expr, taken: List[bool]) -> Expr {
   e
 }
 
-fn analyze(env: TypeEnv, idx: i64, unsigned: bool, cond: Expr, body: Stmt, taken: List[bool]) -> Option[Plan] {
+fn analyze(env: TypeEnv, idx: i64, unsigned: bool, wide: bool, cond: Expr, body: Stmt, taken: List[bool]) -> Option[Plan] {
   let bound = match cond {
-    EBin(op, l, r, _, _) if (op == BIN_LT or (not unsigned and op == BIN_LE)) and local(l, taken) == idx => r
+    EBin(op, l, r, _, _) if (op == BIN_LT or (not unsigned and not wide and op == BIN_LE)) and local(l, taken) == idx => r
     _ => return None
   };
   match bound {
-    EInt(n, TyInt, _) if n < 2147483647 => {}
+    EInt(n, TyInt, _) if n < 2147483647 and (not unsigned or n >= 0) => {}
+    EInt(_, TyUInt, _) if unsigned and not wide => {}
+    // In i < n with a signed 64-bit i and int n, the usual arithmetic
+    // conversions insert a cast. Keep it when lowering the limit.
+    ECast(x, t, _) if wide and not unsigned and local(x, taken) >= 0 and local(x, taken) != idx => {
+      match unqual(t) { TyLong | TyLLong if type_size(env, t) == 8 => {}, _ => return None }
+      match unqual(expr_ty(x)) { TyInt | TyUInt => {}, _ => return None }
+    }
     EVar(_, _, _, _, _, _, _) if local(bound, taken) >= 0 and local(bound, taken) != idx => {
       match unqual(expr_ty(bound)) {
         TyInt if not unsigned => {}
-        TyULong | TyULLong if unsigned and type_size(env, expr_ty(bound)) == 8 => {}
+        TyUInt if unsigned and not wide => {}
+        TyLong | TyLLong if not unsigned and wide and type_size(env, expr_ty(bound)) == 8 => {}
+        TyULong | TyULLong if unsigned and wide and type_size(env, expr_ty(bound)) == 8 => {}
         _ => return None
       }
     }
@@ -1437,7 +1462,7 @@ fn analyze(env: TypeEnv, idx: i64, unsigned: bool, cond: Expr, body: Stmt, taken
   let p = Plan {
     index: idx, bound: bound, inclusive: match cond { EBin(9, _, _, _, _) => true, _ => false },
     bytes: 0, dest: -1, expression: bound, sources: List[i64](), invert: false,
-    words: false, combine: 0,
+    words: false, indexed: false, combine: 0,
   };
   match single(body) {
     SIf(c, yes, None, _) if not unsigned => {

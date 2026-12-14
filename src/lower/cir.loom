@@ -2007,9 +2007,14 @@ fn vector_byte_store(lo: Lowerer, init: Option[Stmt], p: vec::ByteStore) {
   be::set_block(u, tail);
 }
 
-fn word_vector(lo: Lowerer, word: i64) -> i64 {
+fn word_vector(lo: Lowerer, word: i64) -> i64 { word_series(lo, word, 0) }
+
+fn word_series(lo: Lowerer, first: i64, step: i64) -> i64 {
   let pattern = List[i64]();
-  for i in 0..16 { pattern.push((word >> (8 * (i & 3))) & 255); }
+  for i in 0..4 {
+    let word = first + step * i;
+    for j in 0..4 { pattern.push((word >> (8 * j)) & 255); }
+  }
   let sym = intern_bytes_const(lo, pattern, 16);
   be::load_mem(lo.u, T_V128, be::sym_addr(lo.u, sym, 0), 0, 16, false, false)
 }
@@ -2017,10 +2022,11 @@ fn word_vector(lo: Lowerer, word: i64) -> i64 {
 // Predicates use all-ones masks in reductions, in combinations with
 // other predicates and when selecting an entire word. Elsewhere return
 // C's zero or one.
-fn vector_word(lo: Lowerer, p: vec::Plan, e: Expr, off: i64, disp: i64, mask: bool) -> i64 {
+fn vector_word(lo: Lowerer, p: vec::Plan, e: Expr, off: i64, disp: i64, mask: bool, index: i64) -> i64 {
   let u = lo.u;
   match e {
-    ECast(x, _, _) => vector_word(lo, p, x, off, disp, mask)
+    EVar(_, id, _, _, _, _, _) if id == p.index => index
+    ECast(x, _, _) => vector_word(lo, p, x, off, disp, mask, index)
     EDeref(_, _, _) => {
       let base = vector_pointer(lo, vec::stream(e, p.index, lo.taken));
       let addr = be::op2(u, OP_ADD, T_I64, base, off, 0, 0);
@@ -2029,7 +2035,7 @@ fn vector_word(lo: Lowerer, p: vec::Plan, e: Expr, off: i64, disp: i64, mask: bo
     EInt(n, _, _) => word_vector(lo, n)
     EBin(op, x, y, _, _) if op == BIN_SHL or op == BIN_SHR => {
       let n = vec::shift_count(y);
-      let a = vector_word(lo, p, x, off, disp, false);
+      let a = vector_word(lo, p, x, off, disp, false, index);
       let code = if op == BIN_SHL { OP_VSHL32 } else { OP_VLSHR32 };
       if n == 0 { a } else { be::op1(u, code, T_V128, a, n, 0) }
     }
@@ -2039,15 +2045,15 @@ fn vector_word(lo: Lowerer, p: vec::Plan, e: Expr, off: i64, disp: i64, mask: bo
         // Reverse the arithmetic instead of extracting its low bit.
         if vec::mask_word(y) {
           let both = op == BIN_SUB and vec::mask_word(x);
-          let a = vector_word(lo, p, x, off, disp, both);
-          let b = vector_word(lo, p, y, off, disp, true);
+          let a = vector_word(lo, p, x, off, disp, both, index);
+          let b = vector_word(lo, p, y, off, disp, true, index);
           if both { return be::op2(u, OP_VSUB32, T_V128, b, a, 0, 0); }
           let code = if op == BIN_SUB { OP_VADD32 } else { OP_VSUB32 };
           return be::op2(u, code, T_V128, a, b, 0, 0);
         }
         if op == BIN_ADD and vec::mask_word(x) {
-          let a = vector_word(lo, p, x, off, disp, true);
-          let b = vector_word(lo, p, y, off, disp, false);
+          let a = vector_word(lo, p, x, off, disp, true, index);
+          let b = vector_word(lo, p, y, off, disp, false, index);
           return be::op2(u, OP_VSUB32, T_V128, b, a, 0, 0);
         }
       }
@@ -2059,8 +2065,8 @@ fn vector_word(lo: Lowerer, p: vec::Plan, e: Expr, off: i64, disp: i64, mask: bo
         if not mask and (op == BIN_BAND or (op == BIN_MUL and left and right)) {
           let use_left = left and vec::invariant_tree(y, 6);
           if use_left or (right and vec::invariant_tree(x, 6)) {
-            let bits = vector_word(lo, p, if use_left { x } else { y }, off, disp, true);
-            let value = vector_word(lo, p, if use_left { y } else { x }, off, disp, false);
+            let bits = vector_word(lo, p, if use_left { x } else { y }, off, disp, true, index);
+            let value = vector_word(lo, p, if use_left { y } else { x }, off, disp, false, index);
             let low = if left and right { value }
                       else { be::op2(u, OP_VAND, T_V128, value, word_vector(lo, 1), 0, 0) };
             return be::op2(u, OP_VAND, T_V128, bits, low, 0, 0);
@@ -2072,8 +2078,8 @@ fn vector_word(lo: Lowerer, p: vec::Plan, e: Expr, off: i64, disp: i64, mask: bo
           let both = op == BIN_MUL or op == BIN_BAND;
           let flip_x = both and vec::inverted_comparison(x);
           let flip_y = both and not flip_x and vec::inverted_comparison(y);
-          let a = vector_word(lo, p, if flip_x { vec::invert_test(x) } else { x }, off, disp, true);
-          let b = vector_word(lo, p, if flip_y { vec::invert_test(y) } else { y }, off, disp, true);
+          let a = vector_word(lo, p, if flip_x { vec::invert_test(x) } else { x }, off, disp, true, index);
+          let b = vector_word(lo, p, if flip_y { vec::invert_test(y) } else { y }, off, disp, true, index);
           let code = if flip_x or flip_y { OP_VANDNOT }
                      else if op == BIN_BXOR { OP_VXOR } else if op == BIN_BOR { OP_VOR } else { OP_VAND };
           let bits = if flip_y { be::op2(u, code, T_V128, b, a, 0, 0) }
@@ -2084,26 +2090,26 @@ fn vector_word(lo: Lowerer, p: vec::Plan, e: Expr, off: i64, disp: i64, mask: bo
           // Multiplication by C's zero or one selects zero or the entire word.
           let test = if left { x } else { y };
           let inverse = vec::inverted_comparison(test);
-          let bits = vector_word(lo, p, if inverse { vec::invert_test(test) } else { test }, off, disp, true);
-          let value = vector_word(lo, p, if left { y } else { x }, off, disp, false);
+          let bits = vector_word(lo, p, if inverse { vec::invert_test(test) } else { test }, off, disp, true, index);
+          let value = vector_word(lo, p, if left { y } else { x }, off, disp, false, index);
           let code = if inverse { OP_VANDNOT } else { OP_VAND };
           return be::op2(u, code, T_V128, bits, value, 0, 0);
         }
       }
       if op == BIN_BAND {
         if let Some(v) = vec::complemented(x) {
-          let a = vector_word(lo, p, v, off, disp, false);
-          let b = vector_word(lo, p, y, off, disp, false);
+          let a = vector_word(lo, p, v, off, disp, false, index);
+          let b = vector_word(lo, p, y, off, disp, false, index);
           return be::op2(u, OP_VANDNOT, T_V128, a, b, 0, 0);
         }
         if let Some(v) = vec::complemented(y) {
-          let a = vector_word(lo, p, v, off, disp, false);
-          let b = vector_word(lo, p, x, off, disp, false);
+          let a = vector_word(lo, p, v, off, disp, false, index);
+          let b = vector_word(lo, p, x, off, disp, false, index);
           return be::op2(u, OP_VANDNOT, T_V128, a, b, 0, 0);
         }
       }
-      let a = vector_word(lo, p, x, off, disp, false);
-      let b = vector_word(lo, p, y, off, disp, false);
+      let a = vector_word(lo, p, x, off, disp, false, index);
+      let b = vector_word(lo, p, y, off, disp, false, index);
       // A word with no possible high bits is also a selector, even
       // when the expression was not a comparison. Negating its 0/1
       // lanes gives the all-zero or all-one mask for the other input.
@@ -2223,19 +2229,23 @@ fn has_iterations(lo: Lowerer, start: i64, limit: i64, remaining: i64, count: i6
   ok
 }
 
-fn vector_stores(lo: Lowerer, p: vec::Plan, expr: Expr, off: i64, group: i64, filled: i64) {
+fn vector_stores(lo: Lowerer, p: vec::Plan, expr: Expr, off: i64, group: i64, filled: i64,
+                 indices: List[i64], stride: i64) {
   let u = lo.u;
   let at = be::op2(u, OP_ADD, T_I64, vector_pointer(lo, p.dest), off, 0, 0);
   for k in 0..(group / 16) {
-    let value = if filled >= 0 { filled } else if p.words { vector_word(lo, p, expr, off, k * 16, false) }
+    let index = if p.indexed { be::use_var(u, indices[k]) } else { -1 };
+    let value = if filled >= 0 { filled } else if p.words { vector_word(lo, p, expr, off, k * 16, false, index) }
                 else { vector_fp(lo, p, expr, off, k * 16) };
     be::store_mem(u, at, value, k * 16, 16, false);
+    if p.indexed { be::def_var(u, indices[k], be::op2(u, OP_VADD32, T_V128, index, stride, 0, 0)); }
   }
 }
 
 // Consume a multiple of a whole vector group. The ordinary scalar loop
 // below handles short inputs, unsafe overlaps, and any remaining elements.
-fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Option[Expr], body: Stmt) -> LoopCoverage {
+fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Option[Expr], body: Stmt,
+                 post: bool) -> LoopCoverage {
   if lo.opt < 2 or lo.no_sse { return ScalarLoop; }
   let ce = match cond { Some(x) => x, None => return ScalarLoop };
   if let Some(plan) = vec::byte_store(lo.env, init, ce, step, body, lo.taken) {
@@ -2243,16 +2253,23 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
     return VectorPrefix;
   }
   var index = safe_for_inc_vid(lo, cond, step, body);
-  let unsigned = index < 0;
-  if unsigned {
-    index = vec::unsigned_index(lo.env, step, lo.taken);
+  if index < 0 {
+    index = vec::step_index(lo.env, step, lo.taken, true);
     if index < 0 { return ScalarLoop; }
   }
-  let p = match vec::analyze(lo.env, index, unsigned, ce, body, lo.taken) {
+  let ty = lo.cur_fn.locals[index].ty;
+  let unsigned = is_unsigned_int(integer_storage(lo.env, ty));
+  let wide = type_size(lo.env, ty) == 8;
+  if not wide and not lo.local_is_wide[index] { return ScalarLoop; }
+  // Only signed int and size_t loops have reduction and shortcut proofs.
+  let stores_only = post or (unsigned and not wide) or (not unsigned and wide);
+  let p = match vec::analyze(lo.env, index, unsigned, wide, ce, body, lo.taken) {
     Some(plan) => plan
     None => return ScalarLoop
   };
-  if p.words { p.expression = vec::fold_word(lo.env, p, p.expression, lo.taken); }
+  if stores_only and (not p.words or p.combine != 0) { return ScalarLoop; }
+  // The loop-invariant folds assume all nonstream variables are fixed.
+  if p.words and not p.indexed { p.expression = vec::fold_word(lo.env, p, p.expression, lo.taken); }
   let u = lo.u;
   if let Some(s) = init { lower_stmt(lo, s); }
   if be::terminated?(u) { return CompleteLoop; }
@@ -2260,26 +2277,34 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
   let reduction = p.bytes == 1 or p.combine != 0;
   // Four vectors amortize the loop branch without spilling on common
   // two-stream loops. Use fewer when many streams compete for registers.
-  let gate = if p.words and not reduction and len(p.sources) <= 2 { vec::store_gate(p.expression) } else { None };
+  let gate = if p.words and not p.indexed and not reduction and len(p.sources) <= 2 { vec::store_gate(p.expression) } else { None };
   let split = match gate { Some(_) => true, None => false };
   let group = if not split and len(p.sources) <= 2 { 64 } else { 32 };
   let lanes = group / p.bytes;
   let start = vector_pointer(lo, index);
   let limit = be::addi(u, lower_expr(lo, p.bound), if p.inclusive { 1 } else { 0 });
   let remaining = be::op2(u, OP_SUB, T_I64, limit, start, 0, 0);
-  var ok = has_iterations(lo, start, limit, remaining, lanes, unsigned);
+  // A do-while always runs the original body at least once. Reserve
+  // its last iteration, even when the length is a whole vector group.
+  let last = if post { 1 } else { 0 };
+  var ok = has_iterations(lo, start, limit, remaining, lanes + last, unsigned);
+  if wide and not unsigned {
+    // An empty signed 64-bit range can have a positive wrapped length.
+    let ordered = be::op2(u, OP_ICMP, T_I64, limit, start, P_SGE, 0);
+    ok = be::op2(u, OP_AND, T_I64, ok, ordered, 0, 0);
+  }
   if p.inclusive {
     let fits = be::op2(u, OP_ICMP, T_I64, limit, be::iconst(u, 2147483647), P_SLE, 0);
     ok = be::op2(u, OP_AND, T_I64, ok, fits, 0, 0);
   }
-  if p.words {
+  if p.words and not p.indexed and not stores_only {
     match word_shortcut(lo, p, lanes, ok, start, limit, remaining, unsigned) {
       ScalarLoop => {}
       other => return other
     }
   }
   // The folded value of a fill no longer reads a source stream.
-  let fill = p.words and not reduction and vec::invariant_word(p.expression);
+  let fill = p.words and not p.indexed and not reduction and vec::invariant_word(p.expression);
   if not reduction and not fill {
     // The only unsafe dependence is a store followed by a read of its
     // address in the same group. Equal bases are pointwise operations.
@@ -2327,13 +2352,32 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
       be::def_var(u, sums[i], identity);
     }
   }
-  let size = be::op2(u, OP_AND, T_I64, remaining, be::iconst(u, 0 - lanes), 0, 0);
+  let span = if post { be::addi(u, remaining, -1) } else { remaining };
+  let size = be::op2(u, OP_AND, T_I64, span, be::iconst(u, 0 - lanes), 0, 0);
   let end = be::op2(u, OP_ADD, T_I64, start, size, 0, 0);
   be::def_var(u, iter, start);
   var guarded = false;
   for f in factors { if vec::comparison(f) { guarded = true; } }
   var filled = -1;
-  if let Some(g) = gate {
+  let indices = List[i64]();
+  var stride = -1;
+  if p.indexed {
+    // The first group contains start + [0,1,2,3], start + [4,5,6,7],
+    // and so on. Advance each vector independently in unsigned lanes.
+    let pre = be::new_block(u);
+    be::condbr(u, ok, pre, tail);
+    be::set_block(u, pre);
+    let bits = be::op1(u, OP_BITCAST, T_F32, start, 0, 0);
+    let base = be::op1(u, OP_VSPLAT32, T_V128, bits, 0, 0);
+    for k in 0..(group / 16) {
+      let v = be::new_var(u, T_V128);
+      indices.push(v);
+      let pattern = word_series(lo, k * 4, 1);
+      be::def_var(u, v, be::op2(u, OP_VADD32, T_V128, base, pattern, 0, 0));
+    }
+    stride = word_vector(lo, lanes);
+    be::br(u, head);
+  } else if let Some(g) = gate {
     // The alias check covers every source used by either version.
     // Both leave the original scalar remainder to process the tail.
     let pre = be::new_block(u);
@@ -2345,7 +2389,7 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
     let cur = be::use_var(u, iter);
     let off = be::op2(u, OP_MUL, T_I64, cur, be::iconst(u, 4), 0, 0);
     let value = vec::fold_word(lo.env, p, g.no, lo.taken);
-    vector_stores(lo, p, value, off, group, -1);
+    vector_stores(lo, p, value, off, group, -1, indices, stride);
     let next = be::addi(u, cur, lanes);
     be::def_var(u, iter, next);
     be::condbr(u, be::op2(u, OP_ICMP, T_I64, next, end, P_NE, 0), off_head, done);
@@ -2355,7 +2399,7 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
     be::condbr(u, ok, pre, tail);
     be::set_block(u, pre);
     if fill {
-      filled = vector_word(lo, p, p.expression, be::iconst(u, 0), 0, false);
+      filled = vector_word(lo, p, p.expression, be::iconst(u, 0), 0, false, -1);
       be::br(u, head);
     } else {
       // A false invariant factor zeroes every term, including the
@@ -2379,7 +2423,7 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
     let at = if p.words { -1 } else { be::op2(u, OP_ADD, T_I64, vector_pointer(lo, p.sources[0]), off, 0, 0) };
     for k in 0..(group / 16) {
       let partial = if p.words {
-        vector_word(lo, p, p.expression, off, k * 16, test)
+        vector_word(lo, p, p.expression, off, k * 16, test, -1)
       } else {
         let x = be::load_mem(u, T_V128, at, k * 16, 16, false, false);
         let mask = be::op2(u, OP_VCEQ8, T_V128, x, identity, 0, 0);
@@ -2390,7 +2434,7 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
       be::def_var(u, s, be::op2(u, update, T_V128, be::use_var(u, s), partial, 0, 0));
     }
   } else {
-    vector_stores(lo, p, p.expression, off, group, filled);
+    vector_stores(lo, p, p.expression, off, group, filled, indices, stride);
   }
   be::def_var(u, iter, next);
   let more = be::op2(u, OP_ICMP, T_I64, next, end, P_NE, 0);
@@ -2452,6 +2496,19 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
   be::br(u, tail);
   be::set_block(u, tail);
   VectorPrefix
+}
+
+// A single statement followed by a separate increment has the same
+// induction variable as the corresponding for loop. Leave the scalar
+// loop unchanged for short inputs, overlapping streams and the tail.
+fn vector_while(lo: Lowerer, cond: Expr, body: Stmt, post: bool) -> bool {
+  if not lo.env.vectorize_loops { return false; }
+  let items = match body { SBlock(ss, _) if len(ss) == 2 => ss, _ => return false };
+  let inc = match items[1] { SExpr(e, _) => e, _ => return false };
+  match vector_prefix(lo, None, Some(cond), Some(inc), items[0], post) {
+    CompleteLoop => true
+    _ => false
+  }
 }
 
 // Keep the cost of copying the body bounded even if it consists of a
@@ -2545,7 +2602,7 @@ fn try_lower_unrolled_for(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], s
   // incremented up to an exclusive, invariant bound of the same kind.
   var safe_inc = safe_for_inc_vid(lo, cond, step, body);
   let unsigned = safe_inc < 0;
-  if unsigned { safe_inc = vec::unsigned_index(lo.env, step, lo.taken); }
+  if unsigned { safe_inc = vec::step_index(lo.env, step, lo.taken, false); }
   if safe_inc >= 0 {
     let bnd_e = match ce {
       EBin(8, EVar(_, cvid, false, false, false, _, _), rhs, _, _) if cvid == safe_inc and is_inv_bound(lo, rhs, body) => rhs
@@ -2947,6 +3004,7 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
     }
     SWhile(cond, body, _) => {
       if be::terminated?(u) { return; }
+      if vector_while(lo, cond, body, false) { return; }
       countdown_prefix(lo, cond, body);
       let b_head = be::new_block(u);
       let b_body = be::new_block(u);
@@ -2970,6 +3028,7 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
     }
     SDoWhile(body, cond, _) => {
       if be::terminated?(u) { return; }
+      if vector_while(lo, cond, body, true) { return; }
       let b_body = be::new_block(u);
       let b_cond = be::new_block(u);
       let b_exit = be::new_block(u);
@@ -2993,7 +3052,7 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
     SFor(init, cond, step, body, _) => {
       if be::terminated?(u) { return; }
       if lo.env.unroll_loops and try_fixed_for(lo, init, cond, step, body) { return; }
-      let coverage = if lo.env.vectorize_loops { vector_prefix(lo, init, cond, step, body) } else { ScalarLoop };
+      let coverage = if lo.env.vectorize_loops { vector_prefix(lo, init, cond, step, body, false) } else { ScalarLoop };
       match coverage {
         CompleteLoop => { return; }
         VectorPrefix => {}

@@ -30,6 +30,7 @@ CASES = {
     "sum": {"index": [], "countdown": ["-DCOUNTDOWN"], "end": ["-DLIMIT"]},
     "columns": {"four": [], "skip": ["-DSKIP"], "one": ["-DONE"]},
     "heap": {"selected": [], "direct": ["-DDIRECT"]},
+    "index": {"word": [], "wide": ["-DWIDE"]},
     "parse": PARSE,
     "parse-short": PARSE,
     "parse-medium": PARSE,
