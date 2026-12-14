@@ -153,6 +153,59 @@ unloaded signed `test_bitmap` modules. They passed 208,664 and 391,544
 checks respectively. All 39 i386 and 33 arm64 diagnostics matched the
 corresponding GCC logs. The x86-64 allmodconfig results are [below](#investigating-x86-64-allmodconfig-on-73).
 
+### Why did the allyesconfig warning symbols change?
+
+With C `158b473` and backend `9b71913`, three more clean Linux 7.3 builds
+used Stogir for CC and HOSTCC with the same GNU versions as above. All
+linked without compiler or objtool warnings. The table separates build
+results from the **failed strict boot comparisons** against GCC. Counts
+include repetitions. The last column gives the number of extra Stogir
+diagnostics under the strict check.
+
+| Target | CC | HOSTCC | Linked modules | Matched | Extra |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| x86_64 | 26,850 | 64 | 66 | 325 | 12 |
+| x86_64 repeat, same image | | | | 346 | 2 |
+| i386 | 25,953 | 65 | 57 | 268 | 6 |
+| arm64 | 25,602 | 60 | 66 | 277 | 12 |
+
+Each Stogir guest reached PID 1, loaded and unloaded the signed
+`test_module` and passed all bitmap checks (208,664 on i386 and 391,544
+on each 64-bit target). These were restricted boots. The arm64 run
+used the [settings below](#investigating-arm64-allyesconfig-on-73).
+The x86 runs used KVM, 3,072 MiB, `--compat --module-test`, one CPU
+for x86-64 and four for i386. To reproduce the x86 command lines, pass
+`--append "$x64"` or `--append "$i386"` after setting
+
+```sh
+stress=lock_torture_init,test_rslib_init,rcu_torture_init,rcu_scale_init,test_init,ref_scale_init
+radio=aztech_init,fmr2_init,gemtek_init,terratec_init,trust_init,typhoon_init,zoltrix_init,rtrack_init,rtrack2_init
+common='kunit.enable=0 ftrace=nop test_vmalloc.test_loop_count=5000 highres=off nohz=off loglevel=7'
+watch='watchdog_thresh=120 workqueue.watchdog_thresh=180'
+skip=kallsyms_test_init,kcov_init,init_kgdbts,scf_torture_init
+x64="initcall_blacklist=$skip,$stress,$radio $common log_buf_len=64M $watch"
+skip=scf_torture_init,init_kgdbts,init_btrfs_fs,test_debug_virtual_init
+i386="initcall_blacklist=$skip,$stress,$radio mem=1344M vmalloc=208M slub_debug=- kfence.sample_interval=0 $common log_buf_len=16M $watch"
+```
+
+Every additional warning came from a source line present in the
+corresponding GCC boot. Symbols, tasks and repetition counts differed.
+In the x86-64 repeat even the counts at each source line agreed. The two
+remaining mismatches were attributable to inlining.
+
+* At `lib/debugobjects.c:672`, GCC reported `lookup_object_or_alloc`.
+  Stogir reported `__debug_object_init`. The Stogir inlining trace shows
+  three calls with estimated cost 74 and a budget of 80, all inlined.
+* At `kernel/time/timer.c:1786`, GCC reported `__run_timers`. Stogir
+  reported `expire_timers`. The latter has a single direct caller but
+  costs 154. All three configurations enable
+  `CONFIG_DEBUG_SECTION_MISMATCH`, so Kbuild passes
+  `-fno-inline-functions-called-once`. Replaying the x86-64 compile
+  command from `kernel/time/.timer.o.cmd` with `STOGIR_INLINE_TRACE=1`
+  showed a limit of 80. Appending only `-finline-functions-called-once`
+  removed the limit. The trace recorded the expansion and the separate
+  `expire_timers` symbol disappeared from the object.
+
 ### Compiler and kernel features
 
 The x86-64 defconfig build was also repeated with Stogir as both
