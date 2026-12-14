@@ -26,7 +26,7 @@ from compare_host import phases, read_steps
 from compare_hybrid import audit, groups
 from compare_revisions import Layout, check_text, revision_layout
 from compare_sqlite import profile
-from fuzz_perf import DRIVER, Kernel, generate, is_pruning, minimize, probe, qualifies, saved_cases
+from fuzz_perf import DRIVER, Kernel, generate, is_pruning, layout_ratios, minimize, probe, qualifies, saved_cases
 from hybrid import Exchange, data_alignments, declarations, digest, expose, run, symbols
 import replay_atof as atof
 from sqlite_trials import differences
@@ -185,6 +185,17 @@ class Analysis(unittest.TestCase):
         trial["samples"][0]["clang"][0]["cpu_ms"] = 0.01
         self.assertFalse(qualifies(trial, args))
 
+    def test_layout_ratios(self):
+        rows = {0: {"before": [{"cpu_ms": 2}, {"cpu_ms": 4}], "clang": [{"cpu_ms": 1}]},
+                16: {"before": [{"cpu_ms": 4}], "clang": [{"cpu_ms": 8}]}}
+        self.assertEqual(layout_ratios(rows, "before", "clang"), [3, 0.5])
+
+    @unittest.skipUnless(shutil.which("z3"), "requires Z3")
+    def test_word_facts(self):
+        facts = DRIVER.with_name("word_facts.smt2")
+        result = run(["z3", facts])
+        self.assertEqual(result.splitlines(), [b"unsat"] * 9)
+
     def test_pressure_reductions(self):
         original = generate(64002, "pressure")
         self.assertEqual(original, generate(64002, "pressure"))
@@ -222,6 +233,10 @@ class Analysis(unittest.TestCase):
                     list(saved_cases(path))
 
     def test_replay(self):
+        words = DRIVER.with_name("word_cases.json")
+        reduced_words = dict(saved_cases(words))
+        self.assertEqual(len(reduced_words), 24)
+        self.assertEqual(reduced_words.keys(), dict(saved_cases(words, originals=True)).keys())
         corpus = DRIVER.with_name("perf_cases.json")
         cases = dict(saved_cases(corpus))
         originals = dict(saved_cases(corpus, originals=True))

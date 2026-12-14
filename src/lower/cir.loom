@@ -2000,10 +2000,14 @@ fn vector_word(lo: Lowerer, p: vec::Plan, e: Expr, off: i64, disp: i64, mask: bo
             be::op2(u, OP_VCGT32, T_V128, left, right, 0, 0)
           }
         };
-        let bits = if op == BIN_NE or op == BIN_LE or op == BIN_GE {
-          be::op2(u, OP_VXOR, T_V128, test, word_vector(lo, -1), 0, 0)
-        } else { test };
-        if mask { bits } else { be::op2(u, OP_VAND, T_V128, bits, word_vector(lo, 1), 0, 0) }
+        let invert = op == BIN_NE or op == BIN_LE or op == BIN_GE;
+        if mask {
+          if invert { be::op2(u, OP_VXOR, T_V128, test, word_vector(lo, -1), 0, 0) } else { test }
+        } else {
+          // A true lane is -1. Adding one negates the comparison
+          // and produces C's zero or one in a single operation.
+          be::op2(u, if invert { OP_VADD32 } else { OP_VAND }, T_V128, test, word_vector(lo, 1), 0, 0)
+        }
       } else {
         let code = match op { 14 => OP_VADD32, 15 => OP_VSUB32, 16 => OP_VMUL32, 5 => OP_VAND, 3 => OP_VOR, _ => OP_VXOR };
         be::op2(u, code, T_V128, a, b, 0, 0)

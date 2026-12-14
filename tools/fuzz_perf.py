@@ -271,6 +271,12 @@ def invoke(exe, reps, expected=None, perf=False):
     return value, sample
 
 
+def layout_ratios(samples, name, against):
+    # Compare like placements before combining results across layouts.
+    return [median(s["cpu_ms"] for s in row[name]) /
+            median(s["cpu_ms"] for s in row[against]) for row in samples.values()]
+
+
 def probe(args, source, directory, driver, *, confirm=False, controls=False):
     flags = {"stogir": [args.cc, "-O2"], "clang": [args.clang, "-O2"]}
     against = "clang"
@@ -300,7 +306,7 @@ def probe(args, source, directory, driver, *, confirm=False, controls=False):
         timings[name] = timed([*cmd, "-std=c11", "-c", source, "-o", obj], env=env)[0]
         timings[name]["object_bytes"] = obj.stat().st_size
         timings[name]["sha256"] = digest(obj)
-    samples, ratios, addresses = {}, [], {}
+    samples, addresses = {}, {}
     rng = random.Random(args.seed)
     for offset in ([0, 16, 32, 48] if confirm else [0]):
         paths = {}
@@ -317,8 +323,7 @@ def probe(args, source, directory, driver, *, confirm=False, controls=False):
             for name in rng.sample(list(flags), len(flags)):
                 _, sample = invoke(paths[name], args.reps, expected, controls and args.perf)
                 values[name].append(sample)
-        ratios.append(median(s["cpu_ms"] for s in values["stogir"]) /
-                      median(s["cpu_ms"] for s in values[against]))
+    ratios = layout_ratios(samples, "stogir", against)
     return {"checksum": expected, "samples": samples, "compile": timings, "addresses": addresses,
             "against": against, "ratios": ratios, "median": median(ratios)}
 
@@ -390,6 +395,17 @@ def search(args):
 
     if args.replay:
         data["replay"] = replay(args, out, driver)
+        # Keep the corpus comparison against Clang separate from the
+        # stricter all-layout slow-case filter, which can use other controls.
+        data["vs_clang"] = {}
+        for name in (["before", "stogir"] if args.baseline else ["stogir"]):
+            ratios = [median(layout_ratios(r["samples"], name, "clang"))
+                      for r in data["replay"].values()]
+            count = sum(r >= args.ratio for r in ratios)
+            data["vs_clang"][name] = {"median": median(ratios), "threshold": args.ratio,
+                                      "at_or_above": count, "cases": len(ratios)}
+            print(f"{name}/clang median {median(ratios):.3f}x, "
+                  f"{count}/{len(ratios)} at or above {args.ratio}x")
         save()
         slow = [s for s, row in data["replay"].items() if row["slow"]]
         if args.fail_slow and slow:

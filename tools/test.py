@@ -1124,7 +1124,7 @@ def test_i386_hosted():
                      "62_bitfield_width.c", "63_packed.c", "65_narrow_return.c",
                      "68_unsigned_streams.c", "69_word_vectors.c", "70_unsigned_division.c",
                      "71_narrow_arithmetic.c", "72_membership.c", "73_counted_loops.c",
-                     "74_word_factors.c"):
+                     "74_word_factors.c", "76_word_masks.c"):
             ok, msg = test_single(os.path.join(TESTS_DIR, name), flags=flags)
             if not ok:
                 return False, "FAIL i386 " + msg
@@ -1224,6 +1224,15 @@ def test_unsigned_streams():
         dis = run_cmd(["objdump", "-d", obj])
         if r.returncode or dis.returncode or "%xmm" in dis.stdout:
             return False, f"FAIL word vectors with SSE disabled\n{r.stderr}{dis.stderr}"
+        src = os.path.join(TESTS_DIR, "76_word_masks.c")
+        r = run_cmd([STOGIR_CC, "-O2", "-c", src, "-o", obj])
+        if r.returncode:
+            return False, f"FAIL word masks\n{r.stderr}"
+        dis = run_cmd(["objdump", "--disassemble=shifted", obj])
+        if dis.returncode or "pslld" not in dis.stdout.split():
+            return False, f"FAIL expected packed shifts\n{dis.stderr}"
+        if {"pmuludq", "pmulld"}.intersection(dis.stdout.split()):
+            return False, "FAIL full-width multiply by a shifted comparison"
     return True, "PASS packed floating-point streams, word operations and reductions"
 
 

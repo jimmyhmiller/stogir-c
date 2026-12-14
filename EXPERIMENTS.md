@@ -749,6 +749,63 @@ The second search also found five cases that ran faster with unrolling
 disabled, including 98210. These searches select difficult cases.
 They do not estimate whole-program performance.
 
+### Can the compiler avoid work inside the loop?
+
+A scan of 1,536 generated unsigned loops starting at seed 208000 found 24
+distinct reductions that exceeded 1.35× Clang's runtime at all four
+placements. To replay them, set `old_cc` to C `158b473` built with backend
+`9b71913`. Set `new_cc` to the compiler with the word optimizations
+built with backend `0564d04`.
+
+```sh
+for form in reduced original
+do
+    option=
+    if [ "$form" = original ]; then option=--original; fi
+    taskset -c 7 python3 tools/fuzz_perf.py --clang clang-20 --perf \
+      --replay tools/word_cases.json $option --reps 1800 --confirm 9 \
+      --cc "$new_cc" --baseline "$old_cc" --ratio 1.35 \
+      --out "out/experiments/words-$form"
+done
+```
+
+The table uses CPU time inside the common driver. For each layout, divide
+the two median times. Take the median of those four ratios per loop, then
+the median across loops. The final two columns count loops whose median
+ratio was at least 1.35. The separate slow-case filter in `fuzz_perf.py`
+requires a slowdown at **every** placement and excludes trivial reference
+times. New timings can change how many of the original cases qualify.
+
+| Corpus | Before / Clang | After / Clang | Slow before | Slow after |
+| --- | ---: | ---: | ---: | ---: |
+| 24 original programs | 2.020× | 0.980× | 24 | 3 |
+| 24 reductions | 1.613× | 0.941× | 23 | 2 |
+| 128 unseen programs | 1.009× | 0.994× | 3 | 3 |
+
+The unseen programs were the consecutive expression seeds 421000 through
+421127, with five rounds of 1,900 calls per placement. Their median was
+already close to parity. The 24 selected cases measure specific losses.
+They do not estimate an average program's speedup. The final compiler
+reproduced the measured object hash for all 176 programs.
+
+For example, an unsigned bitwise AND of two words cannot exceed either
+one. A comparison whose result must be zero can disappear, and an
+invariant sum can often be computed once. The vectorizer now propagates
+both required and possible bits through unsigned arithmetic and combines
+comparisons of the same operands. It bounds the depth of each query.
+On x86-64 a product shifted left by at least 16 only needs the low
+halfword of each 32-bit product. The backend uses `pmullw` when no other
+use needs the full product. Run `z3 tools/word_facts.smt2` for nine
+bit-vector checks. All should print `unsat`. The cross-target checker
+below tests generated code, including the scalar tails and whole arrays.
+
+In 31 shuffled pairs on a 1,024-loop translation unit, compiler
+instructions fell 1.65% and the object shrank from 432,800 to 420,664
+bytes. Compiling SQLite at `-O2 -fPIC` over 23 shuffled rounds changed
+compiler instructions by +0.02% and paired median cycles by +0.19%
+(bootstrap 95% interval −1.60% to +1.04%). The SQLite object matched the
+one produced with just the floating-point change in backend `73468a5`.
+
 ### Check correctness on a larger sample
 
 ```sh

@@ -157,7 +157,7 @@ def main():
                             TESTS / "68_unsigned_streams.c", TESTS / "69_word_vectors.c",
                             TESTS / "70_unsigned_division.c", TESTS / "71_narrow_arithmetic.c",
                             TESTS / "72_membership.c", TESTS / "73_counted_loops.c",
-                            TESTS / "74_word_factors.c"):
+                            TESTS / "74_word_factors.c", TESTS / "76_word_masks.c"):
                     run(*cc, opt, src, "-o", src.stem)
                     run(*runner, f"./{src.stem}")
                     print(f"PASS {opt} {src.name}")
