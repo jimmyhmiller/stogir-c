@@ -2237,12 +2237,21 @@ record InitBuilder {
 // override just a single member, handled by push_init_override.
 fn reset_subobject(ib: InitBuilder, offset: i64, size: i64) {
   if offset > ib.max_off or size <= 0 { return; }
+  // Interleaved rows of a designated table revisit lower offsets
+  // without replacing anything. The index covers every starting byte,
+  // including shared bit-field offsets. Probe small ranges directly.
+  if ib.has_map and size <= len(ib.items) / 8 {
+    var i = 0;
+    while i < size and not ib.off_map.has?(offset + i) { i += 1; }
+    if i == size { return; }
+  }
   var keep = 0;
   var last = -1;
-  for item in ib.items {
+  for i in 0..len(ib.items) {
+    let item = ib.items[i];
     if item.offset < offset or item.offset - offset >= size {
       if item.offset > last { last = item.offset; }
-      ib.items[keep] = item;
+      if keep != i { ib.items[keep] = item; }
       keep += 1;
     }
   }
@@ -2560,7 +2569,7 @@ fn parse_init_into(p: Parser, ty: CType, base_off: i64, ib: InitBuilder, top_lev
 
 // GNU C also accepts the pre-C99 spelling "member: value".
 fn old_designator(p: Parser, i: i64) -> bool {
-  p.env.gnu_mode and peek_at(p, i + 1).text == ":" and
+  peek_at(p, i + 1).text == ":" and
     (match peek_at(p, i).kind { TkIdent => true, _ => false })
 }
 

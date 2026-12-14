@@ -1262,6 +1262,7 @@ def test_gnu_functions(flags=()):
                 "instrument.c": [["-finstrument-functions"]],
                 "c23.c": [["-std=c23", "-fsignaling-nans"]],
                 "tgmath.c": [["-std=c99"], ["-std=c23"]],
+                "designators.c": [[], ["-std=c11"]],
                 "protector.c": [
                     [mode, "-mstack-protector-guard=global", "-DCHECK_GLOBAL"]
                     for mode in ("-fstack-protector", "-fstack-protector-all",
