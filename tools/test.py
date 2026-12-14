@@ -257,6 +257,29 @@ def test_segments(flags=()):
     return True, "PASS x86 named address spaces, asm operands and record copies"
 
 
+def test_qualified_members():
+    """Check member pointer types and the volatile operations surviving optimization."""
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        return True, "SKIP cross-target member qualifiers (requires Linux x86-64)"
+    src = os.path.join(TESTS_DIR, "gnu", "qualified-members.c")
+    with tempfile.TemporaryDirectory() as td:
+        for flags in ([], ["-m32"], ["--target=aarch64-linux-gnu"]):
+            cmd = [STOGIR_CC, *flags, "-O2", "-ffreestanding", "-fno-pie", "-c", src,
+                   "-o", os.path.join(td, "members.o")]
+            p = subprocess.run(cmd, env=dict(ENV, DECLARATIVE_SHOW="observe"),
+                               capture_output=True, text=True, timeout=30)
+            if p.returncode:
+                return False, f"FAIL member qualifiers {flags}\n{p.stderr}"
+            if "-m32" in flags:  # The i386 emitter has no optimizing graph.
+                continue
+            graph = p.stdout.partition("; observe as compiled")[2]
+            ops = [row[1] for row in map(str.split, graph.splitlines())
+                   if len(row) >= 4 and row[1] in ("LOAD", "STORE") and row[3] == "#1"]
+            if ops.count("LOAD") != 6 or ops.count("STORE") != 2:
+                return False, f"FAIL volatile member operations {flags}\n{graph}"
+    return True, "PASS qualified members, volatile loads and stores"
+
+
 def test_inlining(flags=()):
     """Check both interposition at link time and the actual calls emitted."""
     if sys.platform != "linux" or platform.machine() != "x86_64":
@@ -1583,7 +1606,7 @@ def main():
             test_abi_crosslink, test_array_abi, test_half_abi, test_multi_tu, test_cmdline_macros, test_dialects,
             test_builtin_flags, test_macro_dumps, test_physical_lines, test_large_macros, test_translation_limits,
             test_source_locations, test_asm_preprocessor, test_assembly, test_link_order, test_visibility, test_private_addresses,
-            test_x64_elf_cross, test_ifunc, test_elf_tls, test_segments, test_inlining, test_loop_flags,
+            test_x64_elf_cross, test_ifunc, test_elf_tls, test_segments, test_qualified_members, test_inlining, test_loop_flags,
             test_gnu_functions, test_i386, test_i386_hosted,
             test_sse, test_flexible_sizes, test_unsigned_streams, test_unsigned_division, test_narrow_arithmetic, test_membership,
             test_x86_kernel_flags, test_kernel_branches, test_trace_pc, test_fortify, test_stdin_deps, test_debug_info, test_fenv,

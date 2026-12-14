@@ -1589,7 +1589,7 @@ fn field_offset(p: Parser, t: Token, tid: i64, name: Text, prior: Option[Expr]) 
 
 fn member_expr(p: Parser, t: Token, tid: i64, name: Text, e: Expr, arrow: bool, fm: FoundMember) -> Expr {
   let parent = if arrow { pointee_of(expr_ty(e)) } else { expr_ty(e) };
-  fm.ty = qualify_segment(p, fm.ty, segment_of(parent));
+  fm.ty = qualify_segment(p, member_quals(fm.ty, parent), segment_of(parent));
   if p.env.tags[tid].size_var >= 0 {
     if len(p.nested.stack) > 1 {
       fm.ty = nest::local_type(p.env, p.nested, fm.ty, p.env.tags[tid].owner, t.line);

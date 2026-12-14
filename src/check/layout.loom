@@ -194,7 +194,7 @@ fn find_member(env: TypeEnv, tag_id: i64, name: Text) -> FoundMember {
             return FoundMember {
               found: true, align: sub.align, reverse: sub.reverse,
               offset: f.offset + sub.offset,
-              ty: sub.ty,
+              ty: member_quals(sub.ty, f.ty),
               is_bitfield: sub.is_bitfield,
               bit_offset: sub.bit_offset,
               bit_width: sub.bit_width,

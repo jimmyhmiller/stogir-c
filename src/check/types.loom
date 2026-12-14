@@ -370,6 +370,21 @@ fn add_quals(t: CType, c: bool, v: bool, r: bool, a: bool) -> CType {
   }
 }
 
+// Selecting a member of a qualified record inherits its const and
+// volatile qualifiers. For array members these belong on the elements,
+// so they survive array-to-pointer conversion (C11 6.5.2.3, 6.7.3).
+fn member_quals(t: CType, parent: CType) -> CType {
+  let c = is_const_ty(parent);
+  let v = is_volatile_ty(parent);
+  if not c and not v { return t; }
+  match t {
+    TyArray(el, n, fixed, dyn, id) => TyArray(member_quals(el, parent), n, fixed, dyn, id)
+    TyQual(inner, tc, tv, r, a, al, seg) if is_array_ty(inner) =>
+      TyQual(member_quals(inner, parent), tc, tv, r, a, al, seg)
+    _ => add_quals(t, c, v, false, false)
+  }
+}
+
 // A long double in the x87's 80-bit format: x86-64's (on AArch64 macOS it is double).
 fn is_x87_ty(env: TypeEnv, t: CType) -> bool {
   if not env.is_x64 { return false; }
