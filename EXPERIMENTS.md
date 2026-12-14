@@ -1668,6 +1668,43 @@ python3 tools/fuzz_perf.py --cc out/bin/stogir-cc --baseline "$BEFORE" \
   --replay out/invariant.json --out out/invariant
 ```
 
+### Fixed work inside packed comparisons
+
+Two small stores from the generator initially took about 1.21 times
+as long as Clang 20. The first compared unsigned words after an XOR
+with a constant. The packed comparison flips both sign bits to use
+a signed instruction. Combining that flip with the preceding XOR
+removes one instruction for every four words. The second subtracted
+the same three fixed quantities from every word. Grouping those
+subtractions allows the sum to be computed before entering the loop.
+Unsigned arithmetic makes the grouping valid even on wraparound.
+
+The baseline is C `1f62374`. Both builds used backend `6a15325`.
+The table shows median CPU milliseconds and millions of retired
+instructions on x86-64 for 38,200 calls per process, 31 rounds
+and four placements.
+
+| Seed | Work | Before ms | After ms | Clang ms | Instructions before / after / Clang |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1598015 | Constant XOR | 13.03 | 10.14 | 10.75 | 348.58 / 309.46 / 336.54 |
+| 1598164 | Repeated subtraction | 19.61 | 15.42 | 16.68 | 504.20 / 426.05 / 454.50 |
+
+The paired ratios to Clang ranged from 0.60 to 1.01 for the first
+case and 0.91 to 0.99 for the second. The first case is sensitive
+to code placement. [The boundary tests](tests/85_word_constants.c)
+also include a sign-bit XOR and a subtrahend that varies with the index.
+
+```sh
+PYTHONPATH=tools python3 - <<'PY' > out/fixed-words.json
+from fuzz_perf import generate
+import json
+print(json.dumps({s: generate(s).record() for s in (1598015, 1598164)}))
+PY
+python3 tools/fuzz_perf.py --cc out/bin/stogir-cc --baseline "$BEFORE" \
+  --clang clang-20 --reps 38200 --confirm 31 --perf \
+  --replay out/fixed-words.json --out out/fixed-words
+```
+
 ### Check correctness on a larger sample
 
 ```sh

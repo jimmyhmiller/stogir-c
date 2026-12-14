@@ -2038,6 +2038,23 @@ fn word_series(lo: Lowerer, first: i64, step: i64) -> i64 {
   be::load_mem(lo.u, T_V128, be::sym_addr(lo.u, sym, 0), 0, 16, false, false)
 }
 
+// A signed lane comparison implements unsigned order by flipping
+// each sign bit. Combine that flip with an existing constant XOR.
+fn biased_word(lo: Lowerer, p: vec::Plan, e: Expr, off: i64, disp: i64, index: i64) -> i64 {
+  if vec::literal(e) >= 0 { return word_vector(lo, vec::literal(e) ^ 2147483648); }
+  var x = e;
+  var bits = 2147483648;
+  if let EBin(op, a, b, _, _) = e {
+    if op == BIN_BXOR {
+      if vec::literal(b) >= 0 { x = a; bits = bits ^ vec::literal(b); }
+      else if vec::literal(a) >= 0 { x = b; bits = bits ^ vec::literal(a); }
+    }
+  }
+  let v = vector_word(lo, p, x, off, disp, false, index);
+  if bits == 0 { return v; }
+  be::op2(lo.u, OP_VXOR, T_V128, v, word_vector(lo, bits), 0, 0)
+}
+
 // Predicates use all-ones masks in reductions, in combinations with
 // other predicates and when selecting an entire word. Elsewhere return
 // C's zero or one.
@@ -2127,8 +2144,11 @@ fn vector_word(lo: Lowerer, p: vec::Plan, e: Expr, off: i64, disp: i64, mask: bo
           return be::op2(u, OP_VANDNOT, T_V128, a, b, 0, 0);
         }
       }
-      let a = vector_word(lo, p, x, off, disp, false, index);
-      let b = vector_word(lo, p, y, off, disp, false, index);
+      let ordered = op >= BIN_LT and op <= BIN_GE;
+      let a = if ordered { biased_word(lo, p, x, off, disp, index) }
+              else { vector_word(lo, p, x, off, disp, false, index) };
+      let b = if ordered { biased_word(lo, p, y, off, disp, index) }
+              else { vector_word(lo, p, y, off, disp, false, index) };
       // A word with no possible high bits is also a selector, even
       // when the expression was not a comparison. Negating its 0/1
       // lanes gives the all-zero or all-one mask for the other input.
@@ -2144,15 +2164,10 @@ fn vector_word(lo: Lowerer, p: vec::Plan, e: Expr, off: i64, disp: i64, mask: bo
         let test = if op == BIN_EQ or op == BIN_NE {
           be::op2(u, OP_VCEQ32, T_V128, a, b, 0, 0)
         } else {
-          // Flipping both sign bits preserves unsigned order when the
-          // machine compares signed 32-bit lanes.
-          let bias = word_vector(lo, 2147483648);
-          let left = be::op2(u, OP_VXOR, T_V128, a, bias, 0, 0);
-          let right = be::op2(u, OP_VXOR, T_V128, b, bias, 0, 0);
           if op == BIN_LT or op == BIN_GE {
-            be::op2(u, OP_VCGT32, T_V128, right, left, 0, 0)
+            be::op2(u, OP_VCGT32, T_V128, b, a, 0, 0)
           } else {
-            be::op2(u, OP_VCGT32, T_V128, left, right, 0, 0)
+            be::op2(u, OP_VCGT32, T_V128, a, b, 0, 0)
           }
         };
         let invert = vec::inverted_comparison(e);

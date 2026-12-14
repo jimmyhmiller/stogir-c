@@ -943,6 +943,18 @@ fn cancel_word(p: Plan, op: i64, x: Expr, y: Expr, taken: List[bool], ln: i64) -
       }
     }
   }
+  // For unsigned words (a - k) - m subtracts the same fixed
+  // amount in every lane. Give loop motion a single invariant sum.
+  if op == BIN_SUB {
+    if let EBin(inner, a, k, _, _) = x {
+      if inner == BIN_SUB and invariant_tree(k, 6) and invariant_tree(y, 6) and not invariant_tree(a, 6) {
+        let amount = if literal(k) >= 0 and literal(y) >= 0 {
+          EInt((literal(k) + literal(y)) & 4294967295, TyUInt, ln)
+        } else { EBin(BIN_ADD, k, y, TyUInt, ln) };
+        return EBin(BIN_SUB, a, amount, TyUInt, ln);
+      }
+    }
+  }
   EBin(op, x, y, TyUInt, ln)
 }
 
