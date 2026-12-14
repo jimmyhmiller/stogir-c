@@ -1624,6 +1624,50 @@ python3 tools/bench_small.py --case index-tiny --case index-short \
   --cpu 11 --repeat 27 --builds 11 --perf
 ```
 
+### When both loads cancel
+
+Seed 1598092 from the word-loop generator reduces to this expression.
+
+```c
+uint32_t acc = seed;
+for (size_t i = 0; i < n; ++i)
+    acc += ((uint32_t)((x[i] - x[i]) < seed) << 25) == (x[i] - x[i]);
+```
+
+Both subtractions produce zero. The loop adds one per iteration
+exactly when the seed is zero. Stogir had already eliminated the
+loads and loop, but the remaining code branched on the length
+and multiplied by a zero-extended comparison. In separate trials,
+eliminating just the branch barely changed the timing. Replacing
+the multiply by a conditional move accounted for most of the gain.
+
+For an arbitrary starting index, select the larger of the starting
+index and the exclusive bound, then subtract the starting index.
+This gives both the final index and a count of zero for an empty
+range. Addition uses the count and XOR uses its low bit. This
+applies only after the remaining operand is known to be invariant
+and safe to evaluate on empty input.
+
+With 630,000 calls per process, 23 rounds and four placements on
+x86-64, the median CPU time relative to Clang 20 went from 1.55
+to 0.924. Instructions dropped from 21.65 million to 19.76 million
+and branches from 2.72 million to 2.09 million. The comparison
+starts at C `a374e99` and backend `ebcb4ff`. The second build uses
+backend `094f926`. [The regression test](tests/84_invariant_counts.c)
+also checks negative starts, empty inputs with null pointers and
+the index after the loop.
+
+```sh
+PYTHONPATH=tools python3 - <<'PY' > out/invariant.json
+from fuzz_perf import generate
+import json
+print(json.dumps({1598092: generate(1598092).record()}))
+PY
+python3 tools/fuzz_perf.py --cc out/bin/stogir-cc --baseline "$BEFORE" \
+  --clang clang-20 --reps 630000 --confirm 23 --perf \
+  --replay out/invariant.json --out out/invariant
+```
+
 ### Check correctness on a larger sample
 
 ```sh

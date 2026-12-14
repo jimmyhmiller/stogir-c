@@ -2204,6 +2204,20 @@ fn word_shortcut(lo: Lowerer, p: vec::Plan, lanes: i64, ok: i64, start: i64, lim
   let partial = fill or (zero and k != 0);
   let run = if partial { ok }
             else { be::op2(u, OP_ICMP, T_I64, start, limit, if unsigned { P_ULT } else { P_SLT }, 0) };
+  // A sum or XOR of local, invariant words depends only on the
+  // trip count. An empty range leaves both the index and the seed
+  // unchanged, so clamp the end before subtracting the start.
+  if op == BIN_ADD or op == BIN_BXOR {
+    let end = be::op3(u, OP_SELECT, T_I64, run, limit, start, 0, 0);
+    let count = be::op2(u, OP_SUB, T_I64, end, start, 0, 0);
+    let times = if op == BIN_ADD { count } else { be::op2(u, OP_AND, T_I64, count, be::iconst(u, 1), 0, 0) };
+    let delta = be::op2(u, OP_MUL, T_I64, times, lower_expr(lo, p.expression), 0, 0);
+    let code = if op == BIN_ADD { OP_ADD } else { OP_XOR };
+    let result = be::op2(u, code, T_I64, vector_pointer(lo, p.dest), delta, 0, 0);
+    be::store_mem(u, lo.local_slots[p.dest], extend_int_val(lo, result, TyUInt), 0, 8, false);
+    be::store_mem(u, lo.local_slots[p.index], end, 0, 8, false);
+    return CompleteLoop;
+  }
   let done = be::new_block(u);
   let tail = be::new_block(u);
   be::condbr(u, run, done, tail);
@@ -2218,15 +2232,8 @@ fn word_shortcut(lo: Lowerer, p: vec::Plan, lanes: i64, ok: i64, start: i64, lim
     be::store_mem(u, lo.local_slots[p.dest], be::iconst(u, 0), 0, 8, false);
   } else if op != 0 and (op != BIN_MUL or k != 1) {
     let value = lower_expr(lo, p.expression);
-    let delta = if op == BIN_ADD {
-      be::op2(u, OP_MUL, T_I64, remaining, value, 0, 0)
-    } else if op == BIN_BXOR {
-      let odd = be::op2(u, OP_AND, T_I64, remaining, be::iconst(u, 1), 0, 0);
-      be::op2(u, OP_MUL, T_I64, odd, value, 0, 0)
-    } else { value };
-    let code = if op == BIN_ADD { OP_ADD } else if op == BIN_BXOR { OP_XOR }
-               else if op == BIN_BAND { OP_AND } else if op == BIN_MUL { OP_MUL } else { OP_OR };
-    let result = be::op2(u, code, T_I64, vector_pointer(lo, p.dest), delta, 0, 0);
+    let code = if op == BIN_BAND { OP_AND } else if op == BIN_MUL { OP_MUL } else { OP_OR };
+    let result = be::op2(u, code, T_I64, vector_pointer(lo, p.dest), value, 0, 0);
     be::store_mem(u, lo.local_slots[p.dest], extend_int_val(lo, result, TyUInt), 0, 8, false);
   }
   be::store_mem(u, lo.local_slots[p.index], limit, 0, 8, false);
