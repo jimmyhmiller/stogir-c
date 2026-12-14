@@ -1250,6 +1250,25 @@ def test_narrow_arithmetic():
     return True, "PASS narrow arithmetic"
 
 
+def test_rotates():
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        return True, "SKIP rotates (requires Linux x86-64)"
+    with tempfile.TemporaryDirectory() as td:
+        obj = os.path.join(td, "rotates.o")
+        src = os.path.join(TESTS_DIR, "75_rotates.c")
+        result = run_cmd([STOGIR_CC, "-O2", "-c", src, "-o", obj])
+        if result.returncode:
+            return False, f"FAIL rotates\n{result.stderr}"
+        positive = ("fixed32", "fixed_long", "variable32", "masked32", "masked64", "sum32", "from_ptr")
+        negative = ("observe_twice", "signed_right", "unequal", "narrow_count", "different")
+        for name in positive + negative:
+            dis = run_cmd(["objdump", f"--disassemble={name}", obj])
+            rotates = sum(op in ("rol", "ror") for op in dis.stdout.split())
+            if dis.returncode or f"<{name}>:" not in dis.stdout or rotates != int(name in positive):
+                return False, f"FAIL rotate recognition in {name}\n{dis.stdout}{dis.stderr}"
+    return True, "PASS constant, variable and masked rotates"
+
+
 def test_membership():
     if sys.platform != "linux" or platform.machine() != "x86_64":
         return True, "SKIP membership code generation (requires Linux x86-64)"
@@ -1608,7 +1627,7 @@ def main():
             test_source_locations, test_asm_preprocessor, test_assembly, test_link_order, test_visibility, test_private_addresses,
             test_x64_elf_cross, test_ifunc, test_elf_tls, test_segments, test_qualified_members, test_inlining, test_loop_flags,
             test_gnu_functions, test_i386, test_i386_hosted,
-            test_sse, test_flexible_sizes, test_unsigned_streams, test_unsigned_division, test_narrow_arithmetic, test_membership,
+            test_sse, test_flexible_sizes, test_unsigned_streams, test_unsigned_division, test_narrow_arithmetic, test_rotates, test_membership,
             test_x86_kernel_flags, test_kernel_branches, test_trace_pc, test_fortify, test_stdin_deps, test_debug_info, test_fenv,
             test_errors,
         ):

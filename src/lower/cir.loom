@@ -4820,10 +4820,10 @@ fn byte_source(e: Expr) -> bool {
   }
 }
 
-// Permit base addresses such as &p->data[2*i]. Every part of the
-// expression must be repeatable and identical between byte accesses.
+// Check duplicated rotate operands and byte load bases such as
+// &p->data[2*i]. Every part must be identical and repeatable.
 // In particular, never elide volatile/atomic reads or side effects.
-fn same_byte_base(lo: Lowerer, a: Expr, b: Expr, depth: i64) -> bool {
+fn same_repeatable(lo: Lowerer, a: Expr, b: Expr, depth: i64) -> bool {
   if depth > 8 { return false; }
   let ta = expr_ty(a);
   let tb = expr_ty(b);
@@ -4832,23 +4832,27 @@ fn same_byte_base(lo: Lowerer, a: Expr, b: Expr, depth: i64) -> bool {
   match a {
     EVar(_, _, _, false, false, _, _) => byte_source(b) and same_local_var(lo, a, b)
     EInt(x, _, _) => match b { EInt(y, _, _) => x == y, _ => false }
+    ECast(x, _, _) if is_integer(ta) and is_integer(expr_ty(x)) => match b {
+      ECast(y, _, _) => same_repeatable(lo, x, y, depth+1)
+      _ => false
+    }
     EMember(x, arrow, off, false, _, _, _, false, _, _) => match b {
       EMember(y, indirect, pos, false, _, _, _, false, _, _) => {
-        arrow == indirect and off == pos and same_byte_base(lo, x, y, depth+1)
+        arrow == indirect and off == pos and same_repeatable(lo, x, y, depth+1)
       }
       _ => false
     }
     EAddr(x, _, _) => match b {
-      EAddr(y, _, _) => same_byte_base(lo, x, y, depth+1)
+      EAddr(y, _, _) => same_repeatable(lo, x, y, depth+1)
       _ => false
     }
     EDeref(x, _, _) => match b {
-      EDeref(y, _, _) => same_byte_base(lo, x, y, depth+1)
+      EDeref(y, _, _) => same_repeatable(lo, x, y, depth+1)
       _ => false
     }
     EBin(op, x, y, _, _) if op == BIN_ADD or op == BIN_MUL => match b {
       EBin(other, u, v, _, _) => {
-        op == other and same_byte_base(lo, x, u, depth+1) and same_byte_base(lo, y, v, depth+1)
+        op == other and same_repeatable(lo, x, u, depth+1) and same_repeatable(lo, y, v, depth+1)
       }
       _ => false
     }
@@ -4968,7 +4972,7 @@ fn try_byte_load(lo: Lowerer, lhs: Expr, rhs: Expr, ty: CType) -> i64 {
   var sign = false;
   var seen = 0;
   for p in parts {
-    if not same_byte_base(lo, p.base, first.base, 0) or p.stride != first.stride { return -1; }
+    if not same_repeatable(lo, p.base, first.base, 0) or p.stride != first.stride { return -1; }
     if p.stride != 0 and not same_local_var(lo, p.index, first.index) { return -1; }
     let pos = p.offset - first.offset;
     if pos >= n or (seen & (1 << pos)) != 0 { return -1; }
@@ -4997,68 +5001,80 @@ fn try_byte_load(lo: Lowerer, lhs: Expr, rhs: Expr, ty: CType) -> i64 {
   if sign { field_result(lo, TyInt, 8 * n, v) } else { extend_int_val(lo, v, ty) }
 }
 
-// Recognize `(x >> s1) | (x << s2)` where `s1 + s2 == W` or `s2 == W - s1` -> native ROTR/ROTL
-fn try_lower_rotate(lo: Lowerer, lhs: Expr, rhs: Expr, ty: CType) -> i64 {
-  let u = lo.u;
-  let ut = unqual(ty);
-  let w = match ut {
-    TyUInt => 32
-    TyULong | TyULLong => 64
-    _ => 0
-  };
-  if w == 0 { return -1; }
-  // A signed right shift, a conversion to a different width, or
-  // repeated volatile reads are not equivalent to rotating a value.
-  if not is_unsigned_int(unqual(expr_ty(lhs))) or not is_unsigned_int(unqual(expr_ty(rhs))) or
-      type_size(lo.env, expr_ty(lhs)) * 8 != w or type_size(lo.env, expr_ty(rhs)) * 8 != w { return -1; }
-  // Check both (shr | shl) and (shl | shr)
-  var is_r = false;
-  var x_expr = lhs;
-  var s_expr = lhs;
-  var matched = false;
-
-  match lhs {
-    EBin(op, xl, sl, _, _) if op == BIN_SHR => match rhs {
-      EBin(opp, xr, sr, _, _) if opp == BIN_SHL and same_local_var(lo, xl, xr) => {
-        match sl {
-          EInt(k1, _, _) => match sr {
-            EInt(k2, _, _) if k1 + k2 == w => { is_r = true; x_expr = xl; s_expr = sl; matched = true; }
-            _ => {}
-          }
-          _ => match unwrap_trivial_cast(sr) {
-            EBin(diff, EInt(kw, _, _), sn, _, _) if diff == BIN_SUB and kw == w and same_local_var(lo, sl, sn) => {
-              is_r = true; x_expr = xl; s_expr = sl; matched = true;
-            }
-            _ => {}
-          }
-        }
-      }
-      _ => {}
-    }
-    EBin(op, xl, sl, _, _) if op == BIN_SHL => match rhs {
-      EBin(opp, xr, sr, _, _) if opp == BIN_SHR and same_local_var(lo, xl, xr) => {
-        match sl {
-          EInt(k1, _, _) => match sr {
-            EInt(k2, _, _) if k1 + k2 == w => { is_r = false; x_expr = xl; s_expr = sl; matched = true; }
-            _ => {}
-          }
-          _ => match unwrap_trivial_cast(sr) {
-            EBin(diff, EInt(kw, _, _), sn, _, _) if diff == BIN_SUB and kw == w and same_local_var(lo, sl, sn) => {
-              is_r = false; x_expr = xl; s_expr = sl; matched = true;
-            }
-            _ => {}
-          }
-        }
-      }
-      _ => {}
-    }
-    _ => {}
+// Recognize constant shift counts such as sizeof(x)*8 - 13. Limit
+// folding to integer arithmetic so dropping a count drops no reads.
+fn rotate_constant(e: Expr) -> bool {
+  match e {
+    EInt(_, _, _) => true
+    ECast(x, t, _) => is_integer(t) and rotate_constant(x)
+    EUnary(_, x, _, _) => rotate_constant(x)
+    EBin(_, x, y, _, _) => rotate_constant(x) and rotate_constant(y)
+    _ => false
   }
+}
 
-  if not matched { return -1; }
-  let xv = lower_expr(lo, x_expr);
-  let sv = lower_expr(lo, s_expr);
-  be::op2(u, if is_r { OP_ROTR } else { OP_ROTL }, T_I64, xv, sv, w, 0)
+fn rotate_count(lo: Lowerer, e: Expr) -> i64 {
+  match e { EInt(n, _, _) => return n, _ => {} }
+  if not rotate_constant(e) { return -1; }
+  let n = kconst::eval_const(lo.env, e);
+  if n.ok and not n.is_addr and not n.is_float { n.iv } else { -1 }
+}
+
+// The shift count is converted to int, while the subtraction in
+// W - count may use a different integer type. Only the low five or
+// six bits matter. In particular, never discard a conversion to bool.
+fn count_bits(e: Expr) -> Expr {
+  match e {
+    ECast(x, t, _) if is_integer(expr_ty(x)) => match unqual(t) {
+      TyInt | TyUInt | TyLong | TyULong | TyLLong | TyULLong => count_bits(x)
+      _ => e
+    }
+    _ => e
+  }
+}
+
+fn unmask_count(lo: Lowerer, e: Expr, w: i64) -> Expr {
+  let v = count_bits(e);
+  match v {
+    EBin(op, a, b, _, _) if op == BIN_BAND and rotate_count(lo, b) == w-1 => count_bits(a)
+    _ => v
+  }
+}
+
+fn complementary_count(lo: Lowerer, a: Expr, b: Expr, w: i64) -> bool {
+  match unmask_count(lo, b, w) {
+    EBin(op, width, n, _, _) if op == BIN_SUB and rotate_count(lo, width) == w =>
+      same_repeatable(lo, unmask_count(lo, a, w), unmask_count(lo, n, w), 0)
+    EUnary(op, n, _, _) if op == UN_NEG =>
+      same_repeatable(lo, unmask_count(lo, a, w), unmask_count(lo, n, w), 0)
+    _ => false
+  }
+}
+
+fn try_lower_rotate(lo: Lowerer, lhs: Expr, rhs: Expr, ty: CType) -> i64 {
+  match lhs {
+    EBin(op, x, a, t, _) if op == BIN_SHR or op == BIN_SHL => match rhs {
+      EBin(other, y, b, r, _) if other == (if op == BIN_SHR { BIN_SHL } else { BIN_SHR }) => {
+        // Both shifts must have the same unsigned width. A signed
+        // right shift may spread the sign bit into the result.
+        match unqual(ty) { TyUInt | TyULong | TyULLong => {}, _ => return -1 }
+        let w = type_size(lo.env, ty) * 8;
+        if not is_unsigned_int(unqual(t)) or not is_unsigned_int(unqual(r)) or
+            type_size(lo.env, t) * 8 != w or type_size(lo.env, r) * 8 != w or
+            not same_repeatable(lo, x, y, 0) { return -1; }
+        let k = rotate_count(lo, a);
+        if not ((k > 0 and k < w and rotate_count(lo, b) == w-k)
+                or complementary_count(lo, a, b, w) or complementary_count(lo, b, a, w)) { return -1; }
+        let xv = lower_expr(lo, x);
+        let count = unmask_count(lo, a, w);
+        // Keep the implicit conversion on counts wider than a register.
+        let sv = lower_expr(lo, if type_size(lo.env, expr_ty(count)) > 8 { a } else { count });
+        be::op2(lo.u, if op == BIN_SHR { OP_ROTR } else { OP_ROTL }, T_I64, xv, sv, w, 0)
+      }
+      _ => -1
+    }
+    _ => -1
+  }
 }
 
 // A compiler invariant broke: stop rather than emit wrong code.
