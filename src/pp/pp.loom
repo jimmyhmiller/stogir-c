@@ -171,23 +171,12 @@ fn hide_union(a: List[i64], b: List[i64]) -> List[i64] {
 }
 
 fn hide_macro(st: PpState, a: List[i64], m: Macro) -> List[i64] {
-  if len(a) == 0 {
-    if len(m.singleton) == 0 {
-      let temp = if st.scratch { loom::heap_arena_leave!() } else { 0 };
-      m.singleton.push(m.id);
-      if temp != 0 { loom::heap_arena_return!(temp); }
-    }
-    return m.singleton;
+  if len(m.singleton) == 0 {
+    let temp = if st.scratch { loom::heap_arena_leave!() } else { 0 };
+    m.singleton.push(m.id);
+    if temp != 0 { loom::heap_arena_return!(temp); }
   }
-  var i = 0;
-  while i < len(a) and a[i] < m.id { i += 1; }
-  if i < len(a) and a[i] == m.id { return a; }
-  let out = List[i64]();
-  loom::reserve(out, len(a) + 1);
-  for j in 0..i { out.push(a[j]); }
-  out.push(m.id);
-  for j in i..len(a) { out.push(a[j]); }
-  out
+  cached_union(st, a, m.singleton)
 }
 
 fn hide_intersect(a: List[i64], b: List[i64]) -> List[i64] {
@@ -696,6 +685,12 @@ fn substitute_range(st: PpState, m: Macro, args: List[List[Token]], call_tok: To
   while i < nb {
     let t = spaced(body[i], gap);
     gap = false;
+    let slot = m.slots[i];
+    if slot == -1 and not m.has_paste and t.text != "#" {
+      out.push(mk_tok_h(t.kind, t.text, call_tok.file, call_tok.line, false, t.has_space, new_hide));
+      i += 1;
+      continue;
+    }
     // # param stringification
     if m.is_func and t.text == "#" and i + 1 < nb {
       let pi = m.slots[i + 1];
@@ -711,7 +706,7 @@ fn substitute_range(st: PpState, m: Macro, args: List[List[Token]], call_tok: To
       }
     }
 
-    if m.slots[i] == -2 {
+    if slot == -2 {
       let after = va_opt_end(body, i);
       let part = va_opt(st, m, args, call_tok, new_hide, cache, i, after);
       placemarker = len(part) == 0 and after < nb and body[after].text == "##";
@@ -737,9 +732,16 @@ fn substitute_range(st: PpState, m: Macro, args: List[List[Token]], call_tok: To
         out.push(ct);
         // Like any paste operand these tokens remain raw until rescan.
         // A nested macro may paste them again before they expand.
+        var prior = new_hide;
+        var combined = new_hide;
         for k in 0..len(va_arg) {
-          let at = clone_tok(va_arg[k]);
-          at.hide = hide_union(at.hide, new_hide);
+          let tok = va_arg[k];
+          if not loom::same?(prior, tok.hide) {
+            prior = tok.hide;
+            combined = cached_union(st, prior, new_hide);
+          }
+          let at = clone_tok(tok);
+          at.hide = combined;
           out.push(at);
         }
         i += 3;
@@ -749,7 +751,7 @@ fn substitute_range(st: PpState, m: Macro, args: List[List[Token]], call_tok: To
 
     // Check if followed by `##` (do NOT pre-expand operand of ##)
     let next_is_paste = i + 1 < nb and body[i + 1].text == "##";
-    let pi = m.slots[i];
+    let pi = slot;
 
     if pi >= 0 {
       let raw_arg = if pi < len(args) { args[pi] } else { List[Token]() };
@@ -767,6 +769,17 @@ fn substitute_range(st: PpState, m: Macro, args: List[List[Token]], call_tok: To
         i += 1;
         continue;
       } else {
+        // One non-identifier cannot expand or supply a trailing gap.
+        // Its leading whitespace comes from the use in the macro body.
+        if len(raw_arg) == 1 {
+          let tok = raw_arg[0];
+          if match tok.kind { TkIdent => false, _ => true } {
+            let h = cached_union(st, tok.hide, new_hide);
+            out.push(mk_tok_h(tok.kind, tok.text, tok.file, tok.line, tok.bol, t.has_space, h));
+            i += 1;
+            continue;
+          }
+        }
         // C11 6.10.3.1: Argument is completely macro-expanded BEFORE substitution
         let arg = expanded_arg(st, cache, pi, raw_arg, new_hide);
         let exp_arg = arg.tokens;

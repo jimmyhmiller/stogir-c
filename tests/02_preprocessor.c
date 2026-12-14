@@ -30,6 +30,12 @@ static int self_fn(void) {
 #define SUM3(a, ...) sum_impl(a, ##__VA_ARGS__, 0, 0)
 static int sum_impl(int a, int b, int c, ...) { return a + b + c; }
 
+#define PAIR(x) x+x
+#define VLIST(head, ...) (head, ##__VA_ARGS__)
+#define NEST(...) VLIST(0, ##__VA_ARGS__)
+#define PASS_L(x) PASS_R(x)
+#define PASS_R(x) PASS_L(x)
+
 // Line splicing
 #define SPLICED(x) \
   ((x) * \
@@ -98,6 +104,19 @@ int main(void) {
   // Trigraph ??= -> #, ??< -> {, ??> -> }
   int arr??(2??) = ??< 11, 22 ??>;
   if (arr[0] + arr[1] != 33) return 14;
+
+  // Argument whitespace comes from the replacement list. A repeated
+  // parameter expands once, even for a builtin with a side effect.
+  if (!str_eq(XSTR(PAIR(  7)), "7+7")) return 15;
+  int before = __COUNTER__;
+  if ((PAIR(__COUNTER__)) != 2 * (before + 1)) return 16;
+  if (__COUNTER__ != before + 2) return 17;
+
+  // Comma pasting leaves the original argument tokens for rescan.
+  // Adjacent tokens can have different disabled macros after substitution.
+  if (!str_eq(XSTR(NEST(NEST(1, 2), 3)), "(0,NEST(1, 2), 3)")) return 18;
+  if (!str_eq(XSTR(NEST(PASS_L(42), PAIR(3), 5)), "(0,PASS_L(42), 3+3, 5)")) return 19;
+  if (!str_eq(XSTR(NEST(1, PASS_R(7))), "(0,1, PASS_R(7))")) return 20;
 
   return 0;
 }
