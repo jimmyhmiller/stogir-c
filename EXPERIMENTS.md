@@ -1454,6 +1454,31 @@ The last loop writes an array. Clang branches on the seed bit before
 the loop, avoiding the multiply on one path. Stogir computes the
 product and masks it. The reduction change leaves that gap open.
 
+### How wide does each vector product need to be?
+
+In the original loop for seed 209426 the two factors are shifted
+left by 9 and 13 before multiplication. Only ten bits of the product
+survive. On baseline x86-64, SSE2 needs two unsigned multiplies and
+several shuffles to multiply four full words. A single `pmullw` gives
+the right low 16 bits in each word. The final shift discards the rest.
+The backend can follow this through single-use sums, differences,
+products and bitwise operations. It stops at right shifts and shared
+values. Arm64 already has a four-word vector multiply.
+
+With 24,500 calls and 23 interleaved rounds at each of four offsets,
+the x86-64 loop fell from 23.18 to 11.32 ms of CPU time. Clang 20
+took 19.51 ms. The Stogir function shrank from 561 to 377 bytes.
+The reduced case leaves out one multiply and the final mask. Use
+`--original` to keep both.
+
+```sh
+python3 tools/fuzz_perf.py --cc out/bin/stogir-cc --baseline "$BEFORE" \
+  --clang clang-20 --perf --reps 24500 --confirm 23 --original \
+  --replay tools/word_cases.json --out out/word-originals
+python3 tools/check_word_loops.py --family low-products --seed 0 --cases 7680 \
+  --i386 --arm64 "$SYSROOT"
+```
+
 ### Check correctness on a larger sample
 
 ```sh

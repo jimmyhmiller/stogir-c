@@ -792,7 +792,7 @@ int main(void) {
     def test_word_simplifications(self):
         for family in ("demand", "fixed", "gated", "shift-tests", "shift-runs",
                        "selectors", "wrap", "thresholds", "prefixes", "masks", "carry",
-                       "partitions", "shift-pairs", "bit-folds"):
+                       "partitions", "shift-pairs", "bit-folds", "low-products"):
             with self.subTest(family=family):
                 check(self.work, [0, 1, 37, 543, 1701, 8849, 10415], CLANG,
                       [("native", [CC, "-O2"], [])], family)

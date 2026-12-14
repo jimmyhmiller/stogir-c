@@ -54,6 +54,10 @@ BIT_FOLDS = tuple(product(("&", "|", "^"), ("&", "|", "^"), (False, True),
                            "((uint32_t)(x[i] == seed) ^ (uint32_t)(y[i] != x[i]))"),
                           ("seed", "(seed * 3u)", "0xa555555au", "y[i]"),
                           (0, 1, 5, 16, 30, 31), (0, 1, 7, 16, 30, 31)))
+LOW_PRODUCTS = tuple(product((0, 1, 14, 15, 16, 17, 20, 23, 30, 31),
+                             ("*", "+", "-", "^", "&", "|"), (0, 1, 16, 31),
+                             (False, True), (False, True), (False, True),
+                             ("seed", "x[i]", "620666361u", "(y[i] ^ seed)")))
 
 
 def prefix(seed):
@@ -154,6 +158,16 @@ def selector(seed):
 
 
 def kernel(seed, family):
+    if family == "low-products":
+        shift, op, right, shared, swap, store, factor = LOW_PRODUCTS[seed % len(LOW_PRODUCTS)]
+        x = "(x[i] * y[i])"
+        a, b = f"({x} >> {right})", f"(x[i] * {factor})"
+        if swap:
+            a, b = b, a
+        value = f"(({a} {op} {b}) << {shift})"
+        if shared:
+            value = f"({value} ^ {x})"
+        return Kernel("map" if store else "sum", value)
     if family == "bit-folds":
         combine, op, swap, term, mask, left, right = BIT_FOLDS[seed % len(BIT_FOLDS)]
         term = f"({term} << {left})"
@@ -325,7 +339,7 @@ def main():
                       families=("expressions", "pressure", "sums", "comparisons", "bounds",
                                 "demand", "fixed", "gated", "shift-tests", "shift-runs",
                                 "selectors", "wrap", "thresholds", "prefixes", "masks", "carry",
-                                "partitions", "shift-pairs", "bit-folds"))
+                                "partitions", "shift-pairs", "bit-folds", "low-products"))
 
 
 if __name__ == "__main__":
