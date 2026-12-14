@@ -122,8 +122,23 @@ record Lowerer {
   env: TypeEnv,
   tu: TransUnit,
   opt: i64,
+  // Signed arithmetic wraps (-fwrapv, -fno-strict-overflow) rather than
+  // having no defined result when it overflows.
+  wrapv: bool,
   fn_defs: Map[Text, FuncDef],
   fn_calls: Map[Text, i64],
+  // Functions whose address is taken (named other than by a direct call).
+  fn_addrs: Map[Text, bool],
+  // The function a direct call to each was made from (for one called once, its caller).
+  fn_callers: Map[Text, Text],
+  // Each function's size for inlining (expanded_size); -1 while it is measured.
+  fn_size: Map[Text, i64],
+  // Each function's own size, its calls counted as calls (own_size).
+  fn_own: Map[Text, i64],
+  // own_size is measuring: no call counts as the body it would be replaced by.
+  counting_own: bool,
+  // How many loops the statement being lowered is in.
+  loop_depth: i64,
   str_counter: i64,
   tls_helper_sym: i64,
   // Per-function state
@@ -158,10 +173,24 @@ record Lowerer {
   in_inline: bool,
   inline_ret_slot: i64,
   inline_ret_blk: i64,
+  // The inlined function's 32-bit integer result is wanted only in its low
+  // half: each return writes all eight bytes of the slot as they are.
+  inline_ret_raw: bool,
   // Associative recursive tail-call accumulation state
   tail_acc_op: i64,
   tail_acc_slot: i64,
   tail_top_blk: i64,
+  // Computed gotos outside variable length array scopes all go through one
+  // block of the function, which switches over its labels: the slot holding
+  // where each goes, and that block (-1 until a goto needs it).
+  goto_slot: i64,
+  goto_disp: i64,
+  // Computed gotos through a constant table of this function's labels
+  // (`goto *T[i]`) switch on the index instead: for each such table its
+  // name, and the slot holding the index and the block switching on it.
+  goto_tables: List[Text],
+  goto_table_slots: List[i64],
+  goto_table_disps: List[i64],
 }
 
 fn cir_ty_of(t: CType) -> i64 {
@@ -174,55 +203,68 @@ fn cir_ty_of(t: CType) -> i64 {
   }
 }
 
-fn count_calls_expr(e: Expr, counts: Map[Text, i64]) {
+// Direct calls to each function, counted over the reachable ones: how many,
+// whether its address is taken, and the function that made a call to it
+// (the only one, for a function called once).
+record CallCount {
+  counts: Map[Text, i64],
+  addrs: Map[Text, bool],
+  callers: Map[Text, Text],
+  caller: Text,
+}
+
+fn count_calls_expr(e: Expr, cc: CallCount) {
   match e {
     ECall(callee, args, _, _) => {
       match callee {
         EVar(name, _, true, true, false, _, _) => {
-          let cur = match counts.find(name) { Some(n) => n, None => 0 };
-          counts.put(name, cur + 1);
+          let cur = match cc.counts.find(name) { Some(n) => n, None => 0 };
+          cc.counts.put(name, cur + 1);
+          cc.callers.put(name, cc.caller);
         }
-        _ => count_calls_expr(callee, counts)
+        _ => count_calls_expr(callee, cc)
       }
-      for a in args { count_calls_expr(a, counts); }
+      for a in args { count_calls_expr(a, cc); }
     }
-    EUnary(_, x, _, _) | ECast(x, _, _) | EAddr(x, _, _) | EDeref(x, _, _) | EIncDec(x, _, _, _, _) => count_calls_expr(x, counts)
+    EUnary(_, x, _, _) | ECast(x, _, _) | EAddr(x, _, _) | EDeref(x, _, _) | EIncDec(x, _, _, _, _) => count_calls_expr(x, cc)
     EBin(_, l, r, _, _) | EAssign(l, r, _, _) | ECompoundAssign(_, l, r, _, _, _) | EComma(l, r, _, _) => {
-      count_calls_expr(l, counts); count_calls_expr(r, counts);
+      count_calls_expr(l, cc); count_calls_expr(r, cc);
     }
-    ECond(c, y, n, _, _) => { count_calls_expr(c, counts); count_calls_expr(y, counts); count_calls_expr(n, counts); }
-    EMember(b, _, _, _, _, _, _, _) => count_calls_expr(b, counts)
-    ECompoundLit(its, _, _, _) => { for it in its { count_calls_expr(it.expr, counts); } }
+    ECond(c, y, n, _, _) => { count_calls_expr(c, cc); count_calls_expr(y, cc); count_calls_expr(n, cc); }
+    EMember(b, _, _, _, _, _, _, _) => count_calls_expr(b, cc)
+    ECompoundLit(its, _, _, _) => { for it in its { count_calls_expr(it.expr, cc); } }
     EStmtExpr(ss, res, _, _) => {
-      for s in ss { count_calls_stmt(s, counts); }
-      if let Some(re) = res { count_calls_expr(re, counts); }
+      for s in ss { count_calls_stmt(s, cc); }
+      if let Some(re) = res { count_calls_expr(re, cc); }
     }
-    EAtomic(_, args, _, _, _) | EBuiltin(_, args, _, _) => { for a in args { count_calls_expr(a, counts); } }
+    EAtomic(_, args, _, _, _) | EBuiltin(_, args, _, _) => { for a in args { count_calls_expr(a, cc); } }
+    // A function named other than as what a call calls: its address is taken.
+    EVar(name, _, _, true, _, _, _) => cc.addrs.put(name, true)
     _ => {}
   }
 }
 
-fn count_calls_stmt(s: Stmt, counts: Map[Text, i64]) {
+fn count_calls_stmt(s: Stmt, cc: CallCount) {
   match s {
-    SBlock(ss, _) | SVlaScope(ss, _) => { for x in ss { count_calls_stmt(x, counts); } }
-    SExpr(e, _) | SGotoExpr(e, _) => count_calls_expr(e, counts)
+    SBlock(ss, _) | SVlaScope(ss, _) => { for x in ss { count_calls_stmt(x, cc); } }
+    SExpr(e, _) | SGotoExpr(e, _) => count_calls_expr(e, cc)
     SIf(c, y, n, _) => {
-      count_calls_expr(c, counts);
-      count_calls_stmt(y, counts);
-      if let Some(ns) = n { count_calls_stmt(ns, counts); }
+      count_calls_expr(c, cc);
+      count_calls_stmt(y, cc);
+      if let Some(ns) = n { count_calls_stmt(ns, cc); }
     }
-    SWhile(c, b, _) | SDoWhile(b, c, _) => { count_calls_expr(c, counts); count_calls_stmt(b, counts); }
+    SWhile(c, b, _) | SDoWhile(b, c, _) => { count_calls_expr(c, cc); count_calls_stmt(b, cc); }
     SFor(init, cond, step, b, _) => {
-      if let Some(si) = init { count_calls_stmt(si, counts); }
-      if let Some(sc) = cond { count_calls_expr(sc, counts); }
-      if let Some(ss) = step { count_calls_expr(ss, counts); }
-      count_calls_stmt(b, counts);
+      if let Some(si) = init { count_calls_stmt(si, cc); }
+      if let Some(sc) = cond { count_calls_expr(sc, cc); }
+      if let Some(ss) = step { count_calls_expr(ss, cc); }
+      count_calls_stmt(b, cc);
     }
-    SSwitch(e, b, _, _, _, _) => { count_calls_expr(e, counts); count_calls_stmt(b, counts); }
-    SCase(_, b, _) | SDefault(_, b, _) | SLabel(_, b, _) => count_calls_stmt(b, counts)
-    SReturn(opt_e, _) => { if let Some(e) = opt_e { count_calls_expr(e, counts); } }
+    SSwitch(e, b, _, _, _, _) => { count_calls_expr(e, cc); count_calls_stmt(b, cc); }
+    SCase(_, b, _) | SDefault(_, b, _) | SLabel(_, b, _) => count_calls_stmt(b, cc)
+    SReturn(opt_e, _) => { if let Some(e) = opt_e { count_calls_expr(e, cc); } }
     SLocalInit(_, _, items, _, _) => {
-      for it in items { count_calls_expr(it.expr, counts); }
+      for it in items { count_calls_expr(it.expr, cc); }
     }
     _ => {}
   }
@@ -305,7 +347,7 @@ fn mark_fn_refs_stmt(s: Stmt, fn_defs: Map[Text, FuncDef], live: Map[Text, bool]
   }
 }
 
-fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, obj_path: Text) -> bool {
+fn lower_unit(tu: TransUnit, x64: bool, opt: i64, wrapv: bool, default_vis: i64, obj_path: Text) -> bool {
   let u = be::unit_new(x64, opt);
   let fn_defs = Map[Text, FuncDef]();
   let fn_calls = Map[Text, i64]();
@@ -338,11 +380,16 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, obj_path: Te
       mark_fn_refs_stmt(f.body, fn_defs, live_fns, work);
     }
   }
+  let fn_addrs = Map[Text, bool]();
+  let fn_callers = Map[Text, Text]();
   if opt >= 2 {
     for f in tu.funcs {
       if f.has_body and live_fns.has?(f.name) {
-        count_calls_stmt(f.body, fn_calls);
+        count_calls_stmt(f.body, CallCount { counts: fn_calls, addrs: fn_addrs, callers: fn_callers, caller: f.name });
       }
+    }
+    for g in tu.globals {
+      for it in g.items { count_calls_expr(it.expr, CallCount { counts: fn_calls, addrs: fn_addrs, callers: fn_callers, caller: "" }); }
     }
   }
 
@@ -351,15 +398,22 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, obj_path: Te
     env: tu.env,
     tu: tu,
     opt: opt,
+    wrapv: wrapv,
     fn_defs: fn_defs,
     fn_calls: fn_calls,
+    fn_addrs: fn_addrs,
+    fn_callers: fn_callers,
+    fn_size: Map[Text, i64](),
+    fn_own: Map[Text, i64](),
+    counting_own: false,
+    loop_depth: 0,
     str_counter: 0,
     tls_helper_sym: -1,
     cur_fn: FuncDef {
       name: "", ty: TyVoid, ret_ty: TyVoid,
       params: List[LocalVar](), locals: List[LocalVar](),
       is_static: false, is_inline: false, is_gnu_inline: false, has_ext_decl: false, is_variadic: false,
-      has_body: false, returns_twice: false, addr_labels: List[LabelIdEntry](),
+      has_body: false, returns_twice: false, no_inline: false, always_inline: false, addr_labels: List[LabelIdEntry](),
       label_vla_depth: Map[Text, i64](), body: SEmpty(0), blocks: List[i64](),
     },
     local_slots: List[i64](),
@@ -383,9 +437,15 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, obj_path: Te
     in_inline: false,
     inline_ret_slot: -1,
     inline_ret_blk: -1,
+    inline_ret_raw: false,
     tail_acc_op: 0,
     tail_acc_slot: -1,
     tail_top_blk: -1,
+    goto_slot: -1,
+    goto_disp: -1,
+    goto_tables: List[Text](),
+    goto_table_slots: List[i64](),
+    goto_table_disps: List[i64](),
   };
 
   // Pre-intern only defined globals and live defined functions (externs intern lazily on actual use)
@@ -805,7 +865,10 @@ fn share_local_slots(lo: Lowerer, f: FuncDef, taken: List[bool]) -> SlotGroups {
   for lv in f.locals {
     sg.group.push(-1);
     if lv.is_param or lv.is_vla or lv.block < 0 { continue; }
-    if lo.opt >= 2 and not taken[lv.id] and not is_aggregate_ty(lv.ty) { continue; }
+    // A scalar whose address is taken may yet become a value, once what its
+    // address was given to is inlined: sharing would keep it in memory. Only
+    // aggregates share at -O2; scalars are a few bytes each.
+    if lo.opt >= 2 and not is_aggregate_ty(lv.ty) { continue; }
     if lo.opt >= 2 and can_widen_local(lo.env, lv, taken[lv.id]) { continue; }
     let sz0 = type_size(lo.env, lv.ty);
     let sz = if sz0 < 1 { 1 } else { sz0 };
@@ -923,17 +986,24 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
   lo.case_blocks = Map[i64, i64]();
   lo.inline_stack = List[Text]();
   lo.inline_stack.push(f.name);
+  lo.loop_depth = 0;
   lo.in_inline = false;
   lo.inline_ret_slot = -1;
   lo.inline_ret_blk = -1;
   lo.tail_acc_op = 0;
   lo.tail_acc_slot = -1;
   lo.tail_top_blk = -1;
+  lo.goto_slot = -1;
+  lo.goto_disp = -1;
+  lo.goto_tables = List[Text]();
+  lo.goto_table_slots = List[i64]();
+  lo.goto_table_disps = List[i64]();
 
   let bind = if f.is_static { 0 } else { 1 };
   let fsym = be::sym_intern(u, f.name, bind);
   be::func_begin(u, f.name);
   if f.returns_twice { be::func_mark_returns_twice(u); }
+  if f.no_inline or f.always_inline { be::func_mark_inline(u, f.no_inline, f.always_inline); }
 
   let entry = be::new_block(u);
   be::set_block(u, entry);
@@ -1117,6 +1187,42 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
     }
   }
 
+  // 7. The one switch over the labels that computed gotos go through: one
+  // place for the values live across them to meet, where a switch at each
+  // goto would need its own way to every label. The backend makes the
+  // dispatch again at each goto's jump (cfg flag 47).
+  if lo.goto_disp >= 0 {
+    be::set_block(u, lo.goto_disp);
+    let tv = be::load_mem(u, T_I64, lo.goto_slot, 0, 8, false, false);
+    let cvals = List[i64]();
+    let ctgts = List[i64]();
+    for le in f.addr_labels {
+      cvals.push(le.id);
+      ctgts.push(get_label_block(lo, le.name));
+    }
+    let b_trap = be::new_block(u);
+    be::switch_br(u, tv, b_trap, cvals, ctgts);
+    be::set_block(u, b_trap);
+    be::unreachable_term(u);
+  }
+  for t in 0..len(lo.goto_tables) {
+    be::set_block(u, lo.goto_table_disps[t]);
+    let iv = be::load_mem(u, T_I64, lo.goto_table_slots[t], 0, 8, false, false);
+    let targets = goto_table_targets(lo, lo.goto_tables[t]);
+    let cvals = List[i64]();
+    let ctgts = List[i64]();
+    for k in 0..len(targets) {
+      if targets[k] != "" {
+        cvals.push(k);
+        ctgts.push(get_label_block(lo, targets[k]));
+      }
+    }
+    let b_trap = be::new_block(u);
+    be::switch_br(u, iv, b_trap, cvals, ctgts);
+    be::set_block(u, b_trap);
+    be::unreachable_term(u);
+  }
+
   be::func_compile(u, fsym);
 }
 
@@ -1187,7 +1293,14 @@ fn emit_return_val(lo: Lowerer, e: Expr) {
       be::ret0(u);
     }
     AbiInt(bytes, signed) => {
-      let v = extend_int_val(u, lower_expr(lo, e), rty);
+      // A 32-bit result's upper half is the caller's to fill (AAPCS64 and SysV
+      // leave it unspecified, and a call here extends what it is given), so
+      // only narrower results are extended, which both ABIs ask of the callee.
+      let raw = match e {
+        ECall(_, _, cty, _) if bytes == 4 and lo.opt >= 2 and not is_record_ty(cty) => lower_call_scalar_as(lo, e, false),
+        _ => lower_expr(lo, e)
+      };
+      let v = if bytes == 4 and lo.opt >= 2 { raw } else { extend_int_val(u, raw, rty) };
       be::ret1(u, v);
     }
     AbiFloat(_) | AbiWide => {
@@ -1249,6 +1362,15 @@ fn emit_return_val(lo: Lowerer, e: Expr) {
 // ============================================================================
 // Integer Extension / Truncation & Truthiness Helpers
 // ============================================================================
+
+// Whether an int's sum, difference, product or negation is already its value:
+// when it does not overflow, the 64-bit result of operands held sign extended
+// is sign extended; when it does, C gives it no value (6.5p5), unless the
+// program is built for signed arithmetic to wrap.
+fn int_result_exact?(lo: Lowerer, t: CType) -> bool {
+  if lo.wrapv or lo.opt < 2 { return false; }
+  match unqual(t) { TyInt => true, _ => false }
+}
 
 fn extend_int_val(u: i64, v: i64, t: CType) -> i64 {
   match unqual(t) {
@@ -1642,7 +1764,19 @@ fn try_lower_unrolled_for(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], s
   true
 }
 
+// A loop's test, body and step are lowered one loop deeper.
 fn lower_stmt(lo: Lowerer, s: Stmt) {
+  match s {
+    SWhile(_, _, _) | SDoWhile(_, _, _) | SFor(_, _, _, _, _) => {
+      lo.loop_depth += 1;
+      lower_stmt_here(lo, s);
+      lo.loop_depth -= 1;
+    }
+    _ => lower_stmt_here(lo, s)
+  }
+}
+
+fn lower_stmt_here(lo: Lowerer, s: Stmt) {
   let u = lo.u;
   match s {
     SEmpty(_) => {}
@@ -1858,7 +1992,15 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
       if lo.in_inline {
         match value {
           Some(e) => {
-            if lo.inline_ret_slot != -1 {
+            if lo.inline_ret_slot != -1 and lo.inline_ret_raw {
+              // A call of a 32-bit integer is stored as it came back; any
+              // other value converted as usual has the right low half.
+              let rv = match e {
+                ECall(_, _, cty, _) if is_integer(cty) and type_size(lo.env, cty) == 4 => lower_call_scalar_as(lo, e, false),
+                _ => cast_val(lo, lower_expr(lo, e), decay(expr_ty(e)), lo.cur_fn.ret_ty)
+              };
+              be::store_mem(u, lo.inline_ret_slot, rv, 0, 8, false);
+            } else if lo.inline_ret_slot != -1 {
               let rv = lower_expr(lo, e);
               store_scalar(lo, lo.inline_ret_slot, lo.cur_fn.ret_ty, rv);
             } else {
@@ -1935,7 +2077,31 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
       }
     }
     SGotoExpr(target, _) => {
-      if not be::terminated?(u) {
+      let table = goto_table_of(lo, target);
+      if not be::terminated?(u) and len(lo.vla_saves) == 0 and not lo.in_inline and table != "" {
+        let idx = match target {
+          EDeref(EBin(_, _, ix, _, _), _, _) => ix
+          _ => target
+        };
+        let iv = cast_val(lo, lower_expr(lo, idx), expr_ty(idx), TyLong);
+        var t = 0;
+        while t < len(lo.goto_tables) and lo.goto_tables[t] != table { t = t + 1; }
+        if t == len(lo.goto_tables) {
+          lo.goto_tables.push(table);
+          lo.goto_table_slots.push(be::alloca(u, 8, 8));
+          lo.goto_table_disps.push(be::new_block(u));
+        }
+        be::store_mem(u, lo.goto_table_slots[t], iv, 0, 8, false);
+        be::br(u, lo.goto_table_disps[t]);
+      } else if not be::terminated?(u) and len(lo.vla_saves) == 0 and not lo.in_inline {
+        let tv = lower_expr(lo, target);
+        if lo.goto_disp < 0 {
+          lo.goto_slot = be::alloca(u, 8, 8);
+          lo.goto_disp = be::new_block(u);
+        }
+        be::store_mem(u, lo.goto_slot, tv, 0, 8, false);
+        be::br(u, lo.goto_disp);
+      } else if not be::terminated?(u) {
         let tv = lower_expr(lo, target);
         let cvals = List[i64]();
         let ctgts = List[i64]();
@@ -1975,6 +2141,63 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
       be::set_block(u, b);
       lower_stmt(lo, inner);
     }
+  }
+}
+
+// `goto *T[i]` where T is an array this unit defines, whose elements are
+// const and each the address of a label of the function being lowered (or
+// null): T's name, else "". Such a table can only ever hold those labels.
+fn goto_table_of(lo: Lowerer, target: Expr) -> Text {
+  let name = match target {
+    EDeref(EBin(op, EVar(n, _, true, false, false, ty, _), _, _, _), _, _) if op == BIN_ADD => match unqual(ty) {
+      TyArray(elem, _, true, false, _) => if is_const_ty(elem) and type_size(lo.env, elem) == 8 { n } else { "" }
+      _ => ""
+    }
+    _ => ""
+  };
+  if name == "" { return ""; }
+  if len(goto_table_targets(lo, name)) == 0 { return ""; }
+  name
+}
+
+// The label at each index of the table named `name` ("" for a null entry),
+// or nothing if it is not a table of the function's labels alone.
+fn goto_table_targets(lo: Lowerer, name: Text) -> List[Text] {
+  let none = List[Text]();
+  for g in lo.tu.globals {
+    if g.sym_name == name and g.has_init and not g.is_extern and not g.is_tentative {
+      let count = match unqual(g.ty) {
+        TyArray(_, n, true, false, _) => n
+        _ => return none
+      };
+      let out = List[Text]();
+      for _ in 0..count { out.push(""); }
+      for it in g.items {
+        if it.is_bitfield or it.offset % 8 != 0 or it.offset / 8 >= count { return none; }
+        let lbl = label_addr_name(it.expr);
+        if lbl == "" {
+          match it.expr {
+            EZero(_, _) => {}
+            _ => return none
+          }
+        } else {
+          var ok = false;
+          for le in lo.cur_fn.addr_labels { if le.name == lbl { ok = true; } }
+          if not ok { return none; }
+          out[it.offset / 8] = lbl;
+        }
+      }
+      return out;
+    }
+  }
+  none
+}
+
+fn label_addr_name(e: Expr) -> Text {
+  match e {
+    ELabelAddr(l, _, _, _) => l
+    ECast(x, _, _) => label_addr_name(x)
+    _ => ""
   }
 }
 
@@ -2306,7 +2529,10 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
       let cty = cir_ty_of(ty);
       match op {
         1 => extend_int_val(u, v, ty)
-        2 => extend_int_val(u, be::op1(u, OP_NEG, cty, v, 0, 0), ty)
+        2 => {
+          let neg = be::op1(u, OP_NEG, cty, v, 0, 0);
+          if int_result_exact?(lo, ty) { neg } else { extend_int_val(u, neg, ty) }
+        }
         4 => extend_int_val(u, be::op1(u, OP_NOT, cty, v, 0, 0), ty)
         _ => v
       }
@@ -2378,7 +2604,7 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
         let slot = lo.local_slots[wvid];
         let old_v = be::load_mem(u, T_I64, slot, 0, 8, false, false);
         let res = be::op2(u, if is_inc { OP_ADD } else { OP_SUB }, T_I64, old_v, be::iconst(u, 1), 0, 0);
-        let new_v = extend_int_val(u, res, ty);
+        let new_v = if int_result_exact?(lo, ty) { res } else { extend_int_val(u, res, ty) };
         be::store_mem(u, slot, new_v, 0, 8, false);
         return if is_post { old_v } else { new_v };
       }
@@ -3155,6 +3381,7 @@ fn apply_bin_val(lo: Lowerer, op: i64, lv: i64, rv: i64, ty: CType) -> i64 {
      or (is_u and (op == BIN_DIV or op == BIN_MOD)) {
     return res;
   }
+  if (op == BIN_ADD or op == BIN_SUB or op == BIN_MUL) and int_result_exact?(lo, ty) { return res; }
   extend_int_val(u, res, ty)
 }
 
@@ -3336,22 +3563,180 @@ fn stmt_cost(s: Stmt) -> i64 {
   }
 }
 
-fn can_inline_func(lo: Lowerer, f: FuncDef, nargs: i64) -> bool {
-  if lo.opt < 2 or len(lo.inline_stack) >= 4 { return false; }
-  if not f.has_body or f.is_variadic or f.returns_twice or len(f.addr_labels) > 0 { return false; }
-  if not (f.is_static or f.is_inline) { return false; }
+// Whether a call of f with nargs arguments can be replaced by its body. One
+// with external linkage can be too: its own copy stays for other callers. Not
+// one with an array or record of its own, which stays in memory either way.
+fn inline_shape(lo: Lowerer, f: FuncDef, nargs: i64) -> bool {
+  if not f.has_body or f.is_variadic or f.returns_twice or f.no_inline or len(f.addr_labels) > 0 { return false; }
   if nargs != len(f.params) { return false; }
   if is_record_ty(f.ret_ty) { return false; }
-  for nm in lo.inline_stack {
-    if nm == f.name { return false; }
-  }
   for lv in f.locals {
     if lv.is_vla or is_record_ty(lv.ty) or is_array_ty(lv.ty) { return false; }
   }
-  stmt_cost(f.body) <= 40
+  true
 }
 
-fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType) -> i64 {
+// Inlining, measured in expression and statement nodes. A body this small is
+// inlined at every call: hardly more than the call it replaces. One called
+// from a single place, and not otherwise named, is inlined whatever its size
+// up to INLINE_ONCE, as its own copy then goes; but not into a caller already
+// larger than INLINE_CALLER, such as one that dispatches over many cases,
+// where each case runs seldom and what is put in it makes the whole larger.
+// In a loop, a larger one is.
+const INLINE_SMALL: i64 = 90;
+const INLINE_LOOP: i64 = 180;
+const INLINE_ONCE: i64 = 3000;
+const INLINE_CALLER: i64 = 4000;
+
+// A call to f is always replaced by f's body, wherever it is.
+fn absorbed(lo: Lowerer, f: FuncDef, nargs: i64) -> bool {
+  if not inline_shape(lo, f, nargs) { return false; }
+  let n = expanded_size(lo, f);
+  f.always_inline or n <= INLINE_SMALL or (called_once(lo, f) and n <= INLINE_ONCE and caller_room(lo, f))
+}
+
+// The one caller of f, called once, is small enough to take f in.
+fn caller_room(lo: Lowerer, f: FuncDef) -> bool {
+  match lo.fn_callers.find(f.name) {
+    Some(c) => {
+      match lo.fn_defs.find(c) {
+        Some(cf) => own_size(lo, cf) <= INLINE_CALLER
+        None => false
+      }
+    }
+    None => false
+  }
+}
+
+// f's body's size with every call counted as a call.
+fn own_size(lo: Lowerer, f: FuncDef) -> i64 {
+  match lo.fn_own.find(f.name) {
+    Some(n) => { return n; }
+    None => {}
+  }
+  let was = lo.counting_own;
+  lo.counting_own = true;
+  let n = stmt_nodes(lo, f.body);
+  lo.counting_own = was;
+  lo.fn_own.put(f.name, n);
+  n
+}
+
+fn called_once(lo: Lowerer, f: FuncDef) -> bool {
+  if not f.is_static or lo.fn_addrs.has?(f.name) { return false; }
+  match lo.fn_calls.find(f.name) {
+    Some(n) => n == 1
+    None => false
+  }
+}
+
+// f's body's size, with the calls it makes to functions absorbed into it
+// counted as those functions' sizes. A function being measured (recursion)
+// counts as too large to absorb.
+fn expanded_size(lo: Lowerer, f: FuncDef) -> i64 {
+  match lo.fn_size.find(f.name) {
+    Some(n) => { return if n < 0 { INLINE_ONCE + 1 } else { n }; }
+    None => {}
+  }
+  lo.fn_size.put(f.name, -1);
+  let n = stmt_nodes(lo, f.body);
+  lo.fn_size.put(f.name, n);
+  n
+}
+
+fn expr_nodes(lo: Lowerer, e: Expr) -> i64 {
+  match e {
+    ECall(callee, args, _, _) => {
+      var n = 0;
+      for a in args { n += expr_nodes(lo, a); }
+      match callee {
+        EVar(name, _, true, true, false, _, _) => {
+          match lo.fn_defs.find(name) {
+            Some(f) => { if not lo.counting_own and absorbed(lo, f, len(args)) { return n + expanded_size(lo, f); } }
+            None => {}
+          }
+          n + 3 + len(args)
+        }
+        _ => n + 4 + len(args) + expr_nodes(lo, callee)
+      }
+    }
+    EUnary(_, x, _, _) | ECast(x, _, _) | EAddr(x, _, _) | EDeref(x, _, _) | EIncDec(x, _, _, _, _)
+    | EMember(x, _, _, _, _, _, _, _) | EVaStart(x, _, _, _) | EVaEnd(x, _, _) | EVaArg(x, _, _, _) => 1 + expr_nodes(lo, x)
+    EBin(_, l, r, _, _) | EAssign(l, r, _, _) | ECompoundAssign(_, l, r, _, _, _) | EComma(l, r, _, _) | EVaCopy(l, r, _, _) =>
+      1 + expr_nodes(lo, l) + expr_nodes(lo, r)
+    ECond(c, y, n, _, _) => 2 + expr_nodes(lo, c) + expr_nodes(lo, y) + expr_nodes(lo, n)
+    ECompoundLit(items, _, _, _) => {
+      var n = 1;
+      for it in items { n += expr_nodes(lo, it.expr); }
+      n
+    }
+    EStmtExpr(stmts, res, _, _) => {
+      var n = 0;
+      for st in stmts { n += stmt_nodes(lo, st); }
+      match res {
+        Some(re) => n + expr_nodes(lo, re)
+        None => n
+      }
+    }
+    EAtomic(_, args, _, _, _) | EBuiltin(_, args, _, _) => {
+      var n = 2;
+      for a in args { n += expr_nodes(lo, a); }
+      n
+    }
+    _ => 1
+  }
+}
+
+fn stmt_nodes(lo: Lowerer, s: Stmt) -> i64 {
+  match s {
+    SEmpty(_) => 0
+    SBlock(ss, _) | SVlaScope(ss, _) => {
+      var n = 0;
+      for x in ss { n += stmt_nodes(lo, x); }
+      n
+    }
+    SExpr(e, _) | SGotoExpr(e, _) => expr_nodes(lo, e)
+    SReturn(opt_e, _) => {
+      match opt_e {
+        Some(e) => 1 + expr_nodes(lo, e)
+        None => 1
+      }
+    }
+    SLocalInit(_, _, items, _, _) => {
+      var n = 1;
+      for it in items { n += expr_nodes(lo, it.expr); }
+      n
+    }
+    SIf(c, y, no, _) => {
+      var n = 1 + expr_nodes(lo, c) + stmt_nodes(lo, y);
+      if let Some(ns) = no { n += stmt_nodes(lo, ns); }
+      n
+    }
+    SWhile(c, b, _) | SDoWhile(b, c, _) => 2 + expr_nodes(lo, c) + stmt_nodes(lo, b)
+    SFor(init, cond, step, b, _) => {
+      var n = 2 + stmt_nodes(lo, b);
+      if let Some(is) = init { n += stmt_nodes(lo, is); }
+      if let Some(ce) = cond { n += expr_nodes(lo, ce); }
+      if let Some(se) = step { n += expr_nodes(lo, se); }
+      n
+    }
+    SSwitch(e, b, _, _, _, _) => 3 + expr_nodes(lo, e) + stmt_nodes(lo, b)
+    SCase(_, b, _) | SDefault(_, b, _) | SLabel(_, b, _) => 1 + stmt_nodes(lo, b)
+    _ => 1
+  }
+}
+
+fn can_inline_func(lo: Lowerer, f: FuncDef, nargs: i64) -> bool {
+  if lo.opt < 2 or len(lo.inline_stack) >= 4 { return false; }
+  if not inline_shape(lo, f, nargs) { return false; }
+  for nm in lo.inline_stack {
+    if nm == f.name { return false; }
+  }
+  if absorbed(lo, f, nargs) { return true; }
+  lo.loop_depth > 0 and expanded_size(lo, f) <= INLINE_LOOP
+}
+
+fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType, whole: bool) -> i64 {
   if lo.opt < 2 { return -1; }
   let fname = match callee {
     EVar(name, _, true, true, false, _, _) => name
@@ -3388,6 +3773,7 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType) -
   let old_in_inl = lo.in_inline;
   let old_rslot = lo.inline_ret_slot;
   let old_rblk = lo.inline_ret_blk;
+  let old_rraw = lo.inline_ret_raw;
 
   // Set up callee context inside caller's CIR function
   let taken = List[bool]();
@@ -3432,6 +3818,8 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType) -
   lo.in_inline = true;
   lo.inline_ret_slot = ret_slot;
   lo.inline_ret_blk = ret_blk;
+  let raw = not whole and is_integer(f.ret_ty) and not is_atomic_object_ty(f.ret_ty) and not is_volatile_ty(f.ret_ty) and rsz == 4;
+  lo.inline_ret_raw = raw;
   lo.inline_stack.push(f.name);
 
   lower_stmt(lo, f.body);
@@ -3445,7 +3833,7 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType) -
           _ => be::iconst(u, 0)
         }
       };
-      store_scalar(lo, ret_slot, f.ret_ty, z);
+      if raw { be::store_mem(u, ret_slot, z, 0, 8, false); } else { store_scalar(lo, ret_slot, f.ret_ty, z); }
     }
     be::br(u, ret_blk);
   }
@@ -3466,13 +3854,19 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType) -
   lo.in_inline = old_in_inl;
   lo.inline_ret_slot = old_rslot;
   lo.inline_ret_blk = old_rblk;
+  lo.inline_ret_raw = old_rraw;
 
   be::set_block(u, ret_blk);
   if ret_slot == -1 { be::iconst(u, 0) }
+  else if raw { be::load_mem(u, T_I64, ret_slot, 0, 8, false, false) }
   else { load_scalar(lo, ret_slot, f.ret_ty) }
 }
 
-fn lower_call_scalar(lo: Lowerer, e: Expr) -> i64 {
+fn lower_call_scalar(lo: Lowerer, e: Expr) -> i64 { lower_call_scalar_as(lo, e, true) }
+
+// A call's scalar result; a 32-bit integer one sign or zero extended only when
+// `whole` asks for all 64 bits of it.
+fn lower_call_scalar_as(lo: Lowerer, e: Expr, whole: bool) -> i64 {
   match e {
     ECall(callee, args, ret_ty, _) => {
       // Lower standard IEEE-754 hardware math intrinsics at -O2
@@ -3499,11 +3893,11 @@ fn lower_call_scalar(lo: Lowerer, e: Expr) -> i64 {
           _ => {}
         }
       }
-      let inl = try_inline_call(lo, callee, args, ret_ty);
+      let inl = try_inline_call(lo, callee, args, ret_ty, whole or type_size(lo.env, ret_ty) != 4);
       if inl != -1 { return inl; }
       let cv = lower_call_common(lo, callee, args, ret_ty, -1);
       if is_void_ty(ret_ty) { be::iconst(lo.u, 0) }
-      else if is_integer(ret_ty) { extend_int_val(lo.u, cv, ret_ty) }
+      else if is_integer(ret_ty) and (whole or type_size(lo.env, ret_ty) != 4) { extend_int_val(lo.u, cv, ret_ty) }
       else { cv }
     }
     _ => be::iconst(lo.u, 0)
@@ -3618,6 +4012,7 @@ fn updated_value(lo: Lowerer, up: Update, cur: i64, lhs_ty: CType) -> i64 {
     let cty = cir_ty_of(ty);
     let one = if cty == T_I128 { be::i128const(u, 1, 0) } else { be::iconst(u, 1) };
     let res = be::op2(u, if is_inc { OP_ADD } else { OP_SUB }, cty, cur, one, 0, 0);
+    if int_result_exact?(lo, ty) { return res; }
     return extend_int_val(u, res, ty);
   }
   let op = up.op;
@@ -3867,6 +4262,12 @@ fn lower_atomic_update(lo: Lowerer, addr: i64, obj_ty: CType, up: Update, is_pos
   if is_post { old } else { new }
 }
 
+// Whether memory order `e` is the constant __ATOMIC_RELAXED (memory_order_relaxed).
+fn relaxed_order(lo: Lowerer, e: Expr) -> bool {
+  let cv = kconst::eval_const(lo.env, e);
+  cv.ok and not cv.is_float and not cv.is_addr and cv.iv == 0
+}
+
 fn lower_atomic(lo: Lowerer, op: i64, args: List[Expr], elem_ty: CType) -> i64 {
   let u = lo.u;
   if op == AT_FENCE {
@@ -3876,9 +4277,24 @@ fn lower_atomic(lo: Lowerer, op: i64, args: List[Expr], elem_ty: CType) -> i64 {
   // The object's own type: atomic, or plain for GNU's builtins, which take either.
   let obj_ty = pointee_of(expr_ty(args[0]));
   let p = lower_expr(lo, args[0]);
-  if op == AT_LOAD { return atomic_load_val(lo, p, obj_ty); }
+  // §7.17.3: a relaxed load or store orders nothing else. Of an aligned object
+  // of up to eight bytes it is one access the machine makes whole, and a
+  // volatile access is neither merged with another nor moved past one.
+  let n = atomic_bytes(lo, obj_ty);
+  let plain = atomic_in_one(n) and not is_record_ty(unqual(obj_ty));
+  if op == AT_LOAD {
+    if plain and relaxed_order(lo, args[1]) {
+      return atomic_from_bits(lo, be::load_mem(u, T_I64, p, 0, n, false, true), unqual(obj_ty), n);
+    }
+    return atomic_load_val(lo, p, obj_ty);
+  }
   if op == AT_STORE {
-    atomic_store_val(lo, p, obj_ty, lower_expr(lo, args[1]));
+    let v = lower_expr(lo, args[1]);
+    if plain and relaxed_order(lo, args[2]) {
+      be::store_mem(u, p, atomic_to_bits(lo, v, unqual(obj_ty), n), 0, n, true);
+    } else {
+      atomic_store_val(lo, p, obj_ty, v);
+    }
     return be::iconst(u, 0);
   }
   if op == AT_XCHG { return atomic_exchange_val(lo, p, obj_ty, lower_expr(lo, args[1])); }

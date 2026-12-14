@@ -73,12 +73,12 @@
     (region/setspecific (heap-key) a)
     0)
   (do))
-(extern loom.rt.c-free :as "free" :cc (cc/C) [(ptr i8)] (-> void))
+(extern loom.rt.c-free :as "free" :cc (cc/NativeCc::C) [(ptr i8)] (-> void))
 ;;; An arena's chunks are mapped from the system and unmapped when it is let
 ;;; go, so what it held is the system's again at once (freed to malloc, it
 ;;; stayed resident, in regions malloc kept for itself).
-(extern loom.rt.c-mmap :as "mmap" :cc (cc/C) [(ptr u8) i64 i32 i32 i32 i64] (-> (ptr u8)))
-(extern loom.rt.c-munmap :as "munmap" :cc (cc/C) [(ptr u8) i64] (-> i32))
+(extern loom.rt.c-mmap :as "mmap" :cc (cc/NativeCc::C) [(ptr u8) i64 i32 i32 i32 i64] (-> (ptr u8)))
+(extern loom.rt.c-munmap :as "munmap" :cc (cc/NativeCc::C) [(ptr u8) i64] (-> i32))
 
 ;;; Private anonymous memory, readable and writable: MAP_PRIVATE|MAP_ANON is
 ;;; 0x22 on Linux, 0x1002 on Darwin.
@@ -135,7 +135,7 @@
 ;;; glibc's mallinfo2 gives one of these.
 (defstruct MallInfo2 [(arena u64) (ordblks u64) (smblks u64) (hblks u64) (hblkhd u64)
                       (usmblks u64) (fsmblks u64) (uordblks u64) (fordblks u64) (keepcost u64)])
-(extern loom.rt.c-dlsym :as "dlsym" :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+(extern loom.rt.c-dlsym :as "dlsym" :cc (cc/NativeCc::C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
 
 ;;; The bytes the process's malloc holds in use now, allocated and not freed:
 ;;; on Darwin each zone's size in use, on glibc its chunks in use and the blocks
@@ -146,13 +146,13 @@
     (let [f (loom.rt.c-dlsym (primitive/cast (ptr i8) 0) c"mallinfo2")]
       (when (= (primitive/cast i64 f) 0)
         (panic "loom.rt: this C library has no mallinfo2, to say what malloc holds"))
-      (let [info (primitive/call-ptr (primitive/cast (fnptr (cc/C) [] MallInfo2) f))]
+      (let [info (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [] MallInfo2) f))]
         (primitive/cast i64 (+ (.uordblks info) (.hblkhd info)))))
     (let [f (loom.rt.c-dlsym (primitive/cast (ptr i8) -2) c"malloc_zone_statistics")
           stats (primitive/alloc-stack MallocStatistics)]
       (when (= (primitive/cast i64 f) 0)
         (panic "loom.rt: this C library has no malloc_zone_statistics, to say what malloc holds"))
-      (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr i8) (ptr MallocStatistics)] void) f)
+      (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [(ptr i8) (ptr MallocStatistics)] void) f)
                           (primitive/cast (ptr i8) 0) stats)
       (primitive/cast i64 (.size-in-use (load stats))))
     (panic "loom.rt: no malloc to say the holdings of on this system")))
@@ -435,7 +435,7 @@
 (defn syntax-scratch-state [] (-> (ptr SyntaxScratch)) (primitive/alloc-static SyntaxScratch))
 
 (defn scratch-allocate [(bytes i64) (align i64)] (-> (ptr i8))
-  (let [f (primitive/cast (fnptr (cc/C) [i64 i64] (ptr i8)) (primitive/cast (ptr i8) (word 4)))]
+  (let [f (primitive/cast (fnptr (cc/NativeCc::C) [i64 i64] (ptr i8)) (primitive/cast (ptr i8) (word 4)))]
     (primitive/call-ptr f bytes align)))
 
 (impl alloc/Allocator SyntaxScratch
@@ -783,7 +783,7 @@
     (if (= c 0)
         v
         (let [(mut cell) v
-              w (primitive/call-ptr (primitive/cast (fnptr (cc/C) [i64] i64) (primitive/cast (ptr i8) c))
+              w (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [i64] i64) (primitive/cast (ptr i8) c))
                                     (load (primitive/cast (ptr i64) (mut cell))))]
           (store! (primitive/cast (ptr i64) (mut cell)) w)
           cell))))
@@ -1268,8 +1268,8 @@
   (do))
 
 ;;; ---- files -----------------------------------------------------------------
-(extern loom.rt.c-read :as "read" :cc (cc/C) [i32 (ptr i8) i64] (-> i64))
-(extern loom.rt.c-lseek :as "lseek" :cc (cc/C) [i32 i64 i32] (-> i64))
+(extern loom.rt.c-read :as "read" :cc (cc/NativeCc::C) [i32 (ptr i8) i64] (-> i64))
+(extern loom.rt.c-lseek :as "lseek" :cc (cc/NativeCc::C) [i32 i64 i32] (-> i64))
 
 ;;; The bytes of the file at PATH, from the heap: room for the file's size
 ;;; taken at once and filled 64 KB at a time, as the reference's loader reads
@@ -1336,11 +1336,11 @@
 ;;; A judgment's failure: the message and the span of the syntax it is about.
 (defn diag [(at (ptr Sexp)) (message String)] (-> Diag)
   (if (= (primitive/cast i64 at) 0)
-      (rd/mk-diag-src -1 -1 -1 message)
+      (rd/Diag::in-source -1 -1 -1 message)
       ;; The expansion that made AT, if one did: where a mistake in a
       ;; library's template is the user's.
       (let [d (primitive/alloc-stack Diag)]
-        (store! d (rd/mk-diag-src (.source at) (.lo at) (.hi at) message))
+        (store! d (rd/Diag::in-source (.source at) (.lo at) (.hi at) message))
         (set! (.ctxt d) (made-in at))
         (load d))))
 
@@ -1356,50 +1356,50 @@
 (defn null-syntax [] (-> (ptr Sexp)) (primitive/cast (ptr Sexp) 0))
 (defn null? [(s (ptr Sexp))] (-> bool) (= (primitive/cast i64 s) 0))
 
-(defn syntax-list? [(s (ptr Sexp))] (-> bool) (rd/sexp-list? s))
-(defn syntax-vector? [(s (ptr Sexp))] (-> bool) (rd/sexp-vec? s))
-(defn syntax-symbol? [(s (ptr Sexp))] (-> bool) (rd/sexp-sym? s))
-(defn syntax-keyword? [(s (ptr Sexp))] (-> bool) (rd/sexp-kw? s))
-(defn syntax-int? [(s (ptr Sexp))] (-> bool) (rd/sexp-int? s))
-(defn syntax-string? [(s (ptr Sexp))] (-> bool) (rd/sexp-str? s))
-(defn syntax-count [(s (ptr Sexp))] (-> i64) (rd/sexp-count s))
-(defn syntax-nth [(s (ptr Sexp)) (i i64)] (-> (ptr Sexp)) (rd/sexp-nth s i))
-(defn syntax-name [(s (ptr Sexp))] (-> String) (rd/sexp-sym s))
-(defn syntax-keyword-name [(s (ptr Sexp))] (-> String) (rd/sexp-kw s))
-(defn syntax-int [(s (ptr Sexp))] (-> i64) (rd/sexp-int s))
-(defn syntax-string [(s (ptr Sexp))] (-> String) (rd/sexp-str s))
+(defn syntax-list? [(s (ptr Sexp))] (-> bool) (list? s))
+(defn syntax-vector? [(s (ptr Sexp))] (-> bool) (vec? s))
+(defn syntax-symbol? [(s (ptr Sexp))] (-> bool) (sym? s))
+(defn syntax-keyword? [(s (ptr Sexp))] (-> bool) (kw? s))
+(defn syntax-int? [(s (ptr Sexp))] (-> bool) (int? s))
+(defn syntax-string? [(s (ptr Sexp))] (-> bool) (str? s))
+(defn syntax-count [(s (ptr Sexp))] (-> i64) (count s))
+(defn syntax-nth [(s (ptr Sexp)) (i i64)] (-> (ptr Sexp)) (nth s i))
+(defn syntax-name [(s (ptr Sexp))] (-> String) (sym s))
+(defn syntax-keyword-name [(s (ptr Sexp))] (-> String) (kw s))
+(defn syntax-int [(s (ptr Sexp))] (-> i64) (int s))
+(defn syntax-string [(s (ptr Sexp))] (-> String) (str s))
 
 (defn syntax-symbol-is? [(s (ptr Sexp)) (name String)] (-> bool)
-  (and (rd/sexp-sym? s) (= (rd/sexp-sym s) name)))
+  (and (sym? s) (= (sym s) name)))
 (defn syntax-keyword-is? [(s (ptr Sexp)) (name String)] (-> bool)
-  (and (rd/sexp-kw? s) (= (rd/sexp-kw s) name)))
+  (and (kw? s) (= (kw s) name)))
 (defn syntax-int-is? [(s (ptr Sexp)) (n i64)] (-> bool)
-  (and (rd/sexp-int? s) (= (rd/sexp-int s) n)))
+  (and (int? s) (= (int s) n)))
 (defn syntax-string-is? [(s (ptr Sexp)) (t String)] (-> bool)
-  (and (rd/sexp-str? s) (= (rd/sexp-str s) t)))
+  (and (str? s) (= (str s) t)))
 
 ;;; Whether S is a list (or vector) of at least N items.
 (defn syntax-shape? [(s (ptr Sexp)) (vector bool) (n i64) (exact bool)] (-> bool)
-  (and (if vector (rd/sexp-vec? s) (rd/sexp-list? s))
-       (if exact (= (rd/sexp-count s) n) (>= (rd/sexp-count s) n))))
+  (and (if vector (vec? s) (list? s))
+       (if exact (= (count s) n) (>= (count s) n))))
 
 ;;; The items of a list or vector from index LO, as a list of syntax.
 (defn syntax-items-from [(s (ptr Sexp)) (lo i64)] (-> (List (ptr Sexp)))
   (let [out (new-list [(ptr Sexp)])]
-    (for i (range lo (rd/sexp-count s)) (push out (rd/sexp-nth s i)))
+    (for i (range lo (count s)) (push out (nth s i)))
     out))
 
 ;;; The items of a list or vector from LO up to (count - TRAILING).
 (defn syntax-items-between [(s (ptr Sexp)) (lo i64) (trailing i64)] (-> (List (ptr Sexp)))
   (let [out (new-list [(ptr Sexp)])]
-    (for i (range lo (- (rd/sexp-count s) trailing)) (push out (rd/sexp-nth s i)))
+    (for i (range lo (- (count s) trailing)) (push out (nth s i)))
     out))
 
 ;;; Construction. A built node takes its span from AT (null for none).
 (defn located [(kind SexpKind) (at (ptr Sexp))] (-> (ptr Sexp))
   (let [node (if (null? at)
-                 (rd/mk-sexp kind -1 -1)
-                 (rd/mk-sexp-src kind at))]
+                 (rd/Sexp::new kind -1 -1)
+                 (rd/Sexp::like kind at))]
     (alloc/box! (syntax-heap) Sexp node)))
 
 ;;; A node built by the compiler, placed where AT is, so what is reported about
@@ -1475,17 +1475,17 @@
         (if (and (!= w 0) (> (blocks/block-size w) (primitive/sizeof Sexp))) (by-itself node) node))))
 
 (defn make-symbol [(name String) (at (ptr Sexp))] (-> (ptr Sexp))
-  (located (rd/KSym (syntax-owned name)) at))
+  (located (rd/SexpKind::KSym (syntax-owned name)) at))
 (defn make-keyword [(name String) (at (ptr Sexp))] (-> (ptr Sexp))
-  (located (rd/KKw (syntax-owned name)) at))
-(defn make-int [(n i64) (at (ptr Sexp))] (-> (ptr Sexp)) (located (rd/KInt n) at))
-(defn make-string [(t String) (at (ptr Sexp))] (-> (ptr Sexp)) (located (rd/KStr (syntax-owned t)) at))
+  (located (rd/SexpKind::KKw (syntax-owned name)) at))
+(defn make-int [(n i64) (at (ptr Sexp))] (-> (ptr Sexp)) (located (rd/SexpKind::KInt n) at))
+(defn make-string [(t String) (at (ptr Sexp))] (-> (ptr Sexp)) (located (rd/SexpKind::KStr (syntax-owned t)) at))
 
 ;;; The string T, given by code the compiler runs, whose memory it is (a
 ;;; metaprogram's buffer, which it may free once the call returns): the
 ;;; syntax's own copy of it, wherever T is.
 (defn text-syntax [(t String) (at (ptr Sexp))] (-> (ptr Sexp))
-  (located (rd/KStr (copy-text-into (syntax-heap) t)) at))
+  (located (rd/SexpKind::KStr (copy-text-into (syntax-heap) t)) at))
 
 ;;; T as syntax holds it: syntax is no region's (it lives as long as the
 ;;; compiler does), so text a region, or an arena, holds is copied to where
@@ -1501,7 +1501,7 @@
     (reserve! (mut out) (len (load (.items* items))))
     (for item (slice (load (.items* items))) (push! (mut out) (load item)))
     (let [boxed (alloc/box! (syntax-heap) (ArrayList Sexp) (load out))]
-      (located (if vector (rd/KVec boxed) (rd/KList boxed)) at))))
+      (located (if vector (rd/SexpKind::KVec boxed) (rd/SexpKind::KList boxed)) at))))
 
 ;;; OF with ITEMS for its elements, a list or vector: the same node, its parts
 ;;; made again -- its place, provenance, hygiene and identity kept.
@@ -1511,7 +1511,7 @@
     (for item (slice (load (.items* items))) (push! (mut out) (load item)))
     (let [boxed (alloc/box! (syntax-heap) (ArrayList Sexp) (load out))
           (mut node) (load of)]
-      (set! (.kind node) (if vector (rd/KVec boxed) (rd/KList boxed)))
+      (set! (.kind node) (if vector (rd/SexpKind::KVec boxed) (rd/SexpKind::KList boxed)))
       (alloc/box! (syntax-heap) Sexp node))))
 
 ;;; ITEMS's elements as a list or vector placed where AT is, sharing ITEMS's
@@ -1519,22 +1519,22 @@
 ;;; is made. None when ITEMS is a view of another list's.
 (defn share-sequence [(items (ptr Sexp)) (vector bool) (at (ptr Sexp))] (-> (Option (ptr Sexp)))
   (match (.kind items)
-    (rd/KList [xs] (Some (located (if vector (rd/KVec xs) (rd/KList xs)) at)))
-    (rd/KVec [xs] (Some (located (if vector (rd/KVec xs) (rd/KList xs)) at)))
+    (rd/SexpKind::KList [xs] (Some (located (if vector (rd/SexpKind::KVec xs) (rd/SexpKind::KList xs)) at)))
+    (rd/SexpKind::KVec [xs] (Some (located (if vector (rd/SexpKind::KVec xs) (rd/SexpKind::KList xs)) at)))
     (_ (None))))
 
-;;; Items LO..HI of the list or vector ITEMS, as a list placed where AT is
-;;; that shares ITEMS's storage: each of its items is the very node ITEMS
+;;; Items LO..HI of the list or vector FORM, as a list placed where AT is
+;;; that shares FORM's storage: each of its items is the very node FORM
 ;;; holds, so what is recorded of one by its address is of the other.
-(defn share-window [(items (ptr Sexp)) (lo i64) (hi i64) (at (ptr Sexp))] (-> (ptr Sexp))
-  (let [xs (rd/sexp-items items)]
+(defn share-window [(form (ptr Sexp)) (lo i64) (hi i64) (at (ptr Sexp))] (-> (ptr Sexp))
+  (let [xs (items form)]
     (when (or (< lo 0) (or (> hi (len (load xs))) (> lo hi)))
       (panic "share-window: the window is not within the list"))
     (let [window (alloc/box! (syntax-heap) (ArrayList Sexp) (load xs))]
       (set! (.data window) (primitive/index (.data xs) lo))
       (set! (.len window) (- hi lo))
       (set! (.cap window) (- hi lo))
-      (located (rd/KList window) at))))
+      (located (rd/SexpKind::KList window) at))))
 
 ;;; ---- promoting what a metaprogram returns ----------------------------------------
 ;;; A metaprogram's scratch memory lasts until it returns; what it returns is
@@ -1592,9 +1592,9 @@
 ;;; A view or a joined list, laid out as a plain list in the heap.
 (defn flatten-items [(node (ptr Sexp)) (ranges (ptr i64)) (n i64)] (-> (ptr (ArrayList Sexp)))
   (let [(mut out) (ArrayList::new [Sexp] (promotion-heap))
-        count (rd/sexp-count node)]
+        count (count node)]
     (reserve! (mut out) count)
-    (for i (range 0 count) (push! (mut out) (load (rd/sexp-nth node i))))
+    (for i (range 0 count) (push! (mut out) (load (nth node i))))
     (let [boxed (alloc/box! (promotion-heap) (ArrayList Sexp) (load out))]
       (for i (range 0 (len (load boxed))) (promote-node! (elem boxed i) ranges n))
       boxed)))
@@ -1609,14 +1609,14 @@
 
 (defn promote-kind! [(node (ptr Sexp)) (ranges (ptr i64)) (n i64)] (-> void)
   (match (.kind node)
-    (rd/KSym [s] (set! (.kind node) (rd/KSym (promote-text s ranges n))))
-    (rd/KKw [s] (set! (.kind node) (rd/KKw (promote-text s ranges n))))
-    (rd/KStr [s] (set! (.kind node) (rd/KStr (promote-text s ranges n))))
-    (rd/KCStr [s] (set! (.kind node) (rd/KCStr (promote-text s ranges n))))
-    (rd/KList [xs] (set! (.kind node) (rd/KList (promote-items xs ranges n))))
-    (rd/KVec [xs] (set! (.kind node) (rd/KVec (promote-items xs ranges n))))
-    (rd/KView [_] (set! (.kind node) (rd/KList (flatten-items node ranges n))))
-    (rd/KSeg [_] (set! (.kind node) (rd/KList (flatten-items node ranges n))))
+    (rd/SexpKind::KSym [s] (set! (.kind node) (rd/SexpKind::KSym (promote-text s ranges n))))
+    (rd/SexpKind::KKw [s] (set! (.kind node) (rd/SexpKind::KKw (promote-text s ranges n))))
+    (rd/SexpKind::KStr [s] (set! (.kind node) (rd/SexpKind::KStr (promote-text s ranges n))))
+    (rd/SexpKind::KCStr [s] (set! (.kind node) (rd/SexpKind::KCStr (promote-text s ranges n))))
+    (rd/SexpKind::KList [xs] (set! (.kind node) (rd/SexpKind::KList (promote-items xs ranges n))))
+    (rd/SexpKind::KVec [xs] (set! (.kind node) (rd/SexpKind::KVec (promote-items xs ranges n))))
+    (rd/SexpKind::KView [_] (set! (.kind node) (rd/SexpKind::KList (flatten-items node ranges n))))
+    (rd/SexpKind::KSeg [_] (set! (.kind node) (rd/SexpKind::KList (flatten-items node ranges n))))
     (_ 0))
   0)
 
@@ -1636,18 +1636,18 @@
 
 (defn write-syntax! [(out (ptr StringBuilder)) (s (ptr Sexp))] (-> void)
   (match (.kind (load s))
-    (rd/KInt [v] (add-int out v))
-    (rd/KFloat [_] (write-source! out s))
-    (rd/KSym [t] (add-text out t))
-    (rd/KKw [t] (do (add-text out ":") (add-text out t)))
-    (rd/KStr [t] (do (add-text out "\"") (add-text out t) (add-text out "\"")))
-    (rd/KCStr [t] (do (add-text out "c\"") (add-text out t) (add-text out "\"")))
-    (_ (if (or (rd/sexp-list? s) (rd/sexp-vec? s))
-           (let [vector (rd/sexp-vec? s)]
+    (rd/SexpKind::KInt [v] (add-int out v))
+    (rd/SexpKind::KFloat [_] (write-source! out s))
+    (rd/SexpKind::KSym [t] (add-text out t))
+    (rd/SexpKind::KKw [t] (do (add-text out ":") (add-text out t)))
+    (rd/SexpKind::KStr [t] (do (add-text out "\"") (add-text out t) (add-text out "\"")))
+    (rd/SexpKind::KCStr [t] (do (add-text out "c\"") (add-text out t) (add-text out "\"")))
+    (_ (if (or (list? s) (vec? s))
+           (let [vector (vec? s)]
              (add-text out (if vector "[" "("))
-             (for i (range 0 (rd/sexp-count s))
+             (for i (range 0 (count s))
                (when (> i 0) (add-text out " "))
-               (write-syntax! out (rd/sexp-nth s i)))
+               (write-syntax! out (nth s i)))
              (add-text out (if vector "]" ")")))
            (add-text out "<syntax>"))))
   0)
@@ -1769,13 +1769,13 @@
       (Ok [items] (Ok (syntax-array-items items)))
       (Err [d] (Err d)))))
 
-(defn syntax-float? [(s (ptr Sexp))] (-> bool) (rd/sexp-float? s))
+(defn syntax-float? [(s (ptr Sexp))] (-> bool) (float? s))
 (defn syntax-cstring? [(s (ptr Sexp))] (-> bool)
-  (match (.kind (load s)) (rd/KCStr [_] true) (_ false)))
+  (match (.kind (load s)) (rd/SexpKind::KCStr [_] true) (_ false)))
 (defn syntax-cstring [(s (ptr Sexp))] (-> String)
-  (match (.kind (load s)) (rd/KCStr [t] t) (_ (panic "not a C string"))))
+  (match (.kind (load s)) (rd/SexpKind::KCStr [t] t) (_ (panic "not a C string"))))
 (defn syntax-float-bits [(s (ptr Sexp))] (-> i64)
-  (match (.kind (load s)) (rd/KFloat [b] b) (_ (panic "not a float"))))
+  (match (.kind (load s)) (rd/SexpKind::KFloat [b] b) (_ (panic "not a float"))))
 (defn syntax-id [(s (ptr Sexp))] (-> i64) (.node-id s))
 ;;; The last identity a node was given: a node made after now has a greater one.
 (defn syntax-id-mark [] (-> i64) (load (field (rd/node-id-cell) n)))
@@ -1800,7 +1800,7 @@
           (= bytes 4) (if signed (cast i64 (load (primitive/cast (ptr i32) p))) (cast i64 (load (primitive/cast (ptr u32) p))))
           :else (load (primitive/cast (ptr i64) p)))))
 
-(defn make-float [(bits i64) (at (ptr Sexp))] (-> (ptr Sexp)) (located (rd/KFloat bits) at))
+(defn make-float [(bits i64) (at (ptr Sexp))] (-> (ptr Sexp)) (located (rd/SexpKind::KFloat bits) at))
 
 ;;; Whether an optional answer is there.
 (defn some? [T] [(o (Option T))] (-> bool)
@@ -1933,7 +1933,7 @@
     (when (!= old 0) (region/release-cell! old)))
   (do))
 
-(extern loom.rt.exit-process :as "exit" :cc (cc/C) [i32] (-> never))
+(extern loom.rt.exit-process :as "exit" :cc (cc/NativeCc::C) [i32] (-> never))
 (defn exit [(status i64)] (-> never) (loom.rt.exit-process (cast i32 status)))
 
 ;;; A Loom list for a Coil function to read or fill while it is called. It
@@ -2238,8 +2238,8 @@
     (None [] 0))
   (do))
 
-(extern rt-strtod :as "strtod" :cc (cc/C) [(ptr i8) (ptr (ptr i8))] (-> f64))
-(extern rt-free :as "free" :cc (cc/C) [(ptr i8)] (-> void))
+(extern rt-strtod :as "strtod" :cc (cc/NativeCc::C) [(ptr i8) (ptr (ptr i8))] (-> f64))
+(extern rt-free :as "free" :cc (cc/NativeCc::C) [(ptr i8)] (-> void))
 
 ;;; The double TEXT writes, as C reads it, by its bits.
 (defn text-float-bits [(t String)] (-> i64)
@@ -2260,20 +2260,20 @@
 
 (defn write-source! [(out (ptr StringBuilder)) (s (ptr Sexp))] (-> void)
   (match (.kind (load s))
-    (rd/KInt [v] (add-int out v))
-    (rd/KFloat [bits]
+    (rd/SexpKind::KInt [v] (add-int out v))
+    (rd/SexpKind::KFloat [bits]
       (let [(mut word) bits]
         (write-float-source! out (load (primitive/cast (ptr f64) (mut word))))))
-    (rd/KSym [t] (add-text out t))
-    (rd/KKw [t] (do (add-text out ":") (add-text out t)))
-    (rd/KStr [t] (write-source-string! out t))
-    (rd/KCStr [t] (do (add-text out "c") (write-source-string! out t)))
-    (_ (if (or (rd/sexp-list? s) (rd/sexp-vec? s))
-           (let [vector (rd/sexp-vec? s)]
+    (rd/SexpKind::KSym [t] (add-text out t))
+    (rd/SexpKind::KKw [t] (do (add-text out ":") (add-text out t)))
+    (rd/SexpKind::KStr [t] (write-source-string! out t))
+    (rd/SexpKind::KCStr [t] (do (add-text out "c") (write-source-string! out t)))
+    (_ (if (or (list? s) (vec? s))
+           (let [vector (vec? s)]
              (add-text out (if vector "[" "("))
-             (for i (range 0 (rd/sexp-count s))
+             (for i (range 0 (count s))
                (when (> i 0) (add-text out " "))
-               (write-source! out (rd/sexp-nth s i)))
+               (write-source! out (nth s i)))
              (add-text out (if vector "]" ")")))
            (panic "code-source: a node with no source form"))))
   0)
@@ -2421,10 +2421,10 @@
 (defn stamp-source-below! [(s (ptr Sexp)) (source i64) (floor i64)] (-> void)
   (when (< (load (field s source)) floor) (store! (field s source) source))
   (match (load (field s kind))
-    (rd/KList [items] (rd/stamp-source-list-below items source floor))
-    (rd/KVec [items] (rd/stamp-source-list-below items source floor))
-    (rd/KView [dc] (rd/stamp-source-list-below (.items dc) source floor))
-    (rd/KSeg [dc] (rd/stamp-source-list-below (.parts dc) source floor))
+    (rd/SexpKind::KList [items] (rd/stamp-source-list-below items source floor))
+    (rd/SexpKind::KVec [items] (rd/stamp-source-list-below items source floor))
+    (rd/SexpKind::KView [dc] (rd/stamp-source-list-below (.items dc) source floor))
+    (rd/SexpKind::KSeg [dc] (rd/stamp-source-list-below (.parts dc) source floor))
     (_ 0))
   0)
 

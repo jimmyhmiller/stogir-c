@@ -249,6 +249,43 @@ def test_visibility():
     return True, "PASS visibility (-fvisibility=hidden, attributes, #pragma GCC visibility; same exports as Clang)"
 
 
+def calls_to(obj, name):
+    """How many times obj's code or relocations name `name`, its own label aside."""
+    out = run_cmd(["objdump", "-dr", obj]).stdout
+    n = 0
+    for line in out.splitlines():
+        words = line.replace("<", " ").replace(">", " ").split()
+        if (name in words or "_" + name in words) and not line.rstrip().endswith(":"):
+            n += 1
+    return n
+
+
+def test_inline_attributes():
+    """At -O2 a noinline or weak function is called even though it is small, and
+    an always_inline one is not called even though it is large."""
+    src = os.path.join(TESTS_DIR, "inline", "attrs.c")
+    with tempfile.TemporaryDirectory() as td:
+        obj = os.path.join(td, "attrs.o")
+        c = run_cmd([STOGIR_CC, "-O2", "-c", src, "-o", obj])
+        if c.returncode != 0:
+            return False, f"inline attributes: stogir-cc failed:\n{c.stderr}"
+        for name, called in (("slow_path", True), ("weak_hook", True), ("forced", False)):
+            n = calls_to(obj, name)
+            if (n > 0) != called:
+                return False, f"inline attributes: {n} calls to {name}, expected {'some' if called else 'none'}"
+        ref_bin = os.path.join(td, "ref")
+        our_bin = os.path.join(td, "ours")
+        for cc, out in ((CLANG, ref_bin), (STOGIR_CC, our_bin)):
+            c = run_cmd([cc, "-O2", src, "-o", out])
+            if c.returncode != 0:
+                return False, f"inline attributes: {cc} failed:\n{c.stderr}"
+        ref = run_cmd([ref_bin]).stdout
+        ours = run_cmd([our_bin]).stdout
+        if ref != ours:
+            return False, f"inline attributes: printed {ours!r}, Clang's {ref!r}"
+    return True, "PASS inline attributes (noinline, weak and always_inline at -O2)"
+
+
 def test_multi_tu():
     """Compile multiple translation units with shared static symbol names, headers, and externs."""
     mdir = os.path.join(TESTS_DIR, "multi")
@@ -320,7 +357,7 @@ def main():
         else:
             failed += 1
     if len(sys.argv) <= 1:
-        for extra in (test_abi_crosslink, test_multi_tu, test_cmdline_macros, test_assembly, test_link_order, test_visibility, test_x64_elf_cross, test_errors):
+        for extra in (test_abi_crosslink, test_multi_tu, test_cmdline_macros, test_assembly, test_link_order, test_visibility, test_inline_attributes, test_x64_elf_cross, test_errors):
             ok, msg = extra()
             print(msg)
             if ok:

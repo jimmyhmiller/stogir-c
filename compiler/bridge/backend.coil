@@ -30,6 +30,16 @@
    (work (ptr nb/Work))
    (func (ptr cir/Func))
    (has-func bool)
+   ;; What the function being made asks of the backend's inlining: never to
+   ;; put it in place of a call (noinline), or to wherever it can (always_inline).
+   (never bool)
+   (always bool)
+   ;; From -O2 the unit's functions are compiled together as one module of the
+   ;; backend's, which puts calls in place and knows what each callee does:
+   ;; each is added as it is made, and all are compiled as the object is written.
+   (module (ptr nb/Module))
+   (added (ArrayList (ptr cir/Func)))
+   (symbols (ArrayList u32))
    (sym-map (HashMap String u32))
    ;; ELF visibility by symbol number (STV: 0 default, 1 internal, 2 hidden,
    ;; 3 protected); a symbol past the end is default.
@@ -55,6 +65,13 @@
                       :work work
                       :func dummy-f
                       :has-func false
+                      :never false
+                      :always false
+                      :module (if (>= opt 2)
+                                  (box! (malloc-allocator) nb/Module (nb/module-create x64))
+                                  (primitive/cast (ptr nb/Module) 0))
+                      :added (ArrayList::new [(ptr cir/Func)] (malloc-allocator))
+                      :symbols (ArrayList::new [u32] (malloc-allocator))
                       :sym-map (HashMap::new [String u32] (malloc-allocator))
                       :vis (ArrayList::new [u8] (malloc-allocator))))]
     (primitive/cast i64 u)))
@@ -65,6 +82,7 @@
       (cir/func-free! (.func u))
       (alloc/destroy [cir/Func] (malloc-allocator) (.func u))
       (set! (.has-func u) false))
+    (free-module! u)
     (nb/work-free! (.work u))
     (asm/asm-free! (.ta u))
     (alloc/destroy [asm/Asm] (malloc-allocator) (.ta u))
@@ -168,11 +186,19 @@
       (set! (.name f) (copy-to-malloc name))
       (set! (.func u) f)
       (set! (.has-func u) true)
+      (set! (.never u) false)
+      (set! (.always u) false)
       0)))
 
 (defn func-mark-returns-twice [(h i64)] (-> void)
   (let [u (get-unit h)]
     (set! (.returns-twice (.func u)) true)
+    0))
+
+(defn func-mark-inline [(h i64) (never bool) (always bool)] (-> void)
+  (let [u (get-unit h)]
+    (set! (.never u) never)
+    (set! (.always u) always)
     0))
 
 (defn func-mark-frame-escapes [(h i64)] (-> void)
@@ -184,11 +210,81 @@
   (let [u (get-unit h)
         f (.func u)]
     (cir/finish! f)
-    (nb/compile! f (.ta u) (cast u32 sym) (.opt u) (.work u))
-    (cir/func-free! f)
-    (alloc/destroy [cir/Func] (malloc-allocator) f)
+    (if (!= (primitive/cast u64 (.module u)) 0)
+        ;; Kept until the module is compiled. A function of internal linkage
+        ;; is private: nothing outside the unit calls it or has its address.
+        (let [private (= (.binding (asm/sym-at (.ta u) (cast u32 sym))) (: 0 u8))]
+          (nb/module-add! (.module u) f (cast u32 sym) (.never u) (.always u) private)
+          (push! (mut (field u added)) f)
+          (push! (mut (field u symbols)) (cast u32 sym)))
+        (do (nb/compile! f (.ta u) (cast u32 sym) (.opt u) (.work u))
+            (cir/func-free! f)
+            (alloc/destroy [cir/Func] (malloc-allocator) f)))
     (set! (.has-func u) false)
     0))
+
+;; Compiles the module's functions that are reached, on one thread, and puts
+;; each in the assembler in the order they were made. What must be there is
+;; every function of external linkage and every function data points at; then
+;; wave by wave what the code compiled refers to. A function of internal
+;; linkage that nothing reaches once calls were put in place is left out: its
+;; symbol stays defined nowhere, and the object writers leave it out.
+(defn compile-module! [(u (ptr Unit))] (-> void)
+  (when (and (!= (primitive/cast u64 (.module u)) 0) (> (len (field u symbols)) 0))
+    (nb/module-count! (.module u))
+    (let [ta (.ta u)
+          n (cast i64 (asm/sym-count ta))
+          (mut in-module) (ArrayList::new [bool] (malloc-allocator))
+          (mut reached) (ArrayList::new [bool] (malloc-allocator))
+          (mut order) (ArrayList::new [u32] (malloc-allocator))
+          (mut refs) (ArrayList::new [u32] (malloc-allocator))
+          (mut cursor) 0]
+      (for _ (range 0 n)
+        (push! (mut in-module) false)
+        (push! (mut reached) false))
+      (for sym (field u symbols) (set! (mut in-module) (cast i64 sym) true))
+      (for sym (field u symbols)
+        (when (and (!= (.binding (asm/sym-at ta sym)) (: 0 u8)) (not (get reached (cast i64 sym))))
+          (set! (mut reached) (cast i64 sym) true)
+          (push! (mut order) sym)))
+      (for i (range 0 (len (.relocs ta)))
+        (let [t (.sym (get (.relocs ta) i))]
+          (when (and (< (cast i64 t) n) (get in-module (cast i64 t)) (not (get reached (cast i64 t))))
+            (set! (mut reached) (cast i64 t) true)
+            (push! (mut order) t))))
+      (while (< cursor (len order))
+        (let [upto (len order)
+              (mut wave) (ArrayList::new [u32] (malloc-allocator))]
+          (for k (range cursor upto) (push! (mut wave) (get order k)))
+          (nb/compile-wave! (.module u) ta (.opt u) 1 (slice wave))
+          (free! (mut wave))
+          (while (< cursor upto)
+            (let [sym (get order cursor)]
+              (set! cursor (+ cursor 1))
+              (clear! (mut refs))
+              (nb/references! (.module u) sym (mut refs))
+              (for t refs
+                (when (and (< (cast i64 t) n) (get in-module (cast i64 t)) (not (get reached (cast i64 t))))
+                  (set! (mut reached) (cast i64 t) true)
+                  (push! (mut order) t)))))))
+      (for sym (field u symbols)
+        (when (get reached (cast i64 sym)) (nb/place! (.module u) ta sym)))
+      (free! (mut in-module))
+      (free! (mut reached))
+      (free! (mut order))
+      (free! (mut refs)))
+    (clear! (mut (field u symbols)))))
+
+(defn free-module! [(u (ptr Unit))] (-> void)
+  (when (!= (primitive/cast u64 (.module u)) 0)
+    (nb/module-free! (.module u))
+    (alloc/destroy [nb/Module] (malloc-allocator) (.module u))
+    (set! (.module u) (primitive/cast (ptr nb/Module) 0)))
+  (for f (field u added)
+    (cir/func-free! f)
+    (alloc/destroy [cir/Func] (malloc-allocator) f))
+  (free! (mut (field u added)))
+  (free! (mut (field u symbols))))
 
 (defn new-block [(h i64)] (-> i64)
   (cast i64 (cir/new-block! (.func (get-unit h)))))
@@ -368,6 +464,7 @@
 ;; Object emission & linking
 (defn emit-object [(h i64) (path String)] (-> bool)
   (let [u (get-unit h)]
+    (compile-module! u)
     (if (.x64 u)
         (obj/emit-elf! (.ta u) (field u vis) path)
         (obj/emit-macho! (.ta u) (field u vis) path))))
@@ -382,14 +479,14 @@
   (eprintln "{}" msg)
   0)
 
-(extern exit :cc (cc/C) [i32] (-> never))
-(extern strtod :cc (cc/C) [(ptr i8) (ptr (ptr i8))] (-> f64))
-(extern access :cc (cc/C) [(ptr i8) i32] (-> i32))
-(extern getenv :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
-(extern getpid :cc (cc/C) [] (-> i32))
-(extern unlink :cc (cc/C) [(ptr i8)] (-> i32))
+(extern exit :cc (cc/NativeCc::C) [i32] (-> never))
+(extern strtod :cc (cc/NativeCc::C) [(ptr i8) (ptr (ptr i8))] (-> f64))
+(extern access :cc (cc/NativeCc::C) [(ptr i8) i32] (-> i32))
+(extern getenv :cc (cc/NativeCc::C) [(ptr i8)] (-> (ptr i8)))
+(extern getpid :cc (cc/NativeCc::C) [] (-> i32))
+(extern unlink :cc (cc/NativeCc::C) [(ptr i8)] (-> i32))
 (defstruct ClockTime [(sec i64) (nsec i64)])
-(extern clock_gettime :cc (cc/C) [i32 (ptr ClockTime)] (-> i32))
+(extern clock_gettime :cc (cc/NativeCc::C) [i32 (ptr ClockTime)] (-> i32))
 
 (defn get-pid [] (-> i64) (cast i64 (getpid)))
 ;; CLOCK_MONOTONIC is 1 on Linux and 6 on Darwin.
@@ -412,7 +509,7 @@
           (mut size) (: 4096 u32)]
       (if (= (primitive/cast i64 get) 0)
           (primitive/cast (ptr i8) 0)
-          (if (= (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr i8) (ptr u32)] i32) get)
+          (if (= (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [(ptr i8) (ptr u32)] i32) get)
                                      buf (mut size))
                  (: 0 i32))
               buf

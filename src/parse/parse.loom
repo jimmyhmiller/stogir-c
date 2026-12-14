@@ -35,6 +35,9 @@ record DeclSpecs {
   packed: bool,
   explicit_align: i64,
   returns_twice: bool,
+  noinline: bool,
+  always_inline: bool,
+  weak: bool,
   gnu_inline: bool,
   visibility: i64,
 }
@@ -108,6 +111,9 @@ record Parser {
   // Explicit visibility by symbol name, from any declaration (the first wins).
   visibility: Map[Text, i64],
   visibility_names: List[Text],
+  // What a declaration of a function says of inlining it, by symbol name:
+  // INLINE_NEVER and INLINE_ALWAYS bits.
+  inline_attrs: Map[Text, i64],
   pending_tentative: List[PendingObj],
   // Variable length arrays: statements setting bound locals not yet placed
   // (see vla_bound_var), parameter names visible in the prototypes being
@@ -163,6 +169,7 @@ fn new_parser(toks: List[Token], is_x64: bool, char_signed: bool) -> Parser {
     vis_stack: List[i64](),
     visibility: Map[Text, i64](),
     visibility_names: List[Text](),
+    inline_attrs: Map[Text, i64](),
     pending_tentative: List[PendingObj](),
     vla_inits: List[Stmt](),
     proto_stack: List[Map[Text, SymKind]](),
@@ -376,6 +383,9 @@ record AttrInfo {
   align: i64,
   noreturn: bool,
   returns_twice: bool,
+  noinline: bool,
+  always_inline: bool,
+  weak: bool,
   gnu_inline: bool,
   transparent_union: bool,
   visibility: i64,
@@ -383,7 +393,7 @@ record AttrInfo {
 }
 
 fn empty_attrs() -> AttrInfo {
-  AttrInfo { packed: false, align: 0, noreturn: false, returns_twice: false, gnu_inline: false, transparent_union: false, visibility: VIS_NONE, asm_name: "" }
+  AttrInfo { packed: false, align: 0, noreturn: false, returns_twice: false, noinline: false, always_inline: false, weak: false, gnu_inline: false, transparent_union: false, visibility: VIS_NONE, asm_name: "" }
 }
 
 fn visibility_named(v: Text) -> i64 {
@@ -397,6 +407,18 @@ fn visibility_named(v: Text) -> i64 {
 // A declaration's visibility: its attribute, else the #pragma GCC visibility in
 // force. A symbol keeps the first one any of its declarations gives (as Clang
 // does), so a definition takes what its header's prototype said.
+const INLINE_NEVER: i64 = 1;
+const INLINE_ALWAYS: i64 = 2;
+
+// noinline or always_inline, on any declaration of a function, holds for it.
+// A weak definition can be replaced by another when linked: never inlined.
+fn note_inline_attrs(p: Parser, sym_nm: Text, a: AttrInfo, ds: DeclSpecs) {
+  var bits = match p.inline_attrs.find(sym_nm) { Some(b) => b, None => 0 };
+  if a.noinline or ds.noinline or a.weak or ds.weak { bits = bits | INLINE_NEVER; }
+  if a.always_inline or ds.always_inline { bits = bits | INLINE_ALWAYS; }
+  if bits != 0 { p.inline_attrs.put(sym_nm, bits); }
+}
+
 fn note_visibility(p: Parser, sym_nm: Text, attr_vis: i64) {
   let v = if attr_vis != VIS_NONE { attr_vis }
           else if len(p.vis_stack) > 0 { p.vis_stack[len(p.vis_stack) - 1] }
@@ -452,6 +474,12 @@ fn parse_gnu_attrs(p: Parser, a: AttrInfo) {
             a.noreturn = true;
           } else if nm == "returns_twice" or nm == "__returns_twice__" {
             a.returns_twice = true;
+          } else if nm == "noinline" or nm == "__noinline__" {
+            a.noinline = true;
+          } else if nm == "always_inline" or nm == "__always_inline__" {
+            a.always_inline = true;
+          } else if nm == "weak" or nm == "__weak__" {
+            a.weak = true;
           } else if nm == "gnu_inline" or nm == "__gnu_inline__" {
             a.gnu_inline = true;
           } else if nm == "transparent_union" or nm == "__transparent_union__" {
@@ -752,6 +780,9 @@ fn parse_decl_specs(p: Parser) -> DeclSpecs {
     packed: attrs.packed,
     explicit_align: al,
     returns_twice: attrs.returns_twice,
+    noinline: attrs.noinline,
+    always_inline: attrs.always_inline,
+    weak: attrs.weak,
     gnu_inline: attrs.gnu_inline,
     visibility: attrs.visibility,
   }
@@ -3067,6 +3098,7 @@ fn parse_local_decl(p: Parser, out: List[Stmt]) {
       }
       let sym_nm = if attrs.asm_name != "" { attrs.asm_name } else { dr.name };
       note_visibility(p, sym_nm, if attrs.visibility != VIS_NONE { attrs.visibility } else { ds.visibility });
+      note_inline_attrs(p, sym_nm, attrs, ds);
       cur_scope(p).syms.put(dr.name, SymVar(-1, sym_nm, true, is_func_ty(dr.ty), ds.is_thread_local, dr.ty));
     } else if ds.storage == SC_STATIC or ds.is_thread_local {
       // Lift block-scope static or _Thread_local variable to file-scope global with unique internal symbol
@@ -3358,7 +3390,7 @@ fn register_func_decl(p: Parser, name: Text, sym_name: Text, ty: CType, is_stati
       params: List[LocalVar](), locals: List[LocalVar](),
       is_static: is_static, is_inline: is_inline, is_gnu_inline: is_gnu_inline,
       has_ext_decl: ext_decl, is_variadic: is_var,
-      has_body: false, returns_twice: returns_twice, addr_labels: List[LabelIdEntry](),
+      has_body: false, returns_twice: returns_twice, no_inline: false, always_inline: false, addr_labels: List[LabelIdEntry](),
       label_vla_depth: Map[Text, i64](), body: SEmpty(0), blocks: List[i64](),
     });
     p.func_idx.put(sym_name, idx);
@@ -3604,6 +3636,7 @@ fn parse_external_decl(p: Parser) {
     let al = if attrs.align > ds.explicit_align { attrs.align } else { ds.explicit_align };
     if ds.storage != SC_TYPEDEF and dr.name != "" {
       note_visibility(p, sym_nm, if attrs.visibility != VIS_NONE { attrs.visibility } else { ds.visibility });
+      note_inline_attrs(p, sym_nm, attrs, ds);
     }
 
     // Function definition?
@@ -3679,6 +3712,12 @@ fn parse_unit(toks: List[Token], is_x64: bool, char_signed: bool) -> TransUnit {
     }
   }
   check_tentative_definitions(p);
+  for f in p.funcs {
+    if let Some(bits) = p.inline_attrs.find(f.name) {
+      f.no_inline = (bits & INLINE_NEVER) != 0;
+      f.always_inline = (bits & INLINE_ALWAYS) != 0 and not f.no_inline;
+    }
+  }
   TransUnit {
     env: p.env,
     globals: p.globals,

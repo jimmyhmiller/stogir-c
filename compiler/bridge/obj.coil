@@ -11,7 +11,7 @@
 (import "native.buf" :as buf)
 (import "native.asm" :as asm)
 
-(extern system :cc (cc/C) [(ptr i8)] (-> i32))
+(extern system :cc (cc/NativeCc::C) [(ptr i8)] (-> i32))
 
 (defn push-i64! [(sb (mut StringBuilder)) (v i64)] (-> void)
   (if (< v 0)
@@ -65,6 +65,14 @@
 (defn sym-vis [(vis (ArrayList u8)) (i i64)] (-> u8)
   (if (< i (len vis)) (get vis i) (: 0 u8)))
 
+;; Where symbol `sym` is in the object's symbol table. A relocation may not
+;; name a symbol that was left out.
+(defn mapped-symbol [(a (ptr asm/Asm)) (sym-map (ArrayList i64)) (sym u32)] (-> i64)
+  (let [at (get sym-map (cast i64 sym))]
+    (when (< at 0)
+      (panic "object writer: a relocation names {}, a local symbol defined nowhere" (.name (asm/sym-at a sym))))
+    at))
+
 (defn emit-macho! [(a (ptr asm/Asm)) (vis (ArrayList u8)) (path String)] (-> bool)
   (let [nsyms (cast i64 (asm/sym-count a))
         ;; Decide which sections are active (always include SEC-TEXT as section 1)
@@ -96,12 +104,17 @@
             (set! (mut sym-map) i (len order))
             (push! (mut order) i)
             (set! nextdef (+ nextdef 1)))))
+      ;; A local symbol defined nowhere (a function of internal linkage that
+      ;; nothing reached) is left out; no relocation may name it.
       (for i (range 0 nsyms)
         (let [s (asm/sym-at a (cast u32 i))]
-          (when (< (.sect s) 0)
-            (set! (mut sym-map) i (len order))
-            (push! (mut order) i)
-            (set! nundef (+ nundef 1)))))
+          (if (< (.sect s) 0)
+              (if (= (.binding s) (: 0 u8))
+                  (set! (mut sym-map) i -1)
+                  (do (set! (mut sym-map) i (len order))
+                      (push! (mut order) i)
+                      (set! nundef (+ nundef 1))))
+              0)))
       ;; Build string table
       (let [(mut strtab) (buf/Buf::new)
             strp (primitive/cast (ptr buf/Buf) (mut strtab))
@@ -138,7 +151,7 @@
                 (let [k (- ord 1)
                       rb (elem (mut sec-relocs) k)
                       db (elem (mut sec-data) k)
-                      sym-i (get sym-map (cast i64 (.sym r)))
+                      sym-i (mapped-symbol a sym-map (.sym r))
                       kind (cast i64 (.kind r))
                       addend (.addend r)]
                   ;; For PAGE21 / PAGEOFF12 with non-zero addend, emit ARM64_RELOC_ADDEND first
@@ -363,11 +376,15 @@
           (set! (mut sym-map) i (+ (len order) 1))
           (push! (mut order) i)
           (set! first-global (+ first-global 1)))))
+    ;; A local symbol defined nowhere (a function of internal linkage that
+    ;; nothing reached) is left out; no relocation may name it.
     (for i (range 0 nsyms)
       (let [s (asm/sym-at a (cast u32 i))]
-        (when (or (< (.sect s) 0) (!= (.binding s) (: 0 u8)))
-          (set! (mut sym-map) i (+ (len order) 1))
-          (push! (mut order) i))))
+        (if (and (< (.sect s) 0) (= (.binding s) (: 0 u8)))
+            (set! (mut sym-map) i -1)
+            (when (or (< (.sect s) 0) (!= (.binding s) (: 0 u8)))
+              (set! (mut sym-map) i (+ (len order) 1))
+              (push! (mut order) i)))))
     ;; Build .strtab
     (let [(mut strtab) (buf/Buf::new)
           strp (primitive/cast (ptr buf/Buf) (mut strtab))
@@ -389,7 +406,7 @@
                 s (.sect r)]
             (when (and (>= s 0) (< s asm/SEC-COUNT))
               (let [rb (elem (mut rela-bufs) s)
-                    sym-i (get sym-map (cast i64 (.sym r)))
+                    sym-i (mapped-symbol a sym-map (.sym r))
                     kind (cast i64 (.kind r))
                     rtype (cond (= kind asm/R-ABS64) (: 1 u64)
                                 (= kind asm/R-PCREL32) (: 2 u64)

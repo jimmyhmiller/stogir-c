@@ -184,6 +184,10 @@ record FuncDef {
   is_variadic: bool,
   has_body: bool,
   returns_twice: bool,
+  // __attribute__((noinline)) on any declaration of it: never inlined;
+  // __attribute__((always_inline)): inlined wherever it can be.
+  no_inline: bool,
+  always_inline: bool,
   addr_labels: List[LabelIdEntry],
   // For each label, how many variable length array scopes (SVlaScope) enclose it.
   label_vla_depth: Map[Text, i64],
