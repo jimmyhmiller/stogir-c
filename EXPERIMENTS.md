@@ -35,6 +35,82 @@ Clang's runtime. These are geometric means of the seven per-program
 ratios of median times. A prior 1.83× elapsed-time result for binary
 trees did not recur. Both executables matched their earlier hashes.
 
+## Small C cases
+
+Each [source](benchmarks/small) contains a small function named `run`
+and a separate driver selected by `-DDRIVER`. No interpreter, application
+source or library download is needed. On Linux x86-64, run all cases
+or select one with `--case return`, `--case lookup` or `--case dispatch`.
+
+```sh
+python3 tools/bench_small.py --clang clang-20 --cpu 3 --repeat 25 \
+  --perf --keep small-build --json small.json
+objdump -dr -Mintel --disassemble=run small-build/return-assigned-stogir.o
+```
+
+Omit `--perf` to use CPU time alone. Add `--before /path/to/previous/stogir-cc`
+to compare a third compiler. For a quick comparison of the generated code
+without the runner, compile just the function.
+
+```sh
+out/bin/stogir-cc -O2 -c benchmarks/small/return.c -o assigned.o
+out/bin/stogir-cc -O2 -DDIRECT -c benchmarks/small/return.c -o direct.o
+objdump -dr -Mintel assigned.o direct.o
+```
+
+The runner compiles one Clang driver per case. It checks that the entry
+points match across builds at offsets 0, 16, 32 and 48 modulo 64. Every
+warmup and timed run must print the same result as the first Clang
+control. Each round shuffles compilers, source variants and offsets
+together. Each ratio compares median CPU times at one offset. The
+summary time is the median of those four medians. Inspect the individual
+ratios before drawing conclusions about small functions.
+
+### What changes without a computed goto?
+
+* [return.c](benchmarks/small/return.c) compares an assignment, an
+  initializer and a direct return of the same external call. The first
+  two cost 43.45 ms each for 24 million calls with C `861846e` and
+  backend `47cb0f9`. In C `9846719` they took 22.27 and 22.05 ms,
+  against 22.01 and 22.00 ms for Clang 20.1.8. Each 16-byte sequence
+  became the same five-byte jump as the direct control. The driver,
+  callee and their locations stayed fixed.
+* [lookup.c](benchmarks/small/lookup.c) chooses a pointer, then reads
+  one word. `-DSPLIT` puts the read into each return path. The timed
+  input uses negative indices after checking the other paths once.
+  With C `f700bd0`, splitting the read saved 48 million instructions
+  and changed the median from 32.03 to 29.34 ms. The change came mainly
+  from one placement. Both versions were 20% slower than Clang at
+  offset 48.
+* [dispatch.c](benchmarks/small/dispatch.c) runs the same short stream
+  with a `for (;;)` switch, a `while (1)` switch and computed goto.
+  Changing how `continue` works in a loop with no step removed 97.5
+  million instructions in the first version. The two switches then
+  emitted identical text. On the Ryzen AI Max+ 395 all three variants
+  still varied sharply by placement.
+
+| Stogir CPU / Clang CPU, 25 rounds | 0 | 16 | 32 | 48 |
+| --- | ---: | ---: | ---: | ---: |
+| `for` switch before `f700bd0` (C `861846e`) | 1.734 | 1.729 | 1.739 | 2.161 |
+| `for` switch in `f700bd0` | 1.014 | 0.995 | 1.746 | 1.757 |
+| `while` switch | 1.005 | 1.010 | 1.732 | 1.743 |
+| Computed goto | 1.000 | 1.016 | 1.752 | 1.764 |
+
+The stream repeats 18 operations and a terminator. It exercises
+predictable dispatch. Changing the opcode distribution can change
+both the cost of prediction and the preferred layout.
+
+As a cross-check, rebuild only Lua 5.4.7's `lvm.c` with
+`-DLUA_USE_JUMPTABLE=0` or `=1`, or CPython 3.12.8's `Python/ceval.c`
+with `-DUSE_COMPUTED_GOTOS=0` or `=1`, and relink. With C `861846e`,
+backend `47cb0f9` and Clang 20, setting the flag to 1 reproduced all
+four default objects byte for byte. Across 25 shuffled rounds, Lua's
+integer loop took 0.883× Clang's CPU time with computed goto and
+0.969× with a switch. The slow cases persisted. Lua parsing took
+1.146× and 1.170× respectively. Sorting 280,000 Python integers took
+1.124× and 1.123×. These comparisons include any layout changes
+caused by recompiling the VM.
+
 ## Does the C inliner duplicate large bodies?
 
 Run `python3 tools/probe_inlining.py --clang clang-20` on Linux x86-64.

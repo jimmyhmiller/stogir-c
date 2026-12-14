@@ -17,6 +17,7 @@ from unittest.mock import patch
 from ablate_sqlite import anchored, common_helpers, inline_limits, masks
 from bench import STOGIR_CC
 import bench_lua
+import bench_small
 import check_branches
 import check_fields
 from check_word_loops import SEEDS, SIZES, WORDS, check, verify
@@ -358,6 +359,18 @@ class Compiled(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.work = Path(tmp.name)
         self.src = self.work / "unit.c"
+
+    def test_small_cases(self):
+        compilers = {"clang": CLANG, "stogir": CC}
+        for case, expected in (("return", "2886310405"), ("lookup", "771750000"),
+                               ("dispatch", "3370797866")):
+            with self.subTest(case=case):
+                paths, data = bench_small.build(self.work, case, compilers, [16])
+                self.assertEqual(data["addresses"][16]["run"] % 64, 16)
+                self.assertEqual(len(paths), 2 * len(bench_small.CASES[case]))
+                results = bench_small.measure(paths, 1, False, random.Random(42))
+                self.assertEqual(results["output"].strip(), expected)
+                self.assertTrue(all(len(rows) == 1 for rows in results["samples"].values()))
 
     def test_parser_capture_and_replay(self):
         src = atof.SIGNATURE + """

@@ -11,7 +11,9 @@ Implicit conversions between address spaces are diagnosed. Atomic accesses
 and builtins requiring a generic pointer need ordinary addresses.
 The [performance evaluation](EVALUATION.md) separates compilation speed,
 generated C performance and the cost of running a Stogir-built compiler.
-The [performance experiments](EXPERIMENTS.md) include a replayable loop
+Start with the [small C cases](EXPERIMENTS.md#small-c-cases) to compare
+local returns, indexed loads and dispatch without building an interpreter.
+The [performance experiments](EXPERIMENTS.md) also include a replayable loop
 corpus, SQLite function swaps, CPython object swaps, per-function pass
 controls and host profiles.
 
