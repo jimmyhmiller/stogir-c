@@ -154,6 +154,11 @@ python3 tools/kernel.py --kernel "$KERNEL" --build "$BUILD" --resume \
 With C `811bf4f` and backend `5749156`, both x86-64 and i386 booted
 with `-Os`, executed the 32-bit vDSO clock test, loaded and unloaded
 `xt_mark` and rebooted. The builds verified 12 linked modules each.
+The Arm64 defconfig with the same size option verified 1,701 modules
+and booted under QEMU. PID 1 forked, waited, loaded and unloaded
+`x_tables` and rebooted. For Arm64 use `--arch arm64` and
+`--gnuc-version 13.3.0` with the cross tools below. Omit `--accel kvm`
+and `--compat` on an x86-64 host.
 
 ## Cross-compiling for Linux arm64
 
