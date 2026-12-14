@@ -20,6 +20,7 @@ from user_counters import parse_counters, perf_command
 
 ROOT = Path(__file__).resolve().parents[1] / "benchmarks" / "small"
 DISPATCH = {"for": [], "while": ["-DWHILE"], "goto": ["-DTHREADED"]}
+PARSE = {"checked": [], "local": ["-DLOCAL"], "trusted": ["-DTRUSTED"]}
 CASES = {
     "return": {"assigned": [], "initialized": ["-DINIT"], "direct": ["-DDIRECT"]},
     "lookup": {"joined": [], "split": ["-DSPLIT"]},
@@ -27,8 +28,18 @@ CASES = {
     "compare": {"logical": [], "bitwise": ["-DBITWISE"], "single": ["-DSINGLE"]},
     "decode": {"locals": [], "direct": ["-DDIRECT"]},
     "sum": {"index": [], "countdown": ["-DCOUNTDOWN"], "end": ["-DLIMIT"]},
+    "parse": PARSE,
+    "parse-short": PARSE,
+    "parse-medium": PARSE,
+    "parse-long": PARSE,
     "dispatch": DISPATCH,
     "mixed": DISPATCH,
+}
+DRIVERS = {
+    "mixed": ("dispatch", ["-DMIXED"]),
+    "parse-short": ("parse", ["-DSHORT"]),
+    "parse-medium": ("parse", ["-DMEDIUM"]),
+    "parse-long": ("parse", ["-DLONG"]),
 }
 
 
@@ -72,10 +83,10 @@ def byte_aligned(obj):
 
 
 def build(work, case, compilers, offsets, builds=1, variant=None):
-    src = ROOT / ("dispatch.c" if case == "mixed" else f"{case}.c")
+    source, driver_flags = DRIVERS.get(case, (case, []))
+    src = ROOT / f"{source}.c"
     driver = work / f"{case}-driver.o"
     clang = compilers["clang"]
-    driver_flags = ["-DMIXED"] if case == "mixed" else []
     run([clang, "-O2", "-DDRIVER", *driver_flags, "-c", src, "-o", driver])
     variants = {variant: CASES[case][variant]} if variant else CASES[case]
     commands = {f"{mode}-{name}": [cc, "-O2", *flags, "-c", src, "-o",

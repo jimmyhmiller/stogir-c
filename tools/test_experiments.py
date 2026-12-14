@@ -366,6 +366,10 @@ class Compiled(unittest.TestCase):
                                ("shift", "3535830113"),
                                ("compare", "156"), ("decode", "107879610155261516"),
                                ("sum", "108302075773679216"),
+                               ("parse", "11623626340159285832"),
+                               ("parse-short", "3976500000"),
+                               ("parse-medium", "14436463565571023422"),
+                               ("parse-long", "12457280263871797852"),
                                ("dispatch", "3370797866"), ("mixed", "3661506623")):
             with self.subTest(case=case):
                 paths, data = bench_small.build(self.work, case, compilers, [16])

@@ -41,7 +41,8 @@ Each [source](benchmarks/small) contains a small function named `run`
 and a separate driver selected by `-DDRIVER`. No interpreter, application
 source or library download is needed. On Linux x86-64, run all cases
 or select any combination of `--case return`, `--case lookup`, `--case shift`,
-`--case compare`, `--case decode`, `--case sum`, `--case dispatch` and `--case mixed`.
+`--case compare`, `--case decode`, `--case sum`, `--case parse`, `--case parse-short`,
+`--case parse-medium`, `--case parse-long`, `--case dispatch` and `--case mixed`.
 
 ```sh
 python3 tools/bench_small.py --clang clang-20 --cpu 3 --repeat 25 --builds 25 \
@@ -218,6 +219,50 @@ python3 tools/bench_small.py --case decode --case sum --cpu 3 --perf \
   --clang clang-20 --repeat 25 --builds 25 --before /path/to/old/stogir-cc
 python3 tools/check_byte_loads.py --clang clang-20 --cases 32768 --batch 192 \
   --i386 --arm64 /path/to/sysroot
+```
+
+### How much does the length of a digit string matter?
+
+In [parse.c](benchmarks/small/parse.c), `checked` tests a byte before
+advancing the pointer, `local` loads it once into a temporary and
+`trusted` assumes a valid digit. The driver supplies only ASCII digits
+and lengths from the table below. The unsigned accumulator wraps. Each
+row uses its own call count, so compare compilers within a row.
+
+For `trusted`, the loop updates `x = 10 * x + (*p++ - '0')`. Backend
+`5138522` uses two x86-64 address calculations for the scaled sum.
+C `30c6ee7` groups four updates when it can prove that the pointer
+advances once per iteration. Backend `5749156` then combines two pairs
+of digits in parallel. Only the product of the old value and 10,000
+depends on the previous group. With fewer than four bytes, a nonempty
+range goes straight to the scalar loop body.
+
+The table shows CPU milliseconds for `trusted` on the Ryzen host with
+23 shuffled rounds at offsets 0, 16, 32 and 48. The baseline is
+C `3d56eb7` with backend `8a6723a`.
+
+| Input length | Calls | Baseline | C `30c6ee7` and backend `5749156` | Clang 20 |
+| --- | ---: | ---: | ---: | ---: |
+| 0–4 | 5,500,000 | 7.97 | 7.64 | 8.02 |
+| 1–17 | 2,400,000 | 9.14 | 5.95 | 6.00 |
+| 33–64 | 343,750 | 9.76 | 3.46 | 5.33 |
+| 993–1,024 | 21,484 | 18.75 | 5.23 | 10.91 |
+
+The function grew from 37 to 117 bytes. Clang emitted 153 bytes.
+The first entry layout made short strings slower. A separate run of
+15 rounds at every byte offset measured a median of 8.95 ms for that
+layout and 7.55 ms after changing the branches into the scalar loop.
+The final Stogir to Clang CPU ratio for 0–4 digits ranged from 0.771
+to 0.976 with a median of 0.942. The two versions that check each
+digit still take one byte at a time.
+
+```sh
+python3 tools/bench_small.py --case parse-short --variant trusted --all-offsets \
+  --cpu 6 --perf --repeat 15 --builds 13 --clang clang-20 --before "$before"
+python3 tools/bench_small.py --case parse --case parse-short --case parse-medium \
+  --case parse-long --cpu 6 --perf --repeat 23 --builds 13 --clang clang-20
+python3 tools/check_byte_updates.py --clang clang-20 --seed 163840 --cases 24576 \
+  --batch 96 --i386 --arm64 /path/to/sysroot
 ```
 
 ### How much does dispatch depend on placement?
