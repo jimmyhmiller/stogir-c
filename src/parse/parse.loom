@@ -1022,6 +1022,17 @@ fn after_bracket_attrs(p: Parser, offset: i64) -> i64 {
   k
 }
 
+// Plain typeof is a GNU extension before C23. Its underscored
+// spellings are available even when typeof is an ordinary identifier.
+fn typeof_token(p: Parser, name: Text) -> bool {
+  name == "__typeof" or name == "__typeof__" or name == "__typeof_unqual__"
+    or (name == "typeof" and (p.env.gnu_mode or p.env.c23))
+}
+
+fn ordinary_name(p: Parser, name: Text) -> bool {
+  not spec::is_keyword(name) or (name == "typeof" and not p.env.gnu_mode and not p.env.c23)
+}
+
 fn is_type_start(p: Parser) -> bool {
   var k = skip_extension_offset(p);
   if peek_at(p, k).text == "[" {
@@ -1033,7 +1044,7 @@ fn is_type_start(p: Parser) -> bool {
     TkIdent => {
       let r = spec::keyword_role(t.text);
       if r == 1 or r == 2 or r == 3 or r == 4 or r == 6 { return true; }
-      if t.text == "_Alignas" or t.text == "typeof" or t.text == "__typeof_unqual__" or t.text == "__typeof" or t.text == "__typeof__"
+      if t.text == "_Alignas" or typeof_token(p, t.text)
          or t.text == "__attribute__" or t.text == "__attribute"
          or t.text == "__signed" or t.text == "__signed__" or t.text == "__auto_type" {
         return true;
@@ -1055,7 +1066,7 @@ fn is_type_name_start(p: Parser) -> bool {
     TkIdent => {
       let r = spec::keyword_role(t.text);
       if r == 1 or r == 3 or r == 6 { return true; }
-      if t.text == "typeof" or t.text == "__typeof_unqual__" or t.text == "__typeof" or t.text == "__typeof__"
+      if typeof_token(p, t.text)
          or t.text == "__signed" or t.text == "__signed__"
          or t.text == "__attribute__" or t.text == "__attribute" {
         return true;
@@ -1239,7 +1250,7 @@ fn parse_decl_specs(p: Parser) -> DeclSpecs {
       continue;
     }
     // typeof(type | expr)
-    if w == "typeof" or w == "__typeof_unqual__" or w == "__typeof" or w == "__typeof__" {
+    if typeof_token(p, w) {
       adv(p);
       expect(p, "(");
       if is_type_name_start(p) {
@@ -1409,7 +1420,7 @@ fn parse_struct_or_union(p: Parser) -> CType {
   var tag_name = "";
   match peek(p).kind {
     TkIdent => {
-      if not spec::is_keyword(peek(p).text) {
+      if ordinary_name(p, peek(p).text) {
         tag_name = adv(p).text;
       }
     }
@@ -1475,7 +1486,7 @@ fn parse_struct_or_union(p: Parser) -> CType {
       if not is_tok(p, ":") {
         let mt = peek(p);
         let vmark = len(p.vla_inits);
-        let dr = parse_declarator(p, ds.ty, false);
+        let dr = parse_declarator(p, ds.ty, false, false);
         mname = dr.name;
         mty = dr.ty;
         if is_vm_ty(p.env, mty) and (not p.env.gnu_mode or (not p.in_func and len(p.proto_stack) == 0)) {
@@ -1658,7 +1669,7 @@ fn parse_enum(p: Parser) -> CType {
   var tag_name = "";
   match peek(p).kind {
     TkIdent => {
-      if not spec::is_keyword(peek(p).text) {
+      if ordinary_name(p, peek(p).text) {
         tag_name = adv(p).text;
       }
     }
@@ -1773,9 +1784,17 @@ fn parse_enum(p: Parser) -> CType {
 // direct-declarator (inner group or name), then suffixes ([], ()), and stitch
 // inner declarator around the suffixed outer type!
 
+// Qualifiers in the outermost brackets of an array parameter
+// apply to the adjusted pointer, independently of element qualifiers.
+const PARAM_CONST: i64 = 1;
+const PARAM_VOLATILE: i64 = 2;
+const PARAM_RESTRICT: i64 = 4;
+const PARAM_ATOMIC: i64 = 8;
+const PARAM_STATIC: i64 = 16;
+
 data DeclSuffix {
   // len_var: see TyArray.
-  SufArray(count: i64, has_len: bool, is_vla: bool, len_var: i64),
+  SufArray(count: i64, has_len: bool, is_vla: bool, len_var: i64, flags: i64),
   // params_pos is the token just after `(`, so a definition can parse the list
   // again once its parameters exist (see reparse_vla_params); has_vla records
   // whether the list declares any variable length array.
@@ -1790,20 +1809,40 @@ fn object_limit(env: TypeEnv) -> i64 {
   if env.code_bits < 64 { 2147483647 } else { 9223372036854775807 }
 }
 
-fn checked_array_size(env: TypeEnv, t: CType, limit: i64) -> i64 {
+fn declarator_size(p: Parser, tok: Token, t: CType, limit: i64) -> i64 {
+  let env = p.env;
   match unqual(t) {
     TyArray(elem, n, known, _, _) => {
-      let size = checked_array_size(env, elem, limit);
+      let size = declarator_size(p, tok, elem, limit);
       if size < 0 { return -1; }
+      if is_func_ty(elem) {
+        p_err(p, tok, "array element cannot have function type");
+        return 0;
+      }
+      // Inner dimensions were checked on the way down.
+      let complete = match unqual(elem) {
+        TyArray(_, _, fixed, dyn, _) => fixed or dyn
+        _ => is_complete_ty(env, elem)
+      };
+      if not complete {
+        p_err(p, tok, "array element has incomplete type");
+        return 0;
+      }
       if not known { return 0; }
       if size > 0 and n > limit / size { return -1; }
       size * n
     }
     TyPtr(to) => {
-      if checked_array_size(env, to, limit) < 0 { return -1; }
+      if declarator_size(p, tok, to, limit) < 0 { return -1; }
       type_size(env, t)
     }
-    TyFunc(ret, _, _, _, _) => if checked_array_size(env, ret, limit) < 0 { -1 } else { 1 }
+    TyFunc(ret, _, _, _, _) => {
+      if is_array_ty(ret) or is_func_ty(ret) {
+        p_err(p, tok, "function cannot return an array or function");
+        return 0;
+      }
+      if declarator_size(p, tok, ret, limit) < 0 { -1 } else { 1 }
+    }
     _ => type_size(env, t)
   }
 }
@@ -1813,7 +1852,7 @@ fn apply_suffixes(base: CType, sufs: List[DeclSuffix]) -> CType {
   var i = len(sufs) - 1;
   while i >= 0 {
     match sufs[i] {
-      SufArray(cnt, has_len, is_vla, len_var) => { ty = TyArray(ty, cnt, has_len, is_vla, len_var); }
+      SufArray(cnt, has_len, is_vla, len_var, _) => { ty = TyArray(ty, cnt, has_len, is_vla, len_var); }
       SufFunc(params, is_var, is_old, _, _) => { ty = TyFunc(ty, params, is_var, is_old, false); }
     }
     i -= 1;
@@ -1878,16 +1917,24 @@ fn parse_suffixes(p: Parser, sufs: List[DeclSuffix], initial: AttrInfo) -> AttrI
     if bracket_attrs(p) {
       attrs = parse_gnu_attrs(p, attrs);
     } else if eat(p, "[") {
-      // Optional C99/C11 array parameter qualifiers: static, const, restrict, volatile
+      var flags = 0;
       loop {
         let w = peek(p).text;
-        if w == "static" or w == "const" or w == "restrict" or w == "volatile"
-           or w == "__restrict" or w == "__restrict__" {
-          adv(p);
+        if w == "const" or w == "__const" or w == "__const__" { flags = flags | PARAM_CONST; }
+        else if w == "volatile" or w == "__volatile" or w == "__volatile__" { flags = flags | PARAM_VOLATILE; }
+        else if w == "restrict" or w == "__restrict" or w == "__restrict__" { flags = flags | PARAM_RESTRICT; }
+        else if w == "_Atomic" { flags = flags | PARAM_ATOMIC; }
+        else if w == "static" {
+          if (flags & PARAM_STATIC) != 0 { p_err(p, peek(p), "duplicate static array bound"); }
+          flags = flags | PARAM_STATIC;
         } else { break; }
+        adv(p);
+      }
+      if (flags & PARAM_STATIC) != 0 and (is_tok(p, "]") or (is_tok(p, "*") and peek_at(p, 1).text == "]")) {
+        p_err(p, peek(p), "static array parameter needs a minimum size");
       }
       if eat(p, "]") {
-        sufs.push(SufArray(0, false, false, -1));
+        sufs.push(SufArray(0, false, false, -1, flags));
       } else if is_tok(p, "*") and peek_at(p, 1).text == "]" {
         // `[*]`: a variable length array of unspecified size (§6.7.6.2p4).
         let st = adv(p);
@@ -1896,7 +1943,7 @@ fn parse_suffixes(p: Parser, sufs: List[DeclSuffix], initial: AttrInfo) -> AttrI
         if len(p.proto_stack) == 0 {
           p_err(p, st, "star modifier used outside of a function prototype");
         }
-        sufs.push(SufArray(0, false, true, -1));
+        sufs.push(SufArray(0, false, true, -1, flags));
       } else {
         let et = peek(p);
         let e = parse_assign_expr(p);
@@ -1905,10 +1952,10 @@ fn parse_suffixes(p: Parser, sufs: List[DeclSuffix], initial: AttrInfo) -> AttrI
         if cv.ok and not cv.is_addr and not cv.is_float {
           if cv.iv < 0 or (is_int128(expr_ty(e)) and cv.hi != 0) {
             p_err(p, et, "array size is negative or too large");
-            sufs.push(SufArray(1, true, false, -1));
-          } else { sufs.push(SufArray(cv.iv, true, false, -1)); }
+            sufs.push(SufArray(1, true, false, -1, flags));
+          } else { sufs.push(SufArray(cv.iv, true, false, -1, flags)); }
         } else {
-          sufs.push(SufArray(0, false, true, vla_bound_var(p, et, e)));
+          sufs.push(SufArray(0, false, true, vla_bound_var(p, et, e), flags));
         }
       }
     } else if eat(p, "(") {
@@ -1954,7 +2001,7 @@ fn parse_param_list(p: Parser) -> DeclSuffix {
         break;
       }
       let pds = parse_decl_specs(p);
-      let pdr = parse_declarator(p, pds.ty, true);
+      let pdr = parse_declarator(p, pds.ty, true, true);
       let pa = parse_gnu_attrs(p, pdr.attrs);
       if pds.ms_abi or pa.ms_abi { pdr.ty = with_ms_abi(pdr.ty); }
       let adj = parameter_type(pdr.ty);
@@ -2003,7 +2050,7 @@ fn is_grouped_declarator(p: Parser, allow_abstract: bool) -> bool {
   // `(` followed by a non-keyword, non-typedef identifier is a parenthesized declarator `(name)`
   match nxt.kind {
     TkIdent => {
-      if spec::keyword_role(nxt.text) == 0 and not is_typedef_name(p, nxt.text) {
+      if ordinary_name(p, nxt.text) and not is_typedef_name(p, nxt.text) {
         return true;
       }
     }
@@ -2028,7 +2075,7 @@ fn subst_placeholder(t: CType, repl: CType) -> CType {
 
 // Declaration attributes can appear between pointer qualifiers and the
 // identifier, including inside a parenthesized declarator.
-fn parse_declarator(p: Parser, base: CType, allow_abstract: bool) -> DeclResult {
+fn parse_declarator(p: Parser, base: CType, allow_abstract: bool, parameter: bool) -> DeclResult {
   var leading = p.no_attrs;
   // Each group is a type constructor with a hole for its enclosing
   // declarator. Keep the levels outermost first. Replacing the hole in
@@ -2074,7 +2121,7 @@ fn parse_declarator(p: Parser, base: CType, allow_abstract: bool) -> DeclResult 
   let t = peek(p);
   match t.kind {
     TkIdent => {
-      if not spec::is_keyword(t.text) or extended_float_name(t.text) {
+      if ordinary_name(p, t.text) or extended_float_name(t.text) {
         name = adv(p).text;
       }
     }
@@ -2087,6 +2134,7 @@ fn parse_declarator(p: Parser, base: CType, allow_abstract: bool) -> DeclResult 
   var depth = len(levels);
   var final_ty = ptr_ty;
   var array = false;
+  var param_flags = 0;
   while true {
     var sufs = p.no_suffixes;
     if is_tok(p, "[") or is_tok(p, "(") {
@@ -2096,7 +2144,14 @@ fn parse_declarator(p: Parser, base: CType, allow_abstract: bool) -> DeclResult 
     // In T (*f(params))[N] the first (innermost) parameters belong to f.
     for s in sufs {
       match s {
-        SufArray(_, _, _, _) => { array = true; }
+        SufArray(_, _, _, _, flags) => {
+          if flags != 0 {
+            if not parameter or array or params_pos >= 0 {
+              p_err(p, t, "array qualifiers require the outermost dimension of a parameter");
+            } else { param_flags = flags; }
+          }
+          array = true;
+        }
         SufFunc(_, _, kr, ppos, hv) => {
           if params_pos < 0 { is_kr = kr; params_pos = ppos; params_have_vla = hv; }
         }
@@ -2111,8 +2166,16 @@ fn parse_declarator(p: Parser, base: CType, allow_abstract: bool) -> DeclResult 
     levels[depth] = final_ty;
   }
   for level in levels { final_ty = subst_placeholder(level, final_ty); }
-  if array and checked_array_size(p.env, final_ty, object_limit(p.env)) < 0 {
+  if (array or params_pos >= 0) and declarator_size(p, t, final_ty, object_limit(p.env)) < 0 {
     p_err(p, t, "array is too large");
+  }
+  if param_flags != 0 {
+    if not is_array_ty(final_ty) {
+      p_err(p, t, "array qualifiers require the outermost dimension of a parameter");
+    } else {
+      final_ty = add_quals(decay(final_ty), (param_flags & PARAM_CONST) != 0, (param_flags & PARAM_VOLATILE) != 0,
+                           (param_flags & PARAM_RESTRICT) != 0, (param_flags & PARAM_ATOMIC) != 0);
+    }
   }
   let ms = leading.ms_abi;
   DeclResult {
@@ -2137,7 +2200,7 @@ fn parse_unevaluated_type_name(p: Parser) -> CType {
 
 fn abstract_type(p: Parser, ds: DeclSpecs) -> CType {
   if not p.in_func { p.file_type_names += 1; }
-  let dr = parse_declarator(p, ds.ty, true);
+  let dr = parse_declarator(p, ds.ty, true, false);
   if not p.in_func { p.file_type_names -= 1; }
   if ds.ms_abi { with_ms_abi(dr.ty) } else { dr.ty }
 }
@@ -3080,6 +3143,42 @@ fn parse_cond_expr(p: Parser) -> Expr {
   ECond(c, implicit_cast(p.env, yes, ty), implicit_cast(p.env, no, ty), ty, ln)
 }
 
+// A conditional pointer combines the qualifiers of both targets.
+// For arrays they live on the element. Since C23 those qualifiers
+// also carry over when the other operand points to void.
+fn conditional_quals(t: CType, source: CType) -> CType {
+  match source {
+    TyQual(inner, c, v, r, _, _, _) => add_quals(conditional_quals(t, inner), c, v, r and is_ptr_ty(t), false)
+    _ => t
+  }
+}
+
+fn conditional_target(env: TypeEnv, a: CType, b: CType) -> CType {
+  if is_void_ty(a) or is_void_ty(b) {
+    var other = if is_void_ty(a) { b } else { a };
+    if env.c23 {
+      while is_array_ty(other) { other = pointee_of(decay(other)); }
+    }
+    return conditional_quals(if is_void_ty(a) { a } else { b }, other);
+  }
+  if let TyArray(ax, n, fixed, dyn, id) = unqual(a) {
+    if let TyArray(bx, m, known, vla, vid) = unqual(b) {
+      let elem = conditional_target(env, ax, bx);
+      if is_void_ty(elem) { return elem; }
+      // A constant bound takes precedence over a variable bound.
+      // Either takes precedence over an incomplete array.
+      if not fixed and (known or (vla and not dyn)) {
+        return TyArray(elem, m, known, vla, vid);
+      }
+      return TyArray(elem, n, fixed, dyn, id);
+    }
+  }
+  if is_atomic_ty(a) != is_atomic_ty(b) or not types_compat(env, unqual(a), unqual(b)) {
+    return in_segment(TyVoid, segment_of(a));
+  }
+  conditional_quals(a, b)
+}
+
 fn cond_result_type(p: Parser, a: Expr, b: Expr) -> CType {
   let env = p.env;
   let ta = arithmetic_input(a);
@@ -3100,9 +3199,10 @@ fn cond_result_type(p: Parser, a: Expr, b: Expr) -> CType {
     if segment_of(pointee_of(ta)) != segment_of(pointee_of(tb)) {
       p_err(p, peek(p), "incompatible address spaces in conditional expression");
     }
-    if is_void_ty(pointee_of(ta)) { return ta; }
-    if is_void_ty(pointee_of(tb)) { return tb; }
-    return ta;
+    let left = pointee_of(ta);
+    let right = pointee_of(tb);
+    if loom::same?(left, right) { return ta; }
+    return TyPtr(conditional_target(env, left, right));
   }
   ta
 }
@@ -5782,7 +5882,7 @@ fn parse_local_decl(p: Parser, out: List[Stmt]) {
   if eat(p, ";") { take_vla_inits(p, vmark, out); return; }
   loop {
     let dt = peek(p);
-    let dr = parse_declarator(p, ds.ty, false);
+    let dr = parse_declarator(p, ds.ty, false, false);
     var attrs = parse_gnu_attrs(p, dr.attrs);
     if ds.ms_abi or attrs.ms_abi { dr.ty = with_ms_abi(dr.ty); }
     if attrs.mode != "" { dr.ty = mode_type(p, dr.ty, attrs.mode); }
@@ -5907,7 +6007,7 @@ fn parse_local_decl(p: Parser, out: List[Stmt]) {
       // C11 §6.2.1p7: declarator is in scope before its initializer
       cur_scope(p).syms.put(dr.name, SymVar(vid, local_name, false, false, false, vty));
       if is_tok(p, "=") and is_vla {
-        if p.env.c23 and peek_at(p, 1).text == "\{" and peek_at(p, 2).text == "}" {
+        if peek_at(p, 1).text == "\{" and peek_at(p, 2).text == "}" {
           adv(p); adv(p); adv(p);
           lv.auto_fill = 0;
           has_init = true;
@@ -6528,7 +6628,7 @@ fn old_style_params(p: Parser, incoming: List[ParamType], entry: List[Stmt]) {
     let ds = parse_decl_specs(p);
     loop {
       let t = peek(p);
-      let dr = parse_declarator(p, ds.ty, false);
+      let dr = parse_declarator(p, ds.ty, false, true);
       parse_gnu_attrs(p, dr.attrs);
       take_vla_inits(p, vmark, entry);
       let name = dr.name;
@@ -6768,7 +6868,7 @@ fn parse_external_decl(p: Parser) {
   var first = true;
   loop {
     let dt = peek(p);
-    let dr = parse_declarator(p, ds.ty, false);
+    let dr = parse_declarator(p, ds.ty, false, false);
     var attrs = parse_gnu_attrs(p, dr.attrs);
     if ds.ms_abi or attrs.ms_abi { dr.ty = with_ms_abi(dr.ty); }
     if attrs.mode != "" { dr.ty = mode_type(p, dr.ty, attrs.mode); }

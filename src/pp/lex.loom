@@ -377,7 +377,7 @@ fn tokenize_source(raw: Text, file: Text, mode: LexMode, system: bool, errors: O
         let ch = src[i];
         if (ch == 'e' or ch == 'E' or (not mode.strict_pre_c99 and (ch == 'p' or ch == 'P'))) and i + 1 < n and (src[i + 1] == '+' or src[i + 1] == '-') {
           i += 2;
-        } else if ch == '\'' and i + 1 < n and is_alnum(src[i+1]) {
+        } else if mode.c23 and ch == '\'' and i + 1 < n and is_alnum(src[i+1]) {
           // The separator and following digit or identifier character
           // form one extension of the pp-number, even for e and p.
           i += 2;

@@ -467,6 +467,11 @@ def test_dialects():
             cc = run_cmd([STOGIR_CC, "-std=" + std, "-O2", src, "-o", exe])
             if cc.returncode or run_cmd([exe]).returncode:
                 return False, f"FAIL preprocessing token boundaries in {std} {cc.stderr}"
+        src = os.path.join(TESTS_DIR, "cmdline", "array_qualifiers.c")
+        for std in ("c11", "gnu11", "c17", "c23", "gnu23"):
+            cc = run_cmd([STOGIR_CC, "-std=" + std, "-O2", src, "-o", exe])
+            if cc.returncode or run_cmd([exe]).returncode:
+                return False, f"FAIL array parameters and conditional types in {std} {cc.stderr}"
         src = os.path.join(TESTS_DIR, "cmdline", "float_versions.c")
         for std in ("c90", "c99", "c11", "c17", "c23"):
             cc = run_cmd([STOGIR_CC, "-std=" + std, "-fsyntax-only", src])
