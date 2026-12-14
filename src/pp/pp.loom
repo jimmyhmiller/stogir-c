@@ -84,6 +84,7 @@ record PpState {
   output: List[Token],
   user_deps_seen: Map[Text, bool],
   pragma_once: Map[Text, bool],
+  renamed: bool,
   include_guards: Map[Text, Text], // file_path -> guard macro name (MI optimization)
   file_toks: Map[Text, List[Token]], // file_path -> cached lexed token stream
   header_cache: Map[Text, FoundHeader],
@@ -332,6 +333,7 @@ fn pp_init(cfg: PpConfig) -> PpState {
     output: List[Token](),
     user_deps_seen: Map[Text, bool](),
     pragma_once: Map[Text, bool](),
+    renamed: false,
     include_guards: Map[Text, Text](),
     file_toks: Map[Text, List[Token]](),
     header_cache: Map[Text, FoundHeader](),
@@ -1110,6 +1112,9 @@ fn expand_into(st: PpState, input: List[Token], start: i64, end: i64, out: List[
               let ptxt = loom::finish_text(pb);
               let ptoks = tokenize(ptxt, t.file, st.cfg.lex, false);
               pragma_macro(st, ptoks, 0, len(ptoks));
+              if len(ptoks) > 0 and ptoks[0].text == "redefine_extname" {
+                pragma_extname(st, ptoks, 1, len(ptoks), t.file, t.line, out, depth + 1);
+              }
               let maybe_pack = check_pragma_pack(ptoks, t.file, t.line);
               if let Some(pt) = maybe_pack { out.push(pt); }
               if let Some(vt) = check_pragma_visibility(ptoks, t.file, t.line) { out.push(vt); }
@@ -1264,6 +1269,7 @@ fn keep_token(keep: Keep, t: Token, hide: List[i64]) -> Token {
     TkEof => TkEof
     TkPragmaPack(x) => TkPragmaPack(keep_text(keep, x))
     TkPragmaVis(x) => TkPragmaVis(keep_text(keep, x))
+    TkPragmaName(x, y) => TkPragmaName(keep_text(keep, x), keep_text(keep, y))
   };
   mk_tok_h(kind, keep_text(keep, t.text), keep_text(keep, t.file), t.line, t.bol, t.has_space, hide)
 }
@@ -1387,6 +1393,21 @@ fn check_pragma_pack(toks: List[Token], file: Text, line: i64) -> Option[Token] 
 
 // `#pragma GCC visibility push(V)` and `pop`: a synthetic token carrying V, or
 // "" for pop. Another GCC visibility pragma is an error, as GCC makes it one.
+// Expand the names just like a normal pragma argument. Preserve the
+// directive in -E output so a second invocation makes the same choice.
+fn pragma_extname(st: PpState, toks: List[Token], start: i64, end: i64,
+                  file: Text, line: i64, out: List[Token], depth: i64) {
+  let exp = List[Token]();
+  expand_into(st, toks, start, end, exp, List[Token](), depth, false);
+  if len(exp) < 2 { return; }
+  match exp[0].kind { TkIdent => {}, _ => return }
+  match exp[1].kind { TkIdent => {}, _ => return }
+  let a = exp[0].text;
+  let b = exp[1].text;
+  st.renamed = true;
+  out.push(mk_tok(TkPragmaName(a, b), "#pragma redefine_extname {a} {b}", file, line, false, false));
+}
+
 fn check_pragma_visibility(toks: List[Token], file: Text, line: i64) -> Option[Token] {
   // The pragma's tokens, without the end a tokenized _Pragma string has.
   var n = 0;
@@ -2476,6 +2497,8 @@ fn preprocess_tokens(st: PpState, toks: List[Token], file: Text, dir_idx: i64, s
           if let Some(pt) = check_pragma_pack(exp, file, line_num) {
             out.push(pt);
           }
+        } else if dlen >= 2 and toks[dstart + 1].text == "redefine_extname" {
+          pragma_extname(st, toks, dstart + 2, dend, file, line_num, out, 0);
         } else if dlen >= 2 and toks[dstart + 1].text == "GCC" {
           if dlen >= 3 and toks[dstart + 2].text == "system_header" and st.include_depth > 0 {
             system = true;
@@ -2777,13 +2800,14 @@ fn preprocess_file(cfg: PpConfig, path: Text) -> PpResult {
       }
     }
     defs.push(mk_tok(TkEof, "", path, 1, true, false));
-    return PpResult { formatted: None, tokens: defs, errors: st.errors, deps: st.deps };
+    return PpResult { renamed: st.renamed, formatted: None, tokens: defs, errors: st.errors, deps: st.deps };
   }
   all.push(mk_tok(TkEof, "", path, 1, true, false));
-  PpResult { formatted: formatted, tokens: all, errors: st.errors, deps: st.deps }
+  PpResult { renamed: st.renamed, formatted: formatted, tokens: all, errors: st.errors, deps: st.deps }
 }
 
 record PpResult {
+  renamed: bool,
   // For assembler input only, when the main file could be formatted directly.
   formatted: Option[Text],
   deps: List[Text],
@@ -2801,7 +2825,7 @@ fn format_pp_output(pp: PpResult) -> Text {
       TkEof => break
       TkPragmaPack(_) => {}
       TkPragmaVis(_) => {}
-      TkDirective => {
+      TkDirective | TkPragmaName(_, _) => {
         if not line_start { loom::add_byte(b, '\n'); }
         loom::add_text(b, spelling(t));
         loom::add_byte(b, '\n');

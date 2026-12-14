@@ -1086,6 +1086,32 @@ def test_multi_tu():
     return True, "PASS multi_tu (separate TUs, static isolation, #pragma once, -O0 & -O2)"
 
 
+def test_external_names():
+    """Check linkage across declarations and a separate preprocessing step."""
+    directory = os.path.join(TESTS_DIR, "extname")
+    src = os.path.join(directory, "external.c")
+    other = os.path.join(directory, "other.c")
+    with tempfile.TemporaryDirectory() as td:
+        pp = os.path.join(td, "external.i")
+        exe = os.path.join(td, "names")
+        result = run_cmd([STOGIR_CC, "-E", "-P", src, "-o", pp])
+        if result.returncode:
+            return False, f"FAIL redefine_extname preprocessing\n{result.stderr}"
+        for unit in (src, pp):
+            for opt in ("-O0", "-O2"):
+                result = run_cmd([STOGIR_CC, opt, unit, other, "-o", exe])
+                if result.returncode:
+                    return False, f"FAIL redefine_extname link {unit} {opt}\n{result.stderr}"
+                result = run_cmd([exe])
+                if result.returncode:
+                    return False, f"FAIL redefine_extname {unit} {opt} returned {result.returncode}"
+                if opt == "-O0":
+                    symbols = run_cmd(["nm", exe])
+                    if symbols.returncode or "ignored_private" in symbols.stdout:
+                        return False, f"FAIL redefine_extname static object {unit}\n{symbols.stderr}"
+    return True, "PASS #pragma redefine_extname, _Pragma and explicit assembler labels"
+
+
 def test_constexpr():
     """Exercise C23 named constants, storage, linkage and diagnostic locations."""
     directory = os.path.join(TESTS_DIR, "constexpr")
@@ -2147,7 +2173,7 @@ def main():
             test_unsigned_division, test_narrow_arithmetic, test_rotates, test_membership,
             test_x86_kernel_flags, test_kernel_masks, test_kernel_index, test_kernel_branches,
             test_trace_pc, test_fortify, test_stdin_deps, test_make_deps, test_debug_info, test_fenv,
-            test_constexpr, test_errors,
+            test_external_names, test_constexpr, test_errors,
         ):
             ok, msg = extra()
             print(msg)

@@ -280,7 +280,7 @@ fn compile_input(cfg: PpConfig, inp: Text, env: TypeEnv, obj_file: Text, deps: D
   if len(pr.errors) > 0 { return false; }
   let t1 = if do_time { be::now_us() } else { 0 };
 
-  let tu = parse_unit(pr.tokens, env, base_name(inp));
+  let tu = parse_unit(pr.tokens, env, base_name(inp), pr.renamed);
   for err in tu.errors { be::write_stderr(err); }
   if len(tu.errors) > 0 { return false; }
   let t2 = if do_time { be::now_us() } else { 0 };
@@ -1049,6 +1049,7 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
     macros.push("#define __GNUC_MINOR__ {parts[1]}");
     macros.push("#define __GNUC_PATCHLEVEL__ {parts[2]}");
   }
+  macros.push("#define __PRAGMA_REDEFINE_EXTNAME 1");
   if spec::target_x64(target) { macros.push("#define __GCC_ASM_FLAG_OUTPUTS__ 1"); }
   if cf_protection != 0 {
     if not spec::target_x64(target) or spec::target_macos(target) or code_bits == 16 {

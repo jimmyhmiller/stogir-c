@@ -17,6 +17,7 @@ data TokKind {
   TkDigraph(spelling: Text),
   TkDirective, // directive in -E -dD or -E -dM output only
   TkPragmaPack(arg: Text), // internal synthetic token emitted for `#pragma pack(...)`
+  TkPragmaName(symbol: Text, replacement: Text), // #pragma redefine_extname
   TkPragmaVis(arg: Text),  // internal synthetic token for `#pragma GCC visibility push(V)` ("V") or `pop` ("")
 }
 

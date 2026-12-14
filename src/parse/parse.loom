@@ -104,6 +104,7 @@ record PendingJump {
 }
 
 record Parser {
+  external_names: Option[Map[Text, Text]],
   tag_definitions: i64,
   defining_constant: Text,
   // Read-only empty values. A declaration with no attributes, grouping
@@ -193,6 +194,7 @@ fn new_parser(toks: List[Token], env: TypeEnv) -> Parser {
   let scopes = List[Scope]();
   scopes.push(new_scope());
   let p = Parser {
+    external_names: None,
     tag_definitions: 0, defining_constant: "",
     no_attrs: empty_attrs(), no_levels: List[CType](), no_suffixes: List[DeclSuffix](),
     nested: nest::empty(),
@@ -4398,7 +4400,7 @@ fn parse_primary_expr(p: Parser) -> Expr {
           return EVar(w, -1, true, true, false, TyFunc(TyPtr(TyVoid), ps, false, false, false), t.line);
         }
         let fty = TyFunc(TyInt, List[ParamType](), true, true, false);
-        return EVar(w, -1, true, true, false, fty, t.line);
+        return EVar(external_spelling(p, w, "", SC_EXTERN), -1, true, true, false, fty, t.line);
       }
       p_err(p, t, "undeclared identifier '{w}'");
       EInt(0, TyInt, t.line)
@@ -6113,6 +6115,26 @@ fn label_table(name: Text, ty: CType, items: List[InitItem]) -> Option[LabelTabl
   Some(LabelTable { name: name, entries: entries, references: 0, jumps: 0 })
 }
 
+fn external_spelling(p: Parser, name: Text, label: Text, storage: i64) -> Text {
+  if storage == SC_TYPEDEF or storage == SC_REGISTER { return name; }
+  // An explicit assembler label takes precedence and remains in effect
+  // when a later declaration or definition does not repeat it.
+  if label != "" {
+    if let None = p.external_names { p.external_names = Some(Map[Text, Text]()); }
+    if let Some(names) = p.external_names { names.put(name, label); }
+    return label;
+  }
+  if let Some(names) = p.external_names {
+    if let Some(renamed) = names.find(name) {
+      if let Some(SymVar(_, prior, true, _, _, _)) = p.scopes[0].syms.find(name) {
+        return prior;
+      }
+      if storage != SC_STATIC { return renamed; }
+    }
+  }
+  name
+}
+
 fn parse_local_decl(p: Parser, out: List[Stmt]) {
   let ln = peek(p).line;
   let vmark = len(p.vla_inits);
@@ -6156,7 +6178,7 @@ fn parse_local_decl(p: Parser, out: List[Stmt]) {
       if is_vm_ty(p.env, dr.ty) {
         p_err(p, dt, "variably modified type '{type_name(p.env, dr.ty)}' cannot have 'extern' linkage");
       }
-      let sym_nm = if attrs.asm_name != "" { attrs.asm_name } else { dr.name };
+      let sym_nm = external_spelling(p, dr.name, attrs.asm_name, ds.storage);
       if al > 0 and is_func_ty(dr.ty) {
         attrs = writable_attrs(p, attrs);
         attrs.symbol.function_alignment = al;
@@ -7136,7 +7158,7 @@ fn parse_external_decl(p: Parser) {
       if not ds.infer { dr.ty = constexpr_type(p, dt, dr.ty); }
     }
     if ds.storage == SC_TYPEDEF { mark_transparent(p, attrs, dr.ty); }
-    let sym_nm = if attrs.asm_name != "" { attrs.asm_name } else { dr.name };
+    let sym_nm = external_spelling(p, dr.name, attrs.asm_name, ds.storage);
     let al = if attrs.align > ds.explicit_align { attrs.align } else { ds.explicit_align };
     if ds.storage != SC_TYPEDEF and dr.name != "" {
       if al > 0 and is_func_ty(dr.ty) {
@@ -7303,7 +7325,7 @@ fn check_resolvers(p: Parser) {
   }
 }
 
-fn parse_unit(toks: List[Token], env: TypeEnv, filename: Text) -> TransUnit {
+fn parse_unit(toks: List[Token], env: TypeEnv, filename: Text, renamed: bool) -> TransUnit {
   // Do this after preprocessing, so identifiers in # and ## operands
   // keep their spelling. Prior dialects can still use these names.
   if env.c23 {
@@ -7317,6 +7339,24 @@ fn parse_unit(toks: List[Token], env: TypeEnv, filename: Text) -> TransUnit {
     }
   }
   let p = new_parser(toks, env);
+  // The directive can follow a declaration and even a reference to it.
+  // Collect the external spellings before binding any declarations.
+  if renamed {
+    let names = Map[Text, Text]();
+    var kept = 0;
+    for i in 0..len(toks) {
+      let t = toks[i];
+      match t.kind {
+        TkPragmaName(a, b) => { if not names.has?(a) { names.put(a, b); } }
+        _ => {
+          if i != kept { toks[kept] = t; }
+          kept += 1;
+        }
+      }
+    }
+    while len(toks) > kept { toks.pop(); }
+    p.external_names = Some(names);
+  }
   while not at_eof(p) {
     let before = p.pos;
     parse_external_decl(p);
