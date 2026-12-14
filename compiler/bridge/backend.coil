@@ -617,9 +617,9 @@
     0))
 
 (defn read-file [(path String)] (-> String)
-  (match (fs/read-file (malloc-allocator) path)
-    (Ok [bytes] (cast String bytes))
-    (Err [_] "")))
+  (match (loom/read-file-whole path)
+    (Some [text] text)
+    (None [] "")))
 
 (defn write-text-file [(path String) (content String)] (-> bool)
   (match (fs/write-file (malloc-allocator) path (cast (slice u8) content))

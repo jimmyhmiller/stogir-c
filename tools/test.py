@@ -364,6 +364,31 @@ def test_macro_dumps():
     return True, "PASS macro dumps, macro-only headers and include queries"
 
 
+def test_physical_lines():
+    """Normalize trigraphs and line endings before removing a physical line."""
+    cases = [
+        (b"??=define VAL 38??/\r\n9\r\nVAL __LINE__\rnext __LINE__\r\n", b"389 3 next 4"),
+        (b"alpha\\\rbravo __LINE__\ncharlie??/\ndelta __LINE__\r\n", b"alphabravo 2 charliedelta 4"),
+        (b'"??=??(??)??!??<??>??-??\'" __LINE__\n', b'"#[]|{}~^" 1'),
+        (b'"????!??x" __LINE__\r\n', b'"??|??x" 1'),
+        (b'"?\\\n?=" __LINE__\n', b'"??=" 2'),
+        (b"A\\\r\n??/\rB\\\nC __LINE__\n", b"ABC 4"),
+        (b"//aa??/\r\nbb\r\nword __LINE__\r", b"word 3"),
+        (b" " * 65534 + b"X??/\r\nY __LINE__\n", b"XY 2"),
+        (b'"??x" __LINE__\n', b'"??x" 1'),
+    ]
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "lines.c")
+        for data, expected in cases:
+            with open(src, "wb") as f:
+                f.write(data)
+            p = subprocess.run([STOGIR_CC, "-std=c11", "-E", "-P", src],
+                               env=ENV, capture_output=True, timeout=30)
+            if p.returncode or p.stdout.split() != expected.split():
+                return False, f"FAIL physical lines {data[-80:]!r}: {p.stdout[:160]!r} {p.stderr[:160]!r}"
+    return True, "PASS trigraphs, mixed physical line endings and line splicing"
+
+
 def test_large_macros():
     """Cross multiple expansion batches with nested macros still on the rescan stack."""
     with tempfile.TemporaryDirectory() as td:
@@ -1368,7 +1393,7 @@ def main():
     if len(sys.argv) <= 1:
         for extra in (
             test_abi_crosslink, test_array_abi, test_half_abi, test_multi_tu, test_cmdline_macros, test_dialects,
-            test_builtin_flags, test_macro_dumps, test_large_macros, test_translation_limits,
+            test_builtin_flags, test_macro_dumps, test_physical_lines, test_large_macros, test_translation_limits,
             test_source_locations, test_asm_preprocessor, test_assembly, test_link_order, test_visibility,
             test_x64_elf_cross, test_ifunc, test_elf_tls, test_gnu_functions, test_i386, test_i386_hosted,
             test_sse, test_flexible_sizes, test_unsigned_streams, test_unsigned_division, test_narrow_arithmetic,

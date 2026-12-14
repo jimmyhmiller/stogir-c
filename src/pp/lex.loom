@@ -113,94 +113,73 @@ fn hex_val(c: u8) -> i64 {
   0
 }
 
-// Phase 1: Normalize \r\n -> \n and translate C11 trigraphs (5.2.1.1)
-fn phase1_normalize(src: Text) -> Text {
-  let n = len(src);
-  let out = loom::text_builder();
-  var i = 0;
-  while i < n {
-    let c = src[i];
-    if c == '\r' {
-      loom::add_byte(out, '\n');
-      if i + 1 < n and src[i + 1] == '\n' { i += 2; } else { i += 1; }
-    } else if c == '?' and i + 2 < n and src[i + 1] == '?' {
-      let t = src[i + 2];
-      let repl = match t {
-        '=' => '#'
-        '/' => '\\'
-        '\'' => '^'
-        '(' => '['
-        ')' => ']'
-        '!' => '|'
-        '<' => '{'
-        '>' => '}'
-        '-' => '~'
-        _ => 0 as u8
-      };
-      if repl != 0 {
-        loom::add_byte(out, repl);
-        i += 3;
-      } else {
-        loom::add_byte(out, c);
-        i += 1;
-      }
-    } else {
-      loom::add_byte(out, c);
-      i += 1;
-    }
+// Phase 1. A pair of question marks only changes the input when
+// the third byte completes one of the nine C trigraphs.
+fn trigraph(t: u8) -> u8 {
+  match t {
+    '=' => '#'
+    '/' => '\\'
+    '\'' => '^'
+    '(' => '['
+    ')' => ']'
+    '!' => '|'
+    '<' => '{'
+    '>' => '}'
+    '-' => '~'
+    _ => 0 as u8
   }
-  loom::finish_text(out)
 }
 
-// Phase 2: Fast zero-copy / sparse backslash-newline splicing.
-// Only copies when raw actually contains \r, trigraph ??, or \\\n.
 record Spliced {
   text: Text,
-  splice_pos: List[i64], // output byte offsets where a \\\n was removed
+  splice_pos: List[i64], // output byte offsets of removed physical lines
 }
 
-fn phase2_splice(raw: Text) -> Spliced {
-  let rn = len(raw);
-  var has_cr_or_tri = false;
-  var has_bs_nl = false;
-  var k = 0;
-  while k < rn {
-    let b = raw[k];
-    if b == '\r' {
-      has_cr_or_tri = true;
-    } else if b == '?' and k + 2 < rn and raw[k + 1] == '?' {
-      has_cr_or_tri = true;
-    } else if b == '\\' and k + 1 < rn and raw[k + 1] == '\n' {
-      has_bs_nl = true;
-    }
-    k += 1;
-  }
-  let splice_pos = List[i64]();
-  if not has_cr_or_tri and not has_bs_nl {
-    return Spliced { text: raw, splice_pos: splice_pos };
-  }
-  let src = if has_cr_or_tri { phase1_normalize(raw) } else { raw };
+// Scan unchanged runs without allocating or writing any bytes.
+fn unchanged_end(src: Text, start: i64) -> i64 {
   let n = len(src);
+  var i = start;
+  while i < n {
+    let c = src[i];
+    if c == '\r' { return i; }
+    if c == '?' and i + 2 < n and src[i + 1] == '?' and trigraph(src[i + 2]) != 0 { return i; }
+    if c == '\\' and i + 1 < n and (src[i + 1] == '\n' or src[i + 1] == '\r') { return i; }
+    i += 1;
+  }
+  n
+}
+
+// Phase 2 must see a backslash made by ??/ and a newline made by CRLF.
+// Scan only the physical input so that splicing cannot form a new trigraph
+// or cause a second splice on a backslash already written to the output.
+fn phase2_splice(raw: Text) -> Spliced {
+  let n = len(raw);
+  let splice_pos = List[i64]();
+  var i = unchanged_end(raw, 0);
+  if i == n { return Spliced { text: raw, splice_pos: splice_pos }; }
   let out = loom::text_builder();
   var out_len = 0;
   var seg = 0;
-  var i = 0;
   while i < n {
-    if src[i] == '\\' and i + 1 < n and src[i + 1] == '\n' {
-      if i > seg {
-        loom::add_text(out, loom::slice_text(src, seg, i));
-        out_len += i - seg;
-      }
-      splice_pos.push(out_len);
-      i += 2;
-      seg = i;
-    } else {
-      i += 1;
+    if i > seg {
+      loom::add_text(out, loom::slice_text(raw, seg, i));
+      out_len += i - seg;
     }
+    let c = raw[i];
+    let byte = if c == '?' { trigraph(raw[i + 2]) } else if c == '\r' { '\n' } else { c };
+    i += if c == '?' { 3 } else { 1 };
+    if c == '\r' and i < n and raw[i] == '\n' { i += 1; }
+    if byte == '\\' and i < n and (raw[i] == '\r' or raw[i] == '\n') {
+      splice_pos.push(out_len);
+      if raw[i] == '\r' and i + 1 < n and raw[i + 1] == '\n' { i += 2; } else { i += 1; }
+    } else {
+      loom::add_byte(out, byte);
+      out_len += 1;
+    }
+    seg = i;
+    i = unchanged_end(raw, seg);
   }
-  if seg < n {
-    loom::add_text(out, loom::slice_text(src, seg, n));
-  }
+  if seg < n { loom::add_text(out, loom::slice_text(raw, seg, n)); }
   Spliced { text: loom::finish_text(out), splice_pos: splice_pos }
 }
 
