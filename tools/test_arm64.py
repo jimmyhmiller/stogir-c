@@ -183,7 +183,8 @@ def main():
                             TESTS / "70_unsigned_division.c", TESTS / "71_narrow_arithmetic.c",
                             TESTS / "72_membership.c", TESTS / "73_counted_loops.c",
                             TESTS / "74_word_factors.c", TESTS / "76_word_masks.c",
-                            TESTS / "77_inline_loops.c", TESTS / "78_byte_loads.c"):
+                            TESTS / "77_inline_loops.c", TESTS / "78_byte_loads.c",
+                            TESTS / "79_byte_updates.c"):
                     run(*cc, opt, src, "-o", src.stem)
                     run(*runner, f"./{src.stem}")
                     print(f"PASS {opt} {src.name}")

@@ -1083,3 +1083,31 @@ fn byte_store(env: TypeEnv, init: Option[Stmt], cond: Expr, step: Option[Expr], 
   let pattern = match low_byte(rhs, index) { Some(v) => v, None => return None };
   Some(ByteStore { index: index, dest: dest, bound: bound, pattern: pattern })
 }
+
+// Count unconditional reads of *p++ in an integer update. Any other
+// side effect or conditional evaluation invalidates the fixed step.
+fn byte_steps(e: Expr, ptr: i64, taken: List[bool]) -> i64 {
+  if not is_integer(expr_ty(e)) { return -1; }
+  match e {
+    EInt(_, _, _) => 0
+    EVar(_, _, _, _, _, _, _) if local(e, taken) >= 0 => 0
+    ECast(x, _, _) | EUnary(_, x, _, _) => byte_steps(x, ptr, taken)
+    EBin(op, x, y, _, _) if op >= BIN_BOR and op <= BIN_MUL => {
+      let a = byte_steps(x, ptr, taken);
+      let b = byte_steps(y, ptr, taken);
+      if a < 0 or b < 0 { -1 } else { a + b }
+    }
+    EDeref(EIncDec(p, true, true, _, _), ty, _) if local(p, taken) == ptr
+        and not is_volatile_ty(ty) and not is_atomic_object_ty(ty) =>
+      match unqual(ty) { TyUChar | TySChar | TyChar => 1, _ => -1 }
+    _ => -1
+  }
+}
+
+fn byte_update(s: Stmt, ptr: i64, taken: List[bool]) -> bool {
+  match single(s) {
+    SExpr(EAssign(lhs, rhs, _, _), _) | SExpr(ECompoundAssign(_, lhs, rhs, _, _, _), _) =>
+      local(lhs, taken) >= 0 and is_integer(expr_ty(lhs)) and byte_steps(rhs, ptr, taken) == 1
+    _ => false
+  }
+}

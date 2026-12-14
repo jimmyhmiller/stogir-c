@@ -364,6 +364,7 @@ def test_loop_flags():
         # copies it. Check both the front end and backend vectorizers.
         for filename, function, op, scalar_count, disable, enable in (
                 ("73_counted_loops.c", "total", "imul", 1, "-fno-unroll-loops", "-funroll-loops"),
+                ("79_byte_updates.c", "parse", "movzbl", 1, "-fno-unroll-loops", "-funroll-loops"),
                 ("78_byte_loads.c", "sum", "paddq", 0, "-fno-vectorize", "-ftree-loop-vectorize"),
                 ("69_word_vectors.c", "mix", "xmm", 0, "-fno-tree-vectorize", "-fvectorize")):
             src = os.path.join(TESTS_DIR, filename)

@@ -2359,6 +2359,41 @@ fn unsigned_unroll_body(lo: Lowerer, s: Stmt) -> bool {
   }
 }
 
+// Consume groups of four bytes before a while (p < end) loop.
+// The original condition and body handle the last zero to three bytes.
+fn byte_prefix(lo: Lowerer, cond: Expr, body: Stmt, one: i64, done: i64) -> bool {
+  if lo.opt < 2 or not lo.env.unroll_loops or lo.env.code_bits != 64 { return false; }
+  if let EBin(op, first, end, _, _) = cond {
+    if op != BIN_LT or not is_ptr_ty(expr_ty(first)) or not is_ptr_ty(expr_ty(end)) { return false; }
+    let ptr = vec::local(first, lo.taken);
+    let bound = vec::local(end, lo.taken);
+    // A single assignment can hide a long expression. Bound its
+    // operations before traversing it or making three extra copies.
+    if ptr < 0 or bound < 0 or ptr == bound or body_cost(lo.tu, body, 12) > 12
+        or not vec::byte_update(body, ptr, lo.taken) { return false; }
+    let u = lo.u;
+    let p = vector_pointer(lo, ptr);
+    let limit = vector_pointer(lo, bound);
+    let bytes = be::op2(u, OP_SUB, T_I64, limit, p, 0, 0);
+    let groups = be::op2(u, OP_AND, T_I64, bytes, be::iconst(u, -4), 0, 0);
+    let stop = be::op2(u, OP_ADD, T_I64, p, groups, 0, 0);
+    let chunk = be::new_block(u);
+    let tail = be::new_block(u);
+    let ordered = be::new_block(u);
+    be::condbr(u, be::op2(u, OP_ICMP, T_I64, p, limit, P_UGE, 0), done, ordered);
+    be::set_block(u, ordered);
+    be::condbr(u, be::op2(u, OP_ICMP, T_I64, groups, be::iconst(u, 0), P_EQ, 0), one, chunk);
+    be::set_block(u, chunk);
+    for k in 0..4 { lower_stmt(lo, body); }
+    let more = be::op2(u, OP_ICMP, T_I64, vector_pointer(lo, ptr), stop, P_NE, 0);
+    be::condbr(u, more, chunk, tail);
+    be::set_block(u, tail);
+    be::condbr(u, be::op2(u, OP_ICMP, T_I64, stop, limit, P_NE, 0), one, done);
+    return true;
+  }
+  false
+}
+
 // Try 4x unrolling for simple counted inner loops at -O2 (both unit-step `i++` and variable-step `j += step`).
 fn try_lower_unrolled_for(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Option[Expr], body: Stmt) -> bool {
   if lo.opt < 2 or stmt_cost(body) > 12 { return false; }
@@ -2775,7 +2810,7 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
       let b_head = be::new_block(u);
       let b_body = be::new_block(u);
       let b_exit = be::new_block(u);
-      be::br(u, b_head);
+      if not byte_prefix(lo, cond, body, b_body, b_exit) { be::br(u, b_head); }
       be::set_block(u, b_head);
       let c = to_bool_cond(lo, cond);
       be::condbr(u, c, b_body, b_exit);
