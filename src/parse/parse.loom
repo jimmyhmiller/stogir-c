@@ -4453,6 +4453,11 @@ fn library_builtin(p: Parser, t: Token, builtin: Text) -> Expr {
         args.push(result);
         if pp::binary_math(stem) or stem == "copysign" or stem == "remquo" or stem == "fma" { args.push(result); }
         if stem == "fma" { args.push(result); }
+        if stem == "sincos" {
+          args.push(TyPtr(result));
+          args.push(TyPtr(result));
+          result = TyVoid;
+        }
         if stem == "modf" { args.push(TyPtr(result)); }
         if stem == "frexp" or stem == "remquo" { args.push(TyPtr(TyInt)); }
         if stem == "ldexp" or stem == "scalbn" or stem == "powi" { args.push(TyInt); }

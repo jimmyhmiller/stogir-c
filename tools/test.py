@@ -1230,6 +1230,7 @@ def test_gnu_functions(flags=()):
             cases.append(("decimal.c", ["-O0", "-O2"]))
             cases.append(("floatn.c", ["-O0", "-O2"]))
             cases.append(("half-math.c", ["-O0", "-O2"]))
+            cases.append(("sincos.c", ["-O0", "-O2"]))
             cases.append(("registers.c", ["-O0", "-O2"]))
             cases.append(("apply.c", ["-O0", "-O2"]))
             cases.append(("instrument.c", ["-O0", "-O2"]))

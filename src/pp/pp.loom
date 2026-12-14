@@ -1745,6 +1745,7 @@ fn math_function(name: Text) -> bool {
 }
 
 fn math_stem(name: Text) -> Text {
+  if name == "sincos" or name == "sincosf" or name == "sincosl" { return "sincos"; }
   if name == "powi" or name == "powif" or name == "powil" { return "powi"; }
   if name == "__powisf2" or name == "__powidf2" or name == "__powixf2" or name == "__powitf2" { return "powi"; }
   if len(name) < 3 or len(name) > 13 { return ""; }
