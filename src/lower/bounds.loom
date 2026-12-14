@@ -15,6 +15,7 @@ record LocalWrite {
 }
 
 record LocalBits {
+  guards: Option[Map[i64, bool]],
   fp_sign: List[i64],
   assignments: List[LocalWrite],
   env: TypeEnv,
@@ -24,7 +25,7 @@ record LocalBits {
   mask: List[i64],
   ones: List[i64],
   ceiling: List[i64],
-  callbacks: Map[i64, Text],
+  symbol_args: Map[i64, Text],
   exact: List[bool],
   seen: List[bool],
   taken: List[bool],
@@ -379,6 +380,15 @@ fn collect(f: LocalBits, s: Stmt) {
     SBlock(items, _) => { for x in items { collect(f, x); } }
     SIf(c, y, n, _) => {
       mark_addr_expr(c, f.taken, f.unknown);
+      if let Some(guards) = f.guards {
+        if let EVar(_, id, false, false, false, _, _) = c {
+          if let Some(take) = guards.find(id) {
+            if take or has_entry(y) { collect(f, y); }
+            if let Some(b) = n { if not take or has_entry(b) { collect(f, b); } }
+            return;
+          }
+        }
+      }
       collect(f, y);
       if let Some(b) = n { collect(f, b); }
     }
@@ -440,14 +450,18 @@ fn order_writes(f: LocalBits, s: Stmt) {
 }
 
 fn analyze(env: TypeEnv, d: FuncDef, written: List[bool]) -> LocalBits {
+  gather(env, d.locals, sequence(env, d.body, written), written, None)
+}
+
+fn gather(env: TypeEnv, locals: List[LocalVar], body: Stmt, written: List[bool], guards: Option[Map[i64, bool]]) -> LocalBits {
   let f = LocalBits {
-    fp_sign: List[i64](),
+    guards: guards, fp_sign: List[i64](),
     unordered: List[bool](), fields: Map[i64, List[InitItem]](),
-    assignments: List[LocalWrite](), env: env, collecting: true, body: sequence(env, d.body, written), locals: d.locals,
-    callbacks: Map[i64, Text](), ceiling: List[i64](), mask: List[i64](), ones: List[i64](), exact: List[bool](), seen: List[bool](), taken: List[bool](), unknown: List[bool](),
+    assignments: List[LocalWrite](), env: env, collecting: true, body: body, locals: locals,
+    symbol_args: Map[i64, Text](), ceiling: List[i64](), mask: List[i64](), ones: List[i64](), exact: List[bool](), seen: List[bool](), taken: List[bool](), unknown: List[bool](),
   };
-  let jumps = has_label(d.body);
-  for x in d.locals {
+  let jumps = has_label(body);
+  for x in locals {
     f.unordered.push(jumps or not written[x.id] or x.is_param);
     f.ceiling.push(-1);
     f.mask.push(-1);
@@ -460,7 +474,7 @@ fn analyze(env: TypeEnv, d: FuncDef, written: List[bool]) -> LocalBits {
   collect(f, f.body);
   if not jumps { order_writes(f, f.body); }
   f.collecting = false;
-  for x in d.locals {
+  for x in locals {
     let id = x.id;
     if f.unknown[id] or f.taken[id] or not f.seen[id] {
       f.ceiling[id] = -1;

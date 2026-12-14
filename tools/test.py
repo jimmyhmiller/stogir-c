@@ -289,6 +289,8 @@ def test_inlining(flags=()):
         return True, "SKIP inline policy (requires Linux x86-64)"
     try:
         check_interposition.check([STOGIR_CC, *flags], [CLANG, *flags])
+        if "-m32" in flags:
+            check_interposition.check_literal([STOGIR_CC, *flags], [CLANG, *flags], "R_386_32")
         if not flags:
             check_sibling_calls.check([STOGIR_CC], [CLANG])
     except (subprocess.SubprocessError, RuntimeError) as exc:

@@ -475,11 +475,40 @@ fn predict_value(f: Frame, e: Expr) -> k::ConstVal {
   k::eval_const(f.env, predict(f, bound_expr(f.env, f.bindings, e)))
 }
 
+// An immutable Boolean can rule out a write even inside a loop.
+// Establish its value from the complete, unpruned set of writes,
+// then collect constants once more with only those guards known.
+fn guard_constants(f: Frame) {
+  var possible = false;
+  for a in f.facts.assignments {
+    if f.facts.unknown[a.id] and not f.facts.taken[a.id] and f.facts.seen[a.id] { possible = true; break; }
+  }
+  if not possible { return; }
+  let guards = Map[i64, bool]();
+  var any = false;
+  for a in f.facts.assignments {
+    let id = a.id;
+    if f.written[id] or f.facts.taken[id] or f.facts.unknown[id] { continue; }
+    if let TyBool = unqual(f.facts.locals[id].ty) {
+      let v = match a.value { Some(x) => predict_value(f, x), None => k::cv_fail() };
+      if v.ok and not v.is_addr and not v.is_float {
+        guards.put(id, v.iv != 0);
+        any = true;
+      }
+    }
+  }
+  if any {
+    let facts = bounds::gather(f.env, f.facts.locals, f.facts.body, f.written, Some(guards));
+    bounds::add_constants(facts, f.bindings);
+  }
+}
+
 // A call result may be known even if the call must still run. A
 // variable initialized by an assignment rather than a declaration can
 // use this information only if all writes agree and it cannot escape.
 fn bind_assignments(f: Frame) {
   bounds::add_constants(f.facts, f.bindings);
+  guard_constants(f);
   let values = Map[i64, i64]();
   let invalid = Map[i64, bool]();
   for a in f.facts.assignments {
@@ -1251,7 +1280,7 @@ fn direct(f: Frame, e: Expr, off: i64) -> Text {
   match e {
     EVar(name, id, true, false, false, _, _) if id <= -16 and off == 0 => name
     EVar(_, id, false, false, false, t, _) if id >= 0 =>
-      if unplaced_parameter(f, id) or f.facts.callbacks.has?(id) or has_runtime_size(f.env, t) or local_alignment(f, id) != 0 { "" } else { mem(f, local_slot(f, id) + off) }
+      if unplaced_parameter(f, id) or f.facts.symbol_args.has?(id) or has_runtime_size(f.env, t) or local_alignment(f, id) != 0 { "" } else { mem(f, local_slot(f, id) + off) }
     EVar(name, _, true, false, false, _, _) if not f.pic and len(name) > 0 and name[0] != '%' => { f.asm.refs.push(name); "{name}{gas::plus_offset(off)}" }
     EMember(base, false, pos, _, _, _, _, _, _, _) => direct(f, base, off + pos)
     EDeref(EBin(14, base, EInt(n, _, _), _, _), ty, _) if is_array_ty(expr_ty(base)) =>
@@ -1489,6 +1518,20 @@ fn load_value(f: Frame, e: Expr) {
   }
   if not scalar_ok(f, t) { return; }
   match e {
+    EVar(name, _, true, false, false, _, _) if f.env.optimized and is_ptr_ty(t)
+        and is_const_ty(t) and segment_of(t) == 0 and not is_volatile_ty(t) => {
+      // A private constant string pointer needs no relocated data slot
+      // unless code takes its address. Use the literal directly.
+      if let Some(g) = f.globals.find(name) {
+        if g.is_static {
+          let v = fold::read(f.env, f.globals, k::cv_addr(name, 0), 0, t);
+          if v.ok and k::cv_is_str(v) {
+            symbol_address(f, string_name(f, k::cv_bytes(v), k::cv_elem_size(v)), v.addend);
+            return;
+          }
+        }
+      }
+    }
     EMember(_, _, _, true, bit, n, _, rev, _, _) if rev or partial_field(f, t, bit, n) => {
       address(f, e, 0);
       read_field(f, t, bit, n, rev);
@@ -2608,7 +2651,7 @@ fn inline_call(f: Frame, name: Text, args: List[Expr], specialized: Option[Stmt]
   let bindings = Map[i64, Expr]();
   let masks = Map[i64, i64]();
   let ones = Map[i64, i64]();
-  let callbacks = Map[i64, Text]();
+  let symbol_args = Map[i64, Text]();
   let limits = Map[i64, i64]();
   let records = Map[i64, k::ConstVal]();
   let start_id = initial_write(def);
@@ -2656,16 +2699,25 @@ fn inline_call(f: Frame, name: Text, args: List[Expr], specialized: Option[Stmt]
       let possible = bounds::possible(f.facts, args[i]);
       if possible != -1 { masks.put(param.id, k::trunc_to_ty(f.env, possible, param.ty)); }
     }
-    // An immutable function argument can be materialized on demand.
-    // A direct inline use then needs no relocation to an unused copy.
-    if not written[param.id] and is_ptr_ty(param.ty) and is_func_ty(pointee_of(param.ty))
+    // Materialize immutable symbol arguments only at a surviving
+    // use. The argument may name a table of callbacks for a feature
+    // compiled out of the inlined callee.
+    if not written[param.id] and is_ptr_ty(param.ty)
         and not is_volatile_ty(param.ty) and not is_atomic_object_ty(param.ty) {
-      let cv = known(f, args[i]);
-      if cv.ok and cv.is_addr and not k::cv_is_str(cv) and cv.addend == 0 {
-        if let Some(cb) = f.defs.find(cv.sym) {
-          if cb.is_static and types_compat(f.env, cb.ty, pointee_of(param.ty)) {
-            callbacks.put(param.id, cb.name);
-            continue;
+      if let EAddr(EVar(sym, _, true, false, false, _, _), _, _) = args[i] {
+        if len(sym) > 0 and sym[0] != '%' and not is_func_ty(pointee_of(param.ty)) {
+          symbol_args.put(param.id, sym);
+          continue;
+        }
+      }
+      if is_func_ty(pointee_of(param.ty)) {
+        let cv = known(f, args[i]);
+        if cv.ok and cv.is_addr and not k::cv_is_str(cv) and cv.addend == 0 {
+          if let Some(cb) = f.defs.find(cv.sym) {
+            if cb.is_static and types_compat(f.env, cb.ty, pointee_of(param.ty)) {
+              symbol_args.put(param.id, cb.name);
+              continue;
+            }
           }
         }
       }
@@ -2743,7 +2795,7 @@ fn inline_call(f: Frame, name: Text, args: List[Expr], specialized: Option[Stmt]
   f.bindings = bindings;
   f.facts = bounds::analyze(f.env, def, written);
   if let Some(body) = specialized { f.facts.body = body; }
-  f.facts.callbacks = callbacks;
+  f.facts.symbol_args = symbol_args;
   for param in def.params {
     if let Some(m) = limits.find(param.id) { f.facts.ceiling[param.id] = m; }
     if let Some(m) = masks.find(param.id) { f.facts.mask[param.id] = m; }
@@ -3664,8 +3716,8 @@ fn expr(f: Frame, e: Expr) {
     EVar(name, _, true, _, _, _, _) if len(name) > 0 and name[0] == '%' => {
       if name != "%eax" { emit(f, "movl {name},%eax"); }
     }
-    EVar(_, id, false, false, false, _, _) if f.facts.callbacks.has?(id) => {
-      if let Some(target) = f.facts.callbacks.find(id) { symbol_address(f, target, 0); }
+    EVar(_, id, false, false, false, _, _) if f.facts.symbol_args.has?(id) => {
+      if let Some(target) = f.facts.symbol_args.find(id) { symbol_address(f, target, 0); }
     }
     EVar(_, _, _, _, _, _, _) | EMember(_, _, _, _, _, _, _, _, _, _) | EDeref(_, _, _) => load_value(f, e)
     EAddr(x, _, _) => address(f, x, 0)
@@ -3749,8 +3801,8 @@ fn expr(f: Frame, e: Expr) {
           }
           if id == -2 or not inline_call(f, name, args, None) { emit_call(f, None, name, variadic, args, t); }
         }
-        EVar(_, id, false, false, false, _, _) if f.facts.callbacks.has?(id) => {
-          if let Some(target) = f.facts.callbacks.find(id) {
+        EVar(_, id, false, false, false, _, _) if f.facts.symbol_args.has?(id) => {
+          if let Some(target) = f.facts.symbol_args.find(id) {
             if not inline_call(f, target, args, None) { emit_call(f, None, target, variadic, args, t); }
           }
         }

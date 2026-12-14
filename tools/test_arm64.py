@@ -181,6 +181,8 @@ def main():
                     run(*runner, f"./{src.stem}")
                     print(f"PASS {opt} {src.name}")
                 if opt == "-O2":
+                    run(*cc, opt, TESTS / "gnu/disabled.c", "-o", "disabled")
+                    run(*runner, "./disabled")
                     for name in ("add32", "sub32", "mul32"):
                         code = run("aarch64-linux-gnu-objdump", "-d", f"--disassemble={name}",
                                    "71_narrow_arithmetic")
