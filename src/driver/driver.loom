@@ -11,23 +11,73 @@ use c.lower *;
 use c.arm_asm as arm_asm;
 use stogir_c.backend as be;
 
-fn write_deps(path: Text, target: Text, src: Text, deps: List[Text]) -> bool {
-  let b = loom::text_builder();
-  loom::add_text(b, "{target}:");
-  // Stdin names no file. Its included headers are still prerequisites.
-  for j in 0..len(deps) + 1 {
-    let d = if j == 0 { src } else { deps[j - 1] };
-    if d == "-" { continue; }
-    loom::add_byte(b, ' ');
-    for i in 0..len(d) {
-      if d[i] == ' ' or d[i] == '#' { loom::add_byte(b, 92 as u8); }
-      if d[i] == '$' { loom::add_byte(b, '$'); }
-      loom::add_byte(b, d[i]);
-    }
+record DepOptions {
+  enabled: bool, only: bool, user_only: bool, phony: bool, generated: bool,
+  file: Text, targets: Text, quoted: Text,
+}
+
+record DepOutput { file: Text, targets: Text, phony: bool }
+
+// GNU Make treats dollar signs, comments and whitespace specially.
+// Backslashes immediately preceding escaped whitespace must be doubled.
+fn make_quote(name: Text) -> Text {
+  var quote = false;
+  for i in 0..len(name) {
+    let c = name[i];
+    if c == ' ' or c == '\t' or c == '#' or c == '$' { quote = true; break; }
   }
-  loom::add_text(b, "\n");
-  if be::write_text_file(path, loom::finish_text(b)) { return true; }
-  be::write_stderr("stogir-cc: cannot write {path}");
+  if not quote { return name; }
+  let b = loom::text_builder();
+  var slashes = 0;
+  for i in 0..len(name) {
+    let c = name[i];
+    if c == ' ' or c == '\t' {
+      for j in 0..(slashes + 1) { loom::add_byte(b, 92 as u8); }
+    } else if c == '#' { loom::add_byte(b, 92 as u8); }
+    else if c == '$' { loom::add_byte(b, '$'); }
+    loom::add_byte(b, c);
+    slashes = if c == 92 { slashes + 1 } else { 0 };
+  }
+  loom::finish_text(b)
+}
+
+// The target is the user's output, never a temporary object for the linker.
+fn dependency_output(d: DepOptions, inp: Text, output: Text, pp: bool, link: bool) -> DepOutput {
+  if not d.enabled { return DepOutput { file: "", targets: "", phony: false }; }
+  let base = base_name(inp);
+  let named = output != "" and output != "-";
+  let obj = if named and not pp { output } else if inp == "-" { inp } else { replace_ext(base, ".o") };
+  // GCC lists the raw -MT operands before the quoted -MQ operands.
+  let target = if d.targets == "" and d.quoted == "" { make_quote(obj) }
+               else if d.targets == "" { d.quoted } else if d.quoted == "" { d.targets }
+               else { "{d.targets} {d.quoted}" };
+  let file = if d.file != "" { d.file } else if d.only { "" }
+             else if named { replace_ext(output, ".d") }
+             else if link { replace_ext("a-{base}", ".d") } else { replace_ext(base, ".d") };
+  DepOutput { file: file, targets: target, phony: d.phony }
+}
+
+fn dependency_rule(d: DepOutput, src: Text, deps: List[Text]) -> Text {
+  let b = loom::text_builder();
+  loom::add_text(b, "{d.targets}:");
+  // Stdin names no file. Its included headers are still prerequisites.
+  if src != "-" { loom::add_text(b, " {make_quote(src)}"); }
+  for h in deps {
+    loom::add_byte(b, ' ');
+    loom::add_text(b, make_quote(h));
+  }
+  if d.phony {
+    for h in deps { loom::add_text(b, "\n{make_quote(h)}:"); }
+  }
+  loom::finish_text(b)
+}
+
+fn write_deps(d: DepOutput, src: Text, deps: List[Text]) -> bool {
+  if d.file == "" { return true; }
+  let rule = dependency_rule(d, src, deps);
+  if d.file == "-" { loom::print_line(rule); return true; }
+  if be::write_text_file(d.file, "{rule}\n") { return true; }
+  be::write_stderr("stogir-cc: cannot write {d.file}");
   false
 }
 
@@ -105,13 +155,13 @@ fn base_name(path: Text) -> Text {
 // for .S as for -E -x assembler-with-cpp. Only assembled text reaches
 // the system assembler. Lowercase .s already contains assembler input.
 fn assemble(cfg: PpConfig, inp: Text, obj: Text, text_only: bool, options: List[Text],
-            deps: Text, dep_target: Text) -> bool {
+            deps: DepOutput) -> bool {
   var file = inp;
   if cfg.assembler_input {
     let pp = preprocess_file(cfg, inp);
     for err in pp.errors { be::write_stderr(err); }
     if len(pp.errors) != 0 { return false; }
-    if deps != "" and not write_deps(deps, if dep_target != "" { dep_target } else { obj }, inp, pp.deps) { return false; }
+    if not write_deps(deps, inp, pp.deps) { return false; }
     let source = format_pp_output(pp);
     if text_only {
       if obj == "-" { loom::print_line(source); return true; }
@@ -221,8 +271,8 @@ fn default_sys_includes(shipped: Text, target: Text, sysroot: Text) -> List[Text
 
 // Only the result code leaves a compilation. Tokens, macro expansions,
 // types and the AST all share the lifetime of this translation unit.
-fn compile_input(cfg: PpConfig, inp: Text, env: TypeEnv, obj_file: Text, dep_file: Text,
-                 dep_target: Text, is_x64: bool, opt: i64, default_vis: i64, syntax_only: bool,
+fn compile_input(cfg: PpConfig, inp: Text, env: TypeEnv, obj_file: Text, deps: DepOutput,
+                 is_x64: bool, opt: i64, default_vis: i64, syntax_only: bool,
                  text_only: bool, no_pic: bool, kernel_model: bool, no_sse: bool, do_time: bool) -> bool {
   let t0 = if do_time { be::now_us() } else { 0 };
   let pr = preprocess_file(cfg, inp);
@@ -235,10 +285,7 @@ fn compile_input(cfg: PpConfig, inp: Text, env: TypeEnv, obj_file: Text, dep_fil
   if len(tu.errors) > 0 { return false; }
   let t2 = if do_time { be::now_us() } else { 0 };
 
-  if dep_file != "" {
-    let dtgt = if dep_target != "" { dep_target } else { obj_file };
-    if not write_deps(dep_file, dtgt, inp, pr.deps) { return false; }
-  }
+  if not write_deps(deps, inp, pr.deps) { return false; }
   if syntax_only { return true; }
 
   let inline_limit = be::env_get("STOGIR_INLINE_LIMIT");
@@ -456,8 +503,8 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
   let as_options = List[Text]();
   var pp_only = false;
   var out_path = "";
-  var dep_file = "";
-  var dep_target = "";
+  let dep = DepOptions { enabled: false, only: false, user_only: false, phony: false,
+                         generated: false, file: "", targets: "", quoted: "" };
   var show_version = false;
   // -fvisibility=: what a definition with external linkage gets when no
   // declaration of it says.
@@ -781,8 +828,12 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
       be::write_stderr("stogir-cc: unsupported option {a}");
       return 1;
     }
-    else if starts_with(a, "-Wp,-MMD,") { dep_file = loom::slice_text(a, 9, len(a)); i += 1; }
-    else if starts_with(a, "-Wp,-MD,") { dep_file = loom::slice_text(a, 8, len(a)); i += 1; }
+    else if starts_with(a, "-Wp,-MMD,") or starts_with(a, "-Wp,-MD,") {
+      dep.enabled = true;
+      dep.user_only = starts_with(a, "-Wp,-MMD,");
+      dep.file = loom::slice_text(a, if dep.user_only { 9 } else { 8 }, len(a));
+      i += 1;
+    }
     else if starts_with(a, "-Wa,") {
       var start = 4;
       for j in 4..(len(a) + 1) {
@@ -837,11 +888,31 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
       link_flags.push(a); link_input.push(-1); i += 1;
     }
     else if starts_with(a, "--target=") { target = loom::slice_text(a, 9, len(a)); i += 1; }
-    // Dependency-file flags (-MF, -MT, -MQ, -MD, -MMD, -MP)
-    else if a == "-MF" and i + 1 < len(args) { dep_file = args[i + 1]; i += 2; }
-    else if a == "-MT" and i + 1 < len(args) { dep_target = args[i + 1]; i += 2; }
-    else if a == "-MQ" and i + 1 < len(args) { dep_target = args[i + 1]; i += 2; }
-    else if a == "-MD" or a == "-MMD" or a == "-MP" or a == "-M" or a == "-MM" { i += 1; }
+    // -M and -MM stop after dependency generation. -MD and -MMD
+    // write a separate rule alongside the ordinary compiler output.
+    else if a == "-M" or a == "-MM" or a == "-MD" or a == "-MMD" {
+      dep.enabled = true;
+      dep.user_only = a == "-MM" or a == "-MMD";
+      if a == "-M" or a == "-MM" { dep.only = true; pp_only = true; }
+      i += 1;
+    }
+    else if a == "-MP" { dep.phony = true; i += 1; }
+    else if a == "-MG" { dep.generated = true; i += 1; }
+    else if starts_with(a, "-MF") or starts_with(a, "-MT") or starts_with(a, "-MQ") {
+      if len(a) == 3 and i + 1 >= len(args) {
+        be::write_stderr("stogir-cc: missing argument to {a}");
+        return 1;
+      }
+      let v = if len(a) > 3 { loom::slice_text(a, 3, len(a)) } else { args[i + 1] };
+      if a[2] == 'F' { dep.file = v; }
+      else if a[2] == 'Q' {
+        let name = make_quote(v);
+        dep.quoted = if dep.quoted == "" { name } else { "{dep.quoted} {name}" };
+      } else {
+        dep.targets = if dep.targets == "" { v } else { "{dep.targets} {v}" };
+      }
+      i += if len(a) == 3 { 2 } else { 1 };
+    }
     // Flags that take a following argument (do not misparse as input files!)
     else if a == "-x" and i + 1 < len(args) { language = args[i + 1]; i += 2; }
     else if starts_with(a, "-x") and len(a) > 2 { language = loom::slice_text(a, 2, len(a)); i += 1; }
@@ -908,6 +979,15 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
 
   if len(inputs) == 0 and link_files == 0 {
     be::write_stderr("stogir-cc: no input files");
+    return 1;
+  }
+
+  if dep.generated and not dep.only {
+    be::write_stderr("stogir-cc: -MG requires -M or -MM");
+    return 1;
+  }
+  if not dep.enabled and (dep.file != "" or dep.targets != "" or dep.quoted != "" or dep.phony) {
+    be::write_stderr("stogir-cc: dependency options require -M, -MM, -MD or -MMD");
     return 1;
   }
 
@@ -1125,6 +1205,8 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
   for m in cmdline_macros { pp_macros.push(m); }
   let strict_pre_c99 = pre_c99 and not starts_with(standard, "gnu");
   let cfg = PpConfig {
+    user_deps: dep.user_only,
+    generated_deps: dep.generated,
     lex: LexMode {
       identifier_escapes: true,
       dollars: dollars != 0,
@@ -1167,8 +1249,10 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
       let before = loom::heap_arena_open!();
       let pr = preprocess_file(cfg, inp);
       for err in pr.errors { be::write_stderr(err); }
-      let ok = len(pr.errors) == 0 and (dep_file == "" or write_deps(dep_file, if dep_target != "" { dep_target } else { out_path }, inp, pr.deps));
-      let text = if ok { format_pp_output(pr) } else { "" };
+      let deps = dependency_output(dep, inp, out_path, true, false);
+      let ok = len(pr.errors) == 0 and write_deps(deps, inp, pr.deps);
+      let text = if not ok { "" } else if not dep.only { format_pp_output(pr) }
+                 else if deps.file != "" { "" } else { "{dependency_rule(deps, inp, pr.deps)}\n" };
       let temp = loom::heap_arena_close!(before);
       if ok { loom::add_text(b, text); }
       loom::heap_arena_free!(temp);
@@ -1180,8 +1264,10 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
         be::write_stderr("stogir-cc: cannot write {out_path}");
         return 1;
       }
-    } else {
+    } else if not dep.only {
       loom::print_line(text);
+    } else if len(text) > 0 {
+      loom::print_line(loom::slice_text(text, 0, len(text) - 1));
     }
     return 0;
   }
@@ -1191,6 +1277,7 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
   let temp_objs = List[Text]();
   for k in 0..len(inputs) {
     let inp = inputs[k];
+    let deps = dependency_output(dep, inp, out_path, false, not compile_only or syntax_only);
     let obj_file = if compile_only and out_path != "" {
       out_path
     } else if compile_only {
@@ -1211,7 +1298,8 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
         return finish_link(temp_objs, 1);
       }
       let before = loom::heap_arena_open!();
-      let ok = assemble(cfg, inp, obj_file, text_only, as_options, dep_file, dep_target);
+      let asm_out = if text_only and out_path == "" { "-" } else { obj_file };
+      let ok = assemble(cfg, inp, asm_out, text_only, as_options, deps);
       loom::heap_arena_free!(loom::heap_arena_close!(before));
       if not ok { return finish_link(temp_objs, 1); }
       objs.push(obj_file);
@@ -1276,7 +1364,7 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
       env.profiling = if not profile { 0 } else if fentry { 2 } else { 1 };
       env.short_wchar = short_wchar;
       let stack = be::compiler_stack();
-      let ok = compile_input(cfg, inp, env, obj_file, dep_file, dep_target, is_x64, opt,
+      let ok = compile_input(cfg, inp, env, obj_file, deps, is_x64, opt,
                              default_vis, syntax_only, text_only, no_pic, kernel_model, no_sse, do_time);
       be::restore_stack(stack);
       loom::heap_arena_free!(loom::heap_arena_close!(before));

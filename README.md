@@ -69,10 +69,21 @@ flags compared with native half-precision operations.
 # Preprocess only
 ./out/bin/stogir-cc -E hello.c
 
+# Print Make prerequisites for the source and its user headers
+./out/bin/stogir-cc -MM hello.c
+
+# Compile and write hello.d with a phony target for each included user header
+./out/bin/stogir-cc -O2 -c -MMD -MP hello.c -o hello.o
+
 # Cross-emit an x86-64 Linux ELF64 object file from macOS, with a copy of the
 # target's headers under SYSROOT/usr/include
 ./out/bin/stogir-cc -O2 -target x86_64-unknown-linux-gnu -isysroot SYSROOT -c hello.c -o hello.o
 ```
+
+Use `-M` or `-MD` to include system headers in the dependencies.
+`-MF` selects the dependency file. `-MT` supplies a literal Make target
+expression and `-MQ` quotes a filename for Make. With `-M` or `-MM`,
+`-MG` treats missing includes as generated headers.
 
 The compiler finds its own headers in `include/` from where its executable
 really is (`out/bin/stogir-cc`, symlinks followed), so it can be run from

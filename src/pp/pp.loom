@@ -41,6 +41,8 @@ record PrefixMap {
 }
 
 record PpConfig {
+  user_deps: bool,       // omit system headers for -MM and -MMD
+  generated_deps: bool,  // record missing headers for -MG
   lex: LexMode,
   assembler_input: bool,
   no_predefs: bool,
@@ -80,6 +82,7 @@ record PpState {
   saved_macros: Map[Text, List[Option[Macro]]],
   macro_names: List[Text],
   output: List[Token],
+  user_deps_seen: Map[Text, bool],
   pragma_once: Map[Text, bool],
   include_guards: Map[Text, Text], // file_path -> guard macro name (MI optimization)
   file_toks: Map[Text, List[Token]], // file_path -> cached lexed token stream
@@ -327,6 +330,7 @@ fn pp_init(cfg: PpConfig) -> PpState {
     saved_macros: Map[Text, List[Option[Macro]]](),
     macro_names: List[Text](),
     output: List[Token](),
+    user_deps_seen: Map[Text, bool](),
     pragma_once: Map[Text, bool](),
     include_guards: Map[Text, Text](),
     file_toks: Map[Text, List[Token]](),
@@ -2090,7 +2094,17 @@ fn condition(st: PpState, toks: List[Token], start: i64, end: i64, file: Text, d
   if name == "ifdef" or name == "elifdef" { present } else { not present }
 }
 
-fn preprocess_tokens(st: PpState, toks: List[Token], file: Text, dir_idx: i64, system_input: bool, out: List[Token]) {
+// A file first seen via a system include can later become a user
+// prerequisite, even if the second inclusion hits its include guard.
+fn add_user_dep(st: PpState, path: Text) {
+  if not st.user_deps_seen.has?(path) {
+    st.user_deps_seen.put(path, true);
+    st.deps.push(path);
+  }
+}
+
+fn preprocess_tokens(st: PpState, toks: List[Token], file: Text, dir_idx: i64, system_input: bool,
+                     system_parent: bool, out: List[Token]) {
   var system = system_input;
   var warned_comment = false;
   let cstack = List[CondFrame]();
@@ -2400,9 +2414,17 @@ fn preprocess_tokens(st: PpState, toks: List[Token], file: Text, dir_idx: i64, s
         if hdr.path == "" { pp_error(st, file, line_num, "empty filename in #include"); continue; }
         let found = find_header(st, hdr.path, hdr.dir_idx == 1, file, dir_idx, is_next);
         if not found.found {
-          pp_error(st, file, line_num, "header not found: {hdr.path}");
+          if st.cfg.generated_deps {
+            if not st.cfg.user_deps or (not system_parent and not system and hdr.dir_idx != 1) { st.deps.push(hdr.path); }
+          } else { pp_error(st, file, line_num, "header not found: {hdr.path}"); }
           continue;
         }
+        // A quoted sibling of a system header is itself a system header.
+        let sys = found.dir_idx >= len(st.cfg.include_dirs) or (system and found.dir_idx < 0);
+        // -MM also excludes descendants of a system header found in
+        // an -I directory. Keep this separate from diagnostic suppression.
+        let inherited = system_parent or system;
+        if st.cfg.user_deps and not sys and not inherited { add_user_dep(st, found.path); }
         if st.pragma_once.has?(found.path) { st.n_skip += 1; continue; }
         if dname == "import" {
           // This also suppresses later #include directives when the file
@@ -2417,8 +2439,6 @@ fn preprocess_tokens(st: PpState, toks: List[Token], file: Text, dir_idx: i64, s
           pp_error(st, file, line_num, "#include nested too deeply");
           continue;
         }
-        // A quoted sibling of a system header is itself a system header.
-        let sys = found.dir_idx >= len(st.cfg.include_dirs) or (system and found.dir_idx < 0);
         let inc_toks = if let Some(cached) = st.file_toks.find(found.path) {
           cached
         } else {
@@ -2434,12 +2454,12 @@ fn preprocess_tokens(st: PpState, toks: List[Token], file: Text, dir_idx: i64, s
             st.n_bytes += len(inc_src);
             st.n_raw_toks += len(lexed);
           }
-          st.deps.push(found.path);
+          if not st.cfg.user_deps { st.deps.push(found.path); }
           st.file_toks.put(found.path, lexed);
           lexed
         };
         st.include_depth += 1;
-        preprocess_tokens(st, inc_toks, found.path, found.dir_idx, sys, out);
+        preprocess_tokens(st, inc_toks, found.path, found.dir_idx, sys, inherited, out);
         st.include_depth -= 1;
         continue;
       }
@@ -2684,7 +2704,7 @@ fn preprocess_file(cfg: PpConfig, path: Text) -> PpResult {
     let b = loom::text_builder();
     for line in cfg.cmdline_macros { loom::add_text(b, line); loom::add_text(b, "\n"); }
     let ts = tokenize(loom::finish_text(b), "<command line>", cfg.lex, false);
-    preprocess_tokens(st, ts, "<command line>", -1, false, all);
+    preprocess_tokens(st, ts, "<command line>", -1, false, false, all);
   }
 
   // -imacros is processed before every -include, even when it appeared
@@ -2697,9 +2717,16 @@ fn preprocess_file(cfg: PpConfig, path: Text) -> PpResult {
     if found.found {
       let raw = be::read_file(found.path);
       let ts = tokenize_source(raw, found.path, cfg.lex, found.dir_idx >= len(cfg.include_dirs), Some(st.errors));
-      st.deps.push(found.path);
+      if cfg.user_deps {
+        if found.dir_idx < len(cfg.include_dirs) { add_user_dep(st, found.path); }
+      } else if not st.file_toks.has?(found.path) {
+        st.deps.push(found.path);
+      }
       st.file_toks.put(found.path, ts);
-      preprocess_tokens(st, ts, found.path, found.dir_idx, found.dir_idx >= len(cfg.include_dirs), if only { List[Token]() } else { all });
+      preprocess_tokens(st, ts, found.path, found.dir_idx, found.dir_idx >= len(cfg.include_dirs), false,
+                        if only { List[Token]() } else { all });
+    } else if cfg.generated_deps {
+      st.deps.push(inc);
     } else {
       pp_error(st, path, 1, "forced include not found: {inc}");
     }
@@ -2729,7 +2756,7 @@ fn preprocess_file(cfg: PpConfig, path: Text) -> PpResult {
       st.n_bytes += len(raw);
       st.n_raw_toks += len(ts);
     }
-    if let None = formatted { preprocess_tokens(st, ts, path, -1, false, all); }
+    if let None = formatted { preprocess_tokens(st, ts, path, -1, false, false, all); }
   }
 
   if st.do_time {

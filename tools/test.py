@@ -5,6 +5,7 @@ import glob
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1858,6 +1859,78 @@ def test_trace_pc():
     return True, "PASS trace-pc coverage, exclusions and variadic arguments"
 
 
+def test_make_deps():
+    """Exercise Make's interpretation of the emitted rules as well as their spelling."""
+    cc = os.path.abspath(STOGIR_CC) if os.sep in STOGIR_CC else STOGIR_CC
+    with tempfile.TemporaryDirectory() as td:
+        def run(*args):
+            return subprocess.run(args, cwd=td, env=ENV, capture_output=True, text=True, timeout=30)
+
+        def put(name, text):
+            with open(os.path.join(td, name), "w") as f:
+                f.write(text)
+
+        def read(name):
+            with open(os.path.join(td, name)) as f:
+                return f.read()
+
+        os.mkdir(os.path.join(td, "src"))
+        os.mkdir(os.path.join(td, "sys"))
+        put("sys/one.h", '#include "two.h"\n')
+        put("sys/two.h", "#define N 12\n")
+        put("sys/root.h", '#include <nested.h>\n')
+        put("src/nested.h", '#include "leaf.h"\n')
+        put("src/leaf.h", "#ifndef LEAF_H\n#define LEAF_H\n#endif\n")
+        put("src/desc.c", "#include <root.h>\n")
+        put("src/late.c", '#include <root.h>\n#include "leaf.h"\n#include "leaf.h"\n')
+        put("src/early.c", '#include "leaf.h"\n#include <root.h>\n')
+        put("src/a #$.h", "#define M 3\n")
+        put("src/u.c", '#include <one.h>\n#include "a #$.h"\nint n = N + M;\n')
+        put("src/gen.c", '#include "made.h"\nnot valid C\n')
+        put("src/empty.S", '#include <one.h>\n.text\n')
+        cmd = [cc, "-nostdinc", "-isystem", "sys"]
+        h = r"src/a\ \#$$.h"
+        for flags, expected in (
+            (["-MM", "-Isrc", "src/desc.c"], "desc.o: src/desc.c\n"),
+            (["-M", "-Isrc", "src/desc.c"], "desc.o: src/desc.c sys/root.h src/nested.h src/leaf.h\n"),
+            (["-MM", "-Isrc", "src/late.c"], "late.o: src/late.c src/leaf.h\n"),
+            (["-MM", "-Isrc", "src/early.c"], "early.o: src/early.c src/leaf.h\n"),
+            (["-M", "src/u.c"], f"u.o: src/u.c sys/one.h sys/two.h {h}\n"),
+            (["-MM", "-MP", "src/u.c"], f"u.o: src/u.c {h}\n{h}:\n"),
+            (["-MM", "-MQx y", "-MT", "$(out)", "src/u.c"], f"$(out) x\\ y: src/u.c {h}\n"),
+            (["-M", "-MG", "src/gen.c"], "gen.o: src/gen.c made.h\n"),
+            (["-M", "src/empty.S"], "empty.o: src/empty.S sys/one.h sys/two.h\n"),
+        ):
+            p = run(*cmd, *flags)
+            if p.returncode or p.stdout != expected:
+                return False, f"FAIL {flags}, expected {expected!r}, got {p.stdout!r}\n{p.stderr}"
+        if run(*cmd, "-M", "src/gen.c").returncode == 0 or run(*cmd, "-MG", "-MD", "src/u.c").returncode == 0:
+            return False, "FAIL missing headers or misplaced -MG went undiagnosed"
+        p = run(*cmd, "-MM", "-MFout.d", "src/u.c")
+        if p.returncode or p.stdout or read("out.d") != f"u.o: src/u.c {h}\n":
+            return False, f"FAIL dependency file without compilation\n{p.stderr}"
+        p = run(*cmd, "-c", "-MD", "src/u.c")
+        if p.returncode or read("u.d") != f"u.o: src/u.c sys/one.h sys/two.h {h}\n":
+            return False, f"FAIL default -MD output\n{p.stderr}"
+        obj = "my #$.o"
+        p = run(*cmd, "-c", "-MMD", "-MP", "src/u.c", "-o", obj)
+        if p.returncode or read("my #$.d") != "my\\ \\#$$.o: src/u.c " + h + "\n" + h + ":\n":
+            return False, f"FAIL quoted -MMD targets and prerequisites\n{p.stderr}"
+        if shutil.which("make"):
+            put("rules", read("my #$.d") + "%.o: src/u.c\n\t@echo rebuild\n")
+            for name, t in (("src/u.c", 100), ("src/a #$.h", 110), (obj, 120)):
+                os.utime(os.path.join(td, name), (t, t))
+            make = ["make", "-r", "-q", "-f", "rules", obj]
+            results = [run(*make).returncode]
+            os.utime(os.path.join(td, "src/a #$.h"), (130, 130))
+            results.append(run(*make).returncode)
+            os.remove(os.path.join(td, "src/a #$.h"))
+            results.append(run(*make).returncode)
+            if results != [0, 1, 1]:
+                return False, f"FAIL Make rebuild decisions {results}"
+    return True, "PASS Make dependencies, generated headers, phony rules and system includes"
+
+
 def test_stdin_deps():
     """Kbuild runs the preprocessor on stdin and feeds .d files to fixdep."""
     with tempfile.TemporaryDirectory() as td:
@@ -2011,7 +2084,7 @@ def main():
             test_sse, test_object_limits, test_zero_storage, test_flexible_sizes, test_unsigned_streams,
             test_unsigned_division, test_narrow_arithmetic, test_rotates, test_membership,
             test_x86_kernel_flags, test_kernel_masks, test_kernel_index, test_kernel_branches,
-            test_trace_pc, test_fortify, test_stdin_deps, test_debug_info, test_fenv,
+            test_trace_pc, test_fortify, test_stdin_deps, test_make_deps, test_debug_info, test_fenv,
             test_errors,
         ):
             ok, msg = extra()
