@@ -33,6 +33,7 @@ CONFIGS = {
     "defconfig": ("defconfig", "", ""),
     "allmodconfig": ("allmodconfig", "", ""),
     "allyesconfig": ("allyesconfig", "", ""),
+    "randconfig": ("randconfig", "", ""),
 }
 
 
@@ -363,6 +364,16 @@ def check_log(log, cpus, compat, module, reference, source=None):
     print(f"{READY.decode()} ({checks})\nSerial log at {log}")
 
 
+def config_seed(text):
+    try:
+        seed = int(text, 0)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a decimal or hexadecimal seed") from None
+    if not 0 <= seed <= 0xffffffff:
+        raise argparse.ArgumentTypeError("expected an unsigned 32-bit seed")
+    return seed
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kernel", required=True, type=Path, help="clean Linux source tree")
@@ -373,6 +384,8 @@ def main():
     parser.add_argument("--arch", choices=("x86_64", "i386", "arm64"), default="x86_64")
     parser.add_argument("--gnuc-version", help="GNU C compatibility version (default from Kbuild)")
     parser.add_argument("--config", choices=CONFIGS, default="defconfig")
+    parser.add_argument("--seed", type=config_seed,
+                        help="32-bit KCONFIG_SEED for a fresh randconfig, in decimal or hex")
     parser.add_argument("--image", choices=("vmlinux", "bzImage", "Image"))
     parser.add_argument("--modules", action=argparse.BooleanOptionalAction,
                         help="build configured modules (default when CONFIG_MODULES=y)")
@@ -403,6 +416,8 @@ def main():
     parser.add_argument("--timeout", type=int, help="guest time limit in seconds")
     parser.add_argument("-j", "--jobs", type=int, default=min(12, os.cpu_count() or 1))
     args = parser.parse_args()
+    if args.seed is not None and (args.config != "randconfig" or args.resume or args.boot_only or args.check_log):
+        parser.error("--seed requires a fresh --config randconfig build")
     if args.timeout is None:
         # The event self-tests run twice, including with function tracing.
         # Allow enough time for their thousands of cases under QEMU TCG.
@@ -472,7 +487,8 @@ def main():
             base, enable, disable = CONFIGS[args.config]
             if arm64 and args.config == "boot":
                 enable, disable = ARM_BOOT, ""
-            run(*kbuild, base)
+            seed = [] if args.seed is None else [f"KCONFIG_SEED={args.seed:#x}"]
+            run(*kbuild, *seed, base)
             opts = []
             for flag, names in (("-e", enable), ("-d", disable)):
                 for name in names.split():

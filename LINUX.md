@@ -68,6 +68,44 @@ feature availability through its compiler probes. Check the generated
 different subsets of the kernel and cannot cover mutually exclusive
 architectures, drivers or compiler-dependent instrumentation.
 
+### Repeating a random configuration
+
+Use `randconfig` to exercise combinations of features that the larger
+configurations miss. For example, this Linux 7.3 build exercises the
+compressed x86 kernel's relocation checks.
+
+```sh
+python3 tools/kernel.py --kernel "$KERNEL" --build "$PWD/out/random-x86" \
+  --arch x86_64 --gnuc-version 14.2.0 --stogir-hostcc \
+  --config randconfig --seed 0x1517 -j8
+```
+
+Kconfig prints `KCONFIG_SEED` during configuration. Omit `--seed` to let
+Kconfig choose the seed or read it from the environment. For a replay,
+use a fresh directory and the same architecture, source, host tools,
+compiler feature probes and Kconfig environment. Keep the generated
+`.config` as well. To reuse it with another compiler, copy it to an empty
+output directory and pass `--resume` without `--seed`. Kbuild can still
+change settings when compiler capabilities differ.
+
+During development, seeds `0xc013` and `0x1517` each produced linked images
+on x86-64, i386 and arm64 with Stogir as both CC and HOSTCC. The x86 builds
+used GNU C compatibility version 14.2.0 and arm64 used 13.3.0. These
+were build checks. A random configuration can lack a serial console,
+initramfs support or the drivers needed to boot a particular guest.
+
+| Seed | x86-64 modules | i386 modules | arm64 modules |
+| --- | ---: | ---: | ---: |
+| `0xc013` | 1,448 | 1,460 | 1,165 |
+| `0x1517` | 0 | 0 | 2,287 |
+
+The failures included absolute references to string literals in early
+boot code, references to unavailable driver routines on unreachable
+i386 paths, and a jump out of a GNU statement expression in arm64
+`flow_classify`. See C revisions `0a0e982`, `b8b8e26`, `ee1450b` and
+`0b848a3`. Some configurations require extra compression tools such
+as `lz4` on the host.
+
 ## Cross-compiling for Linux arm64
 
 On an x86-64 Linux host, put the GNU `aarch64-linux-gnu-` binutils on
