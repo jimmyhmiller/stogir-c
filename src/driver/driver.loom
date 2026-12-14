@@ -226,6 +226,25 @@ fn compile_input(cfg: PpConfig, inp: Text, env: TypeEnv, obj_file: Text, dep_fil
     if not write_deps(dep_file, dtgt, inp, pr.deps) { return false; }
   }
   if syntax_only { return true; }
+
+  let inline_limit = be::env_get("STOGIR_INLINE_LIMIT");
+  let trace = be::env_get("STOGIR_INLINE_TRACE") == "1";
+  if inline_limit != "" or trace {
+    var limit = -1;
+    if inline_limit != "" {
+      match guard_number(inline_limit, 0) {
+        Some(n) if n >= 0 and n <= 4096 => { limit = n; }
+        _ => {
+          be::write_stderr("stogir-cc: expected STOGIR_INLINE_LIMIT between 0 and 4096");
+          return false;
+        }
+      }
+    }
+    tu.inline_trial = Some(InlineTrial {
+      limit: limit, trace: trace, callee: be::env_get("STOGIR_INLINE_FOR"),
+      caller: be::env_get("STOGIR_INLINE_CALLER"),
+    });
+  }
   if not lower_unit(tu, is_x64, opt, default_vis, text_only, (is_x64 or tu.env.arm_linux) and (no_pic or kernel_model), kernel_model, no_sse, obj_file) {
     be::write_stderr("stogir-cc: failed to emit object {obj_file}");
     return false;

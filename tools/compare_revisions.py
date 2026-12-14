@@ -1,49 +1,12 @@
 #!/usr/bin/env python3
 """Measure function swaps between two Stogir revisions with identical function addresses."""
 from pathlib import Path
-import re
 import shutil
 
-from ablate_sqlite import BLOCK, functions
 from compare_hybrid import named_groups
 from hybrid import digest, link, pad, run, symbols, unique_driver
 import sqlite_trials as trials
-
-
-# -S encodes instructions as bytes. A jump table outside .text uses local
-# labels numbered by byte offset, which can change when any function grows.
-LOCAL = re.compile(rb"\.Lstogir_b[0-9]+\b")
-DEFINITION = re.compile(rb"^(\.Lstogir_b[0-9]+):", re.M)
-SLOT = re.compile(rb"\x00(\w+)\x00|\x01(\w+)\x01")
-
-
-class Assembly:
-    def __init__(self, asm):
-        if b"\x00" in asm or b"\x01" in asm:
-            raise ValueError("Unexpected control character in assembly")
-        self.blocks = functions(asm)
-        self.targets = {name: [] for name in self.blocks}
-        labels = {}
-        for name, block in self.blocks.items():
-            for i, label in enumerate(DEFINITION.findall(block)):
-                if label in labels:
-                    raise ValueError(f"Duplicate local label in {name}")
-                labels[label] = (name, f".Lswap_{name}_{i}".encode())
-
-        def replace(match):
-            label = match.group()
-            if label not in labels:
-                raise ValueError(f"Missing jump target {label!r}")
-            name, target = labels[label]
-            self.targets[name].append(target)
-            return b"\x01" + name.encode() + b"\x01"
-
-        data = BLOCK.sub(lambda m: b"\x00" + m[1] + b"\x00", asm)
-        self.template = LOCAL.sub(replace, data)
-        for name, block in self.blocks.items():
-            if any(labels.get(label, (None,))[0] != name for label in LOCAL.findall(block)):
-                raise ValueError(f"Non-local branch in {name}")
-            self.blocks[name] = LOCAL.sub(lambda m: labels[m[0]][1], block)
+from stogir_asm import Assembly, SLOT, linked_text
 
 
 class Layout:
@@ -70,18 +33,6 @@ class Layout:
             return body + f".org {name}+{self.reserve[name]}, 0x90\n".encode()
 
         return SLOT.sub(fill, self.versions[0].template)
-
-
-def linked_text(exe, names):
-    """Capture the actual instructions including resolved call displacements."""
-    header = run(["objdump", "-h", exe]).decode()
-    start = int(next(line.split()[3] for line in header.splitlines()
-                     if line.split()[1:2] == [".text"]), 16)
-    raw = exe.with_suffix(".bin")
-    run(["objcopy", "--only-section=.text", "-O", "binary", exe, raw])
-    text = raw.read_bytes()
-    raw.unlink()
-    return start, text, symbols(exe, names=names)
 
 
 def check_text(layout, reference, candidate, actual, selected):

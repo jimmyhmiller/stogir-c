@@ -3,6 +3,7 @@ use c.types *;
 use c.conv *;
 use c.ast *;
 use c.const as kconst;
+use stogir_c.backend as be;
 use c.inline_asm as ia;
 
 // Basic protection covers char buffers, including those nested in
@@ -48,6 +49,26 @@ fn protect_frame(tu: TransUnit, f: FuncDef, taken: List[bool]) -> bool {
 fn inherit_guards(tu: TransUnit, defs: Map[Text, FuncDef]) {
   let mode = tu.env.protection.mode;
   if mode != 1 and mode != 3 { return; }
+  if let Some(trial) = tu.inline_trial {
+    if trial.limit >= 0 and trial.caller != "" {
+      // The experiment applies throughout one root's inline tree. Find
+      // that root's requirements with the experimental budget, while
+      // retaining the ordinary guards on all other emitted functions.
+      propagate_guards(tu, defs, mode);
+      let required = tu.guard_inlined.has?(trial.caller);
+      tu.guard_inlined = Map[Text, bool]();
+      tu.inline_trial = None;
+      propagate_guards(tu, defs, mode);
+      tu.inline_trial = Some(trial);
+      if required { tu.guard_inlined.put(trial.caller, true); }
+      else { loom::remove(tu.guard_inlined, trial.caller); }
+      return;
+    }
+  }
+  propagate_guards(tu, defs, mode);
+}
+
+fn propagate_guards(tu: TransUnit, defs: Map[Text, FuncDef], mode: i64) {
   let pending = List[FuncDef]();
   let stack = List[Text]();
   for f in tu.funcs {
@@ -452,9 +473,29 @@ fn can_inline_func(tu: TransUnit, defs: Map[Text, FuncDef], stack: List[Text], f
       } else if not (force or once) or sz > 512 { return false; }
     }
   }
-  if force or once { return true; }
+  if force { return true; }
   let many = not f.is_inline and f.direct_calls > 4;
-  inline_cost(tu, f) <= (if many { 32 } else if f.is_inline { INLINE_HINT_LIMIT } else { 80 })
+  let normal = if once { -1 } else if many { 32 } else if f.is_inline { INLINE_HINT_LIMIT } else { 80 };
+  if let Some(trial) = tu.inline_trial {
+    let depth = len(stack);
+    let top = if depth == 0 { "" } else { stack[0] };
+    if (trial.callee == "" or trial.callee == f.name) and (depth == 0 or trial.caller == "" or trial.caller == top) {
+      let limit = if trial.limit < 0 { normal } else { trial.limit };
+      var cost = inline_cost(tu, f);
+      if cost > INLINE_HINT_LIMIT and (trial.trace or limit > INLINE_HINT_LIMIT) {
+        cost = body_cost(tu, f.body, if trial.trace { 4096 } else { limit });
+      }
+      let take = limit < 0 or (limit > 0 and cost <= limit);
+      if trial.trace and depth != 0 {
+        let name = f.name;
+        let uses = f.direct_calls;
+        let choice = if take { "inline" } else { "call" };
+        be::write_stderr("stogir-inline {top} {depth} {name} {uses} {cost} {normal} {limit} {choice}");
+      }
+      return take;
+    }
+  }
+  once or inline_cost(tu, f) <= normal
 }
 
 // Object-size queries do not evaluate the pointer. Substitute the

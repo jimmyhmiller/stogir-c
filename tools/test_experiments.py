@@ -5,23 +5,25 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 
-from ablate_sqlite import anchored, functions, masks
+from ablate_sqlite import anchored, common_helpers, inline_limits, masks
 from bench import STOGIR_CC
 import check_branches
 from check_word_loops import SEEDS, SIZES, WORDS, check, verify
 import compare_cpython as cpython
 from compare_host import phases, read_steps
 from compare_hybrid import audit, groups
-from compare_revisions import Assembly, Layout, check_text, linked_text
+from compare_revisions import Layout, check_text
 from compare_sqlite import profile
 from fuzz_perf import DRIVER, Kernel, generate, is_pruning, minimize, probe, qualifies, saved_cases
 from hybrid import Exchange, data_alignments, declarations, digest, expose, run, symbols
 from sqlite_trials import differences
+from stogir_asm import Assembly, functions, linked_text, match_symbols, shared_data
 from user_counters import parse_counters
 
 
@@ -70,6 +72,40 @@ class Analysis(unittest.TestCase):
             Layout(first, Assembly(second.replace(b".quad .Lstogir_b101", b".quad .Lstogir_b104")), sizes)
         with self.assertRaisesRegex(ValueError, "Missing jump target"):
             Assembly(second + b".quad .Lstogir_b999\n")
+        with self.assertRaisesRegex(ValueError, "also changed b"):
+            common_helpers({"base": second, "trial": second.replace(
+                b".quad .Lstogir_b104", b".quad .Lstogir_b105")}, "a")
+        with self.assertRaisesRegex(ValueError, "shared data"):
+            common_helpers({"base": second, "trial": second + b".quad 0\n"}, "a")
+
+    def test_generated_symbols(self):
+        def literal(k, value):
+            return (f'.section .rodata,"a",@progbits\n.balign 16\n.type L.str.{k}, @object\n'
+                    f'L.str.{k}:\n.byte {value},0\n.size L.str.{k}, . - L.str.{k}\n').encode()
+
+        base = literal(1, 65) + literal(2, 66) + b".type L__stogir_8, @object\n"
+        trial = literal(1, 66) + literal(2, 65) + b".type L__stogir_7, @object\n"
+        trial += b".quad L__stogir_7,L.str.1,L.str.2,L.str.10,prefixL.str.2\n"
+        result = match_symbols(base, trial)
+        self.assertTrue(result.endswith(b".quad L__stogir_8,L.str.2,L.str.1,L.str.10,prefixL.str.2\n"))
+        with self.assertRaisesRegex(ValueError, "literals changed"):
+            match_symbols(base, trial.replace(b"66,0", b"67,0"))
+        with self.assertRaisesRegex(ValueError, "Ambiguous"):
+            match_symbols(base, trial.replace(b"66,0", b"65,0"))
+
+    def test_local_statics(self):
+        data = (b'.section .data,"aw",@progbits\n.balign 8\n.type __stogir_static_x, @object\n'
+                b'__stogir_static_x:\n.quad L.str.5\n.size __stogir_static_x, . - __stogir_static_x\n')
+        other = data.replace(b"_x", b"_y")
+        self.assertEqual(shared_data(data + other), shared_data(other + data))
+        self.assertNotEqual(shared_data(data), shared_data(data.replace(b".5", b".6")))
+        self.assertNotEqual(shared_data(data), shared_data(data + other))
+
+    def test_inline_limits(self):
+        self.assertEqual(inline_limits(["*=0", "f=128"]), {"*=0": ("", 0), "f=128": ("f", 128)})
+        for option in ("", "=0", "../test=1", "f=-1", "f=4097", "f=1.5"):
+            with self.assertRaises(ValueError):
+                inline_limits([option])
 
     def test_host_phases(self):
         report = ("native backend optimized: 3 functions, summed wall nanoseconds\n"
@@ -198,6 +234,83 @@ class Compiled(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.work = Path(tmp.name)
         self.src = self.work / "unit.c"
+
+    def test_inline_controls(self):
+        self.src.write_text("""
+            static unsigned step(unsigned x) {return x*13u+7;}
+            static __attribute__((always_inline)) unsigned must(unsigned x) {return x-1;}
+            static __attribute__((noinline)) unsigned fixed(unsigned x) {return x+1;}
+            unsigned first(unsigned x) {return step(must(x));}
+            unsigned second(unsigned x) {return step(fixed(x));}
+        """)
+        cmd = [CC, "-O2", "-fPIC", "-S", self.src, "-o", "-"]
+        env = {k: v for k, v in os.environ.items() if not k.startswith("STOGIR_INLINE_")}
+        base = run(cmd, env=env)
+        trace = dict(env, STOGIR_INLINE_TRACE="1", STOGIR_INLINE_CALLER="first",
+                     STOGIR_INLINE_FOR="step")
+        p = subprocess.run(cmd, env=trace, capture_output=True, check=True)
+        self.assertEqual(p.stdout, base)
+        self.assertEqual(p.stderr.splitlines(), [b"stogir-inline first 1 step 2 3 80 80 inline"])
+        trial = run(cmd, env=dict(trace, STOGIR_INLINE_LIMIT="0"))
+        self.assertNotIn("step", functions(base))
+        self.assertIn("step", functions(trial))
+        variants, unused = common_helpers({"base": base, "trial": trial}, "first")
+        self.assertEqual(unused, {"base": ["step"], "trial": []})
+        self.assertEqual(functions(variants["base"])["second"], functions(variants["trial"])["second"])
+        for limit in ("0", "4096"):
+            blocks = functions(run(cmd, env=dict(env, STOGIR_INLINE_LIMIT=limit)))
+            self.assertNotIn("must", blocks)
+            self.assertIn("fixed", blocks)
+        for invalid in ("-1", "4097", "a"):
+            with self.assertRaisesRegex(ValueError, "STOGIR_INLINE_LIMIT"):
+                run(cmd, env=dict(env, STOGIR_INLINE_LIMIT=invalid))
+
+    def test_inline_frame(self):
+        self.src.write_text("""
+            extern void touch(unsigned *);
+            static unsigned helper(unsigned x) {
+                touch(&x); touch(&x); touch(&x); touch(&x); touch(&x);
+                touch(&x); touch(&x); touch(&x); touch(&x); touch(&x);
+                return x;
+            }
+            unsigned hot(unsigned x) { return helper(x); }
+            unsigned cold(unsigned x) { return helper(x); }
+        """)
+        cmd = [CC, "-O2", "-fPIC", "-fstack-protector-strong", "-S", self.src, "-o", "-"]
+        env = {k: v for k, v in os.environ.items() if not k.startswith("STOGIR_INLINE_")}
+        base = functions(run(cmd, env=env))
+        self.assertIn(b"__stack_chk_fail", base["helper"])
+        self.assertNotIn(b"__stack_chk_fail", base["hot"])
+        env.update(STOGIR_INLINE_CALLER="hot", STOGIR_INLINE_FOR="helper", STOGIR_INLINE_LIMIT="128")
+        trial = functions(run(cmd, env=env))
+        self.assertIn(b"__stack_chk_fail", trial["hot"])
+        self.assertIn(b"touch", trial["hot"])
+        self.assertEqual(trial["cold"], base["cold"])
+
+    def test_inline_comparison(self):
+        self.src.with_suffix(".h").touch()
+        self.src.write_text("""
+            static unsigned local(unsigned v) { return v*13 + 1; }
+            unsigned hot(unsigned x) { return local(x) + 3; }
+            unsigned cold(unsigned x) { return x*5; }
+        """)
+        driver = self.work / "driver.c"
+        driver.write_text("""
+            #include <stdio.h>
+            unsigned hot(unsigned), cold(unsigned);
+            int main(void) { printf("Verification Hash: 2 %x\\n", hot(1)+cold(2)); }
+        """)
+        out = self.work / "trial.json"
+        run([sys.executable, Path(__file__).with_name("ablate_sqlite.py"),
+             "--cc", CC, "--clang", CLANG, "--sqlite", self.src, "--speedtest", driver,
+             "--function", "hot", "--inline", "local=0", "--layouts", "2",
+             "--repeat", "1", "--json", out],
+            env=dict(os.environ, STOGIR_INLINE_LIMIT="0"))
+        report = json.loads(out.read_text())
+        self.assertEqual(report["verification"], "2 1b")
+        self.assertEqual(report["variants"]["base"]["extra_definitions"], ["local"])
+        self.assertEqual(report["functions_checked"], 3)
+        self.assertEqual(len(report["linked_other_text_sha256"]), 2)
 
     def test_interpreter_swap(self):
         roots = [self.work / name for name in cpython.HOSTS]

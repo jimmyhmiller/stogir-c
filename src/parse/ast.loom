@@ -318,7 +318,15 @@ record SymbolAttrs {
   pure: bool, // GNU pure or const, with no observable writes
 }
 
+record InlineTrial {
+  limit: i64,
+  callee: Text,
+  caller: Text,
+  trace: bool,
+}
+
 record TransUnit {
+  inline_trial: Option[InlineTrial],
   next_label_id: i64,
   filename: Text,
   symbol_attrs: Map[Text, SymbolAttrs],

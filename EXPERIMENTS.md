@@ -242,6 +242,58 @@ Retired instructions varied by fewer than 100. The branch-miss spread is
 large enough to account for the string comparison's observed difference
 in the hybrid. A single favorable placement would be weak evidence.
 
+### Which callers benefit from C inlining?
+
+Trace a single decision or compare budgets in one emitted function.
+
+```sh
+STOGIR_INLINE_CALLER=sqlite3AtoF STOGIR_INLINE_FOR=dekkerMul2 \
+  STOGIR_INLINE_TRACE=1 out/bin/stogir-cc -O2 -fPIC -c "$sql" -o out/trace.o
+python3 tools/ablate_sqlite.py --clang clang-20 --cpu 3 \
+  --sqlite "$sql" --speedtest "$driver" --function sqlite3AtoF --testset fp \
+  --inline dekkerMul2=85 --inline sqlite3IsNaN=0 --perf --repeat 21 \
+  --json out/experiments/parse.json
+python3 tools/ablate_sqlite.py --clang clang-20 --cpu 3 \
+  --sqlite "$sql" --speedtest "$driver" --function sqlite3VdbeExec \
+  --inline out2Prerelease=0 --inline sqlite3VdbeMemSetNull=0 --inline '*=0' \
+  --testset main --perf --repeat 27 --json out/experiments/vm-inline.json
+```
+
+The trace describes eligible discretionary calls. After `stogir-inline`
+each line records the emitted function, depth, callee, direct use count,
+estimated cost, default limit, effective limit and `inline` or `call`.
+For example, `sqlite3AtoF 1 dekkerMul2 12 85 32 32 call` means a direct
+call in the parser exceeded its ordinary budget. The cost estimate stops
+once it exceeds 4,096. A limit of -1 in the trace is the special case
+for private single-use bodies.
+
+`STOGIR_INLINE_LIMIT` takes 0 to 4,096. Zero disables discretionary
+expansion, including that single-use exception. Constant evaluation and
+dead code removal can still eliminate calls. The two optional name
+filters are exact matches. The caller filter names the outer function
+being compiled, including its nested expansions. A larger budget cannot
+override recursion checks, calling conventions, stack limits, weak
+binding or `noinline`. A smaller budget cannot turn off `always_inline`.
+
+Each `--inline` setting gets an independent build. If a helper disappears
+in one build, the harness keeps its unused definition there too. It
+matches pooled literals by content, restores baseline data order and
+checks jump tables. After linking, it verifies **all function addresses
+and every text byte outside the caller's reserved space**. The comparison
+fails if another function changes or the shared data cannot be matched.
+Results include a checksum of the remaining linked text for each layout.
+
+On SQLite 3.47.2, four layouts and 21 rounds per layout, raising the
+parser's budget for `dekkerMul2` to 85 removed 67.4 million instructions
+from `fp` and **added** 7.9 million cycles in that run. In the formatter,
+the same change removed 14.5 million instructions from `orm` with a
+cycle difference of less than 0.1 million. In a separate 27-round run,
+disabling all discretionary inlining inside `sqlite3VdbeExec` shrank it
+from 56,184 to 32,007 bytes and cost 15.9 million cycles on `main`.
+The latter comparison checked 1,542 function addresses. Keeping only
+`out2Prerelease` out of line gave opposite signs across two builds.
+Treat small effects as uncertain until they repeat.
+
 ## Isolate a change between two Stogir builds
 
 Build the same frontend with backend `810dcaa` and `8dd11a1`, saving the

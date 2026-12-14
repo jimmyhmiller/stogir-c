@@ -6832,6 +6832,7 @@ fn parse_unit(toks: List[Token], env: TypeEnv, filename: Text) -> TransUnit {
     }
   }
   TransUnit {
+    inline_trial: None,
     next_label_id: p.next_label_id,
     filename: filename,
     symbol_attrs: p.symbol_attrs,

@@ -40,8 +40,9 @@ def experiment(p, compare):
     if min(args.size, args.repeat) < 1:
         p.error("Size and repeat must be positive")
     args.offsets = list(range(0, 64, 64 // args.layouts))
-    # Never inherit a pass mask from the shell in a control build.
-    for key in ("DECLARATIVE_OFF", "DECLARATIVE_OFF_AT", "DECLARATIVE_OFF_FOR"):
+    # Never inherit experimental settings from the shell in a control build.
+    for key in ("DECLARATIVE_OFF", "DECLARATIVE_OFF_AT", "DECLARATIVE_OFF_FOR",
+                "STOGIR_INLINE_FOR", "STOGIR_INLINE_CALLER", "STOGIR_INLINE_LIMIT", "STOGIR_INLINE_TRACE"):
         os.environ.pop(key, None)
     os.environ["LC_ALL"] = "C"
     try:
