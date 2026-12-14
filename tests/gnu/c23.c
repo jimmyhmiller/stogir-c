@@ -26,9 +26,33 @@ static_assert(__has_c_attribute(_Noreturn) == 202202L);
 static_assert(__has_c_attribute(__gnu__::__packed__));
 struct [[gnu::packed]] packed_word { char c; int i; };
 struct [[other::packed]] ordinary_word { char c; int i; };
+struct [[packed]] unscoped_word { char c; int i; };
+struct packed_member { char c; int data [[gnu::packed]] [2]; };
 static_assert(sizeof(struct packed_word) == 1 + sizeof(int));
 static_assert(sizeof(struct ordinary_word) == 2 * sizeof(int));
+static_assert(sizeof(struct unscoped_word) == 2 * sizeof(int));
+static_assert(sizeof(struct packed_member) == 1 + 2 * sizeof(int));
 static_assert(alignof(int) == _Alignof(int));
+
+static int matrix [[]] [2] [[]] [3] [[]];
+static_assert(sizeof(matrix[1]) == 3 * sizeof(int));
+static int *[[]] const *[[]] unused_pointer [[maybe_unused]];
+
+static int attrs [[gnu::noinline]] ([[maybe_unused]] int n, int a [[]] [2][3]) [[]]
+{
+    [[]] int result = 1;
+    [[maybe_unused]] int (*f [[]]) ([[maybe_unused]] int) = nullptr;
+    [[]] switch (n) {
+        [[]] case 3: a[1][2] = n; [[fallthrough]];
+        [[]] default: result += a[1][2];
+    }
+    [[]] if (result == 4) [[]] goto done;
+    [[]] { return 1; }
+    [[]] done: __attribute__((unused)) (void)0;
+    [[maybe_unused]] finish: [[maybe_unused]] int status = 0;
+    return status;
+    last: __attribute__((unused))
+}
 
 static auto count = 5u;
 [[maybe_unused]] static typeof_unqual(count) zero;
@@ -76,5 +100,6 @@ int main(void)
     feclearexcept(FE_ALL_EXCEPT);
     snan += snan;
     if (!fetestexcept(FE_INVALID)) return 7;
+    if (attrs(3, matrix)) return 10;
     return check(count);
 }

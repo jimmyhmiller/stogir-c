@@ -36,6 +36,18 @@ b:
     return 7;
 }
 
+/* A label attribute must leave the following asm statement intact.
+   Tied operands make the result observable without target instructions. */
+static int attributed(int n)
+{
+    int v = -1, w = 0;
+    goto set;
+set: __attribute__((unused))
+    __asm__ volatile ("" : "=r"(v) : "0"(n));
+    [[]] __asm__ volatile ("" : "=r"(w) : "0"(v + 1));
+    return w;
+}
+
 int main(void)
 {
     left(1);
@@ -46,5 +58,6 @@ int main(void)
 #endif
     if (go(1) != 15 || go(0) != 24) return 3;
     if (fixed(0) != 3 || fixed(1) != 7) return 4;
+    if (attributed(17) != 18) return 5;
     return 0;
 }

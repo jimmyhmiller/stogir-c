@@ -708,6 +708,12 @@ fn attribute_position(p: Parser, t: Token) -> i64 {
 }
 
 fn parse_gnu_attrs(p: Parser, initial: AttrInfo) -> AttrInfo {
+  parse_attrs(p, initial, true)
+}
+
+// Only a declaration can include a symbol name written as asm("...").
+// After a statement or label attribute, asm starts a new statement.
+fn parse_attrs(p: Parser, initial: AttrInfo, declaration: bool) -> AttrInfo {
   var a = initial;
   loop {
     let t = peek(p).text;
@@ -735,6 +741,20 @@ fn parse_gnu_attrs(p: Parser, initial: AttrInfo) -> AttrInfo {
           }
           let ntok = adv(p);
           let nm = ntok.text;
+          // An unscoped attribute such as [[packed]] has no GNU semantics.
+          if not gnu {
+            let fall = nm == "fallthrough" or nm == "__fallthrough__";
+            let stop = nm == "noreturn" or nm == "__noreturn__" or nm == "_Noreturn" or nm == "___Noreturn__";
+            if stop { a.noreturn = true; a.symbol.noreturn = true; }
+            if fall and len(p.switches) == 0 { p_err(p, ntok, "fallthrough outside a switch"); }
+            if is_tok(p, "(") {
+              if fall or stop or nm == "maybe_unused" or nm == "__maybe_unused__" {
+                p_err(p, ntok, "attribute '{nm}' takes no arguments");
+              }
+              skip_balanced_parens(p);
+            }
+            continue;
+          }
           if nm == "ms_abi" or nm == "__ms_abi__" {
             a.ms_abi = true;
           } else if nm == "uninitialized" or nm == "__uninitialized__" {
@@ -877,8 +897,7 @@ fn parse_gnu_attrs(p: Parser, initial: AttrInfo) -> AttrInfo {
             } else {
               if 16 > a.align { a.align = 16; }
             }
-          } else if nm == "noreturn" or nm == "__noreturn__"
-                     or (bracket and not gnu and (nm == "_Noreturn" or nm == "___Noreturn__")) {
+          } else if nm == "noreturn" or nm == "__noreturn__" {
             a.noreturn = true;
             a.symbol.noreturn = true;
           } else if nm == "returns_twice" or nm == "__returns_twice__" {
@@ -908,7 +927,7 @@ fn parse_gnu_attrs(p: Parser, initial: AttrInfo) -> AttrInfo {
           } else {
             // One that cannot change what the program does is skipped; any other
             // would be compiled wrong without it.
-            if gnu and spec::attribute_role(nm) != 2 {
+            if spec::attribute_role(nm) != 2 {
               p_err(p, ntok, "attribute '{nm}' is not supported");
             }
             if is_tok(p, "(") { skip_balanced_parens(p); }
@@ -917,7 +936,7 @@ fn parse_gnu_attrs(p: Parser, initial: AttrInfo) -> AttrInfo {
         expect(p, close);
         expect(p, close);
       }
-    } else if t == "__asm" or t == "__asm__" or t == "asm" {
+    } else if declaration and (t == "__asm" or t == "__asm__" or t == "asm") {
       a = writable_attrs(p, a);
       adv(p);
       if is_tok(p, "volatile") or is_tok(p, "__volatile__") or is_tok(p, "__volatile") or is_tok(p, "goto") {
@@ -986,9 +1005,30 @@ fn qualify_segment(p: Parser, ty: CType, seg: i64) -> CType {
   in_segment(ty, seg)
 }
 
+// Look past attribute specifiers without evaluating their arguments.
+// A block item starting with [[...]] can be a declaration or a statement.
+fn after_bracket_attrs(p: Parser, offset: i64) -> i64 {
+  var k = offset;
+  while peek_at(p, k).text == "[" and peek_at(p, k + 1).text == "[" {
+    k += 2;
+    var depth = 2;
+    while depth > 0 and p.pos + k < len(p.toks) {
+      let w = peek_at(p, k).text;
+      if w == "[" { depth += 1; }
+      if w == "]" { depth -= 1; }
+      k += 1;
+    }
+  }
+  k
+}
+
 fn is_type_start(p: Parser) -> bool {
-  let t = peek_at(p, skip_extension_offset(p));
-  if t.text == "[" and bracket_attrs(p) { return true; }
+  var k = skip_extension_offset(p);
+  if peek_at(p, k).text == "[" {
+    k = after_bracket_attrs(p, k);
+    if peek_at(p, k + 1).text == ":" { return false; }
+  }
+  let t = peek_at(p, k);
   match t.kind {
     TkIdent => {
       let r = spec::keyword_role(t.text);
@@ -1442,7 +1482,7 @@ fn parse_struct_or_union(p: Parser) -> CType {
           discard_vla_inits(p, vmark);
           p_err(p, mt, "member '{mname}' has variably modified type '{type_name(p.env, mty)}'");
         }
-        mattrs = parse_gnu_attrs(p, mattrs);
+        mattrs = parse_gnu_attrs(p, dr.attrs);
         if ds.ms_abi or mattrs.ms_abi { mty = with_ms_abi(mty); }
         if mattrs.mode != "" { mty = mode_type(p, mty, mattrs.mode); }
         if mattrs.vector_bytes != 0 { mty = vector_type(p, mty, mattrs); }
@@ -1832,11 +1872,12 @@ fn vla_bound_var(p: Parser, t: Token, e: Expr) -> i64 {
   vid
 }
 
-fn parse_suffixes(p: Parser) -> List[DeclSuffix] {
-  if not is_tok(p, "[") and not is_tok(p, "(") { return p.no_suffixes; }
-  let sufs = List[DeclSuffix]();
+fn parse_suffixes(p: Parser, sufs: List[DeclSuffix], initial: AttrInfo) -> AttrInfo {
+  var attrs = initial;
   loop {
-    if not bracket_attrs(p) and eat(p, "[") {
+    if bracket_attrs(p) {
+      attrs = parse_gnu_attrs(p, attrs);
+    } else if eat(p, "[") {
       // Optional C99/C11 array parameter qualifiers: static, const, restrict, volatile
       loop {
         let w = peek(p).text;
@@ -1876,7 +1917,7 @@ fn parse_suffixes(p: Parser) -> List[DeclSuffix] {
       break;
     }
   }
-  sufs
+  attrs
 }
 
 // A parameter list, after its `(`. Earlier parameters are visible to later
@@ -1914,7 +1955,7 @@ fn parse_param_list(p: Parser) -> DeclSuffix {
       }
       let pds = parse_decl_specs(p);
       let pdr = parse_declarator(p, pds.ty, true);
-      let pa = parse_gnu_attrs(p, p.no_attrs);
+      let pa = parse_gnu_attrs(p, pdr.attrs);
       if pds.ms_abi or pa.ms_abi { pdr.ty = with_ms_abi(pdr.ty); }
       let adj = parameter_type(pdr.ty);
       if segment_of(adj) != 0 { p_err(p, peek(p), "named address space on parameter"); }
@@ -1940,7 +1981,7 @@ fn is_grouped_declarator(p: Parser, allow_abstract: bool) -> bool {
   if not is_tok(p, "(") { return false; }
   // A leading attribute can belong to the first parameter type or
   // the nested declarator. Look through it without parsing expressions.
-  var k = 1;
+  var k = after_bracket_attrs(p, 1);
   while peek_at(p, k).text == "__attribute__" or peek_at(p, k).text == "__attribute" {
     k += 1;
     if peek_at(p, k).text != "(" { break; }
@@ -1952,6 +1993,7 @@ fn is_grouped_declarator(p: Parser, allow_abstract: bool) -> bool {
       if w == ")" { depth -= 1; }
       k += 1;
     }
+    k = after_bracket_attrs(p, k);
   }
   let nxt = peek_at(p, k);
   if nxt.text == ")" { return false; } // empty parameter list `()`
@@ -2013,7 +2055,9 @@ fn parse_declarator(p: Parser, base: CType, allow_abstract: bool) -> DeclResult 
           segment = seg;
           adv(p);
         }
-        else if w == "__attribute__" or w == "__attribute" { leading = parse_gnu_attrs(p, leading); }
+        else if w == "__attribute__" or w == "__attribute" or (w == "[" and bracket_attrs(p)) {
+          leading = parse_gnu_attrs(p, leading);
+        }
         else if w == "_Nonnull" or w == "_Nullable" or w == "_Null_unspecified" { adv(p); } // Apple SDK nullability
         else { break; }
       }
@@ -2044,7 +2088,11 @@ fn parse_declarator(p: Parser, base: CType, allow_abstract: bool) -> DeclResult 
   var final_ty = ptr_ty;
   var array = false;
   while true {
-    let sufs = parse_suffixes(p);
+    var sufs = p.no_suffixes;
+    if is_tok(p, "[") or is_tok(p, "(") {
+      sufs = List[DeclSuffix]();
+      leading = parse_suffixes(p, sufs, leading);
+    }
     // In T (*f(params))[N] the first (innermost) parameters belong to f.
     for s in sufs {
       match s {
@@ -6001,7 +6049,10 @@ fn scoped_stmt(p: Parser, body: bool) -> Stmt {
 fn statement(p: Parser, t: Token) -> Stmt {
   let w = t.text;
   let ln = t.line;
-  if w == "__attribute__" or w == "__attribute" or (w == "[" and bracket_attrs(p)) { parse_gnu_attrs(p, empty_attrs()); return parse_stmt(p); }
+  if w == "__attribute__" or w == "__attribute" or (w == "[" and bracket_attrs(p)) {
+    parse_attrs(p, p.no_attrs, false);
+    return parse_stmt(p);
+  }
   if eat(p, ";") { return SEmpty(ln); }
   if is_tok(p, "\{") { return parse_compound_stmt(p); }
   if w == "if" {
@@ -6177,6 +6228,11 @@ fn statement(p: Parser, t: Token) -> Stmt {
         let label = resolve_label(p, w);
         p.cur_label_paths.put(label, copy_vm_path(p));
         p.cur_label_vla_depth.put(label, vla_scope_depth(p));
+        // A GNU attribute directly after a named label applies to
+        // the label. The following item can still be a declaration.
+        if is_tok(p, "__attribute__") or is_tok(p, "__attribute") {
+          parse_attrs(p, p.no_attrs, false);
+        }
         let inner = if is_tok(p, "}") or (is_type_start(p) and peek_at(p, 1).text != ":") { SEmpty(ln) } else { parse_stmt(p) };
         return SLabel(label, inner, ln);
       }
