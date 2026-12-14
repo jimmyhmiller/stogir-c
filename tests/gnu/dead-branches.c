@@ -105,10 +105,44 @@ static int product(int count, ...)
     return v;
 }
 
+/* With connection tracking disabled, a kernel accessor jumps to the
+   fallback from inside a byte swap. The unused value and its consumers
+   cannot add instructions to the block ending in the jump. */
+struct result { int n, m; };
+
+static inline __attribute__((always_inline)) unsigned swapped(int n)
+{
+    if (n)
+        return __builtin_bswap32(({ goto fallback; 0u; }));
+    return 12;
+fallback:
+    return 19;
+}
+
+struct result aggregate(int n)
+{
+    struct result initial = {1, 2};
+    if (n)
+        return ({ goto out; initial; });
+    return initial;
+out:
+    return (struct result){3, 4};
+}
+
+int early(int n)
+{
+    if (n)
+        return 1 + ({ return 17; 0; });
+    return 5;
+}
+
 int main(int argc, char **argv)
 {
     return choose(7) != 3 || choose(9) != 12 || probe(argc) != argc + 3 ||
            disabled(1, 0) != 1 || enter(0) != 7 || enter(1) != 8 ||
            escape(1) != 9 || escape(2) != 10 ||
+           swapped(0) != 12 || swapped(1) != 19 ||
+           early(0) != 5 || early(1) != 17 ||
+           aggregate(0).n != 1 || aggregate(1).m != 4 ||
            product(2, 2.5, 12) != 30;
 }

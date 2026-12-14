@@ -3605,6 +3605,14 @@ fn lower_lval_addr(lo: Lowerer, e: Expr) -> i64 {
   }
 }
 
+// A GNU statement expression may leave its enclosing expression by
+// goto, return, break or continue. Finish lowering the unused result
+// and its consumers in a fresh block with no incoming edge.
+fn lower_stmt_expr(lo: Lowerer, stmts: List[Stmt]) {
+  for st in stmts { lower_stmt(lo, st); }
+  if be::terminated?(lo.u) { be::set_block(lo.u, be::new_block(lo.u)); }
+}
+
 fn lower_lval_or_temp(lo: Lowerer, e: Expr) -> i64 {
   let u = lo.u;
   match e {
@@ -3640,7 +3648,7 @@ fn lower_lval_or_temp(lo: Lowerer, e: Expr) -> i64 {
       tmp
     }
     EStmtExpr(stmts, res, ty, _) if aggregate_storage(ty) => {
-      for st in stmts { lower_stmt(lo, st); }
+      lower_stmt_expr(lo, stmts);
       match res { Some(re) => lower_lval_or_temp(lo, re), None => be::alloca(u, 8, 8) }
     }
     _ => {
@@ -3787,7 +3795,7 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
       if aggregate_storage(ty) or is_array_ty(ty) { slot } else { load_scalar(lo, slot, ty) }
     }
     EStmtExpr(stmts, res, ty, _) => {
-      for st in stmts { lower_stmt(lo, st); }
+      lower_stmt_expr(lo, stmts);
       match res {
         Some(re) => lower_expr(lo, re)
         None => be::iconst(u, 0)
