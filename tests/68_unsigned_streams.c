@@ -55,6 +55,68 @@ unsigned count(const unsigned *src, size_t end)
     return n;
 }
 
+/* A folded self-copy has no work, even for overlapping arrays.
+ * The initializer runs once and the final counter remains visible. */
+__attribute__((noinline))
+size_t unchanged(unsigned *x, const unsigned *y, size_t first, size_t end)
+{
+    size_t i;
+    for (i = first; i < end; ++i)
+        x[i] = (x[i] - y[i]) + y[i];
+    return i;
+}
+
+__attribute__((noinline))
+unsigned repeated(const unsigned *x, unsigned seed, int first, int *after)
+{
+    int i;
+    unsigned sum = 11;
+    for (i = first; i <= 7; ++i)
+        sum += (x[i] ^ x[i]) | seed;
+    *after = i;
+    return sum;
+}
+
+__attribute__((noinline))
+unsigned multiples(const unsigned *x, size_t end)
+{
+    unsigned product = 3;
+    for (size_t i = 0; i < end; ++i)
+        product *= x[i] << 2;
+    return product;
+}
+
+static int check_shortcuts(void)
+{
+    unsigned data[80], ref[80];
+    for (unsigned i = 0; i < 80; ++i)
+        ref[i] = data[i] = 1u | (i * 0x179a4bu);
+    if (unchanged(NULL, NULL, SIZE_MAX, 3) != SIZE_MAX ||
+        unchanged(NULL, NULL, 0, 0) != 0 || multiples(NULL, 0) != 3)
+        return 1;
+    for (int start = -32; start <= 12; ++start) {
+        int after;
+        unsigned seed = 0x80000103u + start;
+        unsigned expected = 11 + (start < 8 ? 8 - start : 0) * seed;
+        if (repeated(data + 32, seed, start, &after) != expected ||
+            after != (start < 8 ? 8 : start))
+            return 2;
+    }
+    unsigned product = 3;
+    for (size_t end = 0; end < 72; ++end) {
+        if (unchanged(data + 1, data, 3, end) != (end < 3 ? 3 : end))
+            return 3;
+        /* Sixteen multiples of four always give zero. Fifteen need
+         * the actual values of the factors. */
+        if (multiples(data, end) != product)
+            return 4;
+        product *= ref[end] * 4u;
+    }
+    for (unsigned i = 0; i < 80; ++i)
+        if (data[i] != ref[i]) return 5;
+    return 0;
+}
+
 __attribute__((noinline))
 void mix(unsigned *dst, const unsigned *x, const unsigned *y, size_t n)
 {
@@ -151,6 +213,7 @@ int main(void)
     }
     if (check_words()) return 4;
     if (check_overlap()) return 5;
+    if (check_shortcuts()) return 6;
     puts("unsigned streams passed");
     return 0;
 }

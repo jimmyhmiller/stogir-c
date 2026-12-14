@@ -2119,9 +2119,15 @@ fn vector_word(lo: Lowerer, p: vec::Plan, e: Expr, off: i64, disp: i64, mask: bo
   }
 }
 
-// If a whole group suffices to determine the result, skip all remaining
-// iterations on that path. The original loop handles short and empty ranges.
-fn word_shortcut(lo: Lowerer, p: vec::Plan, lanes: i64, ok: i64, start: i64, limit: i64, remaining: i64) -> bool {
+// Report whether the ordinary for-loop still needs to run and whether
+// its initializer has already executed.
+data LoopCoverage { ScalarLoop, VectorPrefix, CompleteLoop }
+
+// A self-copy or a reduction by an invariant can cover any nonempty
+// range. Keep a scalar path when a product needs a whole group to
+// vanish or a short fill would introduce a library call.
+fn word_shortcut(lo: Lowerer, p: vec::Plan, lanes: i64, ok: i64, start: i64, limit: i64,
+                 remaining: i64, unsigned: bool) -> LoopCoverage {
   let u = lo.u;
   let op = p.combine;
   let k = vec::literal(p.expression);
@@ -2134,14 +2140,17 @@ fn word_shortcut(lo: Lowerer, p: vec::Plan, lanes: i64, ok: i64, start: i64, lim
     and lo.env.library_builtins and not lo.env.disabled_builtins.has?("memset")
     and not lo.fn_defs.has?("memset");
   if op == 0 {
-    if not fill and vec::stream(p.expression, p.index, lo.taken) != p.dest { return false; }
+    if not fill and vec::stream(p.expression, p.index, lo.taken) != p.dest { return ScalarLoop; }
   } else if not zero {
-    if not vec::invariant_word(p.expression) { return false; }
-    if op == BIN_MUL and k != 1 and not vec::mask_word(p.expression) { return false; }
+    if not vec::invariant_word(p.expression) { return ScalarLoop; }
+    if op == BIN_MUL and k != 1 and not vec::mask_word(p.expression) { return ScalarLoop; }
   }
+  let partial = fill or (zero and k != 0);
+  let run = if partial { ok }
+            else { be::op2(u, OP_ICMP, T_I64, start, limit, if unsigned { P_ULT } else { P_SLT }, 0) };
   let done = be::new_block(u);
   let tail = be::new_block(u);
-  be::condbr(u, ok, done, tail);
+  be::condbr(u, run, done, tail);
   be::set_block(u, done);
   if fill {
     let scale = be::iconst(u, 4);
@@ -2167,7 +2176,7 @@ fn word_shortcut(lo: Lowerer, p: vec::Plan, lanes: i64, ok: i64, start: i64, lim
   be::store_mem(u, lo.local_slots[p.index], limit, 0, 8, false);
   be::br(u, tail);
   be::set_block(u, tail);
-  true
+  if partial { VectorPrefix } else { CompleteLoop }
 }
 
 fn has_iterations(lo: Lowerer, start: i64, limit: i64, remaining: i64, count: i64, unsigned: bool) -> i64 {
@@ -2185,27 +2194,27 @@ fn has_iterations(lo: Lowerer, start: i64, limit: i64, remaining: i64, count: i6
 
 // Consume a multiple of a whole vector group. The ordinary scalar loop
 // below handles short inputs, unsafe overlaps, and any remaining elements.
-fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Option[Expr], body: Stmt) -> bool {
-  if lo.opt < 2 or lo.no_sse { return false; }
-  let ce = match cond { Some(x) => x, None => return false };
+fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Option[Expr], body: Stmt) -> LoopCoverage {
+  if lo.opt < 2 or lo.no_sse { return ScalarLoop; }
+  let ce = match cond { Some(x) => x, None => return ScalarLoop };
   if let Some(plan) = vec::byte_store(lo.env, init, ce, step, body, lo.taken) {
     vector_byte_store(lo, init, plan);
-    return true;
+    return VectorPrefix;
   }
   var index = safe_for_inc_vid(lo, cond, step, body);
   let unsigned = index < 0;
   if unsigned {
     index = vec::unsigned_index(lo.env, step, lo.taken);
-    if index < 0 { return false; }
+    if index < 0 { return ScalarLoop; }
   }
   let p = match vec::analyze(lo.env, index, unsigned, ce, body, lo.taken) {
     Some(plan) => plan
-    None => return false
+    None => return ScalarLoop
   };
   if p.words { p.expression = vec::fold_word(lo.env, p, p.expression, lo.taken); }
   let u = lo.u;
   if let Some(s) = init { lower_stmt(lo, s); }
-  if be::terminated?(u) { return true; }
+  if be::terminated?(u) { return CompleteLoop; }
 
   let reduction = p.bytes == 1 or p.combine != 0;
   // Four vectors amortize the loop branch without spilling on common
@@ -2220,6 +2229,12 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
     let fits = be::op2(u, OP_ICMP, T_I64, limit, be::iconst(u, 2147483647), P_SLE, 0);
     ok = be::op2(u, OP_AND, T_I64, ok, fits, 0, 0);
   }
+  if p.words {
+    match word_shortcut(lo, p, lanes, ok, start, limit, remaining, unsigned) {
+      ScalarLoop => {}
+      other => return other
+    }
+  }
   // The folded value of a fill no longer reads a source stream.
   let fill = p.words and not reduction and vec::invariant_word(p.expression);
   if not reduction and not fill {
@@ -2232,7 +2247,6 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
       ok = be::op2(u, OP_AND, T_I64, ok, safe, 0, 0);
     }
   }
-  if p.words and word_shortcut(lo, p, lanes, ok, start, limit, remaining) { return true; }
   let factors = List[Expr]();
   if p.combine == BIN_ADD { p.expression = vec::sum_term(p.expression, factors); }
   let test = p.words and vec::mask_word(p.expression);
@@ -2361,7 +2375,7 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
   be::store_mem(u, lo.local_slots[index], end, 0, 8, false);
   be::br(u, tail);
   be::set_block(u, tail);
-  true
+  VectorPrefix
 }
 
 // Keep the cost of copying the body bounded even if it consists of a
@@ -2903,9 +2917,14 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
     SFor(init, cond, step, body, _) => {
       if be::terminated?(u) { return; }
       if lo.env.unroll_loops and try_fixed_for(lo, init, cond, step, body) { return; }
-      if not lo.env.vectorize_loops or not vector_prefix(lo, init, cond, step, body) {
-        if lo.env.unroll_loops and try_lower_unrolled_for(lo, init, cond, step, body) { return; }
-        if let Some(is) = init { lower_stmt(lo, is); }
+      let coverage = if lo.env.vectorize_loops { vector_prefix(lo, init, cond, step, body) } else { ScalarLoop };
+      match coverage {
+        CompleteLoop => { return; }
+        VectorPrefix => {}
+        ScalarLoop => {
+          if lo.env.unroll_loops and try_lower_unrolled_for(lo, init, cond, step, body) { return; }
+          if let Some(is) = init { lower_stmt(lo, is); }
+        }
       }
       let b_cond = be::new_block(u);
       let b_body = be::new_block(u);

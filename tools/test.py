@@ -4,6 +4,7 @@ import ctypes.util
 import glob
 import os
 import platform
+import re
 import subprocess
 import sys
 import tempfile
@@ -1262,6 +1263,10 @@ def test_unsigned_streams():
             dis = run_cmd(["objdump", f"--disassemble={name}", obj])
             if dis.returncode or opcode not in dis.stdout.split():
                 return False, f"FAIL unsigned streams, expected {opcode} in {name}\n{dis.stderr}"
+        dis = run_cmd(["objdump", "--disassemble=unchanged", obj])
+        if (dis.returncode or "<unchanged>:" not in dis.stdout or
+                re.search(r"\bmov\w*\s+[^\n]*\(", dis.stdout)):
+            return False, f"FAIL self-copy should only update the index\n{dis.stdout}{dis.stderr}"
         src = os.path.join(TESTS_DIR, "69_word_vectors.c")
         r = run_cmd([STOGIR_CC, "-O2", "-c", src, "-o", obj])
         if r.returncode:
