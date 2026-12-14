@@ -5630,6 +5630,16 @@ fn register_name(name: Text) -> Text {
   if len(name) > 0 and name[0] == '%' { name } else { "%{name}" }
 }
 
+// Initializing an array of pointers to const void can add a cast around
+// each label address. Pointer conversions preserve its identity. An
+// intermediate conversion to an integer could truncate the address.
+fn label_source(e: Expr) -> Expr {
+  match e {
+    ECast(x, t, _) if is_ptr_ty(t) => label_source(x)
+    _ => e
+  }
+}
+
 // Incomplete, volatile, mutable through another expression, or
 // nonsequential initializers must still use the actual stored pointers.
 fn label_table(name: Text, ty: CType, items: List[InitItem]) -> Option[LabelTable] {
@@ -5642,7 +5652,7 @@ fn label_table(name: Text, ty: CType, items: List[InitItem]) -> Option[LabelTabl
   let entries = List[LabelIdEntry]();
   for it in items {
     if it.offset != len(entries) * 8 { return None; }
-    match it.expr {
+    match label_source(it.expr) {
       ELabelAddr(label, _, _, _) => entries.push(LabelIdEntry { name: label, id: len(entries), original: len(entries) })
       _ => return None
     }

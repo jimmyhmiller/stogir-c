@@ -921,6 +921,10 @@ def check_shared_dispatch(td, path):
         compile_result = run_cmd([STOGIR_CC, "-O2", "-fPIC", option, path, "-o", obj])
         if compile_result.returncode:
             return False, f"FAIL dispatch {option}\n{compile_result.stderr}"
+        if option == "-S":
+            with open(obj) as asm:
+                if "__stogir_static_interpret_targets_" in asm.read():
+                    return False, "FAIL dispatch kept a redundant table of label numbers"
         link = run_cmd([CLANG, "-shared", "-Wl,-z,text,-z,relro,-z,now,-z,defs",
                         obj, "-o", so])
         if link.returncode:

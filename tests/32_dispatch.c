@@ -47,14 +47,14 @@ static __attribute__((noinline)) int choose(uint64_t x, int a)
 }
 
 /* An escaped or mutated table must still be read from memory. */
-static __attribute__((noinline)) void patch(void **address, void *target)
+static __attribute__((noinline)) void patch(const void **address, const void *target)
 {
     *address = target;
 }
 
 static int mutable_jump(unsigned i)
 {
-    static void *entries[] = {&&a, &&b, &&c, &&d, &&e, &&a};
+    static const void *entries[] = {&&a, &&b, &&c, &&d, &&e, &&a};
     patch(&entries[0], &&e);
     entries[2] = &&b;
     goto *entries[i];
