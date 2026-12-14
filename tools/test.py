@@ -757,6 +757,45 @@ asm_answer:
     return True, "PASS assembly (.S through the system assembler, with -D)"
 
 
+def test_temporary_files():
+    """Assembly and link intermediates respect TMPDIR and are removed on errors too."""
+    adir = os.path.join(TESTS_DIR, "asm")
+    asm = os.path.join(adir, "answer.S")
+    main = os.path.join(adir, "main.c")
+    with tempfile.TemporaryDirectory() as td:
+        scratch = os.path.join(td, "temp files")
+        env = dict(ENV, TMPDIR=scratch)
+        out = os.path.join(td, "out")
+
+        def compile_with_tmp(*args):
+            return subprocess.run([STOGIR_CC, "-DANSWER=42", *args, "-o", out],
+                                  env=env, capture_output=True, text=True, timeout=30)
+
+        # An empty directory after compilation alone can't distinguish cleanup
+        # from ignoring TMPDIR entirely. Start with a missing directory.
+        cases = [(main, asm), ("-c", asm)]
+        if sys.platform == "linux":
+            cases.append(("-g", "-c", main))
+        for args in cases:
+            c = compile_with_tmp(*args)
+            if not c.returncode or scratch not in c.stderr:
+                return False, f"FAIL expected TMPDIR diagnostic for {args}\n{c.stderr}"
+        c = compile_with_tmp("-fsyntax-only", main)
+        if c.returncode:
+            return False, f"FAIL syntax checking required a temporary file\n{c.stderr}"
+
+        os.mkdir(scratch)
+        bad = os.path.join(td, "bad.c")
+        with open(bad, "w") as f:
+            f.write("#error deliberate failure\n")
+        for args, success in [((main, asm), True), ((main, bad), False), ((main,), False)]:
+            c = compile_with_tmp(*args)
+            left = os.listdir(scratch)
+            if (c.returncode == 0) != success or left:
+                return False, f"FAIL temporary files for {args}, left {left}\n{c.stderr}"
+    return True, "PASS TMPDIR and cleanup after compilation and link errors"
+
+
 def test_link_order():
     """Linker flags and files reach the linker in the order given, as GCC passes
     them: an archive between whole-archive flags (force_load on macOS) is linked
@@ -1696,7 +1735,8 @@ def main():
         for extra in (
             test_abi_crosslink, test_array_abi, test_half_abi, test_multi_tu, test_cmdline_macros, test_dialects,
             test_builtin_flags, test_macro_dumps, test_physical_lines, test_large_macros, test_translation_limits,
-            test_source_locations, test_asm_preprocessor, test_assembly, test_link_order, test_visibility, test_private_addresses,
+            test_source_locations, test_asm_preprocessor, test_assembly, test_temporary_files,
+            test_link_order, test_visibility, test_private_addresses,
             test_x64_elf_cross, test_ifunc, test_elf_tls, test_segments, test_qualified_members, test_inlining, test_loop_flags,
             test_gnu_functions, test_i386, test_i386_hosted,
             test_sse, test_flexible_sizes, test_unsigned_streams, test_unsigned_division, test_narrow_arithmetic, test_rotates, test_membership,

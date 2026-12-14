@@ -487,7 +487,7 @@ fn emit(u: i64, tu: TransUnit, a: Assembly, path: Text, text_only: bool) -> bool
     if path == "-" { loom::print_line(source); return true; }
     return be::write_text_file(path, source);
   }
-  let tmp = be::temporary_file();
+  let tmp = be::temporary_file(false);
   if tmp == "" { return false; }
   let bits = if tu.env.code_bits == 64 { "--64" } else { "--32" };
   let command = if tu.env.arm_linux { ["aarch64-linux-gnu-as"] } else { ["as", bits] };

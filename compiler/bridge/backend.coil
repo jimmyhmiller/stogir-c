@@ -481,7 +481,6 @@
 (extern strtof :cc (cc/C) [(ptr i8) (ptr (ptr i8))] (-> f32))
 (extern access :cc (cc/C) [(ptr i8) i32] (-> i32))
 (extern getenv :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
-(extern getpid :cc (cc/C) [] (-> i32))
 (extern unlink :cc (cc/C) [(ptr i8)] (-> i32))
 (defstruct ClockTime [(sec i64) (nsec i64)])
 (extern clock_gettime :cc (cc/C) [i32 (ptr ClockTime)] (-> i32))
@@ -514,7 +513,6 @@
         (setrlimit 3 limits))))
   0)
 
-(defn get-pid [] (-> i64) (cast i64 (getpid)))
 ;; CLOCK_MONOTONIC is 1 on Linux and 6 on Darwin.
 (defn now-us [] (-> i64)
   (let [ts (primitive/alloc-stack ClockTime)]
@@ -754,9 +752,14 @@
           (= which 3) (cast i64 (.kind r))
           :else (.addend r))))
 
-(extern mkstemp :cc (cc/C) [(ptr i8)] (-> i32))
+(extern mkstemps :cc (cc/C) [(ptr i8) i32] (-> i32))
 (extern close :cc (cc/C) [i32] (-> i32))
-(defn temporary-file [] (-> String)
-  (let [path (str/to-cstr (loom/heap) "/tmp/stogir-XXXXXX")
-        fd (mkstemp path)]
-    (if (< fd 0) "" (do (close fd) (str/from-cstr path)))))
+(defn temporary-file [(object bool)] (-> String)
+  (let [tmp (env-get "TMPDIR")
+        dir (if (= (len tmp) 0) "/tmp" tmp)
+        template (if object "/stogir-XXXXXX.o" "/stogir-XXXXXX")
+        path (str/to-cstr (loom/heap) (loom/concat dir template))
+        fd (mkstemps path (if object 2 0))]
+    (if (< fd 0)
+        (do (write-stderr (loom/concat "stogir-cc: cannot create temporary file in " dir)) "")
+        (do (close fd) (str/from-cstr path)))))
