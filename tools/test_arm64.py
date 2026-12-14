@@ -116,11 +116,16 @@ def main():
                             TESTS / "gnu/vla-bounds.c", TESTS / "gnu/powi.c",
                             TESTS / "gnu/prefetch.c", TESTS / "fortify/dynamic.c",
                             TESTS / "68_unsigned_streams.c", TESTS / "69_word_vectors.c",
-                            TESTS / "70_unsigned_division.c"):
+                            TESTS / "70_unsigned_division.c", TESTS / "71_narrow_arithmetic.c"):
                     run(*cc, opt, src, "-o", src.stem)
                     run(*runner, f"./{src.stem}")
                     print(f"PASS {opt} {src.name}")
                 if opt == "-O2":
+                    for name in ("add32", "sub32", "mul32"):
+                        code = run("aarch64-linux-gnu-objdump", "-d", f"--disassemble={name}",
+                                   "71_narrow_arithmetic")
+                        if not re.search(rf"\b{name[:-2]}\s+w\d+,", code):
+                            raise RuntimeError(f"Expected word arithmetic in {name}")
                     shifts = run("aarch64-linux-gnu-objdump", "-d", "--disassemble=mix", "69_word_vectors")
                     for op in ("shl", "ushr"):
                         if not re.search(rf"\b{op}\s+v\d+\.4s", shifts):

@@ -900,7 +900,8 @@ def test_i386_hosted():
                      "46_fp_asm.c", "47_complex.c", "49_vector_sizes.c", "50_atomic_updates.c",
                      "60_library_builtins.c", "61_bitfield_promotions.c",
                      "62_bitfield_width.c", "63_packed.c", "65_narrow_return.c",
-                     "68_unsigned_streams.c", "69_word_vectors.c", "70_unsigned_division.c"):
+                     "68_unsigned_streams.c", "69_word_vectors.c", "70_unsigned_division.c",
+                     "71_narrow_arithmetic.c"):
             ok, msg = test_single(os.path.join(TESTS_DIR, name), flags=flags)
             if not ok:
                 return False, "FAIL i386 " + msg
@@ -1011,6 +1012,22 @@ def test_unsigned_division():
             if dis.returncode or "div" in ops or ops.count("mul") != 1:
                 return False, f"FAIL {name} should share one high product\n{dis.stdout}{dis.stderr}"
     return True, "PASS constant unsigned quotient and remainder share one multiply"
+
+
+def test_narrow_arithmetic():
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        return True, "SKIP narrow arithmetic (requires Linux x86-64)"
+    with tempfile.TemporaryDirectory() as td:
+        obj = os.path.join(td, "narrow.o")
+        src = os.path.join(TESTS_DIR, "71_narrow_arithmetic.c")
+        r = run_cmd([STOGIR_CC, "-O2", "-c", src, "-o", obj])
+        if r.returncode:
+            return False, f"FAIL narrow arithmetic\n{r.stderr}"
+        for name in ("add32", "sub32", "mul32", "compare"):
+            dis = run_cmd(["objdump", f"--disassemble={name}", obj])
+            if dis.returncode or f"<{name}>:" not in dis.stdout or dis.stdout.split().count("movslq") > 1:
+                return False, f"FAIL {name} should extend only the result\n{dis.stdout}{dis.stderr}"
+    return True, "PASS narrow arithmetic"
 
 
 def test_kernel_branches():
@@ -1354,7 +1371,7 @@ def main():
             test_builtin_flags, test_macro_dumps, test_large_macros, test_translation_limits,
             test_source_locations, test_asm_preprocessor, test_assembly, test_link_order, test_visibility,
             test_x64_elf_cross, test_ifunc, test_elf_tls, test_gnu_functions, test_i386, test_i386_hosted,
-            test_sse, test_flexible_sizes, test_unsigned_streams, test_unsigned_division,
+            test_sse, test_flexible_sizes, test_unsigned_streams, test_unsigned_division, test_narrow_arithmetic,
             test_x86_kernel_flags, test_kernel_branches, test_trace_pc, test_fortify, test_stdin_deps, test_debug_info, test_fenv,
             test_errors,
         ):
