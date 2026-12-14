@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Differentially check batches of the unsigned loops from fuzz_perf."""
+from functools import partial
+
 import check_batches
 from fuzz_perf import generate
 
@@ -9,8 +11,8 @@ SEEDS = (0, 1, 2, 0x80000000, 0xffffffff, 0x935dab43)
 WORDS = 201  # result, 100 words of x and 100 words of y
 
 
-def program(seeds):
-    kernels = [generate(seed).source(f"fn{i}") for i, seed in enumerate(seeds)]
+def program(seeds, family="expressions"):
+    kernels = [generate(seed, family).source(f"fn{i}") for i, seed in enumerate(seeds)]
     names = ", ".join(f"fn{i}" for i in range(len(seeds)))
     sizes = ", ".join(map(str, SIZES))
     values = ", ".join(f"{v}u" for v in SEEDS)
@@ -47,7 +49,7 @@ int main(void) {
 """
 
 
-def verify(seeds, target, expected, actual):
+def verify(seeds, target, expected, actual, family="expressions"):
     length = len(seeds) * len(SEEDS) * len(SIZES) * WORDS * 4
     if len(expected) != length or len(actual) != length:
         raise ValueError(f"{target} expected {length} bytes, got {len(expected)} from Clang "
@@ -61,15 +63,17 @@ def verify(seeds, target, expected, actual):
         part = slice(pos - pos % 4, pos - pos % 4 + 4)
         raise ValueError(f"{target} seed {seeds[index]}, pattern {pattern}, n={SIZES[size]}, "
                          f"{field} differs, Clang bytes {expected[part].hex()}, "
-                         f"Stogir bytes {actual[part].hex()}\n{generate(seeds[index]).source()}")
+                         f"Stogir bytes {actual[part].hex()}\n{generate(seeds[index], family).source()}")
 
 
-def check(work, seeds, clang, targets):
-    check_batches.compare(work, seeds, clang, targets, program, verify)
+def check(work, seeds, clang, targets, family="expressions"):
+    check_batches.compare(work, seeds, clang, targets, partial(program, family=family),
+                          partial(verify, family=family))
 
 
 def main():
-    check_batches.run(__doc__, check, "loops", len(SEEDS) * len(SIZES))
+    check_batches.run(__doc__, check, "loops", len(SEEDS) * len(SIZES),
+                      families=("expressions", "pressure"))
 
 
 if __name__ == "__main__":

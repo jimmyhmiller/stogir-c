@@ -98,6 +98,23 @@ class Analysis(unittest.TestCase):
         trial["samples"][0]["clang"][0]["cpu_ms"] = 0.01
         self.assertFalse(qualifies(trial, args))
 
+    def test_pressure_reductions(self):
+        original = generate(64002, "pressure")
+        self.assertEqual(original, generate(64002, "pressure"))
+        reduced = minimize(original, lambda k: k.cold and len(k.lanes) >= 3)
+        self.assertEqual(len(reduced.lanes), 3)
+        self.assertIn("return finish(v)", reduced.source())
+        self.assertNotIn("finish", next(reduced.reductions()).source())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cases.json"
+            path.write_text(json.dumps({64002: reduced.record()}))
+            self.assertEqual(dict(saved_cases(path)), {"64002": reduced.source().encode()})
+            invalid = json.loads(path.read_text())
+            invalid["64002"]["pressure"][0][2] = 32
+            path.write_text(json.dumps(invalid))
+            with self.assertRaisesRegex(ValueError, "Invalid pressure reduction"):
+                list(saved_cases(path))
+
     def test_replay(self):
         cases = dict(saved_cases(DRIVER.with_name("perf_cases.json")))
         self.assertIn(b"acc += (y[i] << 13u);", cases["47"])
@@ -357,6 +374,7 @@ class Compiled(unittest.TestCase):
 
     def test_loop_batch(self):
         check(self.work, [4833, 4952, 5305, 5736, 5776], CLANG, [("native", [CC, "-O2"], [])])
+        check(self.work, [64016, 64043, 64048], CLANG, [("native", [CC, "-O2"], [])], "pressure")
 
     def test_branch_batch(self):
         check_branches.check(self.work, range(-2, 15), CLANG, [("native", [CC, "-O2"], [])])
@@ -365,12 +383,19 @@ class Compiled(unittest.TestCase):
         driver = self.work / "driver.o"
         run([CLANG, "-O2", "-std=c11", "-c", DRIVER, "-o", driver])
         self.src.write_text(generate(47).source())
-        args = SimpleNamespace(clang=CLANG, cc=CC, baseline=None, reps=8, seed=2, perf=False,
+        args = SimpleNamespace(clang=CLANG, cc=CC, baseline=None, against_off=None, reps=8, seed=2, perf=False,
                                repeat=1, confirm=1)
         result = probe(args, self.src, self.work, driver, confirm=True, controls=True)
         self.assertEqual(len(result["ratios"]), 4)
         self.assertEqual(set(result["compile"]), {"stogir", "clang", "no_vec", "no_unroll"})
         self.assertEqual(len(result["checksum"]), 16)
+        args.against_off = 1 << 14
+        self.src.write_text(generate(64002, "pressure").source())
+        result = probe(args, self.src, self.work, driver)
+        self.assertEqual(result["against"], "off")
+        self.assertEqual(set(result["samples"][0]), {"stogir", "clang", "off"})
+        times = result["samples"][0]
+        self.assertEqual(result["median"], times["stogir"][0]["cpu_ms"] / times["off"][0]["cpu_ms"])
 
     def test_instruction_resync(self):
         obj = self.work / "jump.o"

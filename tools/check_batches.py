@@ -22,13 +22,15 @@ def compare(work, seeds, clang, targets, program, verify):
         verify(seeds, name, reference, execute(compiler, runner))
 
 
-def run(description, check, name, inputs):
+def run(description, check, name, inputs, *, families=()):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--cc", default=os.getenv("STOGIR_CC", STOGIR_CC))
     parser.add_argument("--clang", default=os.getenv("CLANG", "clang"))
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--cases", type=int, default=256)
     parser.add_argument("--batch", type=int, default=256)
+    if families:
+        parser.add_argument("--family", choices=families, default=families[0])
     parser.add_argument("--i386", action="store_true", help="also run -m32 binaries")
     parser.add_argument("--arm64", type=Path, metavar="SYSROOT",
                         help="also run AArch64 Linux binaries using qemu-aarch64")
@@ -49,6 +51,9 @@ def run(description, check, name, inputs):
         for start in range(args.seed, end, args.batch):
             seeds = range(start, min(end, start + args.batch))
             print(f"Checking seeds {start} to {seeds[-1]}", flush=True)
-            check(Path(tmp), seeds, args.clang, targets)
+            if families:
+                check(Path(tmp), seeds, args.clang, targets, args.family)
+            else:
+                check(Path(tmp), seeds, args.clang, targets)
     print(f"Matched {args.cases} {name} × {inputs} inputs on "
           + ", ".join(target[0] for target in targets))

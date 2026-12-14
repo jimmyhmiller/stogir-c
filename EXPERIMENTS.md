@@ -294,11 +294,61 @@ enough even factors forces the unsigned result to zero. The optimized
 path can skip the entire loop in that case. Short inputs still execute
 the original scalar operation.
 
+### Which loops lose time to register pressure?
+
+The pressure generator keeps several independent unsigned recurrences
+live and makes a conditional call after the loop. The reducer removes
+one recurrence or the conditional call at a time. With `--against-off`,
+the denominator is the same compiler with the selected backend passes
+disabled in `kernel` alone. Clang remains a measured comparison and its
+unoptimized build with trapping UBSan supplies the reference checksum.
+The JSON records the object hashes so identical builds cannot qualify.
+
+```sh
+taskset -c 3 python3 tools/fuzz_perf.py --cc "$BEFORE" --clang clang-20 \
+  --family pressure --against-off 14 --seed 64000 --cases 54 --reps 550 \
+  --ratio 1.15 --confirm 5 --reduce 3 --perf --out out/frame-search
+taskset -c 3 python3 tools/fuzz_perf.py --clang clang-20 --baseline "$BEFORE" \
+  --replay tools/perf_cases.json --reps 1800 --confirm 15 --perf \
+  --out out/frame-replay
+```
+
+Three reductions retained seven recurrences and the conditional call.
+Opening the stack frame late reserved the callee-saved registers throughout
+the loop. Allocation then spilled enough values to invalidate the plan,
+and moving the prologue back to the entry left the spills in place.
+On seed 64016, the generated function had 18 references through `rsp`.
+Checking the number of live values by register class after coalescing
+removed all 18. Each of the three objects then matched the build with
+bit 14 disabled byte for byte. Disabling the pass globally would also
+affect functions whose early exits can avoid the prologue.
+
+The remaining gap came from loading seven constant multipliers into
+registers at every iteration. Selecting the x86 immediate multiply
+directly for a masked low-word product removed those loads. These are
+median millions of user cycles across four placements on the Ryzen
+machine, using 1,800 kernel calls. The frame change was measured against
+the original in 15 rounds. The multiply change was measured against the
+frame change in 17 rounds. The Clang column comes from the latter run.
+
+| Seed | Original | Frame change | Both changes | Clang 20 |
+| ---: | ---: | ---: | ---: | ---: |
+| 64016 | 58.20 | 50.01 | 40.89 | 41.58 |
+| 64043 | 59.41 | 49.82 | 40.96 | 41.47 |
+| 64048 | 57.38 | 49.84 | 40.60 | 41.47 |
+
+These are deliberately reduced programs. On SQLite's `main` workload
+the multiply change affected 14 functions and had no measurable effect
+on instruction count. At fixed function addresses the difference was
+under 0.1% over 27 rounds and four placements.
+
 ### Check correctness on a larger sample
 
 ```sh
 python3 tools/check_word_loops.py --clang clang-20 --cases 65536 \
   --i386 --arm64 "$SYSROOT"
+python3 tools/check_word_loops.py --clang clang-20 --family pressure \
+  --seed 64000 --cases 32768 --batch 128 --i386 --arm64 "$SYSROOT"
 python3 tools/check_branches.py --clang clang-20 --cases 131072 \
   --i386 --arm64 "$SYSROOT"
 ```

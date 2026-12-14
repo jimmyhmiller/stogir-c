@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 
+from ablate_sqlite import masks
 from bench import STOGIR_CC
 from compare_sqlite import run as timed
 from hybrid import digest, pad, run, symbols
@@ -55,6 +56,12 @@ class Kernel:
     kind: str
     expr: tuple
 
+    def description(self):
+        return expression(self.expr)
+
+    def record(self):
+        return self.expr
+
     def source(self, name="kernel"):
         dest = {"map": "x[i] =", "sum": "acc +=", "fold": "acc ="}[self.kind]
         return ("#include <stddef.h>\n#include <stdint.h>\n"
@@ -74,8 +81,52 @@ class Kernel:
             yield replace(self, expr=expr)
 
 
-def generate(seed):
+@dataclass(frozen=True)
+class Pressure:
+    """Independent recurrences keep values live before a conditional call."""
+    lanes: tuple
+    cold: bool = True
+    kind = "pressure"
+
+    def source(self, name="kernel"):
+        lines = ["#include <stddef.h>", "#include <stdint.h>"]
+        prefix = "" if name == "kernel" else name + "_"
+        if self.cold:
+            lines += [f"static volatile uint32_t {prefix}bias = 7;",
+                      f"static __attribute__((noinline)) uint32_t {prefix}finish(uint32_t v) {{",
+                      f"    return v + {prefix}bias;", "}"]
+        lines += [f"uint32_t {name}(uint32_t *restrict x, const uint32_t *restrict y,",
+                  "                size_t n, uint32_t seed) {"]
+        for i, (salt, _, _) in enumerate(self.lanes):
+            lines.append(f"    uint32_t a{i} = seed ^ {salt}u;")
+        lines.append("    for (size_t i = 0; i < n; ++i) {")
+        for i, (_, multiplier, shift) in enumerate(self.lanes):
+            lines.append(f"        a{i} = a{i} * {multiplier}u ^ (x[i] >> {shift}u);")
+        lines.append("    }")
+        lines.append("    uint32_t v = " + " ^ ".join(f"a{i}" for i in range(len(self.lanes))) + ";")
+        if self.cold:
+            lines.append(f"    if ((v & 1023u) == 0) return {prefix}finish(v) + 1u;")
+        return "\n".join([*lines, "    return v;", "}", ""])
+
+    def reductions(self):
+        if self.cold:
+            yield replace(self, cold=False)
+        if len(self.lanes) > 1:
+            for i in range(len(self.lanes)):
+                yield replace(self, lanes=self.lanes[:i] + self.lanes[i+1:])
+
+    def description(self):
+        return f"{len(self.lanes)} states, conditional call={self.cold}"
+
+    def record(self):
+        return {"pressure": self.lanes, "cold": self.cold}
+
+
+def generate(seed, family="expressions"):
     rng = random.Random(seed)
+    if family == "pressure":
+        return Pressure(tuple((rng.getrandbits(32), rng.getrandbits(16) | 3, rng.randrange(1, 32))
+                              for _ in range(rng.randint(3, 15))))
     kind = rng.choice(("map", "map", "sum", "fold"))
     leaves = ("x[i]", "y[i]", "seed", f"{rng.getrandbits(32)}u")
 
@@ -116,6 +167,21 @@ def is_pruning(original, expr):
 
 def corpus(path):
     for seed, expr in json.loads(path.read_text()).items():
+        if isinstance(expr, dict):
+            # Recover the actual integers from this seed. Only dropping
+            # recurrences or the conditional call is a valid reduction.
+            original = iter(generate(int(seed), "pressure").lanes)
+            lanes = expr.get("pressure")
+            if not isinstance(lanes, list) or not lanes or not isinstance(expr.get("cold"), bool):
+                raise ValueError(f"Invalid pressure case for seed {seed}")
+            selected = []
+            for lane in lanes:
+                found = next((x for x in original if list(x) == lane), None)
+                if found is None:
+                    raise ValueError(f"Invalid pressure reduction for seed {seed}")
+                selected.append(found)
+            yield seed, Pressure(tuple(selected), expr["cold"]).source().encode()
+            continue
         kernel = generate(int(seed))
         if not isinstance(expr, list) or not is_pruning(kernel.expr, expr):
             raise ValueError(f"Invalid reduction for seed {seed}")
@@ -139,6 +205,10 @@ def invoke(exe, reps, expected=None, perf=False):
 
 def probe(args, source, directory, driver, *, confirm=False, controls=False):
     flags = {"stogir": [args.cc, "-O2"], "clang": [args.clang, "-O2"]}
+    against = "clang"
+    if args.against_off is not None:
+        against = "off"
+        flags[against] = flags["stogir"]
     if controls:
         flags["no_vec"] = [args.clang, "-O2", "-fno-vectorize", "-fno-slp-vectorize"]
         flags["no_unroll"] = [args.clang, "-O2", "-fno-unroll-loops"]
@@ -149,10 +219,15 @@ def probe(args, source, directory, driver, *, confirm=False, controls=False):
          source, driver, "-o", reference])
     expected, _ = invoke(reference, args.reps)
     timings, objects = {}, {}
+    clean = {k: v for k, v in os.environ.items()
+             if k not in ("DECLARATIVE_OFF", "DECLARATIVE_OFF_AT", "DECLARATIVE_OFF_FOR")}
     for name, cmd in flags.items():
         obj = objects[name] = directory / f"{name}.o"
-        timings[name] = timed([*cmd, "-std=c11", "-c", source, "-o", obj])[0]
+        env = (dict(clean, DECLARATIVE_OFF=str(args.against_off), DECLARATIVE_OFF_FOR="kernel")
+               if name == "off" else clean)
+        timings[name] = timed([*cmd, "-std=c11", "-c", source, "-o", obj], env=env)[0]
         timings[name]["object_bytes"] = obj.stat().st_size
+        timings[name]["sha256"] = digest(obj)
     samples, ratios, addresses = {}, [], {}
     rng = random.Random(args.seed)
     for offset in ([0, 16, 32, 48] if confirm else [0]):
@@ -171,16 +246,19 @@ def probe(args, source, directory, driver, *, confirm=False, controls=False):
                 _, sample = invoke(paths[name], args.reps, expected, controls and args.perf)
                 values[name].append(sample)
         ratios.append(median(s["cpu_ms"] for s in values["stogir"]) /
-                      median(s["cpu_ms"] for s in values["clang"]))
+                      median(s["cpu_ms"] for s in values[against]))
     return {"checksum": expected, "samples": samples, "compile": timings, "addresses": addresses,
-            "ratios": ratios, "median": median(ratios)}
+            "against": against, "ratios": ratios, "median": median(ratios)}
 
 
 def qualifies(result, args):
     # Reject essentially empty loops (e.g. x ^ x folded to zero) that only
     # measure the common outer call. Check the slowest-to-confirm layout.
+    against = result.get("against", "clang")
+    if against == "off" and result["compile"]["stogir"]["sha256"] == result["compile"]["off"]["sha256"]:
+        return False
     return (min(result["ratios"]) >= args.ratio
-            and all(median(t["cpu_ms"] for t in row["clang"]) >= args.reps * 0.0001
+            and all(median(t["cpu_ms"] for t in row[against]) >= args.reps * 0.0001
                     for row in result["samples"].values()))
 
 
@@ -244,11 +322,11 @@ def search(args):
             return probe(args, path, Path(tmp), driver, confirm=confirm)
 
     for seed in range(args.seed, args.seed + args.cases):
-        kernel = generate(seed)
+        kernel = generate(seed, args.family)
         result = measure(kernel)
         result["source"] = kernel.source()
         data["screen"][seed] = result
-        print(f"seed {seed:6} {kernel.kind:4} {result['median']:6.2f}x  {expression(kernel.expr)}",
+        print(f"seed {seed:6} {kernel.kind:4} {result['median']:6.2f}x  {kernel.description()}",
               flush=True)
     save()
     confirmed = 0
@@ -259,7 +337,7 @@ def search(args):
             break
         if not qualifies(result, args):
             continue
-        kernel = generate(seed)
+        kernel = generate(seed, args.family)
         history = data["reductions"][seed] = {"attempts": []}
 
         def accepts(candidate):
@@ -283,12 +361,12 @@ def search(args):
         checked = probe(args, minimal, case, driver, confirm=True, controls=True)
         history.update(recheck=checked, confirmed=qualifies(checked, args), source_sha256=digest(minimal))
         if history["confirmed"]:
-            cases[seed] = reduced.expr
+            cases[seed] = reduced.record()
             (out / "cases.json").write_text(json.dumps(cases, indent=2) + "\n")
             seen.add(reduced)
             confirmed += 1
             layouts = " ".join(f"{r:.2f}" for r in checked["ratios"])
-            print(f"confirmed {seed}  {layouts}x  {reduced.kind} {expression(reduced.expr)}", flush=True)
+            print(f"confirmed {seed}  {layouts}x  {reduced.kind} {reduced.description()}", flush=True)
         save()
     save()
     (out / "current.c").unlink()
@@ -300,13 +378,16 @@ def main():
     p.add_argument("--cc", default=os.getenv("STOGIR_CC", STOGIR_CC))
     p.add_argument("--clang", default=os.getenv("CLANG", "clang"))
     p.add_argument("--baseline", help="earlier compiler to include in final comparisons")
+    p.add_argument("--family", choices=("expressions", "pressure"), default="expressions")
+    p.add_argument("--against-off", metavar="BIT[,BIT...]",
+                   help="search for slowdowns against Stogir with these passes off in kernel")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--cases", type=int, default=64)
     p.add_argument("--reps", type=int, default=1500, help="kernel invocations per process")
     p.add_argument("--repeat", type=int, default=3, help="screening rounds per case")
     p.add_argument("--reduce", type=int, default=3, help="maximum confirmed reductions")
     p.add_argument("--confirm", type=int, default=7, help="rounds per layout during reduction")
-    p.add_argument("--ratio", type=float, default=1.5, help="minimum Stogir / Clang CPU time")
+    p.add_argument("--ratio", type=float, default=1.5, help="minimum Stogir / comparison CPU time")
     p.add_argument("--perf", action="store_true", help="whole-process user counters for finalists")
     p.add_argument("--replay", type=Path, help="rerun a cases.json file or a prior output directory")
     p.add_argument("--fail-slow", action="store_true", help="fail when a replay meets the slowdown threshold")
@@ -320,6 +401,8 @@ def main():
         p.error("--fail-slow requires --replay")
     os.environ["LC_ALL"] = "C"
     try:
+        if args.against_off is not None:
+            args.against_off = next(iter(masks([args.against_off]).values()))
         search(args)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         p.exit(1, f"{error}\n")
