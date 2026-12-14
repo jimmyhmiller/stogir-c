@@ -8,46 +8,80 @@ from pathlib import Path
 import random
 import shutil
 from statistics import median
+import subprocess
 import tempfile
 
 from bench import STOGIR_CC
+from compare import timed as compile_time
 from compare_sqlite import run as timed
 from hybrid import digest, pad, run, symbols
 from user_counters import parse_counters, perf_command
 
 
 ROOT = Path(__file__).resolve().parents[1] / "benchmarks" / "small"
+DISPATCH = {"for": [], "while": ["-DWHILE"], "goto": ["-DTHREADED"]}
 CASES = {
     "return": {"assigned": [], "initialized": ["-DINIT"], "direct": ["-DDIRECT"]},
     "lookup": {"joined": [], "split": ["-DSPLIT"]},
-    "dispatch": {"for": [], "while": ["-DWHILE"], "goto": ["-DTHREADED"]},
+    "dispatch": DISPATCH,
+    "mixed": DISPATCH,
 }
 
 
-def build(work, case, compilers, offsets):
-    src = ROOT / f"{case}.c"
+def compile_objects(commands, builds):
+    """Keep the first object as the reference for each shuffled rebuild."""
+    hashes = {}
+    samples = {key: [] for key in commands}
+    rng = random.Random(8419)
+    for i in range(builds + 1):
+        for key in rng.sample(list(commands), len(commands)):
+            cmd = commands[key]
+            _, elapsed = compile_time(cmd)
+            obj = cmd[-1]
+            value = digest(obj)
+            if value != hashes.setdefault(key, value):
+                raise ValueError(f"Repeated builds of {obj} produced different objects")
+            if i:
+                samples[key].append(elapsed)
+    return {"objects": hashes, "compile": samples}
+
+
+def code_bytes(obj):
+    # Clang can put the table in .rodata. Stogir can encode it inline
+    # or use a relocatable table of pointers in .data.rel.ro.
+    lines = run(["size", "-A", obj]).decode().splitlines()
+    return sum(int(fields[1]) for fields in map(str.split, lines)
+               if len(fields) == 3 and fields[0].startswith((".text", ".rodata", ".data.rel.ro")))
+
+
+def build(work, case, compilers, offsets, builds=1):
+    src = ROOT / ("dispatch.c" if case == "mixed" else f"{case}.c")
     driver = work / f"{case}-driver.o"
     clang = compilers["clang"]
-    run([clang, "-O2", "-DDRIVER", "-c", src, "-o", driver])
-    paths, placements, sizes = {}, {}, {}
-    for variant, flags in CASES[case].items():
-        for name, cc in compilers.items():
-            key = f"{variant}-{name}"
-            obj = work / f"{case}-{key}.o"
-            run([cc, "-O2", *flags, "-c", src, "-o", obj])
-            sizes[key] = symbols(obj, names={"run"})["run"][2]
-            for offset in offsets:
-                label = f"{key}-{offset}"
-                exe = work / f"{case}-{label}"
-                run([clang, "-no-pie", driver, pad(work, offset), obj, "-o", exe])
-                names = {"run", "main", "step"} if case == "return" else {"run", "main"}
-                actual = {k: v[1] for k, v in symbols(exe, names=names).items()}
-                if actual["run"] % 64 != offset or actual != placements.setdefault(offset, actual):
-                    raise ValueError(f"Different code placement for {exe}: {actual}")
-                paths[label] = exe
-    return paths, {"addresses": placements, "run_bytes": sizes,
-                   "executables": {k: digest(v) for k, v in paths.items()},
-                   "source_sha256": digest(src), "driver_sha256": digest(driver)}
+    driver_flags = ["-DMIXED"] if case == "mixed" else []
+    run([clang, "-O2", "-DDRIVER", *driver_flags, "-c", src, "-o", driver])
+    commands = {f"{variant}-{name}": [cc, "-O2", *flags, "-c", src, "-o",
+                                     work / f"{case}-{variant}-{name}.o"]
+                for variant, flags in CASES[case].items() for name, cc in compilers.items()}
+    data = compile_objects(commands, builds)
+    names = {"run", "main", "step"} if case == "return" else {"run", "main"}
+    paths, placements, sizes, total = {}, {}, {}, {}
+    for key, cmd in commands.items():
+        obj = cmd[-1]
+        sizes[key] = symbols(obj, names={"run"})["run"][2]
+        total[key] = code_bytes(obj)
+        for offset in offsets:
+            label = f"{key}-{offset}"
+            exe = work / f"{case}-{label}"
+            run([clang, "-no-pie", driver, pad(work, offset), obj, "-o", exe])
+            actual = {k: v[1] for k, v in symbols(exe, names=names).items()}
+            if actual["run"] % 64 != offset or actual != placements.setdefault(offset, actual):
+                raise ValueError(f"Different code placement for {exe}: {actual}")
+            paths[label] = exe
+    data.update(addresses=placements, run_bytes=sizes, code_table_bytes=total,
+                executables={k: digest(v) for k, v in paths.items()},
+                source_sha256=digest(src), driver_sha256=digest(driver))
+    return paths, data
 
 
 def measure(paths, repeat, perf, rng):
@@ -74,14 +108,16 @@ def report(data, case, compilers, offsets, perf):
     def med(label, offset, key="cpu_ms"):
         return median(row[key] for row in data["samples"][f"{label}-{offset}"])
 
-    print(f"{case:10} {'function':12} {'build':8} {'bytes':>5} {'CPU ms':>8}  CPU / Clang by offset"
-          + ("     M cycles   M instructions" if perf else ""))
+    print(f"{case:10} {'variant':12} {'build':8} {'build ms':>9} {'bytes':>6} {'run ms':>8}"
+          "   CPU / Clang by offset     " + ("   M cycles   M instr." if perf else ""))
     for variant in CASES[case]:
         for name in compilers:
             label = f"{variant}-{name}"
             ratios = [med(label, i) / med(f"{variant}-clang", i) for i in offsets]
             ms = median(med(label, i) for i in offsets)
-            print(f"{'':10} {variant:12} {name:8} {data['run_bytes'][label]:5} {ms:8.2f}",
+            build_ms = median(row["cpu_ms"] for row in data["compile"][label])
+            print(f"{'':10} {variant:12} {name:8} {build_ms:9.2f}"
+                  f" {data['code_table_bytes'][label]:6} {ms:8.2f}",
                   *(f"{r:6.3f}" for r in ratios),
                   *(f"{median(med(label, i, k) for i in offsets) / 1e6:12.2f}"
                     for k in ("cycles", "instructions") if perf), flush=True)
@@ -94,13 +130,14 @@ def main():
     p.add_argument("--before", help="also test an earlier Stogir executable")
     p.add_argument("--case", choices=CASES, action="append")
     p.add_argument("--repeat", type=int, default=11)
+    p.add_argument("--builds", type=int, default=7, help="timed compiles per variant and tool")
     p.add_argument("--cpu", type=int)
     p.add_argument("--perf", action="store_true", help="record user-mode hardware counters")
     p.add_argument("--keep", type=Path, help="create this directory for objects and executables")
     p.add_argument("--json", type=Path)
     args = p.parse_args()
-    if args.repeat < 1:
-        p.error("repeat must be positive")
+    if min(args.repeat, args.builds) < 1:
+        p.error("repeat and builds must be positive")
     if args.cpu is not None:
         if args.cpu not in os.sched_getaffinity(0):
             p.error(f"CPU {args.cpu} unavailable")
@@ -116,7 +153,7 @@ def main():
     offsets = [0, 16, 32, 48]
     result = {"compilers": compilers, "offsets": offsets, "cpu": args.cpu,
               "compiler_sha256": {k: digest(Path(v)) for k, v in compilers.items()},
-              "repeat": args.repeat, "perf": args.perf, "cases": {}}
+              "repeat": args.repeat, "builds": args.builds, "perf": args.perf, "cases": {}}
     rng = random.Random(6129)
     try:
         with ExitStack() as stack:
@@ -126,13 +163,13 @@ def main():
             else:
                 work = Path(stack.enter_context(tempfile.TemporaryDirectory()))
             for case in dict.fromkeys(args.case or CASES):
-                paths, data = build(work, case, compilers, offsets)
+                paths, data = build(work, case, compilers, offsets, args.builds)
                 data.update(measure(paths, args.repeat, args.perf, rng))
                 report(data, case, compilers, offsets, args.perf)
                 result["cases"][case] = data
             if args.json:
                 args.json.write_text(json.dumps(result, indent=2) + "\n")
-    except (ValueError, OSError) as error:
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
         p.exit(1, f"{error}\n")
 
 

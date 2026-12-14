@@ -40,10 +40,11 @@ trees did not recur. Both executables matched their earlier hashes.
 Each [source](benchmarks/small) contains a small function named `run`
 and a separate driver selected by `-DDRIVER`. No interpreter, application
 source or library download is needed. On Linux x86-64, run all cases
-or select one with `--case return`, `--case lookup` or `--case dispatch`.
+or select one with `--case return`, `--case lookup`, `--case dispatch`
+or `--case mixed`.
 
 ```sh
-python3 tools/bench_small.py --clang clang-20 --cpu 3 --repeat 25 \
+python3 tools/bench_small.py --clang clang-20 --cpu 3 --repeat 25 --builds 25 \
   --perf --keep small-build --json small.json
 objdump -dr -Mintel --disassemble=run small-build/return-assigned-stogir.o
 ```
@@ -58,7 +59,15 @@ out/bin/stogir-cc -O2 -DDIRECT -c benchmarks/small/return.c -o direct.o
 objdump -dr -Mintel assigned.o direct.o
 ```
 
-The runner compiles one Clang driver per case. It checks that the entry
+The runner compiles one Clang driver per case. The build column is
+median CPU time for a complete `-O2 -c` invocation on the function,
+including process startup and excluding the driver and link. This
+distinction matters for such small files. Each shuffled rebuild must
+reproduce that compiler's warmup object. The bytes column includes
+`.text`, `.rodata` and `.data.rel.ro` sections, including jump tables.
+The JSON also records the size of `run` alone and wall times for builds.
+
+Before measuring execution the runner checks that the entry
 points match across builds at offsets 0, 16, 32 and 48 modulo 64. Every
 warmup and timed run must print the same result as the first Clang
 control. Each round shuffles compilers, source variants and offsets
@@ -97,8 +106,10 @@ ratios before drawing conclusions about small functions.
 | Computed goto | 1.000 | 1.016 | 1.752 | 1.764 |
 
 The stream repeats 18 operations and a terminator. It exercises
-predictable dispatch. Changing the opcode distribution can change
-both the cost of prediction and the preferred layout.
+predictable dispatch. For a less predictable input, `--case mixed`
+changes only the driver. It generates a fixed sequence of 4,096
+operations before entering the loop. The two drivers run different
+numbers of operations, so compare the compilers within each case.
 
 As a cross-check, rebuild only Lua 5.4.7's `lvm.c` with
 `-DLUA_USE_JUMPTABLE=0` or `=1`, or CPython 3.12.8's `Python/ceval.c`

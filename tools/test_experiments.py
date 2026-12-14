@@ -363,11 +363,15 @@ class Compiled(unittest.TestCase):
     def test_small_cases(self):
         compilers = {"clang": CLANG, "stogir": CC}
         for case, expected in (("return", "2886310405"), ("lookup", "771750000"),
-                               ("dispatch", "3370797866")):
+                               ("dispatch", "3370797866"), ("mixed", "3661506623")):
             with self.subTest(case=case):
                 paths, data = bench_small.build(self.work, case, compilers, [16])
                 self.assertEqual(data["addresses"][16]["run"] % 64, 16)
                 self.assertEqual(len(paths), 2 * len(bench_small.CASES[case]))
+                for key, size in data["run_bytes"].items():
+                    self.assertGreater(size, 0)
+                    self.assertGreaterEqual(data["code_table_bytes"][key], size)
+                    self.assertEqual(len(data["compile"][key]), 1)
                 results = bench_small.measure(paths, 1, False, random.Random(42))
                 self.assertEqual(results["output"].strip(), expected)
                 self.assertTrue(all(len(rows) == 1 for rows in results["samples"].values()))

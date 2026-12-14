@@ -35,9 +35,20 @@ unsigned run(const unsigned char *p, unsigned x) {
 #include <stdio.h>
 
 int main(void) {
-    const unsigned char ops[] = {0,1,2,0,3,4,2,5,6, 0,1,2,0,3,4,2,5,6, 7};
     unsigned x = 3;
-    for (unsigned i = 0; i < 2500000; ++i) x = run(ops, x);
+#ifdef MIXED
+    unsigned char ops[4097];
+    for (unsigned i = 0; i < 4096; ++i) {
+        x = x * 1664525u + 1013904223u;
+        ops[i] = (x >> 16) % 7;
+    }
+    ops[4096] = 7;
+    const unsigned count = 1300;
+#else
+    const unsigned char ops[] = {0,1,2,0,3,4,2,5,6, 0,1,2,0,3,4,2,5,6, 7};
+    const unsigned count = 2500000;
+#endif
+    for (unsigned i = 0; i < count; ++i) x = run(ops, x);
     printf("%u\n", x);
 }
 #endif
