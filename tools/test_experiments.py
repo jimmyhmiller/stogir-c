@@ -29,6 +29,7 @@ from compare_sqlite import profile
 from fuzz_perf import DRIVER, Kernel, generate, is_pruning, layout_ratios, minimize, probe, qualifies, saved_cases
 from hybrid import Exchange, data_alignments, declarations, digest, expose, run, symbols
 import replay_atof as atof
+import replay_huf as huf
 from sqlite_trials import differences
 from stogir_asm import Assembly, functions, linked_text, match_symbols, shared_data
 from user_counters import parse_counters
@@ -39,6 +40,25 @@ CLANG = os.getenv("CLANG", "clang")
 
 
 class Analysis(unittest.TestCase):
+    def test_huffman_preprocessing(self):
+        flags = ["-nostdinc", "-Iinclude", "-include", "generated config.h", "-D__KERNEL__"]
+        argv = ["cc", "-pg", "-fsanitize=kernel-address", *flags, "-c", "huf.c", "-o", "huf.o"]
+        self.assertEqual(huf.includes(argv), flags)
+        with self.assertRaisesRegex(ValueError, "Kbuild"):
+            huf.includes(["cc", "-c", "huf.c"])
+        with self.assertRaisesRegex(ValueError, "-include"):
+            huf.includes(["cc", *flags, "-include"])
+
+    def test_huffman_groups(self):
+        for variants in (1, 2):
+            lines = [f"{b} 8 {s} {f} 12345 6789" for b in range(8, 13)
+                     for s in (1, 4) for f in range(variants)]
+            self.assertEqual(len(huf.groups("\n".join(lines))), variants * 10)
+            for invalid in (lines[:-1], lines[::-1], [*lines[1:], lines[-1]],
+                            [*lines[:-1], lines[-1].replace("6789", "0")]):
+                with self.assertRaises(ValueError):
+                    huf.groups("\n".join(invalid))
+
     def test_parser_boundaries(self):
         with self.assertRaisesRegex(ValueError, "SQLite 3.47.2"):
             atof.capture_source("int main(void) {}")

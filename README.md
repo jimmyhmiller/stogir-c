@@ -140,7 +140,7 @@ check a different build.
 
 ## Verification
 
-On x86-64 Linux the current release build passed **119/119** checks in
+On x86-64 Linux the current release build passed **120/120** checks in
 `tools/test.py`, including hosted i386 tests, packed loop code generation,
 kernel relocations and the DWARF/GDB checks. `tools/test_arm64.py` also
 passed under QEMU. The [Linux guide](LINUX.md) lists builds completed at

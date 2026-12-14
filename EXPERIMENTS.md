@@ -122,6 +122,52 @@ SQLite 3.47.2 at `-O2 -fPIC` went from 888,558 to 888,430 bytes of
 expansion dominated. The direct-call cutoffs in the table above still
 apply.
 
+### Does the smaller encoder run faster?
+
+Use an x86-64 kernel output tree built with Stogir or GCC that contains
+`lib/zstd/compress/huf_compress.o`. The replay needs GNU binutils, GCC,
+Clang and the static Zstd library. Supply a second Stogir build with
+`--candidate` to compare revisions in the same run.
+
+```sh
+python3 tools/replay_huf.py out/linux --clang clang-20 \
+  --cc out/bin/stogir-cc --candidate out/bin/candidate --cpu 3 \
+  --repeat 25 --perf --json out/huf.json --keep out/huf-build
+```
+
+GCC preprocesses the kernel source once using Kbuild's generated headers
+and definitions. Every compiler gets the same `.i` file and user-space
+benchmark flags. The driver, built once with Clang, calls the encoder
+from the kernel object. The static library supplies dependencies. The
+replay checks that each object defines the three measured entry points.
+It hashes the tables, output lengths and encoded bytes before timing.
+On a BMI2-capable Ryzen AI Max+ 395, all builds matched across
+337,298,020 bytes, including all 128 input lengths used by the timed loop.
+
+For each of five code-length limits the driver runs one- and four-stream
+compression, with and without the BMI2 flag where supported. Each group
+compresses 36 buffers close to 128 KiB. The timing is the sum of the
+compression loops' process CPU times. Optional user counters include
+setup. The JSON records each group and round. Each compiler runs at four
+code placements, 16 bytes apart. The ratio is the median of the paired
+times divided by Clang's for the same placement and round.
+
+The first replay compared C `0a0e982` and backend `cb3ba04` to a build
+with the wrapper, loop and addressing changes. In nine shuffled rounds
+the earlier compiler's output took 251.29–253.76 ms (9.67–9.78× Clang).
+The candidate took 27.26–27.42 ms (1.045–1.055×). Shrinking the wrapper
+alone barely changed execution time. Three tiny calls per encoded symbol
+remained in the inner loop. Removing those calls, exposing a constant
+trip count and keeping the bitstream state in registers accounted for
+most of the improvement.
+
+In a separate 25-round run, C `ee1450b` and backend `cfeb25c` took
+34.32–34.58 ms. The candidate eliminated redundant sign extensions of
+guarded indices and folded displacements into indexed loads. It took
+27.38–27.51 ms, still 4.2–5.4% behind Clang across these placements.
+User instruction counts fell from 1,003 M to 816 M. Clang used 720 M.
+This experiment covers only Huffman encoding with a prepared table.
+
 ### How does compilation scale with a single large helper?
 
 Run `python3 tools/probe_inlining.py --clang clang-20 --large 512 4096 16384 --repeat 5`.
