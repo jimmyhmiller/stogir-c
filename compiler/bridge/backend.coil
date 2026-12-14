@@ -91,14 +91,14 @@
         (when (>= binding 0)
           (let [sp (asm/sym-at (.ta u) found)]
             (when (< (.sect sp) 0)
-              (when (and (.arm-linux u) (= binding 0)) (set! (.local-address sp) true))
+              (when (and (or (.arm-linux u) (.x64 u)) (= binding 0)) (set! (.local-address sp) true))
               (set! (.binding sp) (cast u8 binding)))))
         (cast i64 found))
       (None []
         (let [owned (copy-to-malloc name)
               eff-bind (if (< binding 0) (: 1 u8) (cast u8 binding))
               sid (asm/sym-add-undef! (.ta u) owned eff-bind)]
-          (when (and (.arm-linux u) (= binding 0))
+          (when (and (or (.arm-linux u) (.x64 u)) (= binding 0))
             (set! (.local-address (asm/sym-at (.ta u) sid)) true))
           (insert! (mut (field u sym-map)) owned sid)
           (cast i64 sid))))))

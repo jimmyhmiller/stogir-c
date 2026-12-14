@@ -3420,7 +3420,9 @@ fn lower_lval_addr(lo: Lowerer, e: Expr) -> i64 {
         be::call(u, lo.tls_helper_sym, -1, [desc], [0], [T_I64], false)
       } else if is_global or is_func {
         if not is_func and vid <= -16 { return vid; }
-        let local = lo.env.arm_linux and (lo.static_data.has?(name) or
+        // An ELF-local definition may still be waiting in the emission
+        // queue when its address is first taken in position-independent code.
+        let local = (lo.env.arm_linux or lo.env.is_x64) and (lo.static_data.has?(name) or
           (is_func and (match lo.fn_defs.find(name) { Some(f) => f.is_static, None => false })));
         let sym = be::sym_intern(u, name, if local { 0 } else { -1 });
         // Hidden ELF declarations bind within the final image. Select

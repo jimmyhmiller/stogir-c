@@ -731,6 +731,34 @@ def test_visibility():
     return True, "PASS visibility (-fvisibility=hidden, attributes, #pragma GCC visibility; same exports as Clang)"
 
 
+def test_private_addresses():
+    """A deferred static body still has a local address in a shared object."""
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        return True, "SKIP private address relocations (requires Linux x86-64)"
+    src = os.path.join(TESTS_DIR, "visibility", "addresses.c")
+    with tempfile.TemporaryDirectory() as td:
+        obj, lib, exe = (os.path.join(td, name) for name in ("addresses.o", "libaddresses.so", "driver"))
+        r = run_cmd([STOGIR_CC, "-O2", "-fPIC", "-c", src, "-o", obj])
+        if r.returncode:
+            return False, f"private addresses: {r.stderr}"
+        r = run_cmd(["readelf", "-Wr", obj])
+        for sym in ("local_data", "local_func"):
+            lines = [line for line in r.stdout.splitlines() if sym in line.split()]
+            if not lines or any("R_X86_64_PC32" not in line for line in lines):
+                return False, f"private address of {sym}: {lines} {r.stderr}"
+        r = run_cmd([CLANG, "-shared", obj, "-o", lib])
+        if r.returncode:
+            return False, f"private addresses: {r.stderr}"
+        for flags in ([], ["-DPROVIDE"]):
+            r = run_cmd([CLANG, "-DDRIVER", *flags, "-Wl,--export-dynamic", src, lib, "-o", exe])
+            if r.returncode:
+                return False, f"address driver: {r.stderr}"
+            r = run_cmd([exe])
+            if r.returncode:
+                return False, f"address driver {flags} exited {r.returncode}: {r.stderr}"
+    return True, "PASS local addresses, interposed definitions and optional weak references"
+
+
 def test_multi_tu():
     """Compile multiple translation units with shared static symbol names, headers, and externs."""
     mdir = os.path.join(TESTS_DIR, "multi")
@@ -1490,7 +1518,7 @@ def main():
         for extra in (
             test_abi_crosslink, test_array_abi, test_half_abi, test_multi_tu, test_cmdline_macros, test_dialects,
             test_builtin_flags, test_macro_dumps, test_physical_lines, test_large_macros, test_translation_limits,
-            test_source_locations, test_asm_preprocessor, test_assembly, test_link_order, test_visibility,
+            test_source_locations, test_asm_preprocessor, test_assembly, test_link_order, test_visibility, test_private_addresses,
             test_x64_elf_cross, test_ifunc, test_elf_tls, test_segments, test_inlining, test_gnu_functions, test_i386, test_i386_hosted,
             test_sse, test_flexible_sizes, test_unsigned_streams, test_unsigned_division, test_narrow_arithmetic, test_membership,
             test_x86_kernel_flags, test_kernel_branches, test_trace_pc, test_fortify, test_stdin_deps, test_debug_info, test_fenv,
