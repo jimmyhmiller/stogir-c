@@ -1705,6 +1705,43 @@ python3 tools/fuzz_perf.py --cc out/bin/stogir-cc --baseline "$BEFORE" \
   --replay out/fixed-words.json --out out/fixed-words
 ```
 
+### Shifting and adding comparison results
+
+Both loops below store a word for every pair of inputs. In seed 1598031
+the sum of a word and a predicate equals zero if the word equals the
+negated predicate. This covers both zero and unsigned wraparound. The
+packed comparison already produces that negation as an all-ones or
+all-zero mask. Seed 1598252 shifts a comparison left by nine. Selecting
+bit nine from the mask saves a separate shift.
+
+The baseline is C `14c00dc`. Both builds used backend `6a15325`. The
+second build also skips overlap checks for distinct, unchanged pointer
+parameters when one is `restrict` qualified. A separate run changing
+only those checks saved about 306,000 instructions over 38,200 calls
+on the shift case. The per-element changes account for most of the
+savings. These x86-64 medians cover 31 rounds at four placements.
+
+| Seed | CPU ms before | CPU ms after | Clang 20 ms | Instructions before → after (millions) | Clang (millions) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1598031 | 17.31 | 15.78 | 14.66 | 455.12 → 415.62 | 415.16 |
+| 1598252 | 20.28 | 18.58 | 17.47 | 533.24 → 493.81 | 493.35 |
+
+The instruction totals nearly agree. Stogir still used about 7% more
+CPU time. Compare all placements before attributing that difference to
+one instruction. [The overlap tests](tests/86_restrict.c) include a
+reassigned source pointer and a third stream that can depend on stores.
+
+```sh
+PYTHONPATH=tools python3 - <<'PY' > out/word-predicates.json
+from fuzz_perf import generate
+import json
+print(json.dumps({s: generate(s).record() for s in (1598031, 1598252)}))
+PY
+python3 tools/fuzz_perf.py --cc out/bin/stogir-cc --baseline "$BEFORE" \
+  --clang clang-20 --reps 38200 --confirm 31 --perf \
+  --replay out/word-predicates.json --out out/word-predicates
+```
+
 ### Check correctness on a larger sample
 
 ```sh

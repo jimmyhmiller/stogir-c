@@ -2071,6 +2071,14 @@ fn vector_word(lo: Lowerer, p: vec::Plan, e: Expr, off: i64, disp: i64, mask: bo
     EInt(n, _, _) => word_vector(lo, n)
     EBin(op, x, y, _, _) if op == BIN_SHL or op == BIN_SHR => {
       let n = vec::shift_count(y);
+      // A comparison produces an all-ones mask. Select the destination
+      // bit directly so there is no extraction followed by a shift.
+      if op == BIN_SHL and n > 0 and vec::mask_word(x) {
+        let inverse = vec::inverted_comparison(x);
+        let bits = vector_word(lo, p, if inverse { vec::invert_test(x) } else { x }, off, disp, true, index);
+        let code = if inverse { OP_VANDNOT } else { OP_VAND };
+        return be::op2(u, code, T_V128, bits, word_vector(lo, 1 << n), 0, 0);
+      }
       let a = vector_word(lo, p, x, off, disp, false, index);
       let code = if op == BIN_SHL { OP_VSHL32 } else { OP_VLSHR32 };
       if n == 0 { a } else { be::op1(u, code, T_V128, a, n, 0) }
@@ -2080,6 +2088,9 @@ fn vector_word(lo: Lowerer, p: vec::Plan, e: Expr, off: i64, disp: i64, mask: bo
         // A full mask is the negation of C's comparison result.
         // Reverse the arithmetic instead of extracting its low bit.
         if vec::mask_word(y) {
+          if op == BIN_SUB and vec::literal(x) == 0 {
+            return vector_word(lo, p, y, off, disp, true, index);
+          }
           let both = op == BIN_SUB and vec::mask_word(x);
           let a = vector_word(lo, p, x, off, disp, both, index);
           let b = vector_word(lo, p, y, off, disp, true, index);
@@ -2270,6 +2281,16 @@ fn has_iterations(lo: Lowerer, start: i64, limit: i64, remaining: i64, count: i6
   ok
 }
 
+// Distinct incoming pointer values cannot both access a modified
+// element when one is restrict-qualified. A local copy or a reassigned
+// parameter may instead be based on the same pointer as the store.
+fn restricted_stream(lo: Lowerer, dest: i64, src: i64) -> bool {
+  let args = lo.cur_fn.params;
+  if dest < 0 or src < 0 or dest == src or dest >= len(args) or src >= len(args) { return false; }
+  if lo.taken[dest] or lo.taken[src] or lo.written[dest] or lo.written[src] { return false; }
+  is_restrict_ty(args[dest].ty) or is_restrict_ty(args[src].ty)
+}
+
 // A store may not feed a later load of the same group. Equal bases
 // are safe because every element then depends only on itself.
 fn independent_stream(lo: Lowerer, dest: i64, id: i64, group: i64) -> i64 {
@@ -2357,6 +2378,7 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
   if not reduction and not fill and not p.indexed {
     let dest = vector_pointer(lo, p.dest);
     for id in p.sources {
+      if restricted_stream(lo, p.dest, id) { continue; }
       let safe = independent_stream(lo, dest, id, group);
       ok = be::op2(u, OP_AND, T_I64, ok, safe, 0, 0);
     }
@@ -2416,6 +2438,7 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
     if len(p.sources) > 0 {
       let dest = vector_pointer(lo, p.dest);
       for id in p.sources {
+        if restricted_stream(lo, p.dest, id) { continue; }
         let safe = independent_stream(lo, dest, id, group);
         let passed = be::new_block(u);
         be::condbr(u, safe, passed, tail);

@@ -341,6 +341,17 @@ fn equal_word(op: i64, v: Expr, k: i64, ty: CType, ln: i64) -> Expr {
                      else if left { n - k } else { k + n };
         return equal_word(op, if left { y } else { x }, target & 4294967295, ty, ln);
       }
+      if k == 0 {
+        // A difference or XOR is zero exactly when its operands agree.
+        if m != BIN_ADD { return EBin(op, x, y, ty, ln); }
+        // x + predicate wraps to zero when x equals the predicate's
+        // full lane mask. Keep the negation explicit for scalar users.
+        let flip = mask_word(x);
+        if flip or mask_word(y) {
+          let neg = EBin(BIN_SUB, EInt(0, TyUInt, ln), if flip { x } else { y }, TyUInt, ln);
+          return EBin(op, if flip { y } else { x }, neg, ty, ln);
+        }
+      }
     }
     // Odd factors are invertible modulo 2^32. Each step doubles the
     // number of correct low bits. Even factors cannot be cancelled.

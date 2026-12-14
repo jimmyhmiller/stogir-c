@@ -28,6 +28,18 @@ KEEP void varying(U *out, const U *x, const U *y, size_t n, U k)
         out[i] = (x[i] - k) - (y[i] ^ 0x80000000u);
 }
 
+KEEP void wrap(U *out, const U *x, const U *y, size_t n, U k)
+{
+    for (size_t i = 0; i < n; ++i)
+        out[i] = ((x[i] | y[i]) + (U)(k > y[i])) == 0;
+}
+
+KEEP void diff(U *out, const U *x, const U *y, size_t n)
+{
+    for (size_t i = 0; i < n; ++i)
+        out[i] = (U)((x[i] - y[i]) != 0) + (U)((y[i] ^ x[i]) == 0) * 3;
+}
+
 int main(void)
 {
     static const U keys[] = {0, 1, 632971671u, 0x7fffffffu, 0x80000000u,
@@ -52,7 +64,13 @@ int main(void)
         varying(z, x, y, n, k);
         for (size_t i = 0; i < n; ++i)
             if (z[i] != x[i] - (k + (y[i] ^ 0x80000000u))) return 4;
-        if (z[n] != 0xabc) return 5;
+        wrap(z, x, y, n, k);
+        for (size_t i = 0; i < n; ++i)
+            if (z[i] != ((x[i] | y[i]) == (y[i] < k ? ~0u : 0u))) return 5;
+        diff(z, x, y, n);
+        for (size_t i = 0; i < n; ++i)
+            if (z[i] != (x[i] == y[i] ? 3u : 1u)) return 6;
+        if (z[n] != 0xabc) return 7;
     }
     puts("ok");
 }

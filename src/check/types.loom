@@ -349,6 +349,13 @@ fn segment_prefix(seg: i64) -> Text {
   if seg == SEG_FS { "%fs:" } else if seg == SEG_GS { "%gs:" } else { "" }
 }
 
+fn is_restrict_ty(t: CType) -> bool {
+  match t {
+    TyQual(inner, _, _, r, _, _, _) => r or is_restrict_ty(inner)
+    _ => false
+  }
+}
+
 fn is_volatile_ty(t: CType) -> bool {
   match t {
     TyQual(inner, _, v, _, a, _, _) => v or a or is_volatile_ty(inner)
