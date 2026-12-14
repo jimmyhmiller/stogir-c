@@ -39,6 +39,7 @@ record Frame {
   dynamic: bool,
   fn_def: FuncDef,
   emitted_goto: bool,
+  loop_jumps: i64,
   calls: List[Text],
   bindings: Map[i64, Expr],
   pointees: Map[i64, Text],
@@ -4428,21 +4429,26 @@ fn goto_label(f: Frame, name: Text) {
   emit(f, "jmp {label(f, name)}");
 }
 
-fn exits(f: Frame, s: Stmt) -> bool {
+fn exits(f: Frame, s: Stmt, no_jumps: bool) -> bool {
   match s {
     SExpr(EBuiltin(op, _, _, _), _) if op == BI_UNREACHABLE or op == BI_TRAP => true
+    SExpr(ECall(EVar(name, _, true, true, _, _, _), _, _, _), _) =>
+      match f.tu.symbol_attrs.find(name) { Some(a) => a.noreturn, None => false }
+    // A do body runs at least once. A break or continue (including
+    // one in a statement expression) could bypass its final statement.
+    SDoWhile(body, _, _) => no_jumps and exits(f, body, true)
     SBreak(_) | SContinue(_) | SGoto(_, _) | SReturn(_, _) | SGotoExpr(_, _) => true
-    SBlock(xs, _) | SCleanup(_, xs, _) => len(xs) > 0 and exits(f, xs[len(xs) - 1])
-    SCase(_, b, _) | SDefault(_, b, _) | SLabel(_, b, _) => exits(f, b)
+    SBlock(xs, _) | SCleanup(_, xs, _) => len(xs) > 0 and exits(f, xs[len(xs) - 1], no_jumps)
+    SCase(_, b, _) | SDefault(_, b, _) | SLabel(_, b, _) => exits(f, b, no_jumps)
     SIf(c, y, n, _) => {
-      if not bounds::has_label(s) {
+      if not bounds::has_entry(s) {
         let v = predict_value(f, c);
         if v.ok and not v.is_addr {
-          if k::cv_truth(v) { return exits(f, y); }
-          return match n { Some(other) => exits(f, other), None => false };
+          if k::cv_truth(v) { return exits(f, y, no_jumps); }
+          return match n { Some(other) => exits(f, other, no_jumps), None => false };
         }
       }
-      match n { Some(other) => exits(f, y) and exits(f, other), None => false }
+      match n { Some(other) => exits(f, y, no_jumps) and exits(f, other, no_jumps), None => false }
     }
     _ => false
   }
@@ -4485,7 +4491,7 @@ fn constant_switch(f: Frame, e: Expr, body: Stmt, cases: List[CaseEntry], fallba
   if start < 0 { return true; }
   for i in start..len(items) {
     stmt(f, items[i]);
-    if exits(f, items[i]) { break; }
+    if exits(f, items[i], false) { break; }
   }
   true
 }
@@ -4660,7 +4666,7 @@ fn block_values(f: Frame, stmts: List[Stmt], unreachable: bool, active: List[i64
     // that could jump back into this suffix. Without an earlier goto or
     // an address-taken label, all jumps within the suffix are dead too.
     if dead and root and not f.emitted_goto and len(f.fn_def.addr_labels) == 0 { break; }
-    if dead and not bounds::has_label(item) { continue; }
+    if dead and not bounds::has_entry(item) { continue; }
     joined = alternatives(f, item);
     if len(active) > 0 {
       if len(writes) == 0 { for _ in f.written { writes.push(false); } }
@@ -4684,6 +4690,7 @@ fn block_values(f: Frame, stmts: List[Stmt], unreachable: bool, active: List[i64
     // and compound literals raise live_locals when a longer lifetime
     // is required, including inside a statement expression.
     let scratch = f.bytes;
+    let before = f.loop_jumps;
     let checked = ranges::checked_copy(f.ranges, f.facts.taken, stmts, i);
     if checked >= 0 {
       let prior = f.facts.ceiling[checked];
@@ -4696,7 +4703,7 @@ fn block_values(f: Frame, stmts: List[Stmt], unreachable: bool, active: List[i64
     } else { stmt(f, item); }
     release_scratch(f, scratch);
     local_assignment(f, active, item);
-    dead = exits(f, item);
+    dead = exits(f, item, before == f.loop_jumps);
   }
   for id in active { loom::remove(f.bindings, id); }
 }
@@ -4736,14 +4743,14 @@ fn stmt(f: Frame, s: Stmt) {
       statement_list(f, items, false);
       f.cleanups.pop();
       f.depth = mark;
-      if len(items) == 0 or not exits(f, items[len(items)-1]) { emit(f, "movl {mem(f, slot)},%esp"); }
+      if len(items) == 0 or not exits(f, items[len(items)-1], false) { emit(f, "movl {mem(f, slot)},%esp"); }
     }
     SCleanup(call, body, _) => {
       f.cleanups.push(Cleanup(call));
       block_locals(f, body);
       for item in body { stmt(f, item); }
       f.cleanups.pop();
-      if len(body) == 0 or not exits(f, body[len(body)-1]) { discard(f, call); }
+      if len(body) == 0 or not exits(f, body[len(body)-1], false) { discard(f, call); }
     }
     SExpr(e, _) => {
       discard(f, discarded(f.tu, f.defs, e));
@@ -4875,7 +4882,7 @@ fn stmt(f: Frame, s: Stmt) {
     SIf(c, y, n, _) => {
       let v = known(f, c);
       let cv = if v.ok { v } else { predict_value(f, c) };
-      if cv.ok and not cv.is_addr and not cv.is_float and not bounds::has_label(s) {
+      if cv.ok and not cv.is_addr and not cv.is_float and not bounds::has_entry(s) {
         if not v.ok { discard(f, c); }
         if cv.iv != 0 { stmt(f, y); }
         else if let Some(other) = n { stmt(f, other); }
@@ -4903,10 +4910,12 @@ fn stmt(f: Frame, s: Stmt) {
     SDoWhile(b, c, _) => loop_body(f, None, Some(c), None, b, false)
     SFor(init, cond, step, b, _) => loop_body(f, init, cond, step, b, true)
     SContinue(_) => {
+      f.loop_jumps += 1;
       unwind(f, f.continue_scopes[len(f.continues)-1]);
       emit(f, "jmp {f.continues[len(f.continues)-1]}");
     }
     SBreak(_) => {
+      f.loop_jumps += 1;
       unwind(f, f.break_scopes[len(f.breaks)-1]);
       emit(f, "jmp {f.breaks[len(f.breaks)-1]}");
     }
@@ -5005,7 +5014,7 @@ fn compile(tu: TransUnit, state: gas::Assembly, u: i64, defs: Map[Text, FuncDef]
   let written = analyze_locals(def, taken);
   let protected = protect_frame(tu, def, taken);
   let f = Frame {
-    tu: tu, env: tu.env, ranges: ranges::scope(program), asm: state, u: u, defs: defs, globals: globals, fn_def: def, emitted_goto: false, dynamic: false,
+    tu: tu, env: tu.env, ranges: ranges::scope(program), asm: state, u: u, defs: defs, globals: globals, fn_def: def, emitted_goto: false, loop_jumps: 0, dynamic: false,
     calls: [def.name], bindings: Map[i64, Expr](), pointees: Map[i64, Text](), records: Map[i64, k::ConstVal](), written: written, facts: bounds::analyze(tu.env, def, written), peak: 0, live_locals: 0,
     rows: List[dwarf::Row](), lines: List[Text](), got_sites: List[i64](), got_regs: List[Text](),
     slots: List[i64](), reusable: List[LocalSlot](), subtree_end: List[i64](), saved: List[bool](),

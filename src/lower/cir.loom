@@ -2555,6 +2555,10 @@ fn asm_binding(lo: Lowerer, items: List[Stmt], i: i64) -> i64 {
 fn direct_condition(lo: Lowerer, cond: Expr) -> i64 {
   match cond {
     EInt(n, _, _) => if n == 0 { 0 } else { 1 }
+    EBin(op, x, _, _, _) if op == BIN_LAND or op == BIN_LOR => {
+      let left = direct_condition(lo, x);
+      if (op == BIN_LAND and left == 0) or (op == BIN_LOR and left == 1) { left } else { -1 }
+    }
     EBuiltin(19, args, _, _) => {
       let cv = kconst::eval_const(lo.env, substitute_args(lo, args[0]));
       if cv.ok and (not cv.is_addr or kconst::cv_is_str(cv)) { 1 } else { 0 }
@@ -2564,7 +2568,7 @@ fn direct_condition(lo: Lowerer, cond: Expr) -> i64 {
 }
 
 fn lower_branch(lo: Lowerer, chosen: Stmt, other: Stmt) {
-  if not bounds::has_label(other) { lower_stmt(lo, chosen); return; }
+  if not bounds::has_entry(other) { lower_stmt(lo, chosen); return; }
   // A case or goto can still enter the other arm. Start it with no
   // fallthrough edge, then join it after the chosen arm.
   let u = lo.u;

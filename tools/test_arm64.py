@@ -167,7 +167,7 @@ def main():
             for opt in ("-O0", "-O2"):
                 test_inlining(cc, ref, runner, opt)
                 for src in (ARM / "simd.c", TESTS / "gnu/apply.c", TESTS / "gnu/literal.c",
-                            TESTS / "gnu/vla-bounds.c", TESTS / "gnu/powi.c",
+                            TESTS / "gnu/vla-bounds.c", TESTS / "gnu/powi.c", TESTS / "gnu/dead-branches.c",
                             TESTS / "gnu/prefetch.c", TESTS / "fortify/dynamic.c",
                             TESTS / "68_unsigned_streams.c", TESTS / "69_word_vectors.c",
                             TESTS / "70_unsigned_division.c", TESTS / "71_narrow_arithmetic.c",

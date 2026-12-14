@@ -19,6 +19,61 @@ static int choose(int code)
     return value;
 }
 
+/* A case inside a disabled switch cannot be selected from outside it.
+   A named label at the same depth can still be reached. */
+int disabled(int cmd, const int *p)
+{
+    if (0 && !p) {
+        switch (cmd) {
+        case 1: should_not_link(); goto out;
+        case 2: should_not_link(); goto out;
+        }
+    }
+out:
+    return cmd;
+}
+
+int enter(int cmd)
+{
+    if (cmd)
+        goto target;
+    if (0) {
+        switch (cmd) {
+        case 1:
+        target:
+            return 8;
+        }
+    }
+    return 7;
+}
+
+static void __attribute__((noreturn, noinline)) stop(void)
+{
+    __builtin_trap();
+}
+
+/* As in kunit_skip, the only path through the macro never returns. */
+void skip(void)
+{
+    if (1) do {
+        do { __asm__ volatile ("" ::: "memory"); } while (0);
+        stop();
+    } while (0);
+    should_not_link();
+}
+
+int escape(int n)
+{
+    do {
+        if (n == 1)
+            break;
+        if (n == 2)
+            continue;
+        stop();
+    } while (0);
+    return n + 8;
+}
+
 /* At -O0, even the direct emitter must skip the immediate-only operand
    when constant_p returns false. */
 static int probe(int count)
@@ -53,5 +108,7 @@ static int product(int count, ...)
 int main(int argc, char **argv)
 {
     return choose(7) != 3 || choose(9) != 12 || probe(argc) != argc + 3 ||
+           disabled(1, 0) != 1 || enter(0) != 7 || enter(1) != 8 ||
+           escape(1) != 9 || escape(2) != 10 ||
            product(2, 2.5, 12) != 30;
 }

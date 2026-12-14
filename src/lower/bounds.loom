@@ -33,17 +33,26 @@ record LocalBits {
   fields: Map[i64, List[InitItem]],
 }
 
-fn has_label(s: Stmt) -> bool {
+// Whole-function data flow needs to see every possible jump.
+fn has_label(s: Stmt) -> bool { labels(s, true, true) }
+
+// A case label admits a jump only from its own switch. A named label
+// inside a nested switch still admits a jump from outside the subtree.
+fn has_entry(s: Stmt) -> bool { labels(s, true, false) }
+
+fn labels(s: Stmt, cases: bool, nested_cases: bool) -> bool {
   match s {
-    SLabel(_, _, _) | SCase(_, _, _) | SDefault(_, _, _) => true
+    SLabel(_, _, _) => true
+    SCase(_, b, _) | SDefault(_, b, _) => cases or labels(b, cases, nested_cases)
     SBlock(stmts, _) | SVlaScope(stmts, _) | SCleanup(_, stmts, _) => {
-      for item in stmts { if has_label(item) { return true; } }
+      for item in stmts { if labels(item, cases, nested_cases) { return true; } }
       false
     }
-    SWhile(_, b, _) | SDoWhile(b, _, _) | SFor(_, _, _, b, _) | SSwitch(_, b, _, _, _, _) => has_label(b)
+    SWhile(_, b, _) | SDoWhile(b, _, _) | SFor(_, _, _, b, _) => labels(b, cases, nested_cases)
+    SSwitch(_, b, _, _, _, _) => labels(b, nested_cases, nested_cases)
     SIf(_, y, n, _) => {
-      if let Some(other) = n { if has_label(other) { return true; } }
-      has_label(y)
+      if let Some(other) = n { if labels(other, cases, nested_cases) { return true; } }
+      labels(y, cases, nested_cases)
     }
     _ => false
   }
