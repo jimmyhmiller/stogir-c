@@ -3804,6 +3804,7 @@ fn parse_primary_expr(p: Parser) -> Expr {
         return v;
       } else {
         let il = decode_int(text);
+        if not il.valid { p_err(p, t, "invalid integer constant '{t.text}'"); }
         let ty = int_lit_type(p.env, il);
         let v = EInt(il.value, ty, t.line);
         if imaginary { return EBin(BIN_COMPLEX, EInt(0, ty, t.line), v, TyComplex(ty), t.line); }
@@ -3812,6 +3813,8 @@ fn parse_primary_expr(p: Parser) -> Expr {
     }
     TkChar => {
       adv(p);
+      let error = literal_error(t.text, p.env.c23);
+      if error != "" { p_err(p, t, error); }
       let v = decode_char(t.text, p.env.char_signed);
       let ty = if len(t.text) >= 3 and t.text[0] == 'u' and t.text[1] == '8' { TyUChar }
                else if len(t.text) >= 2 and (t.text[0] == 'u' or (t.text[0] == 'L' and p.env.short_wchar)) { TyUShort }
@@ -3823,7 +3826,10 @@ fn parse_primary_expr(p: Parser) -> Expr {
       // Phase 6: adjacent string literal concatenation (C11 §6.4.5)
       let parts = List[Text]();
       while match peek(p).kind { TkStr => true, _ => false } {
-        parts.push(adv(p).text);
+        let tok = adv(p);
+        let error = literal_error(tok.text, p.env.c23);
+        if error != "" { p_err(p, tok, error); }
+        parts.push(tok.text);
       }
       let lit = decode_literal(parts, p.env.short_wchar);
       let elem_ty = if lit.elem_size == 1 { TyChar } else if lit.elem_size == 2 { TyUShort }

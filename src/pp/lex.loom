@@ -31,6 +31,7 @@ record Token {
 }
 
 record IntLit {
+  valid: bool,
   value: i64,
   is_unsigned: bool,
   is_long: bool,
@@ -210,7 +211,13 @@ record LexMode {
   gnu: bool,
 }
 
+// Pasting can form a comment opener while probing whether the result
+// is one token. Only source files report unterminated comments here.
 fn tokenize(raw: Text, file: Text, mode: LexMode, system: bool) -> List[Token] {
+  tokenize_source(raw, file, mode, system, None)
+}
+
+fn tokenize_source(raw: Text, file: Text, mode: LexMode, system: bool, errors: Option[List[Text]]) -> List[Token] {
   let sp = phase2_splice(raw);
   let src = sp.text;
   let n = len(src);
@@ -260,13 +267,17 @@ fn tokenize(raw: Text, file: Text, mode: LexMode, system: bool) -> List[Token] {
     }
     // Block comment
     if c == '/' and i + 1 < n and src[i + 1] == '*' {
+      let start_line = line;
       has_space = true;
       i += 2;
       while i + 1 < n and not (src[i] == '*' and src[i + 1] == '/') {
         if src[i] == '\n' { line += 1; }
         i += 1;
       }
-      if i + 1 < n { i += 2; } else { i = n; }
+      if i + 1 < n { i += 2; } else {
+        if let Some(out) = errors { out.push("{file}:{start_line}: error: unterminated comment"); }
+        i = n;
+      }
       continue;
     }
 
@@ -491,12 +502,17 @@ fn decode_int(s: Text) -> IntLit {
   } else if n >= 2 and s[0] == '0' {
     base = 8;
     is_ho = true;
-    i = 1;
   }
+  let start = i;
+  var valid = true;
   var value = 0;
   while i < n {
     let c = s[i];
-    if c == '\'' { i += 1; continue; } // C23 digit separator tolerance
+    if c == '\'' {
+      if i == start or i + 1 == n or not is_hex(s[i + 1]) { valid = false; }
+      i += 1;
+      continue;
+    }
     if base == 16 and is_hex(c) {
       value = value * 16 + hex_val(c);
       i += 1;
@@ -513,15 +529,22 @@ fn decode_int(s: Text) -> IntLit {
       break;
     }
   }
+  // A pp-number is one token even when part of it looks like an
+  // operator, as in 0xe-1. Validate it only when its value is used.
+  if i == start { valid = false; }
   var is_u = false;
   var l_cnt = 0;
-  while i < n {
-    let c = s[i];
-    if c == 'u' or c == 'U' { is_u = true; }
-    else if c == 'l' or c == 'L' { l_cnt += 1; }
+  if i < n and (s[i] == 'u' or s[i] == 'U') { is_u = true; i += 1; }
+  if i < n and (s[i] == 'l' or s[i] == 'L') {
+    l_cnt = 1;
     i += 1;
+    if i < n and s[i] == s[i - 1] { l_cnt = 2; i += 1; }
+  } else if i + 1 < n and ((s[i] == 'w' and s[i + 1] == 'b') or (s[i] == 'W' and s[i + 1] == 'B')) {
+    i += 2;
   }
+  if not is_u and i < n and (s[i] == 'u' or s[i] == 'U') { is_u = true; i += 1; }
   IntLit {
+    valid: valid and i == n,
     value: value,
     is_unsigned: is_u,
     is_long: l_cnt == 1,
@@ -665,6 +688,38 @@ fn decode_wide(s: Text, pos: i64, end: i64) -> EscResult {
     return decode_escape(s, pos, end);
   }
   EscResult { ch: cp, next: pos + n }
+}
+
+// Check the spelling of a literal in an active expression. Doing
+// this in the lexer would also diagnose skipped tokens and unused
+// macro arguments. Skip complete escape pairs, including escaped '\\'.
+fn literal_error(s: Text, c23: bool) -> Text {
+  let n = len(s);
+  let start = if n > 1 and s[0] == 'u' and s[1] == '8' { 2 }
+              else if n > 0 and (s[0] == 'u' or s[0] == 'U' or s[0] == 'L') { 1 }
+              else { 0 };
+  if n < start + 2 or s[n - 1] != s[start] { return "missing terminating quote"; }
+  if n == start + 2 and s[start] == '\'' { return "empty character constant"; }
+  var i = start + 1;
+  while i < n - 1 {
+    if s[i] == '\\' {
+      i += 1;
+      if i == n - 1 { return "missing terminating quote"; }
+      if s[i] == 'x' and not is_hex(s[i + 1]) { return "hex escape with no following digits"; }
+      if s[i] == 'u' or s[i] == 'U' {
+        let count = if s[i] == 'u' { 4 } else { 8 };
+        let x = decode_escape(s, i - 1, n - 1);
+        if x.next != i + 1 + count { return "incomplete universal character name"; }
+        if x.ch > 1114111 or (x.ch >= 55296 and x.ch <= 57343)
+           or (not c23 and x.ch < 160 and x.ch != 36 and x.ch != 64 and x.ch != 96) {
+          return "invalid universal character name";
+        }
+        i += count;
+      }
+    }
+    i += 1;
+  }
+  ""
 }
 
 fn decode_char(s: Text, char_signed: bool) -> i64 {

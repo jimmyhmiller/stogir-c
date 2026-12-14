@@ -477,9 +477,19 @@ fn escape_for_c_str(s: Text) -> Text {
 fn stringify_tokens(toks: List[Token], file: Text, line: i64, has_space: bool) -> Token {
   let b = loom::text_builder();
   loom::add_byte(b, '"');
+  // A final unmatched backslash would escape the closing quote.
+  // GNU CPP drops it while keeping complete pairs and any spacing.
+  var end = len(toks);
+  var k = end;
+  while k > 0 and toks[k - 1].text == "\\" {
+    k -= 1;
+    if toks[k].has_space { break; }
+  }
+  if ((end - k) & 1) != 0 { end -= 1; }
   for i in 0..len(toks) {
     let t = toks[i];
     if i > 0 and t.has_space { loom::add_byte(b, ' '); }
+    if i == end { break; }
     match t.kind {
       TkStr | TkChar => loom::add_text(b, escape_for_c_str(t.text))
       _ => loom::add_text(b, spelling(t))
@@ -938,7 +948,7 @@ fn parse_macro_args_stream(pend: List[Token], input: List[Token], pos: i64, end:
           raw_args.push(cur);
         }
         let nfixed = len(m.params);
-        if not m.is_variadic or (saw_any and len(raw_args) == nfixed + 1) {
+        if not m.is_variadic or len(raw_args) < nfixed or (saw_any and len(raw_args) == nfixed + 1) {
           return ArgsParse { ok: true, args: raw_args, new_pend_len: p_idx + 1, new_pos: i_idx, close_hide: t.hide };
         }
         let final_args = List[List[Token]]();
@@ -1095,6 +1105,8 @@ fn expand_into(st: PpState, input: List[Token], start: i64, end: i64, out: List[
               if let Some(vt) = check_pragma_visibility(ptoks, t.file, t.line) { out.push(vt); }
               continue;
             }
+            pp_error(st, t.file, t.line, "_Pragma requires a parenthesized string literal");
+            continue;
           }
           if nm[1] == '_' {
             if let Some(bt) = builtin_macro_expand(st, t) {
@@ -1153,6 +1165,10 @@ fn expand_into(st: PpState, input: List[Token], start: i64, end: i64, out: List[
               if ap.ok {
                 while len(pend) > ap.new_pend_len { pend.pop(); }
                 pos = ap.new_pos;
+                if len(ap.args) < len(m.params) or (not m.is_variadic and len(ap.args) > len(m.params)) {
+                  pp_error(st, t.file, t.line, "wrong number of arguments to macro '{nm}'");
+                  continue;
+                }
                 if len(m.body) == 0 { gap = t.has_space; begin = t.bol; continue; }
                 let expansion = substitute_macro(st, m, ap.args, t, ap.close_hide);
                 let repl = expansion.tokens;
@@ -1637,9 +1653,14 @@ fn pe_primary(e: PpEval) -> PpVal {
     TkNum => {
       let il = decode_int(t.text);
       if is_float_lit(t.text) { e.error = "floating constant in preprocessor expression"; }
+      else if not il.valid { e.error = "invalid integer constant in preprocessor expression"; }
       PpVal { v: il.value, is_u: il.is_unsigned or il.value < 0 }
     }
-    TkChar => PpVal { v: decode_char(t.text, e.char_signed), is_u: false }
+    TkChar => {
+      let error = literal_error(t.text, e.c23);
+      if error != "" { e.error = error; }
+      PpVal { v: decode_char(t.text, e.char_signed), is_u: false }
+    }
     TkIdent => {
       if e.c23 and t.text == "true" { PpVal { v: 1, is_u: false } }
       else { PpVal { v: 0, is_u: false } }
@@ -2052,7 +2073,9 @@ fn condition(st: PpState, toks: List[Token], start: i64, end: i64, file: Text, d
   if name == "ifdef" or name == "elifdef" { present } else { not present }
 }
 
-fn preprocess_tokens(st: PpState, toks: List[Token], file: Text, dir_idx: i64, system: bool, out: List[Token]) {
+fn preprocess_tokens(st: PpState, toks: List[Token], file: Text, dir_idx: i64, system_input: bool, out: List[Token]) {
+  var system = system_input;
+  var warned_comment = false;
   let cstack = List[CondFrame]();
   let pend = List[Token]();
   let n = len(toks);
@@ -2206,6 +2229,10 @@ fn preprocess_tokens(st: PpState, toks: List[Token], file: Text, dir_idx: i64, s
           continue;
         }
         let mname = toks[dstart + 1].text;
+        if not (match toks[dstart + 1].kind { TkIdent => true, _ => false }) or mname == "defined" {
+          pp_error(st, file, line_num, "expected a valid macro identifier");
+          continue;
+        }
         let params = List[Text]();
         var is_func = false;
         var is_var = false;
@@ -2214,29 +2241,62 @@ fn preprocess_tokens(st: PpState, toks: List[Token], file: Text, dir_idx: i64, s
         if dlen >= 3 and toks[dstart + 2].text == "(" and not toks[dstart + 2].has_space {
           is_func = true;
           var k = dstart + 3;
+          var valid = true;
+          var duplicate = "";
+          var seen: Option[Map[Text, bool]] = None;
           while k < dend and toks[k].text != ")" {
+            if len(params) > 0 {
+              if toks[k].text != "," { valid = false; break; }
+              k += 1;
+            }
+            if k >= dend { valid = false; break; }
             if toks[k].text == "..." {
               is_var = true;
               k += 1;
-            } else if toks[k].text == "," {
-              k += 1;
-            } else {
-              let pname = toks[k].text;
-              k += 1;
-              if k < dend and toks[k].text == "..." {
-                is_var = true;
-                va_name = pname;
-                k += 1;
-              } else {
-                params.push(pname);
-              }
+              break;
             }
+            if not (match toks[k].kind { TkIdent => true, _ => false }) {
+              valid = false;
+              break;
+            }
+            let pname = toks[k].text;
+            // Avoid allocating a map for short lists, but keep
+            // duplicate detection linear for very large macros.
+            if len(params) == 12 {
+              let names = Map[Text, bool]();
+              for prev in params { names.put(prev, true); }
+              seen = Some(names);
+            }
+            if let Some(names) = seen {
+              if names.has?(pname) { duplicate = pname; break; }
+              names.put(pname, true);
+            } else {
+              for prev in params { if prev == pname { duplicate = pname; break; } }
+              if duplicate != "" { break; }
+            }
+            k += 1;
+            if k < dend and toks[k].text == "..." {
+              is_var = true;
+              va_name = pname;
+              k += 1;
+              break;
+            }
+            params.push(pname);
           }
-          if k < dend and toks[k].text == ")" { k += 1; }
+          if duplicate != "" {
+            pp_error(st, file, line_num, "duplicate macro parameter '{duplicate}'");
+            continue;
+          }
+          if not valid or k >= dend or toks[k].text != ")" {
+            pp_error(st, file, line_num, "invalid parameter list for macro '{mname}'");
+            continue;
+          }
+          k += 1;
           bstart = k;
         }
         let body = List[Token]();
         var has_paste = false;
+        var has_stringify = false;
         for k in bstart..dend {
           let bt = clone_tok(toks[k]);
           if bt.text == "##" {
@@ -2246,7 +2306,7 @@ fn preprocess_tokens(st: PpState, toks: List[Token], file: Text, dir_idx: i64, s
             // A run of adjacent paste operators is a single paste.
             if k > bstart and toks[k - 1].text == "##" { continue; }
             has_paste = true;
-          }
+          } else if bt.text == "#" { has_stringify = true; }
           bt.bol = false;
           if k == bstart { bt.has_space = false; }
           body.push(bt);
@@ -2272,7 +2332,7 @@ fn preprocess_tokens(st: PpState, toks: List[Token], file: Text, dir_idx: i64, s
           va_name: va_name,
           body: body,
         };
-        if is_func and not st.cfg.assembler_input {
+        if has_stringify and is_func and not st.cfg.assembler_input {
           for k in 0..len(body) {
             if body[k].text == "#" and (k + 1 == len(body) or find_param_idx(definition, body[k + 1].text) == -1) {
               pp_error(st, file, line_num, "'#' is not followed by a macro parameter");
@@ -2292,12 +2352,14 @@ fn preprocess_tokens(st: PpState, toks: List[Token], file: Text, dir_idx: i64, s
       }
 
       if dname == "undef" {
-        if dlen >= 2 {
-          let name = toks[dstart + 1].text;
-          loom::remove(st.macros, name);
-          if st.cfg.dump_macros == 2 {
-            st.output.push(mk_tok(TkDirective, "#undef {name}", "", 0, false, false));
-          }
+        if dlen < 2 or not (match toks[dstart + 1].kind { TkIdent => true, _ => false }) {
+          pp_error(st, file, line_num, "expected macro identifier after #undef");
+          continue;
+        }
+        let name = toks[dstart + 1].text;
+        loom::remove(st.macros, name);
+        if st.cfg.dump_macros == 2 {
+          st.output.push(mk_tok(TkDirective, "#undef {name}", "", 0, false, false));
         }
         continue;
       }
@@ -2346,7 +2408,7 @@ fn preprocess_tokens(st: PpState, toks: List[Token], file: Text, dir_idx: i64, s
           let t_a = if st.do_time { be::now_us() } else { 0 };
           let inc_src = be::read_file(found.path);
           let t_b = if st.do_time { be::now_us() } else { 0 };
-          let lexed = tokenize(inc_src, found.path, st.cfg.lex, sys);
+          let lexed = tokenize_source(inc_src, found.path, st.cfg.lex, sys, Some(st.errors));
           let t_c = if st.do_time { be::now_us() } else { 0 };
           if st.do_time {
             st.io_us += t_b - t_a;
@@ -2377,6 +2439,10 @@ fn preprocess_tokens(st: PpState, toks: List[Token], file: Text, dir_idx: i64, s
             out.push(pt);
           }
         } else if dlen >= 2 and toks[dstart + 1].text == "GCC" {
+          if dlen >= 3 and toks[dstart + 2].text == "system_header" and st.include_depth > 0 {
+            system = true;
+            continue;
+          }
           let rest = List[Token]();
           for k in (dstart + 1)..dend { rest.push(toks[k]); }
           if let Some(vt) = check_pragma_visibility(rest, file, line_num) {
@@ -2437,8 +2503,9 @@ fn preprocess_tokens(st: PpState, toks: List[Token], file: Text, dir_idx: i64, s
       // In assembler-with-cpp, a leading hash need not introduce a
       // directive. Preserve and expand the line as input. In particular
       // the device tree language has properties such as #address-cells.
-      if st.cfg.assembler_input and dname != "warning" and dname != "ident" {
-        expand_run(st, toks, dstart - 1, dend, out, pend);
+      if dname != "warning" and dname != "ident" {
+        if st.cfg.assembler_input { expand_run(st, toks, dstart - 1, dend, out, pend); }
+        else { pp_error(st, file, line_num, "invalid preprocessing directive #{dname}"); }
       }
       continue;
     }
@@ -2471,7 +2538,28 @@ fn preprocess_tokens(st: PpState, toks: List[Token], file: Text, dir_idx: i64, s
       }
     }
     let first = len(out);
-    expand_run(st, toks, chunk_start, i, out, pend);
+    var start = chunk_start;
+    // In strict C90, // can survive as two tokens in a directive, or
+    // start a division followed by a block comment. Only check adjacent
+    // slash tokens left in an active group. A pragma can mark a header
+    // as a system header after the file was tokenized.
+    if st.cfg.lex.strict_pre_c99 and not system_input and not st.cfg.assembler_input {
+      var k = start + 1;
+      while k < i {
+        if toks[k].text == "/" and toks[k - 1].text == "/" and not toks[k].has_space and not toks[k].bol {
+          if not system and not warned_comment {
+            pp_error(st, file, toks[k].line, "C++ style comments are not allowed in ISO C90");
+            warned_comment = true;
+          }
+          if k - 1 > start { expand_run(st, toks, start, k - 1, out, pend); }
+          k += 1;
+          while k < i and not toks[k].bol { k += 1; }
+          start = k;
+        }
+        k += 1;
+      }
+    }
+    if start < i { expand_run(st, toks, start, i, out, pend); }
     if st.line_offset != 0 or st.line_file != "" {
       // Do not change tokens in a cached header shared by other inclusions.
       for k in first..len(out) {
@@ -2591,7 +2679,7 @@ fn preprocess_file(cfg: PpConfig, path: Text) -> PpResult {
     let found = find_header(st, inc, false, ".", -1, false);
     if found.found {
       let raw = be::read_file(found.path);
-      let ts = tokenize(raw, found.path, cfg.lex, found.dir_idx >= len(cfg.include_dirs));
+      let ts = tokenize_source(raw, found.path, cfg.lex, found.dir_idx >= len(cfg.include_dirs), Some(st.errors));
       st.deps.push(found.path);
       st.file_toks.put(found.path, ts);
       preprocess_tokens(st, ts, found.path, found.dir_idx, found.dir_idx >= len(cfg.include_dirs), if only { List[Token]() } else { all });
@@ -2614,7 +2702,7 @@ fn preprocess_file(cfg: PpConfig, path: Text) -> PpResult {
     }
     let ts = match formatted {
       Some(_) => List[Token]()
-      None => tokenize(raw, path, cfg.lex, false)
+      None => tokenize_source(raw, path, cfg.lex, false, Some(st.errors))
     };
     let t_c = if st.do_time { be::now_us() } else { 0 };
     if st.do_time {

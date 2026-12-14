@@ -513,6 +513,84 @@ def test_conditional_directives():
     return True, "PASS conditional directives, macro rescan and paste diagnostics"
 
 
+def test_preprocessor_diagnostics():
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "input.c")
+
+        def compile_text(text, mode="-E", std="c11"):
+            with open(src, "w") as f:
+                f.write(text + "\n")
+            return run_cmd([STOGIR_CC, "-std=" + std, mode, src])
+
+        for text, message in (
+            ("#define 123 x", "macro identifier"),
+            ("#define defined 1", "macro identifier"),
+            ("#define F(x x) x", "invalid parameter list"),
+            ("#define F(x, x) x", "duplicate macro parameter"),
+            ("#define F(" + ",".join(f"x{i}" for i in range(20)) + ",x3) x3",
+             "duplicate macro parameter"),
+            ("#define F(..., x) x", "invalid parameter list"),
+            ("#define F(x, y, ...) x\nF(1)", "wrong number of arguments"),
+            ("#define F(x) x\nF(1, 2)", "wrong number of arguments"),
+            ("#define F() 42\nF(,)", "wrong number of arguments"),
+            ("#undef 123", "macro identifier"),
+            ("#misspelled", "invalid preprocessing directive"),
+            ("_Pragma 42", "_Pragma requires"),
+            ("#if 0\n/*", "unterminated comment"),
+        ):
+            r = compile_text(text)
+            if not r.returncode or message not in r.stderr:
+                return False, f"FAIL expected {message!r} for {text!r}\n{r.stderr}"
+
+        for literal, message in (
+            ("0xe-1", "invalid integer constant"),
+            ("08", "invalid integer constant"),
+            ("0x", "invalid integer constant"),
+            ("0b102", "invalid integer constant"),
+            ("1lL", "invalid integer constant"),
+            ("1uul", "invalid integer constant"),
+            ("''", "empty character constant"),
+            ("L''", "empty character constant"),
+            (r"'\x'", "hex escape"),
+            (r"U'\u123'", "incomplete universal character"),
+            (r"U'\ud800'", "invalid universal character"),
+            (r"U'\U00110000'", "invalid universal character"),
+        ):
+            for text, mode in ((f"#if {literal}\n#endif", "-E"),
+                               (f"int value = {literal};", "-fsyntax-only")):
+                r = compile_text(text, mode)
+                if not r.returncode or message not in r.stderr:
+                    return False, f"FAIL expected {message!r} for {text!r}\n{r.stderr}"
+
+        with open(os.path.join(td, "system.h"), "w") as f:
+            f.write("#pragma GCC system_header\n// comment in a system header\nint ok;\n")
+        r = compile_text('#include "system.h"\n#if 0\n// ignored\n#endif\n'
+                         'int value = 12 //**/ 3;', "-fsyntax-only", "c90")
+        if r.returncode:
+            return False, f"FAIL C90 comment handling\n{r.stderr}"
+        r = compile_text("// invalid", "-E", "c90")
+        if not r.returncode or "ISO C90" not in r.stderr:
+            return False, f"FAIL expected C90 comment diagnostic\n{r.stderr}"
+        r = compile_text(r"""
+#define STR(x) #x
+#define EMPTY(x) 1
+#if EMPTY() != 1 || 0xF'FLLU != 255 || 0'7 != 7 || U'\u0061' != 97
+#error literal or empty macro argument
+#endif
+#if 0
+#bad
+#if 0xe-1
+#endif
+#endif
+const char *a = STR(\);
+const char *b = STR(\\);
+const char *c = "\\x";
+""", "-fsyntax-only", "c23")
+        if r.returncode:
+            return False, f"FAIL literal, stringification or skipped group\n{r.stderr}"
+    return True, "PASS macro arguments, C90 comments and literal diagnostics"
+
+
 def test_builtin_flags():
     src = os.path.join(TESTS_DIR, "cmdline", "builtins.c")
     with tempfile.TemporaryDirectory() as td:
@@ -1840,7 +1918,8 @@ def main():
     if len(sys.argv) <= 1:
         for extra in (
             test_abi_crosslink, test_array_abi, test_half_abi, test_multi_tu, test_cmdline_macros, test_dialects,
-            test_conditional_directives, test_builtin_flags, test_macro_dumps, test_physical_lines,
+            test_conditional_directives, test_preprocessor_diagnostics, test_builtin_flags,
+            test_macro_dumps, test_physical_lines,
             test_large_macros, test_translation_limits,
             test_source_locations, test_asm_preprocessor, test_assembly, test_temporary_files,
             test_link_order, test_visibility, test_private_addresses,
