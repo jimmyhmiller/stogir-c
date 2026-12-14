@@ -364,7 +364,7 @@ class Compiled(unittest.TestCase):
         compilers = {"clang": CLANG, "stogir": CC}
         for case, expected in (("return", "2886310405"), ("lookup", "771750000"),
                                ("shift", "3535830113"),
-                               ("compare", "156"),
+                               ("compare", "156"), ("decode", "107879610155261516"),
                                ("dispatch", "3370797866"), ("mixed", "3661506623")):
             with self.subTest(case=case):
                 paths, data = bench_small.build(self.work, case, compilers, [16])
@@ -377,6 +377,18 @@ class Compiled(unittest.TestCase):
                 results = bench_small.measure(paths, 1, False, random.Random(42))
                 self.assertEqual(results["output"].strip(), expected)
                 self.assertTrue(all(len(rows) == 1 for rows in results["samples"].values()))
+
+    def test_byte_placement(self):
+        offsets = [0, 1, 31, 63]
+        compilers = {"clang": CLANG, "stogir": CC}
+        paths, data = bench_small.build(self.work, "decode", compilers, offsets, variant="locals")
+        self.assertEqual(data["variants"], ["locals"])
+        self.assertEqual(len(paths), 2 * len(offsets))
+        self.assertEqual(len({v["main"] for v in data["addresses"].values()}), 1)
+        for offset, addresses in data["addresses"].items():
+            self.assertEqual(addresses["run"] % 64, offset)
+        result = bench_small.measure(paths, 1, False, random.Random(42))
+        self.assertEqual(result["output"].strip(), "107879610155261516")
 
     def test_parser_capture_and_replay(self):
         src = atof.SIGNATURE + """

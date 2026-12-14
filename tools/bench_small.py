@@ -25,6 +25,7 @@ CASES = {
     "lookup": {"joined": [], "split": ["-DSPLIT"]},
     "shift": {"loop": [], "last": ["-DLAST"]},
     "compare": {"logical": [], "bitwise": ["-DBITWISE"], "single": ["-DSINGLE"]},
+    "decode": {"locals": [], "direct": ["-DDIRECT"]},
     "dispatch": DISPATCH,
     "mixed": DISPATCH,
 }
@@ -56,15 +57,29 @@ def code_bytes(obj):
                if len(fields) == 3 and fields[0].startswith((".text", ".rodata", ".data.rel.ro")))
 
 
-def build(work, case, compilers, offsets, builds=1):
+def byte_aligned(obj):
+    """Allow arbitrary byte placement of this x86 function without reassembling it."""
+    def text_bytes(path):
+        return run(["objcopy", "-O", "binary", "--only-section=.text", path, "/dev/stdout"])
+
+    copy = obj.with_suffix(".align1.o")
+    run(["objcopy", "--set-section-alignment", ".text=1", obj, copy])
+    original = text_bytes(obj)
+    if not original or text_bytes(copy) != original:
+        raise ValueError(f"Changing section alignment changed the code in {obj}")
+    return copy
+
+
+def build(work, case, compilers, offsets, builds=1, variant=None):
     src = ROOT / ("dispatch.c" if case == "mixed" else f"{case}.c")
     driver = work / f"{case}-driver.o"
     clang = compilers["clang"]
     driver_flags = ["-DMIXED"] if case == "mixed" else []
     run([clang, "-O2", "-DDRIVER", *driver_flags, "-c", src, "-o", driver])
-    commands = {f"{variant}-{name}": [cc, "-O2", *flags, "-c", src, "-o",
-                                     work / f"{case}-{variant}-{name}.o"]
-                for variant, flags in CASES[case].items() for name, cc in compilers.items()}
+    variants = {variant: CASES[case][variant]} if variant else CASES[case]
+    commands = {f"{mode}-{name}": [cc, "-O2", *flags, "-c", src, "-o",
+                                  work / f"{case}-{mode}-{name}.o"]
+                for mode, flags in variants.items() for name, cc in compilers.items()}
     data = compile_objects(commands, builds)
     names = {"run", "main", "step"} if case == "return" else {"run", "main"}
     paths, placements, sizes, total = {}, {}, {}, {}
@@ -72,6 +87,8 @@ def build(work, case, compilers, offsets, builds=1):
         obj = cmd[-1]
         sizes[key] = symbols(obj, names={"run"})["run"][2]
         total[key] = code_bytes(obj)
+        if any(offset % 16 for offset in offsets):
+            obj = byte_aligned(obj)
         for offset in offsets:
             label = f"{key}-{offset}"
             exe = work / f"{case}-{label}"
@@ -80,7 +97,7 @@ def build(work, case, compilers, offsets, builds=1):
             if actual["run"] % 64 != offset or actual != placements.setdefault(offset, actual):
                 raise ValueError(f"Different code placement for {exe}: {actual}")
             paths[label] = exe
-    data.update(addresses=placements, run_bytes=sizes, code_table_bytes=total,
+    data.update(variants=list(variants), addresses=placements, run_bytes=sizes, code_table_bytes=total,
                 executables={k: digest(v) for k, v in paths.items()},
                 source_sha256=digest(src), driver_sha256=digest(driver))
     return paths, data
@@ -110,12 +127,16 @@ def report(data, case, compilers, offsets, perf):
     def med(label, offset, key="cpu_ms"):
         return median(row[key] for row in data["samples"][f"{label}-{offset}"])
 
+    sweep = len(offsets) > 4
+    heading = "   ratio min/med/max  " if sweep else "   CPU / Clang by offset     "
     print(f"{case:10} {'variant':12} {'build':8} {'build ms':>9} {'bytes':>6} {'run ms':>8}"
-          "   CPU / Clang by offset     " + ("   M cycles   M instr." if perf else ""))
-    for variant in CASES[case]:
+          + heading + ("   M cycles   M instr." if perf else ""))
+    for variant in data["variants"]:
         for name in compilers:
             label = f"{variant}-{name}"
             ratios = [med(label, i) / med(f"{variant}-clang", i) for i in offsets]
+            if sweep:
+                ratios = [min(ratios), median(ratios), max(ratios)]
             ms = median(med(label, i) for i in offsets)
             build_ms = median(row["cpu_ms"] for row in data["compile"][label])
             print(f"{'':10} {variant:12} {name:8} {build_ms:9.2f}"
@@ -131,6 +152,9 @@ def main():
     p.add_argument("--clang", default="clang")
     p.add_argument("--before", help="also test an earlier Stogir executable")
     p.add_argument("--case", choices=CASES, action="append")
+    p.add_argument("--variant", help="select one source variant of a single --case")
+    p.add_argument("--all-offsets", action="store_true",
+                   help="try all 64 byte placements and report min, median and max ratios")
     p.add_argument("--repeat", type=int, default=11)
     p.add_argument("--builds", type=int, default=7, help="timed compiles per variant and tool")
     p.add_argument("--cpu", type=int)
@@ -140,6 +164,11 @@ def main():
     args = p.parse_args()
     if min(args.repeat, args.builds) < 1:
         p.error("repeat and builds must be positive")
+    if args.variant is not None:
+        if not args.case or len(args.case) != 1:
+            p.error("--variant requires one --case")
+        if args.variant not in CASES[args.case[0]]:
+            p.error("choose a variant from " + ", ".join(CASES[args.case[0]]))
     if args.cpu is not None:
         if args.cpu not in os.sched_getaffinity(0):
             p.error(f"CPU {args.cpu} unavailable")
@@ -152,7 +181,7 @@ def main():
         if not exe:
             p.error(f"cannot find {cmd}")
         compilers[name] = exe
-    offsets = [0, 16, 32, 48]
+    offsets = list(range(64)) if args.all_offsets else [0, 16, 32, 48]
     result = {"compilers": compilers, "offsets": offsets, "cpu": args.cpu,
               "compiler_sha256": {k: digest(Path(v)) for k, v in compilers.items()},
               "repeat": args.repeat, "builds": args.builds, "perf": args.perf, "cases": {}}
@@ -165,7 +194,7 @@ def main():
             else:
                 work = Path(stack.enter_context(tempfile.TemporaryDirectory()))
             for case in dict.fromkeys(args.case or CASES):
-                paths, data = build(work, case, compilers, offsets, args.builds)
+                paths, data = build(work, case, compilers, offsets, args.builds, args.variant)
                 data.update(measure(paths, args.repeat, args.perf, rng))
                 report(data, case, compilers, offsets, args.perf)
                 result["cases"][case] = data

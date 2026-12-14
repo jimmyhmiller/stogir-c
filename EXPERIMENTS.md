@@ -41,13 +41,28 @@ Each [source](benchmarks/small) contains a small function named `run`
 and a separate driver selected by `-DDRIVER`. No interpreter, application
 source or library download is needed. On Linux x86-64, run all cases
 or select any combination of `--case return`, `--case lookup`, `--case shift`,
-`--case compare`, `--case dispatch` and `--case mixed`.
+`--case compare`, `--case decode`, `--case dispatch` and `--case mixed`.
 
 ```sh
 python3 tools/bench_small.py --clang clang-20 --cpu 3 --repeat 25 --builds 25 \
   --perf --keep small-build --json small.json
 objdump -dr -Mintel --disassemble=run small-build/return-assigned-stogir.o
 ```
+
+To check one source variant at every possible byte placement, run
+
+```sh
+python3 tools/bench_small.py --case compare --variant single --all-offsets \
+  --clang clang-20 --cpu 7 --perf --repeat 11 --builds 19 --json offsets.json
+```
+
+The sweep lowers the alignment of a copy of each object's `.text`
+section to one byte and verifies that its instruction bytes are
+unchanged. It checks the linked addresses of the driver and function
+at every placement. The table shows the minimum, median and maximum
+of the 64 paired ratios. JSON keeps the individual samples. Offsets
+refer to the entry of `run`. Add the displacement of the loop in the
+disassembly to find the loop's offset modulo 64.
 
 Omit `--perf` to use CPU time alone. Add `--before /path/to/previous/stogir-cc`
 to compare a third compiler. For a quick comparison of the generated code
@@ -106,6 +121,11 @@ ratios before drawing conclusions about small functions.
   combines the two predicates into one packed equality. For short-circuit
   operators the second test must read only values already used by the
   first. The test suite includes a null pointer on an untaken path.
+* [decode.c](benchmarks/small/decode.c) reads a little-endian word
+  through four local variables and adds it to a 64-bit total. The
+  `direct` control puts the four reads in a single expression. Both
+  versions use the same unaligned inputs and vary the length to cover
+  different scalar tails.
 * [dispatch.c](benchmarks/small/dispatch.c) runs the same short stream
   with a `for (;;)` switch, a `while (1)` switch and computed goto.
   Changing how `continue` works in a loop with no step removed 97.5
@@ -136,6 +156,16 @@ operator combinations and each runs 84 inputs per generated loop.
 python3 tools/check_word_loops.py --family comparisons --seed 0 --cases 4320
 python3 tools/check_word_loops.py --family bounds --seed 0 --cases 10368
 ```
+
+The 64-placement sweep above used C `75c76a7` and backend `4a978a5`.
+The single equality loop began 66 bytes into Stogir's `run` and 64
+bytes into Clang's. When the loop itself began at offsets 0 through
+11, Stogir took about 85 million cycles. It took about 62 million
+elsewhere. Clang's slow range was 16 through 34. The instruction
+counts varied by fewer than 50 across the 64 medians for each compiler.
+This isolates code placement as a cause of the variation on this CPU.
+The measurements alone do not identify which processor mechanism
+causes it.
 
 ### How much does dispatch depend on placement?
 
