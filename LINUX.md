@@ -730,7 +730,7 @@ make -C "$KERNEL" O="$ref" ARCH=x86_64 CC=clang-20 -j8 bzImage modules
 taskset -c 3 python3 tools/compare_kernel.py "$native" "$ref" \
     --clang clang-20 --sample 64 --repeat 3 --json out/sample.json
 taskset -c 5-14 python3 tools/compare_kernel.py "$native" "$ref" \
-    --clang clang-20 --all -j10 --pin --repeat 2 --json out/kernel.json
+    --clang clang-20 --all -j10 --pin --repeat 5 --json out/kernel.json
 ```
 
 The comparison replays the C compile portion of each tree's saved
@@ -744,14 +744,23 @@ Differences in configuration, compiler options, assembly and generated
 headers still affect the results. The benchmark excludes Kbuild
 postprocessing, module linking and the final link.
 
-One x86-64 Linux 7.3 allmodconfig comparison covered all 26,013 common
-target C files. The sums of the per-file CPU medians were 9,986 seconds
-for Stogir and 23,724 for Clang 20.1.8. Stogir was faster in every pair
-in that run. The ratio of totals was 2.38×, the geometric mean was 2.33×,
-and individual ratios ranged from 1.17× to 8.41×. This used two timed
-repetitions after warmup on ten pinned workers. These were development
-snapshots with separate Kbuild feature probes. They do not establish a
-speedup for every source, optimization setting or later revision.
+Two x86-64 Linux 7.3 `allmodconfig` runs used ten pinned workers and
+Clang 20.1.8. The totals sum the median CPU seconds for each common
+target C file. A ratio above one favors Stogir.
+
+| Run | Files | Pairs per file | Stogir (s) | Clang (s) | Ratio of totals | Geometric mean | Range |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Earlier development build | 26,013 | 2 | 9,986 | 23,724 | 2.38× | 2.33× | 1.17–8.41× |
+| C `c883ce2`, backend `f4eee31` | 26,014 | 5 | 9,592 | 24,857 | 2.59× | 2.53× | 1.37–8.69× |
+
+In the second run Stogir had a lower median for every file and was
+at least twice as fast on 25,758. The narrowest lead was on
+`drivers/comedi/drivers/ni_routing/ni_device_routes/pxie-6738.c`.
+Individual runs varied. In 24 of the 130,070 timed pairs, Stogir
+took at least as much CPU time as Clang. The ELF class and machine
+matched on all outputs, including 29 objects built for 32-bit x86.
+The two Kbuild configurations differed on 52 lines after feature
+probes. These measurements apply to the tested revisions and flags.
 
 For smaller C programs and CPython, use
 
