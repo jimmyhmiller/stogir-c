@@ -28,6 +28,7 @@ CASES = {
     "compare": {"logical": [], "bitwise": ["-DBITWISE"], "single": ["-DSINGLE"]},
     "decode": {"locals": [], "direct": ["-DDIRECT"]},
     "sum": {"index": [], "countdown": ["-DCOUNTDOWN"], "end": ["-DLIMIT"]},
+    "columns": {"four": [], "skip": ["-DSKIP"], "one": ["-DONE"]},
     "parse": PARSE,
     "parse-short": PARSE,
     "parse-medium": PARSE,

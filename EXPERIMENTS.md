@@ -42,7 +42,8 @@ and a separate driver selected by `-DDRIVER`. No interpreter, application
 source or library download is needed. On Linux x86-64, run all cases
 or select any combination of `--case return`, `--case lookup`, `--case shift`,
 `--case compare`, `--case decode`, `--case sum`, `--case parse`, `--case parse-short`,
-`--case parse-medium`, `--case parse-long`, `--case dispatch` and `--case mixed`.
+`--case parse-medium`, `--case parse-long`, `--case columns`, `--case dispatch`
+and `--case mixed`.
 
 ```sh
 python3 tools/bench_small.py --clang clang-20 --cpu 3 --repeat 25 --builds 25 \
@@ -263,6 +264,50 @@ python3 tools/bench_small.py --case parse --case parse-short --case parse-medium
   --case parse-long --cpu 6 --perf --repeat 23 --builds 13 --clang clang-20
 python3 tools/check_byte_updates.py --clang clang-20 --seed 163840 --cases 24576 \
   --batch 96 --i386 --arm64 /path/to/sysroot
+```
+
+### What does a shared array index cost?
+
+[columns.c](benchmarks/small/columns.c) reads a stream of indices into
+four arrays of unsigned shorts. The driver arranges each row to sum to
+four times the first column. Three quarters of the rows are zero.
+`four` reads all four columns, `skip` skips the other three when the
+first is zero, and `one` multiplies the first column by four. Each
+variant visits 16,777,216 rows and prints `58135838720`. The driver and
+the function are compiled separately.
+
+Median CPU milliseconds over 25 shuffled rounds at each of four entry
+offsets on the same Ryzen. The baseline uses C `30c6ee7` and backend
+`5749156`. The updated build folds shared shifts into x86-64 addressing,
+unrolls short unsigned countdowns and shares the shift of four addends.
+
+| Variant | Baseline | Updated | Clang 20 | Stogir instructions, millions |
+| --- | ---: | ---: | ---: | ---: |
+| Four columns | 8.12 | 7.71 | 7.85 | 235.18 → 218.40 |
+| Skip zero rows | 5.58 | 5.23 | 4.09 | 180.36 → 163.59 |
+| One column | 5.03 | 2.71 | 2.92 | 134.49 → 67.39 |
+
+For four columns, using a scale of two on each load saves one shift per
+row. For one column, the cost also depends on the chain of additions.
+In a separate 64-offset sweep, folding the address alone took 4.58 ms.
+Unrolling four iterations cut it to 4.00 ms. Adding the four values in
+pairs before one shift and one update of the running total cut it to
+2.67 ms. Clang took 2.61 ms. The paired ratios ranged from 0.655 to
+1.575 with a median of 1.019. The four-offset result alone overstates
+the advantage in the last row.
+
+Unrolling the version with `continue` twice increased its median from
+4.75 to 5.11 ms across all offsets and grew the function from 75 to 180
+bytes. It keeps the scalar loop. The countdown checker covers exits,
+counter writes, changing shifts and the decrement on the last failed test.
+
+```sh
+python3 tools/bench_small.py --case columns --cpu 6 --perf --repeat 25 \
+  --builds 25 --clang clang-20 --before "$before" --json columns.json
+python3 tools/bench_small.py --case columns --variant one --all-offsets \
+  --cpu 6 --perf --repeat 15 --builds 13 --clang clang-20
+python3 tools/check_byte_updates.py --family countdowns --seed 147456 \
+  --cases 32768 --batch 96 --i386 --arm64 /path/to/sysroot --clang clang-20
 ```
 
 ### How much does dispatch depend on placement?
