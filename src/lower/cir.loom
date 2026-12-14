@@ -2036,6 +2036,18 @@ fn vector_word(lo: Lowerer, p: vec::Plan, e: Expr, off: i64, disp: i64, mask: bo
       if op == BIN_MUL or op == BIN_BAND or op == BIN_BOR or op == BIN_BXOR {
         let left = vec::mask_word(x);
         let right = vec::mask_word(y);
+        // For a conjunction with an invariant word, extract its low
+        // bit outside the loop. The varying predicate can stay a mask.
+        if not mask and (op == BIN_BAND or (op == BIN_MUL and left and right)) {
+          let use_left = left and vec::invariant_tree(y, 6);
+          if use_left or (right and vec::invariant_tree(x, 6)) {
+            let bits = vector_word(lo, p, if use_left { x } else { y }, off, disp, true);
+            let value = vector_word(lo, p, if use_left { y } else { x }, off, disp, false);
+            let low = if left and right { value }
+                      else { be::op2(u, OP_VAND, T_V128, value, word_vector(lo, 1), 0, 0) };
+            return be::op2(u, OP_VAND, T_V128, bits, low, 0, 0);
+          }
+        }
         if left and right {
           // Products of predicates are conjunctions. Keep full masks
           // through the whole tree, including counts and reductions.
@@ -2054,6 +2066,17 @@ fn vector_word(lo: Lowerer, p: vec::Plan, e: Expr, off: i64, disp: i64, mask: bo
       }
       let a = vector_word(lo, p, x, off, disp, false);
       let b = vector_word(lo, p, y, off, disp, false);
+      // A word with no possible high bits is also a selector, even
+      // when the expression was not a comparison. Negating its 0/1
+      // lanes gives the all-zero or all-one mask for the other input.
+      if op == BIN_MUL {
+        let left = vec::possible_bits(x) <= 1;
+        if left or vec::possible_bits(y) <= 1 {
+          let bit = if left { a } else { b };
+          let bits = be::op2(u, OP_VSUB32, T_V128, word_vector(lo, 0), bit, 0, 0);
+          return be::op2(u, OP_VAND, T_V128, bits, if left { b } else { a }, 0, 0);
+        }
+      }
       if vec::comparison(e) {
         let test = if op == BIN_EQ or op == BIN_NE {
           be::op2(u, OP_VCEQ32, T_V128, a, b, 0, 0)

@@ -519,8 +519,9 @@ fn gated_test(p: Plan, op: i64, product: Expr, y: Expr, reverse: bool, taken: Li
   None
 }
 
-// (x == n) & test(x, seed) can use test(n, seed) for the whole
-// loop. With OR, the test matters only when x != n is false.
+// (x == n) & f(x, seed) can use f(n, seed) for the whole loop.
+// With OR this only works for predicates. Bits above bit zero of
+// a general word still matter even when x != n is true.
 fn fixed_test(p: Plan, op: i64, guard: Expr, test: Expr, taken: List[bool], ln: i64) -> Option[Expr] {
   if let EBin(eq, x, n, _, _) = guard {
     let needs_equal = op == BIN_BAND or op == BIN_MUL;
@@ -604,6 +605,23 @@ fn compare_word(env: TypeEnv, p: Plan, op: i64, x: Expr, y: Expr, taken: List[bo
     // A subset can differ from its superset only by being smaller.
     if covers(p, last, first, taken, 2) {
       return EBin(if strict { BIN_NE } else { BIN_EQ }, x, y, TyInt, ln);
+    }
+    // a + b < a tests for carry, equivalently a > ~b. Complement
+    // the invariant operand when possible so it leaves the loop.
+    if let Some(term) = without_term(p, BIN_ADD, first, last, taken) {
+      let fixed = invariant_tree(last, 6);
+      let a = if fixed { term } else { last };
+      let b = if fixed { last } else { term };
+      let max = EInt(4294967295, TyUInt, ln);
+      let limit = if literal(b) >= 0 { EInt(4294967295 ^ literal(b), TyUInt, ln) }
+                  else { EBin(BIN_BXOR, b, max, TyUInt, ln) };
+      return EBin(if strict { BIN_GT } else { BIN_LE }, a, limit, ty, ln);
+    }
+    // a < a - b tests for borrow.
+    if let EBin(sub, a, b, _, _) = last {
+      if sub == BIN_SUB and same_word(p, a, first, taken) {
+        return EBin(if strict { BIN_LT } else { BIN_GE }, first, b, ty, ln);
+      }
     }
   }
   let l = literal(x);
@@ -870,6 +888,9 @@ fn fold_bits(env: TypeEnv, p: Plan, e: Expr, taken: List[bool], want: i64) -> Ex
         let bit = masked_bit(p, test, value, taken);
         if bit == 0 { return EInt(0, TyUInt, ln); }
         if bit == 1 { return test; }
+        if not comparison(value) {
+          if let Some(v) = fixed_test(p, op, test, value, taken, ln) { return v; }
+        }
       }
       EBin(op, x, y, ty, ln)
     }

@@ -28,9 +28,48 @@ FIXED = tuple(product(("==", "!="), TESTS, ("&", "*", "|", "^"),
                       (False, True), (False, True), (False, True),
                       (0, 1, 0x7fffffff, 0x80000000, 0xffffffff),
                       ("seed", "(seed + 1u)", "x[i]", "y[i]")))
+WRAP = tuple(product(("+", "-", "^"), TESTS, (True, False), (True, False),
+                     ("x[i]", "(x[i] | 4u)", "(x[i] ^ y[i])", "seed"),
+                     ("y[i]", "seed", "0u", "1u", "2u", "0x7fffffffu",
+                      "0x80000000u", "4294967295u", "(x[i] + 1u)"),
+                     ("x[i]", "seed", None)))
+
+
+def selector(seed):
+    rng = random.Random(seed)
+    x = rng.choice(("x[i]", "y[i]", "(x[i] + seed)"))
+    y = rng.choice(("y[i]", "seed", "0x80000002u", "(seed + 1u)"))
+    test = f"(uint32_t)({x} {rng.choice(TESTS)} {y})"
+    if seed & 1:
+        # Include two-bit values to detect accidental boolean conversion.
+        bit = rng.choice((f"({x} & 1u)", f"({x} & 2u)", f"({x} & 3u)",
+                          f"({x} >> 31)", f"({x} >> 30)", f"({x} & {test})",
+                          f"({test} ^ 1u)", f"({test} + 1u)"))
+        left, right = bit, rng.choice((y, x, "1845068322u", f"({x} ^ {y})"))
+        op = "*"
+    else:
+        # Equality pins a value on one side of a conjunction. Disjunction
+        # can still observe high bits of an arbitrary word on either path.
+        n = rng.choice(("0u", "1u", "3u", "0x80000000u", "4294967295u"))
+        left = f"(uint32_t)({x} {rng.choice(('==', '!='))} {n})"
+        combine = rng.choice(("&", "|", "^", "+", "*", "-"))
+        right = rng.choice((f"({x} {combine} {y})", f"({y} {combine} {x})", test))
+        op = rng.choice(("&", "&", "&", "|", "*"))
+    if rng.randrange(2):
+        left, right = right, left
+    return Kernel("map", f"({left} {op} {right})")
 
 
 def kernel(seed, family):
+    if family == "wrap":
+        op, test, flip, swap, x, y, other = WRAP[seed % len(WRAP)]
+        a, b = (y, x) if flip else (x, y)
+        value = f"({a} {op} {b})"
+        pivot = other or x
+        a, b = (pivot, value) if swap else (value, pivot)
+        return Kernel("map", f"(uint32_t)({a} {test} {b})")
+    if family == "selectors":
+        return selector(seed)
     if family == "fixed":
         eq, cmp, op, flip, swap, reverse, n, rhs = FIXED[seed % len(FIXED)]
         a, b = (f"{n}u", "x[i]") if flip else ("x[i]", f"{n}u")
@@ -158,7 +197,8 @@ def check(work, seeds, clang, targets, family="expressions"):
 def main():
     check_batches.run(__doc__, check, "loops", len(SEEDS) * len(SIZES),
                       families=("expressions", "pressure", "sums", "comparisons", "bounds",
-                                "demand", "fixed", "gated", "shift-tests", "shift-runs"))
+                                "demand", "fixed", "gated", "shift-tests", "shift-runs",
+                                "selectors", "wrap"))
 
 
 if __name__ == "__main__":

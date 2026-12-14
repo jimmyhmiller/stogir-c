@@ -160,6 +160,29 @@ KEEP void shift_runs(unsigned *out, const unsigned *x, const unsigned *y, size_t
                | (((x[i] << 13) >> 31) >> 1);
 }
 
+// A one-bit selector can use a mask. Retain the high bits of an
+// arbitrary word in a disjunction and the second bit in a product.
+KEEP void selectors(unsigned *out, const unsigned *x, const unsigned *y,
+                    unsigned m, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        out[i] = ((x[i] | m) & (unsigned)(x[i] == 0))
+               ^ ((y[i] | m) | (unsigned)(y[i] != 1))
+               ^ ((x[i] & (unsigned)(x[i] < y[i])) * 1845068322u)
+               ^ (y[i] * (x[i] & 3u))
+               ^ (x[i] * ((y[i] & 0x4fffffffu) >> 30));
+}
+
+KEEP void wrapped(unsigned *out, const unsigned *x, const unsigned *y,
+                  unsigned m, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        out[i] = (unsigned)(x[i] + m < x[i])
+               | ((unsigned)(x[i] > m + x[i]) << 1)
+               | ((unsigned)(x[i] - m <= x[i]) << 2)
+               | ((unsigned)(y[i] < y[i] - x[i]) << 3)
+               | ((unsigned)(y[i] + x[i] >= y[i]) << 4)
+               | ((unsigned)(x[i] - y[i] > y[i]) << 5);
+}
+
 int main(void) {
     static const unsigned zeros[80] = {0};
     const unsigned edge[] = {0, 1, 2, 3, 7, 0x7fffffffu, 0x80000000u, ~1u, ~0u};
@@ -201,6 +224,23 @@ int main(void) {
         for (unsigned j = 0; j < 9; ++j) {
             unsigned m = edge[j], sum = 9, fold = m, scaled = 0, flags = 0, count = m;
             out[n] = 123;
+            selectors(out, x, y, m, n);
+            if (out[n] != 123) return 27;
+            for (size_t i = 0; i < n; ++i) {
+                unsigned v = a[i], w = b[i];
+                unsigned expected = (v ? 0u : m & 1u) ^ (w | m | (w != 1))
+                                  ^ ((v < w && (v & 1u)) ? 1845068322u : 0u)
+                                  ^ (w * (v % 4u)) ^ ((w & 0x40000000u) ? v : 0u);
+                if (out[i] != expected) return 28;
+            }
+            wrapped(out, x, y, m, n);
+            if (out[n] != 123) return 29;
+            for (size_t i = 0; i < n; ++i) {
+                unsigned v = a[i], w = b[i];
+                unsigned expected = 3u * (v > ~m) + 4u * (v >= m) + 8u * (w < v)
+                                  + 16u * (v <= ~w) + 32u * (v - w > w);
+                if (out[i] != expected) return 30;
+            }
             predicates(out, x, y, m, n);
             if (out[n] != 123) return 25;
             for (size_t i = 0; i < n; ++i) {

@@ -216,7 +216,7 @@ class Analysis(unittest.TestCase):
     def test_word_facts(self):
         facts = DRIVER.with_name("word_facts.smt2")
         result = run(["z3", facts])
-        self.assertEqual(result.splitlines(), [b"unsat"] * 18)
+        self.assertEqual(result.splitlines(), [b"unsat"] * 21)
 
     def test_pressure_reductions(self):
         original = generate(64002, "pressure")
@@ -790,7 +790,8 @@ int main(void) {
         check(self.work, [98000, 98001, 98002, 98023], CLANG, [("native", [CC, "-O2"], [])], "sums")
 
     def test_word_simplifications(self):
-        for family in ("demand", "fixed", "gated", "shift-tests", "shift-runs"):
+        for family in ("demand", "fixed", "gated", "shift-tests", "shift-runs",
+                       "selectors", "wrap"):
             with self.subTest(family=family):
                 check(self.work, [0, 1, 37, 543, 1701, 8849, 10415], CLANG,
                       [("native", [CC, "-O2"], [])], family)

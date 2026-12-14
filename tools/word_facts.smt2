@@ -173,3 +173,31 @@
   (and (= (bvand inner large) #b000) (distinct shifted (accepts inner a b)))))
 (check-sat)
 (pop)
+
+; A one-bit word selects either zero or the other factor.
+(push)
+(assert (bvule a #x00000001))
+(assert (distinct (bvmul a b) (bvand (bvneg a) b)))
+(check-sat)
+(pop)
+
+; When the guard is true a and c are equal. Check an arbitrary
+; invariant bit pattern, including words wider than a predicate.
+(declare-const fixed W)
+(push)
+(define-fun guard () Bool (= a c))
+(assert (=> guard (= b fixed)))
+(assert (or (distinct (bvand (bit guard) b)
+                      (bvand (bvneg (bit guard)) (bvand fixed #x00000001)))
+            (distinct (bvand (bit guard) (bit (accepts inner a b)))
+                      (bvand (bvneg (bit guard)) (bit (accepts inner c b))))))
+(check-sat)
+(pop)
+
+; Unsigned carry and borrow tests and their negations.
+(push)
+(assert (or (distinct (bvult (bvadd a b) a) (bvugt a (bvnot b)))
+            (distinct (bvult (bvadd a b) a) (bvugt b (bvnot a)))
+            (distinct (bvult a (bvsub a b)) (bvult a b))))
+(check-sat)
+(pop)

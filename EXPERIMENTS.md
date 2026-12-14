@@ -1214,7 +1214,7 @@ both required and possible bits through unsigned arithmetic and combines
 comparisons of the same operands. It bounds the depth of each query.
 On x86-64 a product shifted left by at least 16 only needs the low
 halfword of each 32-bit product. The backend uses `pmullw` when no other
-use needs the full product. Run `z3 tools/word_facts.smt2` for eighteen
+use needs the full product. Run `z3 tools/word_facts.smt2` for twenty-one
 bit-vector checks. All should print `unsat`. The cross-target checker
 below tests generated code, including the scalar tails and whole arrays.
 
@@ -1285,8 +1285,29 @@ in `tools/word_cases.json`, the ratio changed from 0.924 to 0.926 with
 two above the threshold in both builds. These are selected slow cases.
 They do not estimate how often an application will benefit.
 
+### Does the loop need a multiply or an add?
+
+Two unsigned reductions from `tools/word_cases.json` isolate different
+reasons for doing too much work. At seed 208810, `(y & 1317710646u) >> 30`
+can only be zero or one. Multiplying by this value selects either zero
+or the entire other factor. Negating the bit makes a vector mask.
+At seed 208723, `x + seed < x` detects carry. Testing `x > ~seed` moves
+the complement outside the loop and saves the addition. The corresponding
+borrow test `x < x - seed` reduces to `x < seed`.
+
+These are median CPU milliseconds from 21 shuffled rounds at each of
+four code offsets on x86-64. The baseline used C `a54dfdb` and backend
+`3efddac`. The two changes were enabled separately in sequence.
+
+| Seed | Baseline | With one-bit selectors | Also simplify carry and borrow | Clang 20 |
+| --- | ---: | ---: | ---: | ---: |
+| 208810 | 12.22 | 7.99 | 7.97 | 7.48 |
+| 208723 | 6.72 | 6.70 | 4.64 | 4.71 |
+
 The generator exercises all comparison orders and both sides of
 power-of-two boundaries, including pairs that use different inputs.
+It also includes two-bit factors and comparisons against unrelated
+values where the selector and carry rewrites would give a wrong answer.
 The overlap test in `tests/68_unsigned_streams.c` also checks two sources
 that can each read a previous store.
 
@@ -1295,6 +1316,8 @@ python3 tools/check_word_loops.py --family fixed --cases 7680 --i386 --arm64 "$S
 python3 tools/check_word_loops.py --family gated --cases 1728 --i386 --arm64 "$SYSROOT"
 python3 tools/check_word_loops.py --family shift-tests --cases 10416 --i386 --arm64 "$SYSROOT"
 python3 tools/check_word_loops.py --family shift-runs --cases 32768 --i386 --arm64 "$SYSROOT"
+python3 tools/check_word_loops.py --family selectors --seed 49152 --cases 32768 --i386 --arm64 "$SYSROOT"
+python3 tools/check_word_loops.py --family wrap --seed 0 --cases 7776 --i386 --arm64 "$SYSROOT"
 ```
 
 ### Check correctness on a larger sample
