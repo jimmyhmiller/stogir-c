@@ -95,6 +95,38 @@ fn parameter(p: Program, f: FuncDef, id: i64, depth: i64) -> i64 {
   largest
 }
 
+// An increment is an unknown write in the general assignment analysis.
+// For a counted loop, bound the value after the last increment too, so
+// calls need not be in the loop body. Reject all other mutations, jumps
+// into the loop, overflow and any escape of the counter's address.
+fn induction_limit(info: bounds::LocalBits, id: i64) -> i64 {
+  match unqual(info.locals[id].ty) { TyInt => {}, _ => return -1 }
+  let ss = match info.body { SBlock(xs, _) => xs, _ => return -1 };
+  var maximum = -1;
+  let writes = List[bool]();
+  for _ in info.locals { writes.push(false); }
+  for stmt in ss {
+    if let SFor(init, test, step, body, _) = stmt {
+      if let Some(EIncDec(EVar(_, i, false, false, false, _, _), true, _, _, _)) = step {
+        if i == id {
+          let range = match bounds::loop_limit(info, init, test, step, body) {
+            Some(r) => r
+            None => return -1
+          };
+          if range.id != id or range.upper >= 2147483647 { return -1; }
+          if range.upper + 1 > maximum { maximum = range.upper + 1; }
+          // Initial values are included by the ordinary assignment walk.
+          if let Some(c) = test { mark_addr_expr(c, writes, writes); }
+          mark_addr_stmt(body, writes, writes);
+          continue;
+        }
+      }
+    }
+    mark_addr_stmt(stmt, writes, writes);
+  }
+  if writes[id] { -1 } else { maximum }
+}
+
 // A wrapper may assign a local from several constant-returning helpers
 // before passing it on. Require a bound for every assignment, irrespective
 // of order. Address escapes, indirect writes and cycles are unknown.
@@ -109,8 +141,12 @@ fn local_limit(s: Scope, f: FuncDef, written: List[bool], id: i64, depth: i64) -
       x
     }
   };
-  if info.taken[id] or info.unknown[id] or not info.seen[id] { return -1; }
+  if info.taken[id] or not info.seen[id] { return -1; }
   var largest = -1;
+  if info.unknown[id] {
+    largest = induction_limit(info, id);
+    if largest < 0 { return -1; }
+  }
   for a in info.assignments {
     if a.id != id { continue; }
     let x = match a.value { Some(v) => v, None => return -1 };

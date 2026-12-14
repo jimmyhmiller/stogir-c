@@ -26,6 +26,21 @@ unsigned sum(unsigned v) {
     return pair(v) + pair(v >> 16);
 }
 
+// The range crosses a call boundary even if the helper stays out of line.
+// Include the loop exit value and an unsigned comparison, as in Linux.
+static __attribute__((noinline)) unsigned limited(int tier) {
+    if (tier < 0 || tier > 4) bad_width();
+    return tier + 1;
+}
+unsigned tiers(void) {
+    int i;
+    unsigned total = limited(0);
+    for (i = 1; i < 4u; i++) {
+        total += limited(i);
+    }
+    return total + limited(i);
+}
+
 #ifdef INVALID
 unsigned rejected(unsigned v) { return field(v, 17); }
 #else
