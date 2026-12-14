@@ -279,9 +279,23 @@ python3 tools/kernel.py --kernel "$KERNEL" --build "$debug" --arch x86_64 \
   --config defconfig --resume --stogir-hostcc --gnuc-version 13.3.0 \
   --boot --accel kvm --cpus 4 --module-test -j7
 llvm-dwarfdump-21 --verify "$debug/vmlinux"
+python3 tools/kernel/check_debug.py "$debug"
 ```
 
-The x86-64 allmodconfig rebuild with the same GNU compatibility version
+The GDB check reads `init_task` from the linked image and compares the
+layout of `struct task_struct` and `struct pt_regs` with Kbuild's
+`include/generated/asm-offsets.h`. Use `--gdb gdb-multiarch` for a
+cross build. On Linux 7.3 x86-64, the original image passed DWARF
+verification but GDB reported the typedef `lock_task_lock_t` for
+`init_task`. A macro had introduced another name for the same record.
+The compiler now preserves the spelling used in each declaration.
+Recompiling `init/init_task.o` produced the same bytes after stripping
+debug information. With GNU compatibility version 14.2.0, GDB reported
+`struct task_struct`, read the initial task name `swapper` and matched
+all 20 layout constants. The rebuilt image passed all 2,911 DWARF
+unit checks and booted with four virtual CPUs.
+
+The x86-64 allmodconfig rebuild with GNU compatibility version 13.3.0
 used Stogir for both host and target C, including the generated module
 metadata. The build took 25 minutes 36 seconds with 11 jobs on a Ryzen AI
 Max+ 395 under concurrent load. Kbuild reported 38,050 CC and 64 HOSTCC

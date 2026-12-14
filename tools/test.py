@@ -1571,6 +1571,14 @@ def test_debug_info():
     with open(src) as source:
         line = next(i for i, text in enumerate(source, 1) if "/* inspect */" in text)
     gdb = shutil.which("gdb")
+    types = {
+        "raw_node": "struct Node", "head": "Node *",
+        "before_redeclaration": "Entry *", "first": "const Entry *",
+        "entries": "Link [2]", "aligned_node": "Aligned",
+        "current": "NodePtr", "parent": "Parent",
+        "raw_payload": "union Payload", "payload": "Data",
+        "raw_color": "enum Color", "color": "Color",
+    }
     with tempfile.TemporaryDirectory() as td:
         exe = os.path.join(td, "frames")
         for opt in ("-O0", "-O2"):
@@ -1581,6 +1589,11 @@ def test_debug_info():
             if info.returncode or "frames.c" not in info.stdout:
                 return False, f"DWARF {opt} missing line numbers\n{info.stderr}"
             if gdb:
+                queries = [arg for name in types for arg in ("-ex", f"whatis {name}")]
+                result = run_cmd([gdb, "-nx", "-q", "-batch", *queries, exe])
+                actual = [line for line in result.stdout.splitlines() if line.startswith("type = ")]
+                if result.returncode or actual != [f"type = {ty}" for ty in types.values()]:
+                    return False, f"DWARF {opt} typedef names\n{result.stdout}{result.stderr}"
                 result = run_cmd([gdb, "-nx", "-q", "-batch",
                                   "-ex", f"break frames.c:{line}", "-ex", "run",
                                   "-ex", "info args", "-ex", "info locals",

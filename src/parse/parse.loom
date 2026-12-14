@@ -6694,11 +6694,13 @@ fn parse_external_decl(p: Parser) {
 
     if ds.storage == SC_TYPEDEF {
       if dr.name != "" {
-        let alias = typedef_align(dr.ty, al);
-        cur_scope(p).syms.put(dr.name, SymTypedef(alias));
+        let target = typedef_align(dr.ty, al);
+        var alias = target;
         if p.env.debug_level >= 2 {
-          p.env.debug_typedefs.push(ParamType { name: dr.name, ty: alias });
+          alias = debug_spelling(target);
+          p.env.debug_typedefs.push(DebugTypedef { name: dr.name, target: target, spelling: alias });
         }
+        cur_scope(p).syms.put(dr.name, SymTypedef(alias));
       }
     } else if is_func_ty(dr.ty) {
       let is_rt = attrs.returns_twice or ds.returns_twice or dr.name == "setjmp" or dr.name == "_setjmp" or dr.name == "sigsetjmp";

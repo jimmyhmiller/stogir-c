@@ -42,6 +42,12 @@ record ParamType {
   ty: CType,
 }
 
+record DebugTypedef {
+  name: Text,
+  target: CType,
+  spelling: CType,
+}
+
 data CType {
   TyVoid,
   TyBool,
@@ -128,7 +134,7 @@ record TypeEnv {
   debug_level: i64,
   debug_source: Text,
   debug_files: Map[Text, Text],
-  debug_typedefs: List[ParamType],
+  debug_typedefs: List[DebugTypedef],
   access_sizes: Map[Text, List[AccessSize]],
   allocation_sizes: Map[Text, AllocationSize],
   size_queries: Map[Text, bool],
@@ -215,7 +221,7 @@ fn new_type_env(is_x64: bool, char_signed: bool) -> TypeEnv {
     debug_level: 0,
     debug_source: "",
     debug_files: Map[Text, Text](),
-    debug_typedefs: List[ParamType](),
+    debug_typedefs: List[DebugTypedef](),
     access_sizes: Map[Text, List[AccessSize]](),
     allocation_sizes: Map[Text, AllocationSize](),
     size_queries: Map[Text, bool](),
@@ -554,6 +560,22 @@ fn type_size(env: TypeEnv, t: CType) -> i64 {
     TyStruct(id) | TyUnion(id) | TyEnum(id) => env.tags[id].size
     TyVaList => if env.code_bits < 64 { 4 } else if env.is_x64 { 24 } else { 8 }
     TyQual(inner, _, _, _, _, _, _) => type_size(env, inner)
+  }
+}
+
+// Distinguish a use of a file-scope typedef from another name for
+// the same type in DWARF. Shallow copies share tag ids and members.
+// Primitive types are singletons and keep their regular spelling.
+fn debug_spelling(ty: CType) -> CType {
+  match ty {
+    TyStruct(id) => TyStruct(id)
+    TyUnion(id) => TyUnion(id)
+    TyEnum(id) => TyEnum(id)
+    TyQual(inner, c, v, r, a, al, seg) => TyQual(inner, c, v, r, a, al, seg)
+    TyPtr(to) => TyPtr(to)
+    TyArray(elem, n, known, vla, lv) => TyArray(elem, n, known, vla, lv)
+    TyFunc(ret, params, va, old, ms) => TyFunc(ret, params, va, old, ms)
+    _ => ty
   }
 }
 

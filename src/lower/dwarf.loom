@@ -166,6 +166,9 @@ record Types {
 }
 
 fn type_id(t: Types, ty: CType) -> i64 {
+  // A negative id refers to the typedef DIE instead of the underlying
+  // type. This also distinguishes pointers and arrays of different aliases.
+  if let Some(i) = t.aliases.find(loom::handle(ty)) { return -1 - i; }
   let key = match ty {
     TyStruct(id) | TyUnion(id) | TyEnum(id) => "tag{id}"
     TyPtr(to) => "p{type_id(t, to)}"
@@ -196,7 +199,7 @@ fn type_id(t: Types, ty: CType) -> i64 {
 
 fn type_ref(t: Types, ty: CType) -> Text {
   let id = type_id(t, ty);
-  if let Some(i) = t.aliases.find(id) { return ".long .Lsc_alias{i}-.Lsc_cu\n"; }
+  if id < 0 { return ".long .Lsc_alias{-1 - id}-.Lsc_cu\n"; }
   ".long .Lsc_type{id}-.Lsc_cu\n"
 }
 
@@ -330,20 +333,23 @@ fn render(d: Info, tu: TransUnit, u: i64) -> Text {
   loom::add_text(b, asciz(be::working_directory()));
   loom::add_text(b, ".asciz \"stogir-cc\"\n.short 29\n.long .Lsc_line,.Lsc_ranges\n");
   if full {
-    // Keep the C name of a typedef'd record on pointers to that record.
-    let seen = Map[Text, bool]();
+    // Record the alias after describing its underlying type. Repeated
+    // declarations share the first DIE, even when the parser constructed
+    // a fresh type for each spelling.
+    let seen = Map[Text, i64]();
     for i in 0..len(env.debug_typedefs) {
       let alias = env.debug_typedefs[i];
-      if seen.has?(alias.name) { continue; }
-      seen.put(alias.name, true);
-      let id = type_id(t, alias.ty);
-      match alias.ty {
-        TyStruct(_) | TyUnion(_) | TyEnum(_) => {
-          if not t.aliases.has?(id) { t.aliases.put(id, i); }
+      let which = match seen.find(alias.name) {
+        Some(index) => index
+        None => {
+          let target = type_ref(t, alias.target);
+          loom::add_text(b, ".Lsc_alias{i}:\n.byte 17\n{asciz(alias.name)}{target}");
+          seen.put(alias.name, i);
+          i
         }
-        _ => {}
-      }
-      loom::add_text(b, ".Lsc_alias{i}:\n.byte 17\n{asciz(alias.name)}.long .Lsc_type{id}-.Lsc_cu\n");
+      };
+      let spelling = loom::handle(alias.spelling);
+      if spelling != loom::handle(alias.target) { t.aliases.put(spelling, which); }
     }
     for f in d.funcs { loom::add_text(b, subprogram(t, f)); }
     let defined = Map[Text, bool]();
