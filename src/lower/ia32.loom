@@ -1241,7 +1241,7 @@ fn unplaced_parameter(f: Frame, id: i64) -> bool {
 }
 
 fn direct(f: Frame, e: Expr, off: i64) -> Text {
-  if is_atomic_object_ty(expr_ty(e)) { return ""; }
+  if is_atomic_object_ty(expr_ty(e)) or segment_of(expr_ty(e)) != 0 { return ""; }
   match e {
     EVar(name, id, true, false, false, _, _) if id <= -16 and off == 0 => name
     EVar(_, id, false, false, false, t, _) if id >= 0 =>
@@ -1361,25 +1361,25 @@ fn address(f: Frame, e: Expr, off: i64) {
 // A packed field may occupy fewer bytes than the underlying type or
 // straddle the end of a word. Never fetch a missing byte from a neighboring
 // object. ecx addresses the first byte, eax and edx hold the two words.
-fn field_word(f: Frame, at: i64, bytes: i64, reg: Text) {
-  if bytes >= 4 { emit(f, "movl {at}(%ecx),{reg}"); }
+fn field_word(f: Frame, at: i64, bytes: i64, reg: Text, seg: Text) {
+  if bytes >= 4 { emit(f, "movl {seg}{at}(%ecx),{reg}"); }
   else if bytes == 3 {
     f.saved[9] = true;
-    emit(f, "movzbl {at + 2}(%ecx),%ebx");
-    emit(f, "movzwl {at}(%ecx),{reg}");
+    emit(f, "movzbl {seg}{at + 2}(%ecx),%ebx");
+    emit(f, "movzwl {seg}{at}(%ecx),{reg}");
     emit(f, "shll $16,%ebx");
     emit(f, "orl %ebx,{reg}");
-  } else if bytes == 2 { emit(f, "movzwl {at}(%ecx),{reg}"); }
-  else { emit(f, "movzbl {at}(%ecx),{reg}"); }
+  } else if bytes == 2 { emit(f, "movzwl {seg}{at}(%ecx),{reg}"); }
+  else { emit(f, "movzbl {seg}{at}(%ecx),{reg}"); }
 }
 
 fn partial_field(f: Frame, t: CType, bit: i64, n: i64) -> bool {
   bit >= 8 or (bit + n + 7) / 8 != width(f, t)
 }
 
-fn ordered_word(f: Frame, off: i64, bytes: i64, reg: Text, rev: bool) {
+fn ordered_word(f: Frame, off: i64, bytes: i64, reg: Text, rev: bool, seg: Text) {
   let n = if bytes > 4 { 4 } else { bytes };
-  field_word(f, if rev { off + bytes - n } else { off }, n, reg);
+  field_word(f, if rev { off + bytes - n } else { off }, n, reg, seg);
   if rev and n > 1 {
     emit(f, "bswap {reg}");
     if n < 4 { emit(f, "shrl ${32 - n * 8},{reg}"); }
@@ -1387,15 +1387,16 @@ fn ordered_word(f: Frame, off: i64, bytes: i64, reg: Text, rev: bool) {
 }
 
 fn read_field(f: Frame, t: CType, bit: i64, n: i64, rev: bool) {
+  let seg = segment_prefix(segment_of(t));
   let off = bit / 8;
   let bytes = (bit % 8 + n + 7) / 8;
   let shift = if rev { bytes * 8 - n - bit % 8 } else { bit % 8 };
   emit(f, "movl %eax,%ecx");
-  ordered_word(f, off, bytes, "%eax", rev);
-  if bytes > 4 { ordered_word(f, if rev { off } else { off + 4 }, bytes - 4, "%edx", rev); }
+  ordered_word(f, off, bytes, "%eax", rev, seg);
+  if bytes > 4 { ordered_word(f, if rev { off } else { off + 4 }, bytes - 4, "%edx", rev, seg); }
   if bytes == 9 {
     let top = if rev { off } else { off + 8 };
-    emit(f, "movzbl {top}(%ecx),%ecx");
+    emit(f, "movzbl {seg}{top}(%ecx),%ecx");
     emit(f, "shrdl ${shift},%edx,%eax");
     emit(f, "shrdl ${shift},%ecx,%edx");
     extract(f, t, 0, n);
@@ -1414,6 +1415,9 @@ fn swap_result(f: Frame, t: CType) {
 fn reverse_copy(f: Frame, t: CType, reading: bool) {
   let size = type_size(f.env, t);
   let stride = if is_complex_ty(t) { size / 2 } else { size };
+  let seg = segment_prefix(segment_of(t));
+  let src = if reading { seg } else { "" };
+  let dst = if reading { "" } else { seg };
   if reading {
     let pos = reserve(f, size);
     emit(f, "leal {mem(f, pos)},%ecx");
@@ -1421,9 +1425,45 @@ fn reverse_copy(f: Frame, t: CType, reading: bool) {
   for part in 0..size / stride {
     let base = part * stride;
     for i in 0..stride {
-      emit(f, "movb {base + i}(%eax),%dl");
-      emit(f, "movb %dl,{base + stride - 1 - i}(%ecx)");
+      emit(f, "movb {src}{base + i}(%eax),%dl");
+      emit(f, "movb %dl,{dst}{base + stride - 1 - i}(%ecx)");
     }
+  }
+  if reading { emit(f, "movl %ecx,%eax"); }
+}
+
+// REP MOVS always writes through ES. Keep the explicit segment on
+// the correct side of the copy and return an ordinary address in EAX.
+fn segment_copy(f: Frame, t: CType, reading: bool) {
+  let size = type_size(f.env, t);
+  let seg = segment_prefix(segment_of(t));
+  let src = if reading { seg } else { "" };
+  let dst = if reading { "" } else { seg };
+  if reading {
+    let pos = reserve(f, size);
+    emit(f, "leal {mem(f, pos)},%ecx");
+  }
+  var i = 0;
+  if size > 32 {
+    let si = borrow_index(f, 3);
+    let again = fresh(f);
+    emit(f, "xorl %esi,%esi");
+    emit(f, "{again}:");
+    emit(f, "movl {src}(%eax,%esi),%edx");
+    emit(f, "movl %edx,{dst}(%ecx,%esi)");
+    emit(f, "addl $4,%esi");
+    i = size & -4;
+    emit(f, "cmpl ${i},%esi");
+    emit(f, "jne {again}");
+    return_index(f, 3, si);
+  }
+  while i < size {
+    let word = size - i >= 4;
+    let op = if word { "movl" } else { "movb" };
+    let reg = if word { "%edx" } else { "%dl" };
+    emit(f, "{op} {src}{i}(%eax),{reg}");
+    emit(f, "{op} {reg},{dst}{i}(%ecx)");
+    i += if word { 4 } else { 1 };
   }
   if reading { emit(f, "movl %ecx,%eax"); }
 }
@@ -1437,6 +1477,7 @@ fn load_value(f: Frame, e: Expr) {
   if by_address(f, t) or is_array_ty(t) or is_func_ty(t) {
     address(f, e, 0);
     if reverse_member(e) and not is_array_ty(t) { reverse_copy(f, t, true); }
+    else if segment_of(t) != 0 and by_address(f, t) { segment_copy(f, t, true); }
     else if is_x87_ty(f.env, t) { extended_copy(f, false); }
     return;
   }
@@ -1458,8 +1499,9 @@ fn load_value(f: Frame, e: Expr) {
     if word64(f, t) { emit(f, "movl {direct(f, e, 4)},%edx"); }
   } else {
     address(f, e, 0);
-    if word64(f, t) { emit(f, "movl 4(%eax),%edx"); }
-    emit(f, "{extension(f, t)} (%eax),%eax");
+    let seg = segment_prefix(segment_of(t));
+    if word64(f, t) { emit(f, "movl {seg}4(%eax),%edx"); }
+    emit(f, "{extension(f, t)} {seg}(%eax),%eax");
   }
   match e {
     EMember(_, _, _, true, bit, n, _, _, _, _) => extract(f, t, bit, n)
@@ -1512,7 +1554,8 @@ fn merge_word(f: Frame, reg: Text, place: Text, mask: i64) {
 // Assign an unaligned slice. Consume low bits first and preserve the
 // untouched portions of the first and last bytes in a read/modify/write.
 fn write_field(f: Frame, t: CType, place: Text, bit: i64, n: i64, rev: bool) {
-  if place != "(%ecx)" { emit(f, "leal {place},%ecx"); }
+  let seg = segment_prefix(segment_of(t));
+  if place != "{seg}(%ecx)" { emit(f, "leal {place},%ecx"); }
   let wide = word64(f, t);
   if wide { push(f, "%edx"); }
   push(f, "%eax");
@@ -1528,23 +1571,23 @@ fn write_field(f: Frame, t: CType, place: Text, bit: i64, n: i64, rev: bool) {
     let at = bit / 8 + (if rev { bytes - pos / 8 - (count + 7) / 8 } else { pos / 8 });
     if count == 32 {
       if rev { emit(f, "bswap %eax"); }
-      emit(f, "movl %eax,{at}(%ecx)");
+      emit(f, "movl %eax,{seg}{at}(%ecx)");
     }
     else if count == 16 {
       if rev { emit(f, "rorw $8,%ax"); }
-      emit(f, "movw %ax,{at}(%ecx)");
+      emit(f, "movw %ax,{seg}{at}(%ecx)");
     }
-    else if count == 8 { emit(f, "movb %al,{at}(%ecx)"); }
+    else if count == 8 { emit(f, "movb %al,{seg}{at}(%ecx)"); }
     else {
       f.saved[9] = true;
       let mask = be::bit_shl(be::bit_shl(1, count) - 1, shift);
       push(f, "%eax");
       if shift > 0 { emit(f, "shll ${shift},%eax"); }
       emit(f, "andl ${mask},%eax");
-      emit(f, "movzbl {at}(%ecx),%ebx");
+      emit(f, "movzbl {seg}{at}(%ecx),%ebx");
       emit(f, "andl ${255 - mask},%ebx");
       emit(f, "orl %ebx,%eax");
-      emit(f, "movb %al,{at}(%ecx)");
+      emit(f, "movb %al,{seg}{at}(%ecx)");
       pop(f, "%eax");
     }
     pos += count;
@@ -1611,8 +1654,9 @@ fn store_value(f: Frame, e: Expr, place: Text) {
   var high = "";
   if low == "" {
     pop(f, "%ecx");
-    low = "(%ecx)";
-    high = "4(%ecx)";
+    let seg = segment_prefix(segment_of(expr_ty(e)));
+    low = "{seg}(%ecx)";
+    high = "{seg}4(%ecx)";
   } else if word64(f, expr_ty(e)) { high = direct(f, e, 4); }
   match e {
     EMember(_, _, _, _, bit, n, _, rev, t, _) => put(f, t, low, high, bit, n, rev)
@@ -1681,6 +1725,7 @@ fn assign(f: Frame, lhs: Expr, rhs: Expr) {
         expr(f, rhs);
         pop(f, "%ecx");
         if reverse_member(lhs) { reverse_copy(f, t, false); }
+        else if segment_of(t) != 0 { segment_copy(f, t, false); }
         else { copy_record(f, type_size(f.env, t)); }
       }
     }
@@ -2268,6 +2313,7 @@ fn update(f: Frame, lhs: Expr, op: i64, rhs: Expr, t: CType, post: bool) {
     address(f, lhs, 0);
     push(f, "%eax");
     if reverse_member(lhs) { reverse_copy(f, ty, true); }
+    else if segment_of(ty) != 0 { segment_copy(f, ty, true); }
     if post {
       let old = saved_value(f, ty);
       push(f, "%eax");
@@ -2278,9 +2324,10 @@ fn update(f: Frame, lhs: Expr, op: i64, rhs: Expr, t: CType, post: bool) {
     cast_result(f, t, ty);
     if post { pop(f, "%edx"); }
     pop(f, "%ecx");
-    if reverse_member(lhs) {
+    if reverse_member(lhs) or segment_of(ty) != 0 {
       if post { push(f, "%edx"); }
-      reverse_copy(f, ty, false);
+      if reverse_member(lhs) { reverse_copy(f, ty, false); }
+      else { segment_copy(f, ty, false); }
       if post { pop(f, "%eax"); }
     } else {
       copy_record(f, type_size(f.env, ty));
@@ -2302,8 +2349,9 @@ fn update(f: Frame, lhs: Expr, op: i64, rhs: Expr, t: CType, post: bool) {
     match lhs {
       EMember(_, _, _, true, bit, n, _, rev, _, _) => read_field(f, ty, bit, n, rev)
       _ => {
-        if word64(f, ty) { emit(f, "movl 4(%eax),%edx"); }
-        emit(f, "{extension(f, ty)} (%eax),%eax");
+        let seg = segment_prefix(segment_of(ty));
+        if word64(f, ty) { emit(f, "movl {seg}4(%eax),%edx"); }
+        emit(f, "{extension(f, ty)} {seg}(%eax),%eax");
         if reverse_member(lhs) { swap_result(f, ty); }
       }
     }
@@ -3845,7 +3893,8 @@ fn discard(f: Frame, e: Expr) {
           and (match integer_storage(f.env, t) { TyBool => false, _ => true })
           and (match x { EVar(_, _, _, false, _, _, _) | EDeref(_, _, _) => true, _ => false }) {
         address(f, x, 0);
-        place = "(%eax)";
+        let seg = segment_prefix(segment_of(expr_ty(x)));
+        place = "{seg}(%eax)";
       }
       if place != "" and not is_floating(t) and width(f, t) <= 4 and (match integer_storage(f.env, t) { TyBool => false, _ => true }) and scale(f, t) == 1 {
         let op = if inc { "inc" } else { "dec" };

@@ -173,7 +173,7 @@ fn type_id(t: Types, ty: CType) -> i64 {
       let count = if known and not vla { n } else { -1 };
       "a{type_id(t, elem)}x{count}"
     }
-    TyQual(inner, c, v, r, _, _) => {
+    TyQual(inner, c, v, r, _, _, _) => {
       let id = type_id(t, inner);
       if not c and not v and not r { return id; }
       "q{c}{v}{r}{id}"
@@ -251,9 +251,9 @@ fn describe(t: Types, ty: CType) -> Text {
   match ty {
     TyVoid => ".byte 9\n.asciz \"void\"\n"
     TyPtr(to) => ".byte 10,8\n{type_ref(t, to)}"
-    TyQual(inner, c, v, r, _, _) => {
-      if c { return ".byte 21\n{type_ref(t, TyQual(inner, false, v, r, false, 0))}"; }
-      if v { return ".byte 22\n{type_ref(t, TyQual(inner, false, false, r, false, 0))}"; }
+    TyQual(inner, c, v, r, _, _, _) => {
+      if c { return ".byte 21\n{type_ref(t, TyQual(inner, false, v, r, false, 0, 0))}"; }
+      if v { return ".byte 22\n{type_ref(t, TyQual(inner, false, false, r, false, 0, 0))}"; }
       ".byte 23\n{type_ref(t, inner)}"
     }
     TyArray(elem, n, known, vla, _) => {

@@ -61,6 +61,8 @@ const OP_PREFETCH: i64 = 162;
 const OP_VSHL32: i64 = 163;
 const OP_VLSHR32: i64 = 164;
 const OP_VMUL32: i64 = 165;
+const OP_SEGREAD: i64 = 166;
+const OP_SEGWRITE: i64 = 167;
 const OP_VADD16: i64 = 141;
 const OP_VADD32: i64 = 142;
 const OP_VSUB8: i64 = 143;
@@ -1539,6 +1541,7 @@ fn extend_int_val(lo: Lowerer, v: i64, t: CType) -> i64 {
 // member inside an array. Only immediate addresses can be folded here.
 fn constant_load(lo: Lowerer, e: Expr) -> kconst::ConstVal {
   let ty = expr_ty(e);
+  if segment_of(ty) != 0 { return kconst::cv_fail(); }
   if not (fold::small(lo.env, ty) or is_ptr_ty(ty)) { return kconst::cv_fail(); }
   match e {
     EDeref(p, _, _) => {
@@ -3055,9 +3058,72 @@ fn truncate_half(lo: Lowerer, v: i64, from: CType, bf: bool) -> i64 {
   quad_unary(lo, "__trunc{size}{suffix}", v, T_F32)
 }
 
+// Segment overrides belong on the memory operation. In particular,
+// taking the address of a field produces just its offset in the segment.
+fn read_word(u: i64, addr: i64, off: i64, n: i64, seg: i64, vol: bool) -> i64 {
+  if seg == 0 { return be::load_mem(u, T_I64, addr, off, n, false, vol); }
+  let mode = n + (if seg == SEG_GS { 256 } else { 0 });
+  be::op1(u, OP_SEGREAD, T_I64, be::addi(u, addr, off), mode, 0)
+}
+
+fn write_word(u: i64, addr: i64, off: i64, n: i64, seg: i64, vol: bool, v: i64) {
+  if seg == 0 { be::store_mem(u, addr, v, off, n, vol); return; }
+  let mode = n + (if seg == SEG_GS { 256 } else { 0 });
+  be::op2(u, OP_SEGWRITE, T_VOID, be::addi(u, addr, off), v, mode, 0);
+}
+
+fn segment_copy(lo: Lowerer, dst: i64, src: i64, ty: CType, read: bool) {
+  let u = lo.u;
+  let seg = segment_of(ty);
+  let from = if read { seg } else { 0 };
+  let to = if read { 0 } else { seg };
+  let size = type_size(lo.env, ty);
+  var off = 0;
+  // Bound generated code for records containing large arrays.
+  if size > 64 {
+    off = size & -8;
+    let head = be::new_block(u);
+    let done = be::new_block(u);
+    let index = be::new_var(u, T_I64);
+    be::def_var(u, index, be::iconst(u, 0));
+    be::br(u, head);
+    be::set_block(u, head);
+    let i = be::use_var(u, index);
+    let v = read_word(u, be::op2(u, OP_ADD, T_I64, src, i, 0, 0), 0, 8, from, false);
+    write_word(u, be::op2(u, OP_ADD, T_I64, dst, i, 0, 0), 0, 8, to, false, v);
+    let next = be::addi(u, i, 8);
+    be::def_var(u, index, next);
+    be::condbr(u, be::op2(u, OP_ICMP, T_I64, next, be::iconst(u, off), P_NE, 0), head, done);
+    be::set_block(u, done);
+  }
+  while off < size {
+    let n = field_chunk(size - off);
+    let v = read_word(u, src, off, n, from, false);
+    write_word(u, dst, off, n, to, false, v);
+    off += n;
+  }
+}
+
+fn segment_temp(lo: Lowerer, addr: i64, ty: CType) -> i64 {
+  let tmp = be::alloca(lo.u, type_size(lo.env, ty), type_align(lo.env, ty));
+  segment_copy(lo, tmp, addr, ty, true);
+  tmp
+}
+
 fn load_scalar(lo: Lowerer, addr: i64, ty: CType) -> i64 {
   let u = lo.u;
   if addr <= -16 { return extend_int_val(lo, register_move(lo, addr, -1), ty); }
+  let seg = segment_of(ty);
+  if seg != 0 {
+    let n = type_size(lo.env, ty);
+    if n > 8 or is_complex_ty(ty) {
+      return load_scalar(lo, segment_temp(lo, addr, ty), unqual(ty));
+    }
+    let raw = read_word(u, addr, 0, n, seg, true);
+    let ct = cir_ty_of(ty);
+    if ct == T_F32 or ct == T_F64 { return be::op1(u, OP_BITCAST, ct, raw, 0, 0); }
+    return extend_int_val(lo, raw, ty);
+  }
   if is_atomic_object_ty(ty) { return atomic_load_val(lo, addr, ty); }
   let vol = is_volatile_ty(ty) or lo.cur_fn.returns_twice;
   if is_complex_ty(ty) {
@@ -3090,6 +3156,21 @@ fn load_scalar(lo: Lowerer, addr: i64, ty: CType) -> i64 {
 fn store_scalar(lo: Lowerer, addr: i64, ty: CType, value: i64) -> i64 {
   let u = lo.u;
   if addr <= -16 { return register_move(lo, addr, extend_int_val(lo, value, ty)); }
+  let seg = segment_of(ty);
+  if seg != 0 {
+    let n = type_size(lo.env, ty);
+    if n > 8 or is_complex_ty(ty) {
+      let tmp = be::alloca(u, n, type_align(lo.env, ty));
+      let v = store_scalar(lo, tmp, unqual(ty), value);
+      segment_copy(lo, addr, tmp, ty, false);
+      return v;
+    }
+    let ct = cir_ty_of(ty);
+    let raw = if ct == T_F32 or ct == T_F64 { be::op1(u, OP_BITCAST, T_I64, value, 0, 0) } else { value };
+    write_word(u, addr, 0, n, seg, true, raw);
+    if is_atomic_object_ty(ty) { be::op0(u, OP_FENCE, T_VOID, 0, 0); }
+    return value;
+  }
   if is_atomic_object_ty(ty) {
     let v = match unqual(ty) {
       TyBool => be::op2(u, OP_ICMP, T_I64, value, be::iconst(u, 0), P_NE, 0)
@@ -3163,7 +3244,7 @@ fn load_field_word(lo: Lowerer, addr: i64, ty: CType, bit_off: i64, bit_w: i64, 
   while pos < end {
     let n = field_chunk(end - pos);
     let offset = bit_off / 8 + (if rev { end - pos - n } else { pos });
-    var raw = be::load_mem(u, T_I64, addr, offset, n, false, is_volatile_ty(ty));
+    var raw = read_word(u, addr, offset, n, segment_of(ty), is_volatile_ty(ty));
     if rev and n > 1 { raw = be::op1(u, OP_BSWAP, T_I64, raw, 8 * n, 0); }
     let delta = pos * 8 - start;
     if delta <= 0 {
@@ -3194,14 +3275,14 @@ fn store_field_word(lo: Lowerer, addr: i64, ty: CType, bit_off: i64, bit_w: i64,
     if delta < 0 or (pos + n) * 8 > last {
       let bottom = if delta < 0 { field_mask(0 - delta) } else { 0 };
       let mask = field_mask(last - pos * 8) & be::bit_not(bottom);
-      var cur = be::load_mem(u, T_I64, addr, offset, n, false, vol);
+      var cur = read_word(u, addr, offset, n, segment_of(ty), vol);
       if rev and n > 1 { cur = be::op1(u, OP_BSWAP, T_I64, cur, 8 * n, 0); }
       let cleared = be::op2(u, OP_AND, T_I64, cur, be::iconst(u, be::bit_not(mask)), 0, 0);
       let bits = be::op2(u, OP_AND, T_I64, part, be::iconst(u, mask), 0, 0);
       part = be::op2(u, OP_OR, T_I64, cleared, bits, 0, 0);
     }
     if rev and n > 1 { part = be::op1(u, OP_BSWAP, T_I64, part, 8 * n, 0); }
-    be::store_mem(u, addr, part, offset, n, vol);
+    write_word(u, addr, offset, n, segment_of(ty), vol, part);
     pos += n;
   }
   field_result(lo, ty, bit_w, value)
@@ -3219,9 +3300,10 @@ fn reverse_copy(lo: Lowerer, dst: i64, src: i64, ty: CType, reading: bool) {
     while i < stride {
       let bytes = field_chunk(stride - i);
       let base = part * stride;
-      var v = be::load_mem(u, T_I64, src, base + i, bytes, false, reading and vol);
+      let seg = segment_of(ty);
+      var v = read_word(u, src, base + i, bytes, if reading { seg } else { 0 }, reading and vol);
       if bytes > 1 { v = be::op1(u, OP_BSWAP, T_I64, v, bytes * 8, 0); }
-      be::store_mem(u, dst, v, base + stride - i - bytes, bytes, not reading and vol);
+      write_word(u, dst, base + stride - i - bytes, bytes, if reading { 0 } else { seg }, not reading and vol, v);
       i += bytes;
     }
   }
@@ -3236,7 +3318,7 @@ fn load_field(lo: Lowerer, addr: i64, ty: CType, bit: i64, width: i64, rev: bool
   }
   if cir_ty_of(ty) != T_I128 { return load_field_word(lo, addr, ty, bit, width, rev); }
   let uns = is_unsigned_int(unqual(ty));
-  let word = add_quals(if uns { TyULLong } else { TyLLong }, false, is_volatile_ty(ty), false, false);
+  let word = in_segment(add_quals(if uns { TyULLong } else { TyLLong }, false, is_volatile_ty(ty), false, false), segment_of(ty));
   if width <= 64 {
     return cast_val(lo, load_field_word(lo, addr, word, bit, width, rev), word, ty);
   }
@@ -3255,7 +3337,7 @@ fn store_field(lo: Lowerer, addr: i64, ty: CType, bit: i64, width: i64, rev: boo
   }
   if cir_ty_of(ty) != T_I128 { return store_field_word(lo, addr, ty, bit, width, rev, value); }
   let uns = is_unsigned_int(unqual(ty));
-  let word = add_quals(if uns { TyULLong } else { TyLLong }, false, is_volatile_ty(ty), false, false);
+  let word = in_segment(add_quals(if uns { TyULLong } else { TyLLong }, false, is_volatile_ty(ty), false, false), segment_of(ty));
   let low = be::op1(u, OP_LO, T_I64, value, 0, 0);
   if width <= 64 {
     return cast_val(lo, store_field_word(lo, addr, word, bit, width, rev, low), word, ty);
@@ -3388,6 +3470,7 @@ fn lower_lval_or_temp(lo: Lowerer, e: Expr) -> i64 {
     | EStr(_, _, _, _) | ECompoundLit(_, _, _, _) => {
       let ty = expr_ty(e);
       let addr = lower_lval_addr(lo, e);
+      if aggregate_storage(ty) and segment_of(ty) != 0 { return segment_temp(lo, addr, ty); }
       if aggregate_storage(ty) and is_atomic_object_ty(ty) { atomic_load_val(lo, addr, ty) }
       else if is_complex_ty(ty) and reverse_member(e) { load_field(lo, addr, ty, 0, 0, true) }
       else { addr }
@@ -3493,7 +3576,7 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
       be::sym_addr(u, sym, 0)
     }
     EVar(name, vid, is_global, is_func, is_tls, ty, _) => {
-      if is_global and lo.opt > 0 and is_const_ty(ty) and not is_volatile_ty(ty) and is_integer(ty) and type_size(lo.env, ty) <= 8 {
+      if is_global and lo.opt > 0 and is_const_ty(ty) and segment_of(ty) == 0 and not is_volatile_ty(ty) and is_integer(ty) and type_size(lo.env, ty) <= 8 {
         if let Some(g) = lo.static_data.find(name) {
           if g.is_const_sec and len(g.items) == 1 {
             let v = kconst::eval_const(lo.env, g.items[0].expr);
@@ -3623,6 +3706,10 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
       if aggregate_storage(ty) {
         let dst = lower_lval_addr(lo, lhs);
         let src = lower_lval_or_temp(lo, rhs);
+        if segment_of(expr_ty(lhs)) != 0 {
+          segment_copy(lo, dst, src, expr_ty(lhs), false);
+          return src;
+        }
         if reverse_member(lhs) {
           reverse_copy(lo, dst, src, ty, false);
           return src;

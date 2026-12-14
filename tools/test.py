@@ -224,6 +224,39 @@ def test_elf_tls(flags=()):
     return True, "PASS ELF thread-local storage, mixed objects and shared libraries"
 
 
+def test_segments(flags=()):
+    """Exercise real thread-relative reads and writes, including asm operands."""
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        return True, "SKIP named address spaces (requires Linux x86-64)"
+    src = os.path.join(TESTS_DIR, "gnu", "segments.c")
+    invalid = (
+        "int __seg_gs __seg_fs *p;",
+        "struct S { int __seg_gs x; };",
+        "int f(int __seg_fs x) { return x; }",
+        "void f(void) { int __seg_gs x[4]; }",
+        "int *f(int __seg_fs *p) { return p; }",
+        "void f(int __seg_gs *p) { int __seg_fs *q = p; }",
+        "int f(int __seg_fs *p, int *q) { return *(p ? p : q); }",
+        "int f(int __seg_fs *p, int __seg_gs *q) { return p - q; }",
+        "void f(int __seg_gs *p) { __builtin_memset(p, 0, 4); }",
+        "int f(int __seg_fs *p) { return __atomic_load_n(p, 0); }",
+    )
+    with tempfile.TemporaryDirectory() as td:
+        binary = os.path.join(td, "segments")
+        for opt in ("-O0", "-O2"):
+            for cmd in ([STOGIR_CC, *flags, opt, src, "-o", binary], [binary]):
+                r = run_cmd(cmd)
+                if r.returncode:
+                    return False, f"FAIL named address spaces {opt} {cmd} rc={r.returncode}\n{r.stderr}"
+        for code in invalid:
+            with open(binary + ".c", "w") as f:
+                f.write(code + "\n")
+            r = run_cmd([STOGIR_CC, *flags, "-c", binary + ".c", "-o", binary + ".o"])
+            if r.returncode <= 0 or "address space" not in r.stderr:
+                return False, f"FAIL expected address space diagnostic for {code}\n{r.stderr}"
+    return True, "PASS x86 named address spaces, asm operands and record copies"
+
+
 def test_x64_elf_cross():
     """Verify cross-emitting valid x86-64 Linux ELF64 relocatable objects at -O0 and -O2."""
     src = os.path.join(TESTS_DIR, "01_arith_conv.c")
@@ -951,6 +984,9 @@ def test_i386_hosted():
         ok, msg = test_elf_tls(flags)
         if not ok:
             return False, "FAIL i386 " + msg
+        ok, msg = test_segments(flags)
+        if not ok:
+            return False, "FAIL i386 " + msg
     return True, "PASS i386 hosted, mixed TLS and atomics"
 
 
@@ -1411,7 +1447,7 @@ def main():
             test_abi_crosslink, test_array_abi, test_half_abi, test_multi_tu, test_cmdline_macros, test_dialects,
             test_builtin_flags, test_macro_dumps, test_physical_lines, test_large_macros, test_translation_limits,
             test_source_locations, test_asm_preprocessor, test_assembly, test_link_order, test_visibility,
-            test_x64_elf_cross, test_ifunc, test_elf_tls, test_gnu_functions, test_i386, test_i386_hosted,
+            test_x64_elf_cross, test_ifunc, test_elf_tls, test_segments, test_gnu_functions, test_i386, test_i386_hosted,
             test_sse, test_flexible_sizes, test_unsigned_streams, test_unsigned_division, test_narrow_arithmetic, test_membership,
             test_x86_kernel_flags, test_kernel_branches, test_trace_pc, test_fortify, test_stdin_deps, test_debug_info, test_fenv,
             test_errors,

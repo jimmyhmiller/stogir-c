@@ -130,7 +130,7 @@ fn local_type(env: TypeEnv, tab: Table, ty: CType, owner: i64, ln: i64) -> CType
   match ty {
     TyArray(el, n, fixed, dyn, id) => TyArray(local_type(env, tab, el, owner, ln), n, fixed, dyn,
       if dyn { bound(env, tab, owner, id, ln) } else { id })
-    TyQual(inner, c, v, r, a, al) => TyQual(local_type(env, tab, inner, owner, ln), c, v, r, a, al)
+    TyQual(inner, c, v, r, a, al, seg) => TyQual(local_type(env, tab, inner, owner, ln), c, v, r, a, al, seg)
     TyPtr(to) => TyPtr(local_type(env, tab, to, owner, ln))
     TyStruct(tag) | TyUnion(tag) => {
       let d = env.tags[tag];

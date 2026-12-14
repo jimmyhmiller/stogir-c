@@ -3,6 +3,12 @@
 A standalone C11/C17 compiler with GNU extensions, targeting [`coil-stogir-declarative`](../coil-stogir-declarative) (`-O0/-O1` direct CIR lowering and `-O2/-O3` optimizing Sea-of-Nodes codegen on arm64 macOS, arm64 Linux and x86-64 Linux). Linux x86 also has an ILP32 emitter for `-m32` and `-m16`.
 
 See [Building and testing Linux](LINUX.md) for kernel configurations, QEMU smoke tests, limitations, and reproducible comparisons with Clang.
+
+On Linux x86, GNU `__seg_fs` and `__seg_gs` pointers hold offsets relative
+to the specified segment. The compiler applies the segment to reads, writes
+and inline assembly memory operands. Pointer arithmetic operates on offsets.
+Implicit conversions between address spaces are diagnosed. Atomic accesses
+and builtins requiring a generic pointer need ordinary addresses.
 The [performance evaluation](EVALUATION.md) separates compilation speed,
 generated C performance and the cost of running a Stogir-built compiler.
 The [performance experiments](EXPERIMENTS.md) include a replayable loop

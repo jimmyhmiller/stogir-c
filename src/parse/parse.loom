@@ -961,6 +961,23 @@ fn skip_extension_offset(p: Parser) -> i64 {
   k
 }
 
+fn named_segment(env: TypeEnv, w: Text) -> i64 {
+  if not env.is_x64 { return 0; }
+  if w == "__seg_fs" { return SEG_FS; }
+  if w == "__seg_gs" { return SEG_GS; }
+  0
+}
+
+fn qualify_segment(p: Parser, ty: CType, seg: i64) -> CType {
+  if seg == 0 and not is_atomic_ty(ty) { return ty; }
+  let old = segment_of(ty);
+  if seg != 0 and old != 0 and old != seg { p_err(p, peek(p), "conflicting address spaces"); }
+  if (old != 0 or seg != 0) and is_atomic_ty(ty) {
+    p_err(p, peek(p), "atomic access through a named address space is unsupported");
+  }
+  in_segment(ty, seg)
+}
+
 fn is_type_start(p: Parser) -> bool {
   let t = peek_at(p, skip_extension_offset(p));
   if t.text == "[" and bracket_attrs(p) { return true; }
@@ -973,7 +990,7 @@ fn is_type_start(p: Parser) -> bool {
          or t.text == "__signed" or t.text == "__signed__" or t.text == "__auto_type" {
         return true;
       }
-      is_typedef_name(p, t.text)
+      named_segment(p.env, t.text) != 0 or is_typedef_name(p, t.text)
     }
     _ => false
   }
@@ -995,7 +1012,7 @@ fn is_type_name_start(p: Parser) -> bool {
          or t.text == "__attribute__" or t.text == "__attribute" {
         return true;
       }
-      is_typedef_name(p, t.text)
+      named_segment(p.env, t.text) != 0 or is_typedef_name(p, t.text)
     }
     _ => false
   }
@@ -1005,7 +1022,7 @@ fn is_type_name_start(p: Parser) -> bool {
 fn mode_type(p: Parser, ty: CType, mode: Text) -> CType {
   if mode == "" { return ty; }
   match ty {
-    TyQual(inner, c, v, r, a, al) => { return typedef_align(add_quals(mode_type(p, inner, mode), c, v, r, a), al); }
+    TyQual(inner, c, v, r, a, al, seg) => { return TyQual(mode_type(p, inner, mode), c, v, r, a, al, seg); }
     _ => {}
   }
   if is_ptr_ty(ty) {
@@ -1049,7 +1066,7 @@ fn mode_type(p: Parser, ty: CType, mode: Text) -> CType {
 fn vector_type(p: Parser, t: CType, a: AttrInfo) -> CType {
   if a.vector_bytes == 0 { return t; }
   match t {
-    TyQual(inner, c, v, r, at, al) => typedef_align(add_quals(vector_type(p, inner, a), c, v, r, at), al)
+    TyQual(inner, c, v, r, at, al, seg) => TyQual(vector_type(p, inner, a), c, v, r, at, al, seg)
     TyArray(el, n, known, vla, id) => TyArray(vector_type(p, el, a), n, known, vla, id)
     TyPtr(el) => TyPtr(vector_type(p, el, a))
     TyFunc(ret, ps, variadic, old, ms) => TyFunc(vector_type(p, ret, a), ps, variadic, old, ms)
@@ -1083,6 +1100,7 @@ fn parse_decl_specs(p: Parser) -> DeclSpecs {
   var q_vol = false;
   var q_rest = false;
   var q_atom = false;
+  var segment = 0;
   var explicit_align = 0;
   var attrs = p.no_attrs;
 
@@ -1137,6 +1155,13 @@ fn parse_decl_specs(p: Parser) -> DeclSpecs {
     if w == "const" or w == "__const" or w == "__const__" { adv(p); q_const = true; continue; }
     if w == "volatile" or w == "__volatile" or w == "__volatile__" { adv(p); q_vol = true; continue; }
     if w == "restrict" or w == "__restrict" or w == "__restrict__" { adv(p); q_rest = true; continue; }
+    let seg = named_segment(p.env, w);
+    if seg != 0 {
+      if segment != 0 and segment != seg { p_err(p, t, "conflicting address spaces"); }
+      segment = seg;
+      adv(p);
+      continue;
+    }
     if w == "_Atomic" {
       adv(p);
       if eat(p, "(") {
@@ -1303,8 +1328,9 @@ fn parse_decl_specs(p: Parser) -> DeclSpecs {
     attrs = writable_attrs(p, attrs);
     attrs.symbol.noreturn = true;
   }
+  let qualified = add_quals(vector_type(p, mode_type(p, ty, attrs.mode), attrs), q_const, q_vol, q_rest, q_atom);
   DeclSpecs {
-    ty: add_quals(vector_type(p, mode_type(p, ty, attrs.mode), attrs), q_const, q_vol, q_rest, q_atom),
+    ty: qualify_segment(p, qualified, segment),
     storage: storage,
     symbol: attrs.symbol,
     cleanup: attrs.cleanup,
@@ -1385,6 +1411,7 @@ fn parse_struct_or_union(p: Parser) -> CType {
     if eat(p, ";") {
       // Anonymous struct or union member (C11 §6.7.2.1p13)
       if is_record_ty(ds.ty) {
+        if segment_of(ds.ty) != 0 { p_err(p, peek(p), "named address space on structure field"); }
         members.push(RawMember {
           packed: ds.packed, name: "", ty: ds.ty, is_bitfield: false, bit_width: 0, explicit_align: ds.explicit_align,
         });
@@ -1419,6 +1446,7 @@ fn parse_struct_or_union(p: Parser) -> CType {
         mattrs = parse_gnu_attrs(p, mattrs);
       }
       let mal = if mattrs.align > ds.explicit_align { mattrs.align } else { ds.explicit_align };
+      if segment_of(mty) != 0 { p_err(p, peek(p), "named address space on structure field"); }
       members.push(RawMember {
         packed: ds.packed or mattrs.packed, name: mname, ty: mty, is_bitfield: is_bf, bit_width: bw, explicit_align: mal,
       });
@@ -1554,6 +1582,8 @@ fn field_offset(p: Parser, t: Token, tid: i64, name: Text, prior: Option[Expr]) 
 }
 
 fn member_expr(p: Parser, t: Token, tid: i64, name: Text, e: Expr, arrow: bool, fm: FoundMember) -> Expr {
+  let parent = if arrow { pointee_of(expr_ty(e)) } else { expr_ty(e) };
+  fm.ty = qualify_segment(p, fm.ty, segment_of(parent));
   if p.env.tags[tid].size_var >= 0 {
     if len(p.nested.stack) > 1 {
       fm.ty = nest::local_type(p.env, p.nested, fm.ty, p.env.tags[tid].owner, t.line);
@@ -1846,6 +1876,7 @@ fn parse_param_list(p: Parser) -> DeclSuffix {
       let pa = parse_gnu_attrs(p, p.no_attrs);
       if pds.ms_abi or pa.ms_abi { pdr.ty = with_ms_abi(pdr.ty); }
       let adj = parameter_type(pdr.ty);
+      if segment_of(adj) != 0 { p_err(p, peek(p), "named address space on parameter"); }
       params.push(ParamType { name: pdr.name, ty: adj });
       if pdr.name != "" {
         // Later bounds can take sizeof a row of this parameter. During
@@ -1907,7 +1938,7 @@ fn subst_placeholder(t: CType, repl: CType) -> CType {
     TyPtr(to) => TyPtr(subst_placeholder(to, repl))
     TyArray(el, cnt, hl, vla, lv) => TyArray(subst_placeholder(el, repl), cnt, hl, vla, lv)
     TyFunc(ret, params, iv, io, ms) => TyFunc(subst_placeholder(ret, repl), params, iv, io, ms)
-    TyQual(inner, c, v, r, a, al) => TyQual(subst_placeholder(inner, repl), c, v, r, a, al)
+    TyQual(inner, c, v, r, a, al, seg) => TyQual(subst_placeholder(inner, repl), c, v, r, a, al, seg)
     _ => t
   }
 }
@@ -1928,17 +1959,24 @@ fn parse_declarator(p: Parser, base: CType, allow_abstract: bool) -> DeclResult 
       var qv = false;
       var qr = false;
       var qa = false;
+      var segment = 0;
       loop {
         let w = peek(p).text;
         if w == "const" or w == "__const" or w == "__const__" { adv(p); qc = true; }
         else if w == "volatile" or w == "__volatile" or w == "__volatile__" { adv(p); qv = true; }
         else if w == "restrict" or w == "__restrict" or w == "__restrict__" { adv(p); qr = true; }
         else if w == "_Atomic" { adv(p); qa = true; }
+        else if named_segment(p.env, w) != 0 {
+          let seg = named_segment(p.env, w);
+          if segment != 0 and segment != seg { p_err(p, peek(p), "conflicting address spaces"); }
+          segment = seg;
+          adv(p);
+        }
         else if w == "__attribute__" or w == "__attribute" { leading = parse_gnu_attrs(p, leading); }
         else if w == "_Nonnull" or w == "_Nullable" or w == "_Null_unspecified" { adv(p); } // Apple SDK nullability
         else { break; }
       }
-      ptr_ty = add_quals(TyPtr(ptr_ty), qc, qv, qr, qa);
+      ptr_ty = qualify_segment(p, add_quals(TyPtr(ptr_ty), qc, qv, qr, qa), segment);
     }
     leading = parse_gnu_attrs(p, leading);
     if not is_grouped_declarator(p, allow_abstract) { break; }
@@ -2696,7 +2734,12 @@ fn assign_constraint_error(env: TypeEnv, target: CType, e: Expr) -> Text {
     return "incompatible type: cannot convert '{from_s}' to '{to_s}'";
   }
   if is_ptr_ty(to) {
-    if is_ptr_ty(from) { return ""; }
+    if is_ptr_ty(from) {
+      if segment_of(pointee_of(to)) != segment_of(pointee_of(from)) and not is_null_ptr_const(env, e) {
+        return "incompatible address spaces in conversion from '{from_s}' to '{to_s}'";
+      }
+      return "";
+    }
     if is_integer(from) {
       if is_null_ptr_const(env, e) or env.allow_int_conversion { return ""; }
       return "incompatible integer to pointer conversion from '{from_s}' to '{to_s}'";
@@ -2874,7 +2917,7 @@ fn parse_cond_expr(p: Parser) -> Expr {
   // GNU extension: `a ?: b` (omitted middle expression)
   if eat(p, ":") {
     let no = parse_cond_expr(p);
-    let ty = cond_result_type(p.env, c, no);
+    let ty = cond_result_type(p, c, no);
     // GNU evaluates the common operand once, before converting the
     // selected result. A second lowering could also duplicate local labels.
     if p.in_func and not kconst::eval_const(p.env, c).ok {
@@ -2902,11 +2945,12 @@ fn parse_cond_expr(p: Parser) -> Expr {
     let ty = unqual(expr_ty(field));
     return field_value(ECond(c, implicit_cast(p.env, yes, ty), implicit_cast(p.env, no, ty), ty, ln), field);
   }
-  let ty = cond_result_type(p.env, yes, no);
+  let ty = cond_result_type(p, yes, no);
   ECond(c, implicit_cast(p.env, yes, ty), implicit_cast(p.env, no, ty), ty, ln)
 }
 
-fn cond_result_type(env: TypeEnv, a: Expr, b: Expr) -> CType {
+fn cond_result_type(p: Parser, a: Expr, b: Expr) -> CType {
+  let env = p.env;
   let ta = arithmetic_input(a);
   let tb = arithmetic_input(b);
   if is_void_ty(ta) or is_void_ty(tb) { return TyVoid; }
@@ -2922,6 +2966,9 @@ fn cond_result_type(env: TypeEnv, a: Expr, b: Expr) -> CType {
   if is_ptr_ty(ta) and is_null_ptr_const(env, b) { return ta; }
   if is_ptr_ty(tb) and is_null_ptr_const(env, a) { return tb; }
   if is_ptr_ty(ta) and is_ptr_ty(tb) {
+    if segment_of(pointee_of(ta)) != segment_of(pointee_of(tb)) {
+      p_err(p, peek(p), "incompatible address spaces in conditional expression");
+    }
     if is_void_ty(pointee_of(ta)) { return ta; }
     if is_void_ty(pointee_of(tb)) { return tb; }
     return ta;
@@ -2944,7 +2991,7 @@ fn parse_bin_expr(p: Parser, min_prec: i64) -> Expr {
        and op != BIN_ADD and op != BIN_SUB and op != BIN_MUL and op != BIN_DIV {
       p_err(p, t, "invalid operator '{t.text}' on complex operands");
     }
-    lhs = make_bin_expr(p.env, op, lhs, rhs, t.line);
+    lhs = make_bin_expr(p, op, lhs, rhs, t);
   }
   lhs
 }
@@ -3004,7 +3051,9 @@ fn vector_operand(env: TypeEnv, x: Expr, t: CType) -> Expr {
   else { EBuiltin(BI_VECTOR_SPLAT, [x], t, expr_line(x)) }
 }
 
-fn make_bin_expr(env: TypeEnv, op: i64, lhs: Expr, rhs: Expr, line: i64) -> Expr {
+fn make_bin_expr(p: Parser, op: i64, lhs: Expr, rhs: Expr, token: Token) -> Expr {
+  let env = p.env;
+  let line = token.line;
   let lt = arithmetic_input(lhs);
   let rt = arithmetic_input(rhs);
   if is_vector_ty(lt) or is_vector_ty(rt) {
@@ -3018,6 +3067,11 @@ fn make_bin_expr(env: TypeEnv, op: i64, lhs: Expr, rhs: Expr, line: i64) -> Expr
   }
   if op == BIN_LAND or op == BIN_LOR {
     return EBin(op, lhs, rhs, TyInt, line);
+  }
+  if is_ptr_ty(lt) and is_ptr_ty(rt) and segment_of(pointee_of(lt)) != segment_of(pointee_of(rt)) {
+    if (op != BIN_EQ and op != BIN_NE) or (not is_null_ptr_const(env, lhs) and not is_null_ptr_const(env, rhs)) {
+      p_err(p, token, "incompatible address spaces in pointer operation");
+    }
   }
   // Pointer arithmetic
   if op == BIN_ADD {
@@ -3199,7 +3253,7 @@ fn component_expr(p: Parser, t: Token, x: Expr, imag: bool) -> Expr {
     return EComma(x, implicit_cast(p.env, EInt(0, TyInt, t.line), unqual(ty)), unqual(ty), t.line);
   }
   let elem = real_type(ty);
-  let part = add_quals(elem, is_const_ty(ty), is_volatile_ty(ty), false, false);
+  let part = in_segment(add_quals(elem, is_const_ty(ty), is_volatile_ty(ty), false, false), segment_of(ty));
   EMember(x, false, if imag { type_size(p.env, elem) } else { 0 }, false, 0, 0, 0, reverse_member(x), part, t.line)
 }
 
@@ -3561,8 +3615,10 @@ fn parse_postfix_tail(p: Parser, start: Expr) -> Expr {
       let rt = decay(expr_ty(idx));
       match lt {
         TyVector(elem, _) => {
-          let addr = EAddr(e, TyPtr(elem), t.line);
-          e = EDeref(EBin(BIN_ADD, addr, idx, TyPtr(elem), t.line), elem, t.line);
+          let ty = expr_ty(e);
+          let lane = in_segment(add_quals(elem, is_const_ty(ty), is_volatile_ty(ty), false, false), segment_of(ty));
+          let addr = EAddr(e, TyPtr(lane), t.line);
+          e = EDeref(EBin(BIN_ADD, addr, idx, TyPtr(lane), t.line), lane, t.line);
           continue;
         }
         _ => {}
@@ -4526,6 +4582,17 @@ fn tgmath_call(p: Parser, t: Token) -> Expr {
   bad
 }
 
+// These builtins have generic pointer parameters. They cannot consume
+// an offset into an x86 segment as an ordinary memory address.
+fn generic_pointer_arg(p: Parser) -> Expr {
+  let t = peek(p);
+  let arg = parse_assign_expr(p);
+  if segment_of(pointee_of(expr_ty(arg))) != 0 {
+    p_err(p, t, "cannot pass a pointer into a named address space to a generic pointer parameter");
+  }
+  arg
+}
+
 fn try_parse_builtin(p: Parser) -> Option[Expr] {
   let t = peek(p);
   let w = t.text;
@@ -4936,7 +5003,7 @@ fn try_parse_builtin(p: Parser) -> Option[Expr] {
   }
   if w == "__builtin_prefetch" {
     adv(p); expect(p, "(");
-    let addr = implicit_cast(p.env, parse_assign_expr(p), TyPtr(TyVoid));
+    let addr = implicit_cast(p.env, generic_pointer_arg(p), TyPtr(TyVoid));
     var write = 0;
     var locality = 3;
     var n = 0;
@@ -5079,8 +5146,8 @@ fn try_parse_builtin(p: Parser) -> Option[Expr] {
   if w == "__builtin_memcpy" or w == "__builtin_memmove" or w == "__builtin_memset" {
     let op = if w == "__builtin_memcpy" { BI_MEMCPY } else if w == "__builtin_memmove" { BI_MEMMOVE } else { BI_MEMSET };
     adv(p); expect(p, "(");
-    let a0 = parse_assign_expr(p); expect(p, ",");
-    let a1 = parse_assign_expr(p); expect(p, ",");
+    let a0 = generic_pointer_arg(p); expect(p, ",");
+    let a1 = if op == BI_MEMSET { parse_assign_expr(p) } else { generic_pointer_arg(p) }; expect(p, ",");
     let a2 = parse_assign_expr(p); expect(p, ")");
     return Some(EBuiltin(op, [a0, a1, implicit_cast(p.env, a2, TyULong)], TyPtr(TyVoid), ln));
   }
@@ -5168,7 +5235,7 @@ fn try_parse_builtin(p: Parser) -> Option[Expr] {
     let ety = if c == '1' { TyUChar } else if c == '2' { TyUShort } else if c == '4' { TyUInt }
         else if c == '8' { TyULLong } else { TyU128 };
     adv(p); expect(p, "(");
-    let ptr = ECast(parse_assign_expr(p), TyPtr(ety), ln); expect(p, ",");
+    let ptr = ECast(generic_pointer_arg(p), TyPtr(ety), ln); expect(p, ",");
     if w[9] == 'l' {
       let ord = parse_assign_expr(p); expect(p, ")");
       return Some(EAtomic(AT_LOAD, [ptr, ord], ety, ety, ln));
@@ -5182,18 +5249,18 @@ fn try_parse_builtin(p: Parser) -> Option[Expr] {
   // sizes and each pointer expression is evaluated once.
   if w == "__atomic_load" or w == "__atomic_store" or w == "__atomic_exchange" {
     adv(p); expect(p, "(");
-    let ptr = parse_assign_expr(p); expect(p, ",");
+    let ptr = generic_pointer_arg(p); expect(p, ",");
     let ety = unqual(pointee_of(decay(expr_ty(ptr))));
     let args = [ptr];
     if w != "__atomic_load" {
-      args.push(EDeref(parse_assign_expr(p), ety, ln));
+      args.push(EDeref(generic_pointer_arg(p), ety, ln));
       expect(p, ",");
     }
     if w == "__atomic_store" {
       args.push(parse_assign_expr(p)); expect(p, ")");
       return Some(EAtomic(AT_STORE, args, ety, TyVoid, ln));
     }
-    let out = EDeref(parse_assign_expr(p), ety, ln); expect(p, ",");
+    let out = EDeref(generic_pointer_arg(p), ety, ln); expect(p, ",");
     args.push(parse_assign_expr(p)); expect(p, ")");
     let op = if w == "__atomic_load" { AT_LOAD } else { AT_XCHG };
     let copy = EAssign(out, EAtomic(op, args, ety, ety, ln), ety, ln);
@@ -5201,7 +5268,7 @@ fn try_parse_builtin(p: Parser) -> Option[Expr] {
   }
   if w == "__atomic_test_and_set" or w == "__atomic_clear" {
     adv(p); expect(p, "(");
-    let ptr = ECast(parse_assign_expr(p), TyPtr(TyUChar), ln); expect(p, ",");
+    let ptr = ECast(generic_pointer_arg(p), TyPtr(TyUChar), ln); expect(p, ",");
     let order = parse_assign_expr(p); expect(p, ")");
     if w == "__atomic_clear" {
       return Some(EAtomic(AT_STORE, [ptr, EInt(0, TyUChar, ln), order], TyUChar, TyVoid, ln));
@@ -5211,14 +5278,14 @@ fn try_parse_builtin(p: Parser) -> Option[Expr] {
   }
   if w == "__c11_atomic_load" or w == "__atomic_load_n" {
     adv(p); expect(p, "(");
-    let ptr_e = parse_assign_expr(p); expect(p, ",");
+    let ptr_e = generic_pointer_arg(p); expect(p, ",");
     let ord = parse_assign_expr(p); expect(p, ")");
     let ety = unqual(pointee_of(decay(expr_ty(ptr_e))));
     return Some(EAtomic(AT_LOAD, [ptr_e, ord], ety, ety, ln));
   }
   if w == "__c11_atomic_store" or w == "__atomic_store_n" {
     adv(p); expect(p, "(");
-    let ptr_e = parse_assign_expr(p); expect(p, ",");
+    let ptr_e = generic_pointer_arg(p); expect(p, ",");
     let val_e = parse_assign_expr(p); expect(p, ",");
     let ord = parse_assign_expr(p); expect(p, ")");
     let ety = unqual(pointee_of(decay(expr_ty(ptr_e))));
@@ -5226,7 +5293,7 @@ fn try_parse_builtin(p: Parser) -> Option[Expr] {
   }
   if w == "__c11_atomic_exchange" or w == "__atomic_exchange_n" {
     adv(p); expect(p, "(");
-    let ptr_e = parse_assign_expr(p); expect(p, ",");
+    let ptr_e = generic_pointer_arg(p); expect(p, ",");
     let val_e = parse_assign_expr(p); expect(p, ",");
     let ord = parse_assign_expr(p); expect(p, ")");
     let ety = unqual(pointee_of(decay(expr_ty(ptr_e))));
@@ -5234,8 +5301,8 @@ fn try_parse_builtin(p: Parser) -> Option[Expr] {
   }
   if w == "__c11_atomic_compare_exchange_strong" or w == "__c11_atomic_compare_exchange_weak" {
     adv(p); expect(p, "(");
-    let ptr_e = parse_assign_expr(p); expect(p, ",");
-    let exp_e = parse_assign_expr(p); expect(p, ",");
+    let ptr_e = generic_pointer_arg(p); expect(p, ",");
+    let exp_e = generic_pointer_arg(p); expect(p, ",");
     let des_e = parse_assign_expr(p); expect(p, ",");
     let s_ord = parse_assign_expr(p); expect(p, ",");
     let f_ord = parse_assign_expr(p); expect(p, ")");
@@ -5245,9 +5312,9 @@ fn try_parse_builtin(p: Parser) -> Option[Expr] {
   if w == "__atomic_compare_exchange_n" or w == "__atomic_compare_exchange" {
     let is_ptr_des = w == "__atomic_compare_exchange";
     adv(p); expect(p, "(");
-    let ptr_e = parse_assign_expr(p); expect(p, ",");
-    let exp_e = parse_assign_expr(p); expect(p, ",");
-    let des_raw = parse_assign_expr(p); expect(p, ",");
+    let ptr_e = generic_pointer_arg(p); expect(p, ",");
+    let exp_e = generic_pointer_arg(p); expect(p, ",");
+    let des_raw = if is_ptr_des { generic_pointer_arg(p) } else { parse_assign_expr(p) }; expect(p, ",");
     let weak = parse_assign_expr(p); expect(p, ",");
     let s_ord = parse_assign_expr(p); expect(p, ",");
     let f_ord = parse_assign_expr(p); expect(p, ")");
@@ -5258,7 +5325,7 @@ fn try_parse_builtin(p: Parser) -> Option[Expr] {
   let fetch = atomic_fetch_op(w);
   if fetch != 0 {
     adv(p); expect(p, "(");
-    let ptr_e = parse_assign_expr(p); expect(p, ",");
+    let ptr_e = generic_pointer_arg(p); expect(p, ",");
     let val_e = parse_assign_expr(p);
     let ord = if w[2] == 's' {
       // GCC ignores the optional list of protected variables in __sync.
@@ -5297,21 +5364,21 @@ fn try_parse_builtin(p: Parser) -> Option[Expr] {
   if w == "__sync_lock_test_and_set" {
     let op = AT_XCHG;
     adv(p); expect(p, "(");
-    let ptr_e = parse_assign_expr(p); expect(p, ",");
+    let ptr_e = generic_pointer_arg(p); expect(p, ",");
     let val_e = parse_assign_expr(p); expect(p, ")");
     let ety = unqual(pointee_of(decay(expr_ty(ptr_e))));
     return Some(EAtomic(op, [ptr_e, implicit_cast(p.env, val_e, ety), EInt(5, TyInt, ln)], ety, ety, ln));
   }
   if w == "__sync_lock_release" {
     adv(p); expect(p, "(");
-    let ptr_e = parse_assign_expr(p); expect(p, ")");
+    let ptr_e = generic_pointer_arg(p); expect(p, ")");
     let ety = unqual(pointee_of(decay(expr_ty(ptr_e))));
     return Some(EAtomic(AT_STORE, [ptr_e, EInt(0, ety, ln), EInt(3, TyInt, ln)], ety, TyVoid, ln));
   }
   if w == "__sync_bool_compare_and_swap" or w == "__sync_val_compare_and_swap" {
     let is_bool = w == "__sync_bool_compare_and_swap";
     adv(p); expect(p, "(");
-    let ptr_e = parse_assign_expr(p); expect(p, ",");
+    let ptr_e = generic_pointer_arg(p); expect(p, ",");
     let old_e = parse_assign_expr(p); expect(p, ",");
     let new_e = parse_assign_expr(p); expect(p, ")");
     let ety = unqual(pointee_of(decay(expr_ty(ptr_e))));
@@ -5572,6 +5639,9 @@ fn parse_local_decl(p: Parser, out: List[Stmt]) {
     if attrs.mode != "" { dr.ty = mode_type(p, dr.ty, attrs.mode); }
     if attrs.vector_bytes != 0 { dr.ty = vector_type(p, dr.ty, attrs); }
     if ds.storage == SC_TYPEDEF { mark_transparent(p, attrs, dr.ty); }
+    if ds.storage != SC_TYPEDEF and ds.storage != SC_STATIC and ds.storage != SC_EXTERN and segment_of(dr.ty) != 0 {
+      p_err(p, dt, "named address space on automatic variable");
+    }
     let al = if attrs.align > ds.explicit_align { attrs.align } else { ds.explicit_align };
     // Variable bounds in the specifiers and declarator are evaluated when the
     // declaration is reached, before any initializer (§6.8p3).
@@ -5666,7 +5736,7 @@ fn parse_local_decl(p: Parser, out: List[Stmt]) {
         let init = parse_assign_expr(p);
         let inferred = unqual(decay(expr_ty(init)));
         vty = match ds.ty {
-          TyQual(_, c, v, r, a, _) => add_quals(inferred, c, v, r, a)
+          TyQual(_, c, v, r, a, _, seg) => in_segment(add_quals(inferred, c, v, r, a), seg)
           _ => inferred
         };
         items.push(InitItem { reverse: false, offset: 0, ty: vty, is_bitfield: false, bit_offset: 0, bit_width: 0,
@@ -6279,7 +6349,7 @@ fn parse_nested(p: Parser, t: Token, ds: DeclSpecs, dr: DeclResult, attrs: AttrI
 // C11 §6.7.6.3p7-8. Leave qualifiers on non-array object parameters.
 fn parameter_type(t: CType) -> CType {
   match unqual(t) {
-    TyArray(el, _, _, _, _) => TyPtr(el)
+    TyArray(_, _, _, _, _) => decay(t)
     TyFunc(_, _, _, _, _) => TyPtr(unqual(t))
     _ => t
   }
@@ -6623,7 +6693,7 @@ fn parse_external_decl(p: Parser) {
         let init = parse_assign_expr(p);
         let inferred = unqual(decay(expr_ty(init)));
         vty = match ds.ty {
-          TyQual(_, c, v, r, a, _) => add_quals(inferred, c, v, r, a)
+          TyQual(_, c, v, r, a, _, seg) => in_segment(add_quals(inferred, c, v, r, a), seg)
           _ => inferred
         };
         items.push(InitItem { reverse: false, offset: 0, ty: vty, is_bitfield: false, bit_offset: 0, bit_width: 0,

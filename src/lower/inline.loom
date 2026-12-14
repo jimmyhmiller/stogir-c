@@ -365,10 +365,11 @@ fn operand_text(p: Plan, i: i64, mod: u8) -> Text {
     error(p, "invalid width {o.width} for %z");
     return "";
   }
+  let prefix = if o.memory { segment_prefix(segment_of(expr_ty(p.asm.args[i]))) } else { "" };
   if o.imm != "" {
     if o.memory or mod == 'a' {
-      if p.i386 or mod == 'P' or mod == 'p' { return o.imm; }
-      return "{o.imm}(%rip)";
+      if p.i386 or mod == 'P' or mod == 'p' { return "{prefix}{o.imm}"; }
+      return "{prefix}{o.imm}(%rip)";
     }
     if mod == 'c' or mod == 'P' or mod == 'p' { return o.imm; }
     if mod == 'n' { return "-({o.imm})"; }
@@ -376,7 +377,7 @@ fn operand_text(p: Plan, i: i64, mod: u8) -> Text {
   }
   if o.memory or mod == 'a' {
     let w = if p.i386 { 4 } else { 8 };
-    return "(%{reg_name(o.reg, w)})";
+    return "{prefix}(%{reg_name(o.reg, w)})";
   }
   if p.i386 and o.reg == 14 { return "%esp"; }
   if mod == 'V' { return reg_name(o.reg, if p.i386 { 4 } else { 8 }); }

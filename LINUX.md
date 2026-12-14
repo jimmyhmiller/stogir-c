@@ -147,6 +147,22 @@ python3 tools/kernel.py --kernel "$KERNEL" --build "$PWD/out/host64" \
   --boot --accel kvm --cpus 4 --module-test -j8
 ```
 
+Linux 7.3 also enables `CONFIG_CC_HAS_NAMED_AS` and
+`CONFIG_USE_X86_SEG_SUPPORT` with this compiler. The kernel uses GS for
+x86-64 per-CPU data and FS on i386. Its GCC compatibility headers additionally
+enable the per-CPU type qualifier with `--gnuc-version 14.2.0`, when they
+can use `__typeof_unqual__`. The version switch controls feature selection.
+Stogir compiles the C sources for both the host and kernel with
+`--stogir-hostcc`.
+
+The x86-64 and i386 defconfig builds with the 13.3.0 setting and x86-64
+with 14.2.0 booted in four-vCPU KVM guests. Each loaded and unloaded
+`xt_mark`, ran a 32-bit executable and rebooted. The separate
+[`segments.c`](tests/gnu/segments.c) test uses Linux userspace TLS to
+check segment-relative reads and writes, bitfields, vector elements,
+assembly memory operands and packed record copies. It uses FS on x86-64
+and GS on i386, the reverse of the kernel convention.
+
 We also rebuilt 7.3 x86-64 defconfig with DWARF 4 using the compiler
 after the unsigned loop changes. Kbuild emitted no warnings. All 2,911
 units in `vmlinux` passed verification. The four-vCPU KVM guest ran PID 1,

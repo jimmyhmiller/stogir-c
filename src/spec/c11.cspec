@@ -274,6 +274,8 @@ target "x86_64-unknown-linux-gnu" {
   define __LP64__ "1";
   define _LP64 "1";
   define __x86_64__ "1";
+  define __SEG_FS "1";
+  define __SEG_GS "1";
   define __x86_64 "1";
   define __amd64__ "1";
   define __amd64 "1";
