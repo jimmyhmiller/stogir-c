@@ -178,3 +178,20 @@ void clamp_bounds(unsigned char *table, unsigned word)
     CLAMP(unsigned, word, ~0u);
     if (__builtin_constant_p(word++ > 3u)) invalid();
 }
+
+/* After widening the unsigned word, only a zero input can make its
+   predecessor reach the maximum. The second guard still allows it. */
+extern void zero_input(void);
+void positive_predecessor(int value)
+{
+    if (value <= 0) return;
+    unsigned long long prev = (unsigned)(value - 1);
+    if (prev >= 0xffffffffULL) invalid();
+}
+
+void nonnegative_predecessor(int value)
+{
+    if (value < 0) return;
+    unsigned long long prev = (unsigned)(value - 1);
+    if (prev >= 0xffffffffULL) zero_input();
+}

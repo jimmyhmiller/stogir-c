@@ -1739,7 +1739,8 @@ def test_x86_kernel_flags():
         r = run_cmd(["nm", "-u", checks])
         if r.returncode or " invalid" in r.stdout:
             return False, f"FAIL unresolved static bounds checks\n{r.stderr}{r.stdout}"
-        missing = {"via_pointer", "truncated", "changed", "alternative", "after_store", "escaped"} - set(r.stdout.split())
+        missing = {"via_pointer", "truncated", "changed", "alternative",
+                   "after_store", "escaped", "zero_input"} - set(r.stdout.split())
         if missing:
             return False, f"FAIL static bounds removed reachable checks {sorted(missing)}"
         src, asm = os.path.join(td, "flags.c"), os.path.join(td, "out.s")
