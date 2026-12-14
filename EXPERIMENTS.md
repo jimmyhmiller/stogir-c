@@ -1898,6 +1898,43 @@ resulting executables took 1032.02 and 886.98 ms of CPU time over 13
 pairs, a 16.4% runtime gap. Simplification still accounted for 25.70 ms
 of extra wall time in the median paired steps.
 
+### Why does the order of a designated initializer matter?
+
+The Linux Rockchip video decoder has a large probability table. A
+small reproducer fills the same four rows of byte pairs in two orders.
+When the parser saw an offset below the highest one it had visited,
+it scanned all earlier entries to clear a possible override. Filling
+the columns first made that scan quadratic even though no entry
+actually needed clearing.
+
+For a small subobject the parser can probe the existing offset index
+first. It compacts the list only if the range contains an initializer.
+The next cost was constructing a constant evaluator result for every
+literal index and every byte. The parser now handles simple integer
+literals directly, including conversion to the destination width.
+
+Median CPU milliseconds on x86-64 over 31 shuffled rounds with
+`-O2 -c`. The baseline uses C `18b2652` and backend `b7cb858`. The
+updated build uses backend `ebcb4ff`. Before timing, the benchmark
+compares each compiler's complete table with the expected bytes.
+
+| Columns | Order | Before | After | Clang 20 |
+| ---: | --- | ---: | ---: | ---: |
+| 1,024 | Row | 7.40 | 6.83 | 37.58 |
+| 1,024 | Column | 38.04 | 7.79 | 38.39 |
+| 2,048 | Row | 13.46 | 12.69 | 50.22 |
+| 2,048 | Column | 135.22 | 13.95 | 52.80 |
+
+Separate counter runs for 2,048 columns showed 3,354 million
+instructions before, 135 million with the index check, and 117
+million with both changes. For Linux 7.3 `rkvdec-cabac.o` the
+corresponding counts were 430, 269 and 241 million. The kernel
+counts include preprocessing and the rest of the driver.
+
+```sh
+python3 tools/bench_initializers.py --before "$BEFORE" --clang clang-20 --repeat 31
+```
+
 ### Does keeping optimizer storage cost memory?
 
 Compile SQLite 3.47.2 with `-O2 -fPIC -c` and the LLVM-built release

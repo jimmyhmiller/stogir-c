@@ -2672,6 +2672,9 @@ fn finish_ranges(p: Parser, ib: InitBuilder) {
 fn designator_index(p: Parser) -> i64 {
   let t = peek(p);
   let e = parse_cond_expr(p);
+  if let EInt(n, ty, _) = e {
+    if is_integer(ty) and not is_int128(ty) { return kconst::trunc_to_ty(p.env, n, ty); }
+  }
   let cv = kconst::eval_const(p.env, e);
   if not is_integer(expr_ty(e)) or not cv.ok or cv.is_addr or cv.is_float {
     p_err(p, t, "array designator must be an integer constant");
@@ -2876,6 +2879,17 @@ fn remember_integer(env: TypeEnv, name: Text, id: i64, ty: CType, items: List[In
 
 fn check_static_init(p: Parser, t: Token, name: Text, items: List[InitItem]) {
   for it in items {
+    // Integer literals already satisfy the constant check. For a
+    // scalar conversion retain the converted value for data emission.
+    match it.expr {
+      EInt(_, _, _) => continue
+      ECast(EInt(n, from, _), to, line) if is_integer(from) and is_integer(to) and not is_int128(from) and not is_int128(to) => {
+        let v = kconst::trunc_to_ty(p.env, n, from);
+        it.expr = EInt(kconst::trunc_to_ty(p.env, v, to), to, line);
+        continue;
+      }
+      _ => {}
+    }
     if not static_init_ok(p.env, it.expr) {
       if let Some(v) = init_integer(p.env, it.expr) {
         it.expr = EInt(v, expr_ty(it.expr), expr_line(it.expr));
