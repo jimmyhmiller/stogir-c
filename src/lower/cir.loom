@@ -286,6 +286,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
     }
   }
 
+  limits::other_references(tu, fn_defs);
   inherit_guards(tu, fn_defs);
 
   // Data, code and embedded assembly can all reach one another. Defer
@@ -342,7 +343,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
       apply_id: -1, pack_start: -1,
       label_table: None,
       used_statics: List[Text](),
-      references: 0, callers: List[CallSite](), direct_calls: 0,
+      references: 0, callers: List[CallSite](), direct_calls: 0, inline_cost: -1,
       name: "", ty: TyVoid, ret_ty: TyVoid,
       params: List[LocalVar](), locals: List[LocalVar](),
       is_static: false, is_inline: false, is_gnu_inline: false, inline_only: false, has_ext_decl: false, is_variadic: false,
@@ -415,6 +416,11 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
     }
     while seen < be::reloc_count(u) {
       let id = be::reloc_info(u, seen, 2);
+      if let Some(message) = lo.assembly.diagnostics.find(id) {
+        be::write_stderr(message);
+        be::unit_free(u);
+        return false;
+      }
       // Only an emitted asm site keeps the names in its operands
       // alive. A .hidden directive for a discarded reference would
       // otherwise introduce a new undefined symbol at link time.
@@ -5435,8 +5441,17 @@ fn lower_call_common(lo: Lowerer, callee_e: Expr, args_e: List[Expr], ret_ty: CT
   var direct_sym = -1;
   var callee_val = -1;
   match callee_e {
-    EVar(name, _, true, true, _, _, _) => {
-      direct_sym = be::sym_intern(u, name, -1);
+    EVar(name, _, true, true, _, _, line) => {
+      // Only diagnose calls that reach the object. Giving each call its
+      // own symbol keeps a surviving address use from looking like a call.
+      if let Some(a) = lo.tu.symbol_attrs.find(name) {
+        if a.call_error != "" {
+          direct_sym = be::sym_fresh_local(u, ".Lstogir_error{lo.assembly.count}");
+          lo.assembly.count += 1;
+          lo.assembly.diagnostics.put(direct_sym, "{lo.tu.filename}:{line}: error: call to '{name}' {a.call_error}");
+        }
+      }
+      if direct_sym < 0 { direct_sym = be::sym_intern(u, name, -1); }
     }
     _ => {
       callee_val = lower_expr(lo, callee_e);
@@ -5586,17 +5601,18 @@ fn lower_call_common(lo: Lowerer, callee_e: Expr, args_e: List[Expr], ret_ty: CT
   }
 }
 
-// Eliminate calls with no effects even for an explicitly noinline
-// definition. Preserve evaluation of all arguments, including volatile
-// accesses. Only use a body when symbol interposition cannot replace it.
+// Preserve evaluation of all arguments, including volatile accesses.
+// Only use a body when symbol interposition cannot replace it.
 fn trivial_call(lo: Lowerer, f: FuncDef, args: List[Expr]) -> i64 {
   if len(f.addr_labels) > 0 or (not f.is_static and not lo.direct_symbols) { return -1; }
   if f.returns_twice or len(args) < len(f.params) or (not f.is_variadic and len(f.params) != len(args)) { return -1; }
-  if let Some(attr) = lo.tu.symbol_attrs.find(f.name) {
-    if attr.weak { return -1; }
-  }
   let body = match f.body { SBlock(ss, _) => ss, _ => return -1 };
   if len(body) > 1 { return -1; }
+  if let Some(attr) = lo.tu.symbol_attrs.find(f.name) {
+    // Removing a completely empty stub leaves only argument side effects.
+    // Keep a noinline function that computes a result out of line.
+    if attr.weak or (attr.noinline and len(body) != 0) { return -1; }
+  }
   var ret = EZero(TyInt, 0);
   if len(body) == 0 {
     if not is_void_ty(f.ret_ty) { return -1; }
@@ -5655,7 +5671,7 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType) -
   };
   let trivial = trivial_call(lo, f, args);
   if trivial != -1 { retain_local_statics(lo, f); return trivial; }
-  if not can_inline_func(lo.tu, lo.inline_stack, f, len(args)) { return -1; }
+  if not can_inline_func(lo.tu, lo.fn_defs, lo.inline_stack, f, len(args)) { return -1; }
   retain_local_statics(lo, f);
 
   let u = lo.u;

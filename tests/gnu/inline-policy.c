@@ -1,0 +1,87 @@
+// Compile twice and link the two objects. The strong definition in the
+// driver must replace the weak one even for calls from its own file.
+#define STEP(x) (((x) * 37u) ^ 12345u)
+#define FOUR(x) STEP(STEP(STEP(STEP(x))))
+#define SIXTEEN(x) FOUR(FOUR(FOUR(FOUR(x))))
+#define LONG(x) SIXTEEN(SIXTEEN(SIXTEEN(SIXTEEN(x))))
+
+#ifdef DRIVER
+unsigned optional(unsigned x) { return x + 7; }
+unsigned run(unsigned);
+unsigned force_call(unsigned);
+unsigned once_call(unsigned);
+unsigned many_calls(unsigned);
+unsigned taken_call(unsigned);
+unsigned shared_calls(unsigned);
+unsigned alias_call(unsigned);
+unsigned other_name(unsigned);
+unsigned used_call(unsigned);
+unsigned result_bits(void);
+extern unsigned (*saved)(unsigned);
+
+int main(void) {
+    unsigned x = 123;
+    if (run(x) != x + 7 + STEP(x) + 13) return 1;
+    if (force_call(x) != LONG(x)) return 2;
+    unsigned first = LONG(x);
+    if (once_call(x) != LONG(first)) return 3;
+    if (taken_call(x) != saved(x)) return 4;
+    if (shared_calls(x) != LONG(first)) return 5;
+    if (alias_call(x) != other_name(x) || other_name(x) != first) return 6;
+    if (used_call(x) != first) return 7;
+    if (result_bits() != 96) return 8;
+    unsigned y = x;
+    for (int i = 0; i < 6; ++i) y = LONG(y);
+    return many_calls(x) != y;
+}
+#else
+static unsigned pinned(unsigned) __attribute__((__noinline__));
+static unsigned pinned(unsigned x) { return STEP(x); }
+static __attribute__((noinline)) unsigned fixed(void) { return 13; }
+__attribute__((weak, always_inline)) unsigned optional(unsigned x) { return x; }
+unsigned run(unsigned x) { return optional(x) + pinned(x) + fixed(); }
+
+// The attribute by itself applies even without the inline keyword.
+__attribute__((always_inline)) unsigned required(unsigned x) { return LONG(x); }
+unsigned force_call(unsigned x) { return required(x); }
+
+// More than 90 statements, but no other use needs the original body.
+#define FOUR_STEPS x = STEP(x); x = STEP(x); x = STEP(x); x = STEP(x);
+#define SIXTEEN_STEPS FOUR_STEPS FOUR_STEPS FOUR_STEPS FOUR_STEPS
+#define MANY_STEPS SIXTEEN_STEPS SIXTEEN_STEPS SIXTEEN_STEPS SIXTEEN_STEPS
+static unsigned once(unsigned x) { MANY_STEPS MANY_STEPS return x; }
+static unsigned forward(unsigned x) { return once(x); }
+unsigned once_call(unsigned x) { return forward(x); }
+
+// Inlining must preserve constants computed through private pointers.
+static inline void set_bit(unsigned *bits, unsigned bit) {
+    *bits |= 1u << bit;
+}
+static unsigned local_bits(void) {
+    unsigned bits = 0;
+    set_bit(&bits, 5);
+    set_bit(&bits, 6);
+#ifdef __OPTIMIZE__
+    if (!__builtin_constant_p(bits)) return 0;
+#endif
+    return bits;
+}
+unsigned result_bits(void) { return local_bits(); }
+
+// One statement can still represent substantial work.
+static unsigned many(unsigned x) { return LONG(x); }
+unsigned many_calls(unsigned x) { return many(many(many(many(many(many(x)))))); }
+static unsigned taken(unsigned x) { return LONG(x); }
+unsigned (*saved)(unsigned) = taken;
+unsigned taken_call(unsigned x) { return taken(x); }
+
+// A body referenced only once in C can still get duplicated.
+static unsigned shared(unsigned x) { return LONG(x); }
+static unsigned wrapper(unsigned x) { return shared(x); }
+unsigned shared_calls(unsigned x) { return wrapper(wrapper(x)); }
+static unsigned aliasee(unsigned x) { return LONG(x); }
+unsigned other_name(unsigned) __attribute__((alias("aliasee")));
+unsigned alias_call(unsigned x) { return aliasee(x); }
+static __attribute__((used)) unsigned retained(unsigned x) { return LONG(x); }
+unsigned used_call(unsigned x) { return retained(x); }
+#endif

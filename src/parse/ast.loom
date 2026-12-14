@@ -251,6 +251,7 @@ record CallSite {
 }
 
 record FuncDef {
+  inline_cost: i64,  // estimated operations in a reusable body, -1 until queried
   has_alloca: bool,
   apply_id: i64,     // saved incoming arguments or -1
   pack_start: i64,   // index of the first forwarded unnamed argument or -1
@@ -291,6 +292,7 @@ const VIS_HIDDEN: i64 = 2;
 const VIS_PROTECTED: i64 = 3;
 
 record SymbolAttrs {
+  call_error: Text,  // diagnostic for a call that survives optimization
   alloc_size: Option[AllocationSize],
   access_sizes: List[AccessSize],
   function_alignment: i64,

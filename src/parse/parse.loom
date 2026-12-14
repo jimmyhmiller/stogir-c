@@ -531,13 +531,13 @@ record AttrInfo {
 }
 
 fn empty_symbol_attrs() -> SymbolAttrs {
-  SymbolAttrs { alloc_size: None, access_sizes: List[AccessSize](), function_alignment: 0, entry_nops: -1, entry_before: 0, constructor_priority: -1, destructor_priority: -1, keep_indirect: false, keep_return: false, protect: 0, no_instrument: false, no_cf_check: false, no_coverage: false, regparm: -1, noreturn: false, section: "", weak: false, used: false, alias: "", ifunc: false, always_inline: false, noinline: false, pure: false }
+  SymbolAttrs { call_error: "", alloc_size: None, access_sizes: List[AccessSize](), function_alignment: 0, entry_nops: -1, entry_before: 0, constructor_priority: -1, destructor_priority: -1, keep_indirect: false, keep_return: false, protect: 0, no_instrument: false, no_cf_check: false, no_coverage: false, regparm: -1, noreturn: false, section: "", weak: false, used: false, alias: "", ifunc: false, always_inline: false, noinline: false, pure: false }
 }
 
 fn note_symbol_attrs(p: Parser, name: Text, a: SymbolAttrs) {
   if loom::same?(a, p.no_attrs.symbol) { return; }
   if let Some(shape) = a.alloc_size { p.env.allocation_sizes.put(name, shape); }
-  if a.function_alignment == 0 and a.entry_nops < 0 and a.section == "" and not a.weak and not a.used and a.alias == "" and not a.always_inline and not a.noinline and not a.pure and not a.noreturn and a.regparm < 0 and not a.keep_indirect and not a.keep_return and a.protect == 0 and not a.no_instrument and not a.no_cf_check and not a.no_coverage and len(a.access_sizes) == 0 and not p.env.allocation_sizes.has?(name) { return; }
+  if a.call_error == "" and a.function_alignment == 0 and a.entry_nops < 0 and a.section == "" and not a.weak and not a.used and a.alias == "" and not a.always_inline and not a.noinline and not a.pure and not a.noreturn and a.regparm < 0 and not a.keep_indirect and not a.keep_return and a.protect == 0 and not a.no_instrument and not a.no_cf_check and not a.no_coverage and len(a.access_sizes) == 0 and not p.env.allocation_sizes.has?(name) { return; }
   let dest = if let Some(prev) = p.symbol_attrs.find(name) { prev } else {
     let fresh = empty_symbol_attrs();
     p.symbol_attrs.put(name, fresh);
@@ -566,6 +566,7 @@ fn note_symbol_attrs(p: Parser, name: Text, a: SymbolAttrs) {
   dest.no_cf_check = dest.no_cf_check or a.no_cf_check;
   dest.no_coverage = dest.no_coverage or a.no_coverage;
   dest.weak = dest.weak or a.weak;
+  if a.call_error != "" { dest.call_error = a.call_error; }
   if a.constructor_priority >= 0 { dest.constructor_priority = a.constructor_priority; }
   if a.destructor_priority >= 0 { dest.destructor_priority = a.destructor_priority; }
   dest.used = dest.used or a.used;
@@ -821,6 +822,11 @@ fn parse_gnu_attrs(p: Parser, initial: AttrInfo) -> AttrInfo {
             a.symbol.alloc_size = Some(AllocationSize { count: count, width: width });
           } else if nm == "pure" or nm == "__pure__" or nm == "const" or nm == "__const__" {
             a.symbol.pure = true;
+          } else if nm == "error" or nm == "__error__" {
+            expect(p, "(");
+            let message = parse_string_text(p);
+            expect(p, ")");
+            a.symbol.call_error = "declared with attribute error: {message}";
           } else if nm == "noinline" or nm == "__noinline__" {
             a.symbol.noinline = true;
           } else if nm == "section" or nm == "__section__" or nm == "alias" or nm == "__alias__" or nm == "ifunc" or nm == "__ifunc__" {
@@ -6134,7 +6140,7 @@ fn register_func_decl(p: Parser, name: Text, sym_name: Text, ty: CType, is_stati
       apply_id: -1, pack_start: -1,
       label_table: None,
       used_statics: List[Text](),
-      references: 0, callers: List[CallSite](), direct_calls: 0,
+      references: 0, callers: List[CallSite](), direct_calls: 0, inline_cost: -1,
       name: sym_name, ty: ty, ret_ty: ret,
       params: List[LocalVar](), locals: List[LocalVar](),
       is_static: is_static, is_inline: is_inline, is_gnu_inline: is_gnu_inline, inline_only: false,

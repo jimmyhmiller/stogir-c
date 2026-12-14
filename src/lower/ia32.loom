@@ -182,7 +182,7 @@ fn predicted_call(f: Frame, name: Text, args: List[Expr]) -> k::ConstVal {
     _ => false
   };
   if not simple {
-    if f.env.code_bits == 16 or not can_inline_func(f.tu, f.calls, d, len(args)) { return v; }
+    if f.env.code_bits == 16 or not can_inline_func(f.tu, f.defs, f.calls, d, len(args)) { return v; }
     return inline_result(f, d, args);
   }
   let locals = Map[i64, Expr]();
@@ -1102,6 +1102,9 @@ fn vector_binary(f: Frame, op: i64, ty: CType, rhs: Expr, result: CType) {
 }
 
 fn direct_call(f: Frame, name: Text) {
+  if let Some(a) = f.tu.symbol_attrs.find(name) {
+    if a.call_error != "" { error(f, "error: call to '{name}' {a.call_error}"); return; }
+  }
   f.asm.refs.push(name);
   if f.pic {
     f.saved[9] = true;
@@ -2547,6 +2550,16 @@ fn inline_body(f: Frame, start_id: i64, input: Option[Expr], incoming: List[i64]
   }
 }
 
+// A closed function can compute constants through pointers to private
+// locals. Evaluate it the same way in a caller and as a separate body so
+// that inlining does not lose facts used by __builtin_constant_p.
+fn emit_closed(f: Frame, def: FuncDef) -> bool {
+  let result = local_eval::closed(f.tu, f.defs, def);
+  if not result.ok { return false; }
+  if not is_void_ty(def.ret_ty) { imm_value(f, result.iv, def.ret_ty); }
+  true
+}
+
 fn inline_call(f: Frame, name: Text, args: List[Expr], specialized: Option[Stmt]) -> bool {
   let def = match f.defs.find(name) { Some(d) => with_pack(f.env, d, args), None => return false };
   // Empty stubs are common when a feature is disabled. A discarded
@@ -2561,8 +2574,9 @@ fn inline_call(f: Frame, name: Text, args: List[Expr], specialized: Option[Stmt]
     for arg in args { if not unused_constant(f, arg) { discard(f, arg); } }
     return true;
   }
-  if not can_inline_func(f.tu, f.calls, def, len(args)) { return false; }
+  if not can_inline_func(f.tu, f.defs, f.calls, def, len(args)) { return false; }
   if f.env.code_bits == 16 { return false; }
+  if len(args) == 0 and emit_closed(f, def) { return true; }
   let result_cv = inline_result(f, def, args);
   if result_cv.ok {
     imm_value(f, result_cv.iv, def.ret_ty);
@@ -5061,10 +5075,7 @@ fn compile(tu: TransUnit, state: gas::Assembly, u: i64, defs: Map[Text, FuncDef]
     emit(f, "{vector_move(n)} {vector_regs[i]},{mem(f, pos)}");
   }
   if mm > 0 { emit(f, "emms"); }
-  let result = local_eval::closed(tu, defs, def);
-  if result.ok {
-    if not is_void_ty(def.ret_ty) { imm_value(f, result.iv, def.ret_ty); }
-  } else { inline_body(f, -1, None, List[i64]()); }
+  if not emit_closed(f, def) { inline_body(f, -1, None, List[i64]()); }
   if def.name == "main" and is_integer(def.ret_ty) { imm_value(f, 0, def.ret_ty); }
   if f.depth != 0 and not f.failed { error(f, "unbalanced stack"); }
   if f.failed { state.failed = true; return; }

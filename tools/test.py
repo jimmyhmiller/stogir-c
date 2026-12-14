@@ -257,6 +257,47 @@ def test_segments(flags=()):
     return True, "PASS x86 named address spaces, asm operands and record copies"
 
 
+def test_inlining(flags=()):
+    """Check both interposition at link time and the actual calls emitted."""
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        return True, "SKIP inline policy (requires Linux x86-64)"
+    src = os.path.join(TESTS_DIR, "gnu", "inline-policy.c")
+    with tempfile.TemporaryDirectory() as td:
+        binary = os.path.join(td, "inline")
+        obj = binary + ".o"
+        for opt in ("-O0", "-O2"):
+            for cmd in ([STOGIR_CC, *flags, opt, "-fno-pie", "-c", src, "-o", obj],
+                        [CLANG, *flags, "-DDRIVER", "-no-pie", src, obj, "-o", binary],
+                        [binary]):
+                r = run_cmd(cmd)
+                if r.returncode:
+                    return False, f"FAIL inline {opt} {cmd} rc={r.returncode}\n{r.stderr}"
+            expected = {"run": 3, "force_call": 0}
+            if opt == "-O2":
+                expected.update(once_call=0, many_calls=6, taken_call=1,
+                                shared_calls=2, alias_call=1, used_call=1)
+                r = run_cmd(["nm", obj])
+                symbols = {line.split()[-1] for line in r.stdout.splitlines() if line.strip()}
+                if r.returncode or "once" in symbols or "forward" in symbols:
+                    return False, f"FAIL inline single-use bodies\n{r.stdout}{r.stderr}"
+            for name, count in expected.items():
+                r = run_cmd(["objdump", "-d", "--no-show-raw-insn", "--disassemble=" + name, obj])
+                # Include tail calls. The wrappers are straight-line code.
+                calls = sum(len(row) >= 2 and row[1] in ("call", "jmp")
+                            for row in map(str.split, r.stdout.splitlines()))
+                if r.returncode or f"<{name}>:" not in r.stdout or calls != count:
+                    return False, f"FAIL inline {opt} expected {count} calls in {name}\n{r.stdout}{r.stderr}"
+        src = os.path.join(TESTS_DIR, "gnu", "error-attribute.c")
+        cmd = [STOGIR_CC, *flags, "-O2", "-c", src, "-o", obj]
+        r = run_cmd(cmd)
+        if r.returncode:
+            return False, f"FAIL diagnostic for a discarded call or an address use\n{r.stderr}"
+        r = run_cmd([*cmd, "-DINVALID"])
+        if r.returncode <= 0 or "error: call to 'bad_width'" not in r.stderr or "invalid width" not in r.stderr:
+            return False, f"FAIL missing error attribute diagnostic\n{r.stderr}"
+    return True, "PASS inline attributes, strong override, expression cost and single-use chains"
+
+
 def test_x64_elf_cross():
     """Verify cross-emitting valid x86-64 Linux ELF64 relocatable objects at -O0 and -O2."""
     src = os.path.join(TESTS_DIR, "01_arith_conv.c")
@@ -987,6 +1028,9 @@ def test_i386_hosted():
         ok, msg = test_segments(flags)
         if not ok:
             return False, "FAIL i386 " + msg
+        ok, msg = test_inlining(flags)
+        if not ok:
+            return False, "FAIL i386 " + msg
     return True, "PASS i386 hosted, mixed TLS and atomics"
 
 
@@ -1447,7 +1491,7 @@ def main():
             test_abi_crosslink, test_array_abi, test_half_abi, test_multi_tu, test_cmdline_macros, test_dialects,
             test_builtin_flags, test_macro_dumps, test_physical_lines, test_large_macros, test_translation_limits,
             test_source_locations, test_asm_preprocessor, test_assembly, test_link_order, test_visibility,
-            test_x64_elf_cross, test_ifunc, test_elf_tls, test_segments, test_gnu_functions, test_i386, test_i386_hosted,
+            test_x64_elf_cross, test_ifunc, test_elf_tls, test_segments, test_inlining, test_gnu_functions, test_i386, test_i386_hosted,
             test_sse, test_flexible_sizes, test_unsigned_streams, test_unsigned_division, test_narrow_arithmetic, test_membership,
             test_x86_kernel_flags, test_kernel_branches, test_trace_pc, test_fortify, test_stdin_deps, test_debug_info, test_fenv,
             test_errors,

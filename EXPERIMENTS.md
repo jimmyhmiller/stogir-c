@@ -17,6 +17,73 @@ at C revision `c17caab` gave a geometric mean compile speedup of 6.92×
 and a runtime ratio of 1.004×. Individual runtime ratios ranged from
 0.957× to 1.070×. The SQLite result below is a separate workload.
 
+## Does the C inliner duplicate large bodies?
+
+Run `python3 tools/probe_inlining.py --clang clang-20` on Linux x86-64.
+The probe builds and executes 320 helpers and their callers at `-O2`.
+It checks unsigned results computed independently in Python, then inspects
+the object for private symbols. Each step multiplies by an odd constant
+and XORs a different constant. Two source forms put the same operations
+in separate assignments or one return expression.
+
+The table gives the first **sampled** number of steps that left a separate
+definition. A dash means none through 96. Both forms now give the same
+answer. These are observations on this family of inputs. LLVM's cost
+model also uses information unavailable at this stage of C lowering.
+
+| Call sites | Previous sequence | Previous expression | New, either form | Clang 20, either form |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 96 | – | – | – |
+| 2 | 20 | – | 42 | 42 |
+| 5 or 12 | 8 | – | 16 | 42 |
+
+Adding `inline` moves the multi-use cutoff to 64 in both compilers. Stogir
+keeps a smaller budget for ordinary functions called from more than four
+sites. In a separate SQLite sweep, increasing that budget from 32 to 40
+grew the code by 17% without a consistent speedup across the three workloads.
+
+The C inliner estimates work by walking expressions, statements and
+initializers once per candidate. A local assignment can disappear while
+the arithmetic in its right-hand side remains. A conditional call to a
+function with the GNU `error` attribute is a compile-time check. Charging
+the full expansion of such checks kept Linux helpers out of line, losing
+the constant arguments needed to eliminate the checks. A surviving call
+now reports the supplied diagnostic.
+
+A private function with a single direct use can exceed the normal size
+budget, including along a chain of single-use wrappers. Taking its address,
+naming it in an alias or assembly, marking it `used`, or duplicating a
+caller can require another copy. The checks for recursion, calling
+conventions, dynamic allocation and frame growth still apply. The C
+bridge submits one function at a time to the backend. Module clients of
+the backend have separate controls for forbidden and requested inlining
+and a separate single-use budget.
+
+### Effect on SQLite
+
+For a controlled comparison, compile the SQLite 3.47.2 amalgamation with
+`-O2 -fPIC` and measure `.text` using `size -A` and the interpreter using
+`nm -S`. The first two rows are experimental rebuilds of C `cdcd582` with
+backend `6ff6a0e`. They restore the 40-unit statement threshold for all
+ordinary calls, remove the single-use exception and vary only the
+`noinline` check in `can_inline_func`. Weak binding, explicit inline
+requests and the rest of the compiler stay fixed.
+
+| Policy | .text bytes | sqlite3VdbeExec bytes |
+| --- | ---: | ---: |
+| Uniform statement threshold, ignoring noinline | 1,412,916 | 67,791 |
+| Uniform statement threshold, respecting noinline | 1,255,428 | 61,143 |
+| C cdcd582 with its original tiered statement limits | 868,871 | 49,512 |
+| Expression costs and private single-use chains | 889,358 | 56,184 |
+| Clang 20.1.8 | 945,944 | 49,799 |
+
+The new policy removes 37.1% of the first row's code. The prior tiered
+limits had already removed 38.5%. The change fixes missed and excessive
+inlining in individual functions at a cost of 2.4% more text than
+`cdcd582` on this input. All variants passed the same verification hashes
+for `main`, `orm` and `fp`. Code size alone predicted little about runtime.
+
+
 ## Which functions matter in SQLite?
 
 First measure the original programs. Callgrind supplies **exclusive**

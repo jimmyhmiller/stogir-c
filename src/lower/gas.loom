@@ -325,11 +325,6 @@ fn render(u: i64, tu: TransUnit, a: Assembly) -> Text {
     if kind == 10 or (kind == 5 and be::code_anchor?(u, sym)) {
       labels.put(be::symbol_offset(u, sym) + be::reloc_info(u, i, 4), true);
     }
-    if let Some(message) = a.diagnostics.find(sym) {
-      be::write_stderr(message);
-      a.failed = true;
-      return "";
-    }
     if a.fragments.has?(sym) {
       if tu.env.arm_linux {
         if sec != 0 or kind != 0 or (arm_word(u, off) >> 26) != 37 {

@@ -13,9 +13,6 @@ use stogir_c.backend as be;
 record Program {
   tu: TransUnit,
   defs: Map[Text, FuncDef],
-  source_asm: i64,
-  scanned: bool,
-  opaque: Map[Text, bool],
   bounds: Map[Text, Map[i64, i64]],
   written: Map[Text, List[bool]],
   locals: Map[Text, bounds::LocalBits],
@@ -28,7 +25,7 @@ record Scope {
 
 fn program(tu: TransUnit, defs: Map[Text, FuncDef]) -> Program {
   Program {
-    tu: tu, defs: defs, source_asm: len(tu.file_asm), scanned: false, opaque: Map[Text, bool](),
+    tu: tu, defs: defs,
     bounds: Map[Text, Map[i64, i64]](), written: Map[Text, List[bool]](),
     locals: Map[Text, bounds::LocalBits](),
   }
@@ -38,24 +35,26 @@ fn scope(p: Program) -> Scope {
   Scope { program: p, locals: Map[i64, i64]() }
 }
 
-fn other_references(p: Program) {
-  if p.scanned { return; }
-  p.scanned = true;
-  for name in p.tu.attributed {
-    if let Some(a) = p.tu.symbol_attrs.find(name) {
-      if a.alias != "" { p.opaque.put(a.alias, true); }
+// Include uses outside C expressions in both inlining and argument range
+// inference. Do this before i386 appends generated functions to file_asm.
+fn other_references(tu: TransUnit, defs: Map[Text, FuncDef]) {
+  for name in tu.attributed {
+    if let Some(a) = tu.symbol_attrs.find(name) {
+      if a.alias != "" {
+        if let Some(f) = defs.find(a.alias) { f.references += 1; }
+      }
       if a.weak or a.used or a.constructor_priority >= 0 or a.destructor_priority >= 0 {
-        p.opaque.put(name, true);
+        if let Some(f) = defs.find(name) { f.references += 1; }
       }
     }
   }
+  if len(tu.file_asm) == 0 and len(tu.asm_templates) == 0 { return; }
   let assembly = gas::new_assembly();
-  // The i386 emitter appends generated functions to this list. Their
-  // direct calls have already been counted. Only user assembly can add
-  // opaque references that are invisible to the parser.
-  for i in 0..p.source_asm { gas::record_refs(assembly, p.tu.file_asm[i]); }
-  for s in p.tu.asm_templates { gas::record_refs(assembly, s); }
-  for name in assembly.refs { p.opaque.put(name, true); }
+  for s in tu.file_asm { gas::record_refs(assembly, s); }
+  for s in tu.asm_templates { gas::record_refs(assembly, s); }
+  for name in assembly.refs {
+    if let Some(f) = defs.find(name) { f.references += 1; }
+  }
 }
 
 fn writes(p: Program, f: FuncDef) -> List[bool] {
@@ -74,8 +73,6 @@ fn parameter(p: Program, f: FuncDef, id: i64, depth: i64) -> i64 {
   if not f.is_static or f.is_variadic or not f.has_body or f.references != f.direct_calls
       or f.direct_calls == 0 or f.direct_calls != len(f.callers) or id < 0 or id >= len(f.params)
       or f.params[id].id != id or depth >= 6 { return -1; }
-  other_references(p);
-  if p.opaque.has?(f.name) { return -1; }
   let cache = match p.bounds.find(f.name) {
     Some(c) => c
     None => {

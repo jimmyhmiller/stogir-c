@@ -52,7 +52,7 @@ fn inherit_guards(tu: TransUnit, defs: Map[Text, FuncDef]) {
   let stack = List[Text]();
   for f in tu.funcs {
     if not f.has_body or not tu.guard_callers.has?(f.name) { continue; }
-    if f.pack_start < 0 and ((tu.env.code_bits == 64 and not tu.env.optimized and not force_inline(tu, f)) or not can_inline_func(tu, stack, f, len(f.params))) { continue; }
+    if f.pack_start < 0 and ((tu.env.code_bits == 64 and not tu.env.optimized and not force_inline(tu, f)) or not can_inline_func(tu, defs, stack, f, len(f.params))) { continue; }
     let taken = List[bool]();
     if mode == 3 {
       let written = List[bool]();
@@ -70,7 +70,7 @@ fn inherit_guards(tu: TransUnit, defs: Map[Text, FuncDef]) {
         if tu.guard_inlined.has?(name) { continue; }
         if let Some(caller) = defs.find(name) {
           tu.guard_inlined.put(name, true);
-          if tu.guard_callers.has?(name) and (caller.pack_start >= 0 or can_inline_func(tu, stack, caller, len(caller.params))) {
+          if tu.guard_callers.has?(name) and (caller.pack_start >= 0 or can_inline_func(tu, defs, stack, caller, len(caller.params))) {
             pending.push(caller);
           }
         }
@@ -189,7 +189,7 @@ fn stmt_cost(s: Stmt) -> i64 {
     SEmpty(_) | SBreak(_) | SContinue(_) | SGoto(_, _) => 1
     SBlock(ss, _) | SVlaScope(ss, _) => {
       var c = 0;
-      for x in ss { c += stmt_cost(x); if c > 180 { return c; } }
+      for x in ss { c += stmt_cost(x); if c > 12 { return c; } }
       c
     }
     SCleanup(_, _, _) => 100
@@ -224,7 +224,7 @@ fn with_pack(env: TypeEnv, f: FuncDef, args: List[Expr]) -> FuncDef {
   }
   FuncDef {
     apply_id: f.apply_id, pack_start: f.pack_start, references: f.references, callers: f.callers,
-    label_table: f.label_table, used_statics: f.used_statics, direct_calls: f.direct_calls,
+    label_table: f.label_table, used_statics: f.used_statics, direct_calls: f.direct_calls, inline_cost: f.inline_cost,
     name: f.name, ty: f.ty, ret_ty: f.ret_ty, params: params, locals: locals,
     is_static: f.is_static, is_inline: true, is_gnu_inline: f.is_gnu_inline,
     inline_only: true, has_ext_decl: f.has_ext_decl, is_variadic: false,
@@ -259,23 +259,154 @@ fn inline_labels(tu: TransUnit, f: FuncDef, entering: bool) {
   }
 }
 
+// A valid program must eliminate calls to functions declared with the
+// GNU error attribute. The guard around such a call is a compile-time
+// check. Counting its expansion can prevent the very substitution needed
+// to evaluate it.
+fn diagnostic_call(tu: TransUnit, s: Stmt) -> bool {
+  match s {
+    SBlock(xs, _) if len(xs) == 1 => diagnostic_call(tu, xs[0])
+    SExpr(ECall(EVar(name, _, true, true, _, _, _), _, _, _), _) =>
+      match tu.symbol_attrs.find(name) { Some(a) => a.call_error != "", None => false }
+    _ => false
+  }
+}
+
+// Count work in the expression tree. The number of statements misses
+// both large return expressions and calls hidden in macro expansions.
+// Stop once the largest discretionary limit is exceeded.
+fn expression_cost(tu: TransUnit, e: Expr, left: i64) -> i64 {
+  if left <= 0 { return 1; }
+  match e {
+    EVar(_, _, global, func, _, _, _) => if global and not func { 1 } else { 0 }
+    EInt(_, _, _) | EFloat(_, _, _, _) | EStr(_, _, _, _) | EZero(_, _) => 0
+    ECast(x, _, _) | EAddr(x, _, _) => expression_cost(tu, x, left)
+    EDeref(x, _, _) | EUnary(_, x, _, _) | EIncDec(x, _, _, _, _)
+      | EMember(x, _, _, _, _, _, _, _, _, _) => 1 + expression_cost(tu, x, left - 1)
+    EAssign(EVar(_, _, false, false, false, t, _), y, _, _) if not is_volatile_ty(t) => expression_cost(tu, y, left - 1)
+    EBin(_, x, y, _, _) | EComma(x, y, _, _) | EAssign(x, y, _, _)
+      | ECompoundAssign(_, x, y, _, _, _) => {
+      let n = 1 + expression_cost(tu, x, left - 1);
+      n + expression_cost(tu, y, left - n)
+    }
+    ECond(c, y, n, _, _) => {
+      var k = 2 + expression_cost(tu, c, left - 2);
+      k += expression_cost(tu, y, left - k);
+      k + expression_cost(tu, n, left - k)
+    }
+    ECall(_, args, _, _) | EBuiltin(_, args, _, _) | EAtomic(_, args, _, _, _) => {
+      // A mandatory expansion does not pay the ordinary call overhead.
+      // In either case the arguments still contribute their full cost.
+      var k = match e {
+        ECall(EVar(name, _, true, true, _, _, _), _, _, _) =>
+          match tu.symbol_attrs.find(name) {
+            Some(a) if a.always_inline and not a.weak and not a.noinline => 0
+            _ => 10
+          }
+        ECall(callee, _, _, _) => 10 + expression_cost(tu, callee, left - 10)
+        _ => 1
+      };
+      for arg in args {
+        k += expression_cost(tu, arg, left - k);
+        if k > left { break; }
+      }
+      k
+    }
+    EStmtExpr(ss, result, _, _) => {
+      let k = block_cost(tu, ss, left);
+      k + match result { Some(r) => expression_cost(tu, r, left - k), None => 0 }
+    }
+    ECompoundLit(items, _, _, _) => init_cost(tu, items, left)
+    _ => 1
+  }
+}
+
+fn init_cost(tu: TransUnit, items: List[InitItem], left: i64) -> i64 {
+  var k = 0;
+  for it in items {
+    k += 1 + expression_cost(tu, it.expr, left - k);
+    if k > left { break; }
+  }
+  k
+}
+
+fn block_cost(tu: TransUnit, ss: List[Stmt], left: i64) -> i64 {
+  var k = 0;
+  for s in ss {
+    k += body_cost(tu, s, left - k);
+    if k > left { break; }
+  }
+  k
+}
+
+fn body_cost(tu: TransUnit, s: Stmt, left: i64) -> i64 {
+  if left <= 0 { return 1; }
+  match s {
+    SBlock(ss, _) | SVlaScope(ss, _) => block_cost(tu, ss, left)
+    SExpr(e, _) => expression_cost(tu, e, left)
+    SReturn(Some(e), _) => 1 + expression_cost(tu, e, left - 1)
+    SLocalInit(_, _, items, _, _) => init_cost(tu, items, left)
+    SIf(_, y, None, _) if diagnostic_call(tu, y) => 0
+    SIf(c, y, n, _) => {
+      var k = 3 + expression_cost(tu, c, left - 3);
+      k += body_cost(tu, y, left - k);
+      k + match n { Some(x) => body_cost(tu, x, left - k), None => 0 }
+    }
+    SDoWhile(b, EInt(0, _, _), _) => body_cost(tu, b, left)
+    SWhile(c, b, _) | SDoWhile(b, c, _) | SSwitch(c, b, _, _, _, _) => {
+      let k = 10 + expression_cost(tu, c, left - 10);
+      k + body_cost(tu, b, left - k)
+    }
+    SFor(init, cond, step, b, _) => {
+      var k = 10;
+      if let Some(i) = init { k += body_cost(tu, i, left - k); }
+      if let Some(c) = cond { k += expression_cost(tu, c, left - k); }
+      if let Some(e) = step { k += expression_cost(tu, e, left - k); }
+      k + body_cost(tu, b, left - k)
+    }
+    SLabel(_, b, _) | SCase(_, b, _) | SDefault(_, b, _) => 1 + body_cost(tu, b, left - 1)
+    SAsm(_) => 3
+    SCleanup(_, _, _) | SGotoExpr(_, _) => left + 1
+    _ => 1
+  }
+}
+
+const INLINE_HINT_LIMIT: i64 = 100;
+
+fn inline_cost(tu: TransUnit, f: FuncDef) -> i64 {
+  if f.inline_cost < 0 { f.inline_cost = body_cost(tu, f.body, INLINE_HINT_LIMIT); }
+  f.inline_cost
+}
+
 // GNU always_inline also applies to direct calls at -O0. In C99 an
 // inline definition alone may provide no out-of-line symbol to call.
 fn force_inline(tu: TransUnit, f: FuncDef) -> bool {
   match tu.symbol_attrs.find(f.name) { Some(a) => a.always_inline, None => false }
 }
 
-fn can_inline_func(tu: TransUnit, stack: List[Text], f: FuncDef, nargs: i64) -> bool {
+fn single_use(f: FuncDef) -> bool {
+  f.is_static and f.direct_calls == 1 and f.references == 1
+}
+
+// A chain of private single-use callers can absorb the entire definition.
+// Stop at any wrapper that would duplicate it. The root is already emitted
+// out of line. Guard propagation checks eligibility with an empty stack.
+fn one_copy(defs: Map[Text, FuncDef], stack: List[Text], f: FuncDef) -> bool {
+  if not single_use(f) { return false; }
+  for i in 1..len(stack) {
+    if let Some(caller) = defs.find(stack[i]) {
+      if not single_use(caller) { return false; }
+    } else { return false; }
+  }
+  true
+}
+
+fn can_inline_func(tu: TransUnit, defs: Map[Text, FuncDef], stack: List[Text], f: FuncDef, nargs: i64) -> bool {
   if f.apply_id >= 0 or has_runtime_size(tu.env, f.ret_ty) { return false; }
   // Static local data can contain the original label identities.
   if len(f.addr_labels) > 0 {
     if f.local_static_data or not f.is_inline { return false; }
     if let Some(_) = f.label_table { return false; }
-  }
-  if f.pack_start >= 0 {
-    if f.is_variadic or len(stack) >= 24 or nargs != len(f.params) or f.returns_twice { return false; }
-    for name in stack { if f.name == name { return false; } }
-    return true;
   }
   let force = match tu.symbol_attrs.find(f.name) {
     Some(a) => {
@@ -284,17 +415,24 @@ fn can_inline_func(tu: TransUnit, stack: List[Text], f: FuncDef, nargs: i64) -> 
     }
     None => false
   };
-  if len(stack) >= (if force { 24 } else { 4 }) {
-    if force or len(stack) >= 12 or not f.is_inline or stmt_cost(f.body) > 36 { return false; }
+  if f.pack_start >= 0 {
+    if f.is_variadic or len(stack) >= 24 or nargs != len(f.params) or f.returns_twice { return false; }
+    for name in stack { if f.name == name { return false; } }
+    return true;
   }
-  if not f.has_body or f.is_variadic or f.returns_twice { return false; }
-  if not (f.is_static or f.is_inline) { return false; }
+  if not f.has_body or f.is_variadic or f.returns_twice or len(stack) >= 24 { return false; }
+  // Dynamic stack allocation belongs to the callee's lifetime.
+  if f.has_alloca and not force { return false; }
+  if not (force or f.is_static or f.is_inline) { return false; }
   if nargs != len(f.params) { return false; }
-  if aggregate_storage(f.ret_ty) and (not force or type_size(tu.env, f.ret_ty) <= 0 or type_size(tu.env, f.ret_ty) > 512) { return false; }
   for nm in stack {
     if nm == f.name { return false; }
   }
-  let once = f.is_static and f.direct_calls == 1 and len(stack) == 1;
+  let once = one_copy(defs, stack, f);
+  if not (force or once) and len(stack) >= 4 {
+    if len(stack) >= 12 or not f.is_inline or inline_cost(tu, f) > 36 { return false; }
+  }
+  if aggregate_storage(f.ret_ty) and (not (force or once) or type_size(tu.env, f.ret_ty) <= 0 or type_size(tu.env, f.ret_ty) > 512) { return false; }
   // A function called once can still inflate every other call path
   // through its caller. On i386 the fixed frame includes scalar homes
   // as well as aggregates. Keep large, optional callees out of it.
@@ -314,10 +452,9 @@ fn can_inline_func(tu: TransUnit, stack: List[Text], f: FuncDef, nargs: i64) -> 
       } else if not (force or once) or sz > 512 { return false; }
     }
   }
-  // Avoid duplicating a sizeable out-of-line body at every call site.
-  // In particular, macro-generated callers can contain hundreds of calls.
+  if force or once { return true; }
   let many = not f.is_inline and f.direct_calls > 4;
-  force or stmt_cost(f.body) <= (if once { 180 } else if many { 14 } else { 40 })
+  inline_cost(tu, f) <= (if many { 32 } else if f.is_inline { INLINE_HINT_LIMIT } else { 80 })
 }
 
 // Object-size queries do not evaluate the pointer. Substitute the

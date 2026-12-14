@@ -47,6 +47,29 @@ def test_tls(cc, ref, runner):
     print("PASS mixed ELF TLS in objects and shared libraries")
 
 
+def test_inlining(cc, ref, runner, opt):
+    src = TESTS / "gnu/inline-policy.c"
+    run(*cc, opt, "-fno-pie", "-c", src, "-o", "inline.o")
+    run(*ref, "-no-pie", "-DDRIVER", src, "inline.o", "-o", "inline")
+    run(*runner, "./inline")
+    expected = {"run": 3, "force_call": 0}
+    if opt == "-O2":
+        expected.update(once_call=0, many_calls=6, taken_call=1,
+                        shared_calls=2, alias_call=1, used_call=1)
+    for name, count in expected.items():
+        code = run("aarch64-linux-gnu-objdump", "-d", "--no-show-raw-insn",
+                   f"--disassemble={name}", "inline.o")
+        if f"<{name}>:" not in code or len(re.findall(r"\sbl?\s", code)) != count:
+            raise RuntimeError(f"expected {count} calls in {name}\n{code}")
+    if opt == "-O2":
+        check = [*cc, opt, "-c", TESTS / "gnu/error-attribute.c", "-o", "check.o"]
+        run(*check)
+        bad = subprocess.run([*check, "-DINVALID"], text=True, capture_output=True, timeout=60)
+        if bad.returncode <= 0 or "error: call to 'bad_width'" not in bad.stderr or "invalid width" not in bad.stderr:
+            raise RuntimeError(f"missing error attribute diagnostic\n{bad.stderr}")
+    print(f"PASS {opt} inline attributes, strong override and code size policy")
+
+
 def test_half_conversion(cc, runner, opt):
     run(*cc, opt, "-c", ARM / "half-convert.c", "-o", "half-convert.o")
     code = run("aarch64-linux-gnu-objdump", "-dr", "half-convert.o").lower()
@@ -112,6 +135,7 @@ def main():
             test_tls(cc, ref, runner)
             fold = ["-DFOLD"] if ctypes.util.find_library("mpfr") == "libmpfr.so.6" else []
             for opt in ("-O0", "-O2"):
+                test_inlining(cc, ref, runner, opt)
                 for src in (ARM / "simd.c", TESTS / "gnu/apply.c", TESTS / "gnu/literal.c",
                             TESTS / "gnu/vla-bounds.c", TESTS / "gnu/powi.c",
                             TESTS / "gnu/prefetch.c", TESTS / "fortify/dynamic.c",

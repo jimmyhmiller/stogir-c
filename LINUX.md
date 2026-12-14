@@ -163,6 +163,15 @@ check segment-relative reads and writes, bitfields, vector elements,
 assembly memory operands and packed record copies. It uses FS on x86-64
 and GS on i386, the reverse of the kernel convention.
 
+Both 7.3 allmodconfig runs with the 14.2.0 setting used Stogir as
+the host compiler too. Kbuild compiled 38,065 target and 64 host C
+files on x86-64 and 37,027 target and 65 host C files on i386. The
+builds produced 11,171 and 11,047 modules respectively. Each image
+booted on four virtual CPUs with the debugging options described below,
+loaded a signed `test_bitmap` module and rebooted after all 391,544
+(x86-64) or 208,664 (i386) checks passed. The serial log comparisons
+allowed only diagnostics also present in the GCC reference boots.
+
 We also rebuilt 7.3 x86-64 defconfig with DWARF 4 using the compiler
 after the unsigned loop changes. Kbuild emitted no warnings. All 2,911
 units in `vmlinux` passed verification. The four-vCPU KVM guest ran PID 1,
