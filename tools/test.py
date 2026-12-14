@@ -448,6 +448,30 @@ def test_cmdline_macros():
     return True, "PASS cmdline_macros (-D/-U in order, function-like -D)"
 
 
+def test_target_aliases():
+    for flags, arch, size in [
+        (["--target=x86_64-linux-gnu"], "x86_64", 8),
+        (["-target", "x86_64-pc-linux-gnu"], "x86_64", 8),
+        (["--target", "i686-linux-gnu"], "i386", 4),
+        (["-m64", "--target=i386-linux-gnu"], "x86_64", 8),
+        (["--target=x86_64-linux-gnu", "-m32"], "i386", 4),
+        (["--target=arm64-linux-gnu"], "aarch64", 8),
+    ]:
+        machine = run_cmd([STOGIR_CC, "-dumpmachine", *flags])
+        if machine.returncode or machine.stdout.strip() != f"{arch}-unknown-linux-gnu":
+            return False, f"FAIL target {flags} {machine.stdout} {machine.stderr}"
+        pp = run_cmd([STOGIR_CC, *flags, "-E", "-dM", "-x", "c", os.devnull])
+        macros = set(pp.stdout.splitlines())
+        for name, value in [(f"__{arch}__", 1), ("__SIZEOF_POINTER__", size),
+                            ("__SIZEOF_LONG__", size), ("__INT_MAX__", 2147483647)]:
+            if pp.returncode or f"#define {name} {value}" not in macros:
+                return False, f"FAIL target {flags} {name} {pp.stderr}"
+    pp = run_cmd([STOGIR_CC, "--target=invalid-linux-gnu", "-E", "-x", "c", os.devnull])
+    if not pp.returncode or "unsupported target" not in pp.stderr:
+        return False, f"FAIL unsupported target diagnostic {pp.stderr}"
+    return True, "PASS Linux target aliases, multilib and predefined macros"
+
+
 def test_dialects():
     src = os.path.join(TESTS_DIR, "cmdline", "gnu89.c")
     with tempfile.TemporaryDirectory() as td:
@@ -2081,6 +2105,7 @@ def main():
     if len(sys.argv) <= 1:
         for extra in (
             test_abi_crosslink, test_array_abi, test_half_abi, test_multi_tu, test_cmdline_macros, test_dialects,
+            test_target_aliases,
             test_conditional_directives, test_preprocessor_diagnostics, test_builtin_flags,
             test_macro_dumps, test_physical_lines,
             test_large_macros, test_translation_limits,

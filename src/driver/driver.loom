@@ -457,7 +457,7 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
   var gnu_version = "";
   var ms_bitfields = false;
   let prefix_maps = List[PrefixMap]();
-  var code_bits = 64;
+  var code_bits = 0;
   var regparm = 0;
   var stack_align = 16;
   var function_alignment = 0;
@@ -506,6 +506,7 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
   let dep = DepOptions { enabled: false, only: false, user_only: false, phony: false,
                          generated: false, file: "", targets: "", quoted: "" };
   var show_version = false;
+  var dump_machine = false;
   // -fvisibility=: what a definition with external linkage gets when no
   // declaration of it says.
   var default_vis = VIS_DEFAULT;
@@ -628,7 +629,7 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
     else if a == "-fshort-wchar" or a == "-fno-short-wchar" { short_wchar = a == "-fshort-wchar"; i += 1; }
     else if a == "-funsigned-char" or a == "-fno-signed-char" { char_mode = -1; i += 1; }
     else if a == "-fsigned-char" or a == "-fno-unsigned-char" { char_mode = 1; i += 1; }
-    else if a == "-dumpmachine" { loom::print_line(target); return 0; }
+    else if a == "-dumpmachine" { dump_machine = true; i += 1; }
     else if a == "-print-file-name=include" { loom::print_line(shipped); return 0; }
     else if starts_with(a, "-print-file-name=") { loom::print_line(loom::slice_text(a, 17, len(a))); return 0; }
     else if starts_with(a, "-fmacro-prefix-map=") or starts_with(a, "-ffile-prefix-map=") {
@@ -882,7 +883,10 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
     else if a == "-U" and i + 1 < len(args) { cmdline_macros.push("#undef {args[i + 1]}"); i += 2; }
     else if starts_with(a, "-U") and len(a) > 2 { cmdline_macros.push("#undef {loom::slice_text(a, 2, len(a))}"); i += 1; }
     else if a == "-include" and i + 1 < len(args) { force_incs.push(args[i + 1]); i += 2; }
-    else if a == "-target" and i + 1 < len(args) { target = args[i + 1]; i += 2; }
+    else if a == "-target" or a == "--target" {
+      if i + 1 >= len(args) { be::write_stderr("stogir-cc: missing target triple"); return 1; }
+      target = args[i + 1]; i += 2;
+    }
     else if starts_with(a, "--sysroot=") {
       sysroot = loom::slice_text(a, 10, len(a));
       link_flags.push(a); link_input.push(-1); i += 1;
@@ -970,8 +974,31 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
     }
   }
 
-  if target == "aarch64-linux-gnu" or target == "arm64-linux-gnu" { target = "aarch64-unknown-linux-gnu"; }
+  // The preprocessor, ABI, assembler and linker must all see the
+  // same target. x86 multilib uses a single specification plus -mN.
+  var split = 0;
+  while split < len(target) and target[split] != '-' { split += 1; }
+  let arch = loom::slice_text(target, 0, split);
+  let os = loom::slice_text(target, split, len(target));
+  if os == "-linux-gnu" or os == "-unknown-linux-gnu" or os == "-pc-linux-gnu"
+     or os == "-linux" or os == "-unknown-linux" or os == "-pc-linux" {
+    if arch == "aarch64" or arch == "arm64" { target = "aarch64-unknown-linux-gnu"; }
+    else if arch == "x86_64" or arch == "amd64" { target = "x86_64-unknown-linux-gnu"; }
+    else if arch == "i386" or arch == "i486" or arch == "i586" or arch == "i686" {
+      target = "x86_64-unknown-linux-gnu";
+      if code_bits == 0 { code_bits = 32; }
+    }
+  }
+  if code_bits == 0 { code_bits = 64; }
   let arm_linux = target == "aarch64-unknown-linux-gnu";
+  if target != "x86_64-unknown-linux-gnu" and not arm_linux and target != "arm64-apple-darwin" {
+    be::write_stderr("stogir-cc: unsupported target '{target}'");
+    return 1;
+  }
+  if dump_machine {
+    loom::print_line(if code_bits < 64 and spec::target_x64(target) { "i386-unknown-linux-gnu" } else { target });
+    return 0;
+  }
   if show_version and len(inputs) == 0 and link_files == 0 {
     loom::print_line("stogir-cc 0.1.0 (ISO C11/C17, coil-stogir-declarative backend, {target})");
     return 0;
