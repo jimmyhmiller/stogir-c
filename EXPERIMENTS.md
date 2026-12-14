@@ -1559,10 +1559,10 @@ used to handle packed stores only in `for` loops with an invariant
 or stream-based right-hand side. The wider version also has an
 implicit conversion from `int` to `long` in the exit test.
 
-The new loop starts each group with four vectors containing consecutive
+The first implementation started each group with four vectors containing consecutive
 indices. Each vector advances by 16. A short range or a dependence on
 an earlier store in the same group takes the scalar path. A post-test
-loop reserves at least one scalar iteration, including when its initial
+loop used to reserve at least one scalar iteration, including when its initial
 counter is already past the end. A signed 64-bit range needs an order
 check because a negative length can wrap to a positive number.
 
@@ -1588,6 +1588,40 @@ python3 tools/bench_small.py --case index --clang clang-20 --before "$BEFORE" \
   --cpu 3 --repeat 27 --builds 15 --perf
 python3 tools/check_indices.py --clang clang-20 --cases 840 --batch 56 \
   --i386 --arm64 "$SYSROOT"
+```
+
+### Short indexed stores and exact multiples
+
+For 32 words the original post-test loop ran one group of 16 and
+then 16 scalar iterations. Now the second group finishes the loop.
+With eight to fifteen words left, two of the four index vectors
+already contain the next eight indices. Reusing them leaves at most
+seven scalar iterations. Ranges shorter than eight skip the alias
+checks. A failed guard still executes the first scalar iteration of
+`do ... while`, even if the starting index is already past the end.
+
+These are median CPU milliseconds on x86-64 across four placements
+and 27 rounds. Each row gives the times for `int` and `long` counters
+respectively. The baseline uses C `18b2652` with backend `b7cb858`.
+The new build includes backend `ebcb4ff`, including the change to
+loop rotation. Compare columns within each row since the driver
+adjusts the call count for each range.
+
+| Words per call | Before | After | Clang 20 |
+| --- | ---: | ---: | ---: |
+| 1–16 | 6.37 / 4.86 | 2.71 / 2.69 | 2.98 / 2.98 |
+| 17–48 | 3.66 / 3.71 | 2.71 / 2.66 | 2.83 / 2.83 |
+| 32 | 7.08 / 6.16 | 2.71 / 2.67 | 3.02 / 2.98 |
+| 2,017–2,048 | 3.58 / 3.54 | 3.58 / 3.54 | 5.77 / 5.77 |
+
+The functions grew from 290 and 300 bytes to 327 and 324 bytes.
+For 32 words with an `int` counter, instructions fell from 179.48
+million to 87.20 million for the same 1,048,576 calls.
+
+```sh
+python3 tools/bench_small.py --case index-tiny --case index-short \
+  --case index-exact --case index --clang clang-20 --before "$BEFORE" \
+  --cpu 11 --repeat 27 --builds 11 --perf
 ```
 
 ### Check correctness on a larger sample

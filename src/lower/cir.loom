@@ -2248,6 +2248,14 @@ fn has_iterations(lo: Lowerer, start: i64, limit: i64, remaining: i64, count: i6
   ok
 }
 
+// A store may not feed a later load of the same group. Equal bases
+// are safe because every element then depends only on itself.
+fn independent_stream(lo: Lowerer, dest: i64, id: i64, group: i64) -> i64 {
+  let u = lo.u;
+  let distance = be::op2(u, OP_SUB, T_I64, dest, vector_pointer(lo, id), 0, 0);
+  be::op2(u, OP_ICMP, T_I64, be::addi(u, distance, -1), be::iconst(u, group - 1), P_UGE, 0)
+}
+
 fn vector_stores(lo: Lowerer, p: vec::Plan, expr: Expr, off: i64, group: i64, filled: i64,
                  indices: List[i64], stride: i64) {
   let u = lo.u;
@@ -2257,14 +2265,15 @@ fn vector_stores(lo: Lowerer, p: vec::Plan, expr: Expr, off: i64, group: i64, fi
     let value = if filled >= 0 { filled } else if p.words { vector_word(lo, p, expr, off, k * 16, false, index) }
                 else { vector_fp(lo, p, expr, off, k * 16) };
     be::store_mem(u, at, value, k * 16, 16, false);
-    if p.indexed { be::def_var(u, indices[k], be::op2(u, OP_VADD32, T_V128, index, stride, 0, 0)); }
+    if p.indexed and stride >= 0 { be::def_var(u, indices[k], be::op2(u, OP_VADD32, T_V128, index, stride, 0, 0)); }
   }
 }
 
 // Consume a multiple of a whole vector group. The ordinary scalar loop
 // below handles short inputs, unsafe overlaps, and any remaining elements.
 fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Option[Expr], body: Stmt,
-                 post: bool) -> LoopCoverage {
+                 post_exit: i64) -> LoopCoverage {
+  let post = post_exit >= 0;
   if lo.opt < 2 or lo.no_sse { return ScalarLoop; }
   let ce = match cond { Some(x) => x, None => return ScalarLoop };
   if let Some(plan) = vec::byte_store(lo.env, init, ce, step, body, lo.taken) {
@@ -2280,7 +2289,7 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
   let unsigned = is_unsigned_int(integer_storage(lo.env, ty));
   let wide = type_size(lo.env, ty) == 8;
   if not wide and not lo.local_is_wide[index] { return ScalarLoop; }
-  // Only signed int and size_t loops have reduction and shortcut proofs.
+  // Reductions and shortcuts require signed int or full-width unsigned counters.
   let stores_only = post or (unsigned and not wide) or (not unsigned and wide);
   let p = match vec::analyze(lo.env, index, unsigned, wide, ce, body, lo.taken) {
     Some(plan) => plan
@@ -2303,10 +2312,9 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
   let start = vector_pointer(lo, index);
   let limit = be::addi(u, lower_expr(lo, p.bound), if p.inclusive { 1 } else { 0 });
   let remaining = be::op2(u, OP_SUB, T_I64, limit, start, 0, 0);
-  // A do-while always runs the original body at least once. Reserve
-  // its last iteration, even when the length is a whole vector group.
-  let last = if post { 1 } else { 0 };
-  var ok = has_iterations(lo, start, limit, remaining, lanes + last, unsigned);
+  let half_group = p.indexed and group == 64;
+  let minimum = if half_group { 8 } else { lanes };
+  var ok = has_iterations(lo, start, limit, remaining, minimum, unsigned);
   if wide and not unsigned {
     // An empty signed 64-bit range can have a positive wrapped length.
     let ordered = be::op2(u, OP_ICMP, T_I64, limit, start, P_SGE, 0);
@@ -2324,13 +2332,10 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
   }
   // The folded value of a fill no longer reads a source stream.
   let fill = p.words and not p.indexed and not reduction and vec::invariant_word(p.expression);
-  if not reduction and not fill {
-    // The only unsafe dependence is a store followed by a read of its
-    // address in the same group. Equal bases are pointwise operations.
+  if not reduction and not fill and not p.indexed {
     let dest = vector_pointer(lo, p.dest);
     for id in p.sources {
-      let distance = be::op2(u, OP_SUB, T_I64, dest, vector_pointer(lo, id), 0, 0);
-      let safe = be::op2(u, OP_ICMP, T_I64, be::addi(u, distance, -1), be::iconst(u, group - 1), P_UGE, 0);
+      let safe = independent_stream(lo, dest, id, group);
       ok = be::op2(u, OP_AND, T_I64, ok, safe, 0, 0);
     }
   }
@@ -2371,8 +2376,7 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
       be::def_var(u, sums[i], identity);
     }
   }
-  let span = if post { be::addi(u, remaining, -1) } else { remaining };
-  let size = be::op2(u, OP_AND, T_I64, span, be::iconst(u, 0 - lanes), 0, 0);
+  let size = be::op2(u, OP_AND, T_I64, remaining, be::iconst(u, 0 - lanes), 0, 0);
   let end = be::op2(u, OP_ADD, T_I64, start, size, 0, 0);
   be::def_var(u, iter, start);
   var guarded = false;
@@ -2386,6 +2390,16 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
     let pre = be::new_block(u);
     be::condbr(u, ok, pre, tail);
     be::set_block(u, pre);
+    // Short ranges need no alias checks.
+    if len(p.sources) > 0 {
+      let dest = vector_pointer(lo, p.dest);
+      for id in p.sources {
+        let safe = independent_stream(lo, dest, id, group);
+        let passed = be::new_block(u);
+        be::condbr(u, safe, passed, tail);
+        be::set_block(u, passed);
+      }
+    }
     let bits = be::op1(u, OP_BITCAST, T_F32, start, 0, 0);
     let base = be::op1(u, OP_VSPLAT32, T_V128, bits, 0, 0);
     for k in 0..(group / 16) {
@@ -2395,7 +2409,10 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
       be::def_var(u, v, be::op2(u, OP_VADD32, T_V128, base, pattern, 0, 0));
     }
     stride = word_vector(lo, lanes);
-    be::br(u, head);
+    if half_group {
+      let full = be::op2(u, OP_ICMP, T_I64, size, be::iconst(u, 0), P_NE, 0);
+      be::condbr(u, full, head, done);
+    } else { be::br(u, head); }
   } else if let Some(g) = gate {
     // The alias check covers every source used by either version.
     // Both leave the original scalar remainder to process the tail.
@@ -2511,8 +2528,28 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
     let result = extend_int_val(lo, updated, lo.cur_fn.locals[p.dest].ty);
     be::store_mem(u, lo.local_slots[p.dest], result, 0, 8, false);
   }
-  be::store_mem(u, lo.local_slots[index], end, 0, 8, false);
-  be::br(u, tail);
+  var processed = end;
+  if half_group {
+    // The first two index vectors now hold exactly the next eight positions.
+    // A partial group reuses them without another splat or induction loop.
+    let count = be::op2(u, OP_AND, T_I64, remaining, be::iconst(u, 8), 0, 0);
+    let eight = be::new_block(u);
+    let finish = be::new_block(u);
+    be::condbr(u, count, eight, finish);
+    be::set_block(u, eight);
+    let off = be::op2(u, OP_MUL, T_I64, end, be::iconst(u, 4), 0, 0);
+    vector_stores(lo, p, p.expression, off, 32, -1, indices, -1);
+    be::br(u, finish);
+    be::set_block(u, finish);
+    processed = be::op2(u, OP_ADD, T_I64, end, count, 0, 0);
+  }
+  be::store_mem(u, lo.local_slots[index], processed, 0, 8, false);
+  // Only a completed group can bypass the post-test loop. If the
+  // guard failed, the scalar body still runs at least once.
+  if post {
+    let complete = be::op2(u, OP_ICMP, T_I64, processed, limit, P_EQ, 0);
+    be::condbr(u, complete, post_exit, tail);
+  } else { be::br(u, tail); }
   be::set_block(u, tail);
   VectorPrefix
 }
@@ -2520,11 +2557,11 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
 // A single statement followed by a separate increment has the same
 // induction variable as the corresponding for loop. Leave the scalar
 // loop unchanged for short inputs, overlapping streams and the tail.
-fn vector_while(lo: Lowerer, cond: Expr, body: Stmt, post: bool) -> bool {
+fn vector_while(lo: Lowerer, cond: Expr, body: Stmt, post_exit: i64) -> bool {
   if not lo.env.vectorize_loops { return false; }
   let items = match body { SBlock(ss, _) if len(ss) == 2 => ss, _ => return false };
   let inc = match items[1] { SExpr(e, _) => e, _ => return false };
-  match vector_prefix(lo, None, Some(cond), Some(inc), items[0], post) {
+  match vector_prefix(lo, None, Some(cond), Some(inc), items[0], post_exit) {
     CompleteLoop => true
     _ => false
   }
@@ -3023,7 +3060,7 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
     }
     SWhile(cond, body, _) => {
       if be::terminated?(u) { return; }
-      if vector_while(lo, cond, body, false) { return; }
+      if vector_while(lo, cond, body, -1) { return; }
       countdown_prefix(lo, cond, body);
       let b_head = be::new_block(u);
       let b_body = be::new_block(u);
@@ -3047,10 +3084,10 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
     }
     SDoWhile(body, cond, _) => {
       if be::terminated?(u) { return; }
-      if vector_while(lo, cond, body, true) { return; }
       let b_body = be::new_block(u);
       let b_cond = be::new_block(u);
       let b_exit = be::new_block(u);
+      if vector_while(lo, cond, body, b_exit) { return; }
       be::br(u, b_body);
       lo.break_stack.push(b_exit);
       lo.cont_stack.push(b_cond);
@@ -3071,7 +3108,7 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
     SFor(init, cond, step, body, _) => {
       if be::terminated?(u) { return; }
       if lo.env.unroll_loops and try_fixed_for(lo, init, cond, step, body) { return; }
-      let coverage = if lo.env.vectorize_loops { vector_prefix(lo, init, cond, step, body, false) } else { ScalarLoop };
+      let coverage = if lo.env.vectorize_loops { vector_prefix(lo, init, cond, step, body, -1) } else { ScalarLoop };
       match coverage {
         CompleteLoop => { return; }
         VectorPrefix => {}

@@ -20,6 +20,7 @@ from user_counters import parse_counters, perf_command
 
 ROOT = Path(__file__).resolve().parents[1] / "benchmarks" / "small"
 DISPATCH = {"for": [], "while": ["-DWHILE"], "goto": ["-DTHREADED"]}
+INDEX = {"word": [], "wide": ["-DWIDE"]}
 PARSE = {"checked": [], "local": ["-DLOCAL"], "trusted": ["-DTRUSTED"]}
 CASES = {
     "return": {"assigned": [], "initialized": ["-DINIT"], "direct": ["-DDIRECT"]},
@@ -30,7 +31,10 @@ CASES = {
     "sum": {"index": [], "countdown": ["-DCOUNTDOWN"], "end": ["-DLIMIT"]},
     "columns": {"four": [], "skip": ["-DSKIP"], "one": ["-DONE"]},
     "heap": {"selected": [], "direct": ["-DDIRECT"]},
-    "index": {"word": [], "wide": ["-DWIDE"]},
+    "index": INDEX,
+    "index-short": INDEX,
+    "index-exact": INDEX,
+    "index-tiny": INDEX,
     "parse": PARSE,
     "parse-short": PARSE,
     "parse-medium": PARSE,
@@ -40,6 +44,9 @@ CASES = {
 }
 DRIVERS = {
     "mixed": ("dispatch", ["-DMIXED"]),
+    "index-short": ("index", ["-DSHORT"]),
+    "index-exact": ("index", ["-DEXACT"]),
+    "index-tiny": ("index", ["-DTINY"]),
     "parse-short": ("parse", ["-DSHORT"]),
     "parse-medium": ("parse", ["-DMEDIUM"]),
     "parse-long": ("parse", ["-DLONG"]),
