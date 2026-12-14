@@ -142,6 +142,24 @@ KEEP void discarded(unsigned *out, const unsigned *x, const unsigned *y, size_t 
                | ((x[i] + 0xffff0002u * y[i]) & 0xaaaau);
 }
 
+KEEP void predicates(unsigned *out, const unsigned *x, const unsigned *y,
+                     unsigned m, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        out[i] = (unsigned)(x[i] * (unsigned)(y[i] < x[i]) == y[i])
+               | ((unsigned)((y[i] >> 31) < (unsigned)(y[i] < 3863205502u)) << 1)
+               | (((unsigned)(x[i] == 7) & (unsigned)(m <= x[i])) << 2)
+               | (((unsigned)(x[i] != 3) | (unsigned)(x[i] < m)) << 3)
+               | ((unsigned)((x[i] >> 1) < (unsigned)(y[i] < 1u)) << 4)
+               | ((unsigned)(x[i] * (unsigned)(y[i] < x[i]) == m) << 5);
+}
+
+KEEP void shift_runs(unsigned *out, const unsigned *x, const unsigned *y, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        out[i] = (((x[i] >> 6) << 30) >> 26)
+               | ((unsigned)((unsigned)(y[i] << 8) >> 12) << 10)
+               | (((x[i] << 13) >> 31) >> 1);
+}
+
 int main(void) {
     static const unsigned zeros[80] = {0};
     const unsigned edge[] = {0, 1, 2, 3, 7, 0x7fffffffu, 0x80000000u, ~1u, ~0u};
@@ -153,6 +171,11 @@ int main(void) {
     }
     for (size_t n = 0; n <= 77; ++n) {
         out[n] = 123;
+        shift_runs(out, x, y, n);
+        if (out[n] != 123) return 23;
+        for (size_t i = 0; i < n; ++i)
+            if (out[i] != (((a[i] & 0xc0u) >> 2) | ((b[i] & 0xfffff0u) << 6)))
+                return 24;
         discarded(out, x, y, n);
         if (out[n] != 123) return 21;
         for (size_t i = 0; i < n; ++i) {
@@ -178,6 +201,15 @@ int main(void) {
         for (unsigned j = 0; j < 9; ++j) {
             unsigned m = edge[j], sum = 9, fold = m, scaled = 0, flags = 0, count = m;
             out[n] = 123;
+            predicates(out, x, y, m, n);
+            if (out[n] != 123) return 25;
+            for (size_t i = 0; i < n; ++i) {
+                unsigned v = a[i], w = b[i];
+                unsigned expected = ((v | w) == 0) + 2u * (w < 0x80000000u)
+                                  + 4u * (v == 7 && m <= 7) + 8u * (v != 3 || 3 < m)
+                                  + 16u * (v < 2 && !w) + 32u * ((w < v ? v : 0u) == m);
+                if (out[i] != expected) return 26;
+            }
             subsets(out, x, y, m, n);
             if (out[n] != 123) return 1;
             for (size_t i = 0; i < n; ++i) {

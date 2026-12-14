@@ -1169,7 +1169,7 @@ both required and possible bits through unsigned arithmetic and combines
 comparisons of the same operands. It bounds the depth of each query.
 On x86-64 a product shifted left by at least 16 only needs the low
 halfword of each 32-bit product. The backend uses `pmullw` when no other
-use needs the full product. Run `z3 tools/word_facts.smt2` for thirteen
+use needs the full product. Run `z3 tools/word_facts.smt2` for eighteen
 bit-vector checks. All should print `unsat`. The cross-target checker
 below tests generated code, including the scalar tails and whole arrays.
 
@@ -1213,6 +1213,31 @@ changed case in those two groups got faster in the replay. The original
 case at 953015 went from 3.094× to 0.995×. On 65,536 expression loops,
 32,768 pressure loops and 32,768 sums, all 84 inputs per loop matched
 the reference on x86-64, i386 and Arm64.
+
+### Which operands still affect a comparison?
+
+The reductions in `tools/mask_cases.json` include these examples. All
+operands are unsigned 32-bit words. Each comparison gives zero or one.
+
+* In seed 772941, `x * (y < x) == y` cannot be true when `y < x`.
+  Otherwise it needs `y == 0` and `x <= y`. A single test of
+  `(x | y) == 0` covers both conditions.
+* In seed 773552, `(y >> 31) < (y < 3863205502u)` requires a clear top
+  bit. Every such word already satisfies the second comparison.
+* In seed 772969, `(x == k) & (seed == x)` can compare the invariant
+  `seed` against `k` once. When `x != k`, that result is irrelevant.
+* In seed 772213, `((x >> 6) << 30) >> 26` moves the surviving bits
+  right by two. Only input bits six and seven reach the result.
+
+The generator exercises all comparison orders and both sides of
+power-of-two boundaries, including pairs that use different inputs.
+
+```sh
+python3 tools/check_word_loops.py --family fixed --cases 7680 --i386 --arm64 "$SYSROOT"
+python3 tools/check_word_loops.py --family gated --cases 1728 --i386 --arm64 "$SYSROOT"
+python3 tools/check_word_loops.py --family shift-tests --cases 10416 --i386 --arm64 "$SYSROOT"
+python3 tools/check_word_loops.py --family shift-runs --cases 32768 --i386 --arm64 "$SYSROOT"
+```
 
 ### Check correctness on a larger sample
 

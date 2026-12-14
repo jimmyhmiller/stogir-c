@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Check unsigned loops, including pairs of comparisons and adjacent bounds."""
+"""Check generated unsigned loops and targeted word simplifications."""
+import random
 from functools import partial
 from itertools import product
 
@@ -17,11 +18,61 @@ PAIRS = tuple(product(TESTS, TESTS, OUTER, (False, True),
 BOUNDS = tuple(product(TESTS, TESTS, OUTER + ("&&", "||"),
                        (0, 7, 0x7fffffff, 0xfffffffd),
                        ((0, 1), (1, 0), (0, 2), (2, 0), (0, 3), (3, 0))))
+GATED = tuple(product(TESTS, TESTS, (False, True), (False, True), (False, True),
+                      ("y[i]", "seed", "0u", "1u", "x[i]", "(y[i] + 1u)")))
 DEMAND = tuple(product(range(1, 32), ("+", "-", "*", "^", "&", "|"),
                        (0, 1, 2, 3, -1), (False, True), (False, True)))
+SHIFT_TESTS = tuple(product(range(1, 32), TESTS, (False, True), (False, True),
+                            (None, -2, -1, 0, 1, 2, 0xffffffff), (False, True)))
+FIXED = tuple(product(("==", "!="), TESTS, ("&", "*", "|", "^"),
+                      (False, True), (False, True), (False, True),
+                      (0, 1, 0x7fffffff, 0x80000000, 0xffffffff),
+                      ("seed", "(seed + 1u)", "x[i]", "y[i]")))
 
 
 def kernel(seed, family):
+    if family == "fixed":
+        eq, cmp, op, flip, swap, reverse, n, rhs = FIXED[seed % len(FIXED)]
+        a, b = (f"{n}u", "x[i]") if flip else ("x[i]", f"{n}u")
+        guard = f"(uint32_t)({a} {eq} {b})"
+        a, b = (rhs, "x[i]") if swap else ("x[i]", rhs)
+        test = f"(uint32_t)({a} {cmp} {b})"
+        x, y = (test, guard) if reverse else (guard, test)
+        return Kernel("map", f"({x} {op} {y})")
+    if family == "shift-runs":
+        rng = random.Random(seed)
+        x = rng.choice(("x[i]", "y[i]", "(x[i] + seed)", "(x[i] | y[i])",
+                        "(x[i] ^ 0x739abffdu)", "(uint32_t)(x[i] < y[i])"))
+        for _ in range(rng.randint(2, 8)):
+            op = rng.choice(("<<", ">>"))
+            k = rng.choice((0, 1, 2, 3, 4, 7, 8, 15, 16, 30, 31, rng.randrange(32)))
+            x = f"((uint32_t){x} {op} {k}u)"
+        if seed & 1:
+            x = f"({x} & {rng.getrandbits(32)}u)"
+        return Kernel("map", x)
+    if family == "shift-tests":
+        k, op, swap, reverse, delta, same = SHIFT_TESTS[seed % len(SHIFT_TESTS)]
+        if delta is None:
+            n = 0
+        elif delta == 0xffffffff:
+            n = delta
+        else:
+            n = (1 << k) + delta
+        x = "x[i]" if same else "y[i]"
+        a, b = (f"{n}u", x) if swap else (x, f"{n}u")
+        test = f"(uint32_t)({a} {op} {b})"
+        other = f"(x[i] >> {k}u)"
+        expr = f"({test} > {other})" if reverse else f"({other} < {test})"
+        return Kernel("map", f"(uint32_t){expr}")
+    if family == "gated":
+        a, b, swap, flip, reverse, rhs = GATED[seed % len(GATED)]
+        # Include a different operand on one side to catch invalid folds.
+        guard = "y[i]" if rhs == "(y[i] + 1u)" else rhs
+        x, y = (guard, "x[i]") if swap else ("x[i]", guard)
+        test = f"(uint32_t)({x} {a} {y})"
+        value = f"({test} * x[i])" if flip else f"(x[i] * {test})"
+        left, right = (rhs, value) if reverse else (value, rhs)
+        return Kernel("map", f"(uint32_t)({left} {b} {right})")
     if family == "demand":
         k, op, delta, swap, mask = DEMAND[seed % len(DEMAND)]
         c = ((1 << (32 - k)) + delta) & 0xffffffff
@@ -106,7 +157,8 @@ def check(work, seeds, clang, targets, family="expressions"):
 
 def main():
     check_batches.run(__doc__, check, "loops", len(SEEDS) * len(SIZES),
-                      families=("expressions", "pressure", "sums", "comparisons", "bounds", "demand"))
+                      families=("expressions", "pressure", "sums", "comparisons", "bounds",
+                                "demand", "fixed", "gated", "shift-tests", "shift-runs"))
 
 
 if __name__ == "__main__":

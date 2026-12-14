@@ -98,3 +98,78 @@
                                  (bvmul ((_ extract 15 0) a) ((_ extract 15 0) b))) n)))
 (check-sat)
 (pop)
+
+; Unsigned arithmetic only uses bits up to the highest observed bit.
+; A low prefix is a mask of the form 2^n - 1, including all ones.
+(declare-const prefix W)
+(push)
+(assert (= (bvand prefix (bvadd prefix #x00000001)) #x00000000))
+(define-fun keep ((x W)) W (bvand x prefix))
+(assert (or (distinct (keep (bvadd a b)) (keep (bvadd a (keep b))))
+            (distinct (keep (bvsub a b)) (keep (bvsub a (keep b))))
+            ; The omitted contribution is a times the high part of b.
+            (distinct (keep (bvmul a (bvand b (bvnot prefix)))) #x00000000)))
+(check-sat)
+(pop)
+
+; The comparison mask has one bit for each possible ordering of x and y.
+(define-sort Orders () (_ BitVec 3))
+(define-fun order ((x W) (y W)) Orders
+  (ite (bvult x y) #b001 (ite (= x y) #b010 #b100)))
+(define-fun accepts ((m Orders) (x W) (y W)) Bool
+  (distinct (bvand m (order x y)) #b000))
+(declare-const inner Orders)
+(declare-const outer Orders)
+
+; For a comparison gated by equality, substitute the fixed value in
+; the second comparison only when its result can affect the expression.
+(push)
+(assert (or (distinct (and (= a c) (accepts inner a b))
+                      (and (= a c) (accepts inner c b)))
+            (distinct (or (distinct a c) (accepts inner a b))
+                      (or (distinct a c) (accepts inner c b)))))
+(check-sat)
+(pop)
+
+; When the guard is false, the product is zero. Zero compares less
+; than a positive b and equal to b when b is zero. The second case
+; cannot have a < b. Check the table and every emitted shortcut.
+(define-fun gated () Bool (accepts outer (ite (accepts inner a b) a #x00000000) b))
+(define-fun rows ((whenFalse Orders)) Orders
+  (bvor (bvand inner outer)
+        (ite (= (bvand outer whenFalse) #b000) #b000 (bvnot inner))))
+(define-fun positive () Orders (rows #b001))
+(define-fun zero () Orders (bvand (rows #b010) #b110))
+(define-fun bothZero () Bool (= (bvor a b) #x00000000))
+(push)
+(assert (distinct gated (accepts (ite (= b #x00000000) zero positive) a b)))
+(check-sat)
+(pop)
+(push)
+(assert (or
+  (and (= (bvand positive #b110) zero) (distinct gated (accepts positive a b)))
+  (and (= positive #b000) (= zero #b110) (distinct gated (= b #x00000000)))
+  (and (= positive #b111) (= zero #b000) (distinct gated (distinct b #x00000000)))
+  (and (= positive #b000) (= zero #b010) (distinct gated bothZero))
+  (and (= positive #b111) (= zero #b100) (= gated bothZero))))
+(check-sat)
+(pop)
+
+; A shifted word is below a predicate only if the word is below 2^n.
+; Check each simplification against the original comparison.
+(define-fun orders ((lo W) (hi W) (v W)) Orders
+  (bvor (ite (bvult lo v) #b001 #b000)
+        (ite (and (bvule lo v) (bvule v hi)) #b010 #b000)
+        (ite (bvugt hi v) #b100 #b000)))
+(define-fun limit () W (bvshl #x00000001 n))
+(define-fun small () Orders (orders #x00000000 (bvsub limit #x00000001) b))
+(define-fun large () Orders (orders limit #xffffffff b))
+(define-fun shifted () Bool (bvult (bvlshr a n) (bit (accepts inner a b))))
+(push)
+(assert (bvult n #x00000020))
+(assert (or
+  (and (= (bvand inner small) #b000) shifted)
+  (and (= (bvand inner small) small) (distinct shifted (= (bvlshr a n) #x00000000)))
+  (and (= (bvand inner large) #b000) (distinct shifted (accepts inner a b)))))
+(check-sat)
+(pop)

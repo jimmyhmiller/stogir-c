@@ -351,6 +351,31 @@ fn test_at(env: TypeEnv, p: Plan, op: i64, a: Expr, b: Expr, x: Expr, n: i64, ta
   -1
 }
 
+// Possible results of comparing a word in [lo, hi] to n, in the
+// same order as outcomes. Both ends are inclusive.
+fn interval_orders(lo: i64, hi: i64, n: i64) -> i64 {
+  (if lo < n { 1 } else { 0 }) | (if lo <= n and n <= hi { 2 } else { 0 }) | (if hi > n { 4 } else { 0 })
+}
+
+// (v >> k) < test(v) needs both v < 2^k and a true test.
+// Keep just the predicate that determines the intersection, if any.
+fn shifted_test(p: Plan, x: Expr, y: Expr, op: i64, a: Expr, b: Expr, taken: List[bool], ln: i64) -> Option[Expr] {
+  if let EBin(sh, v, count, _, _) = x {
+    if sh != BIN_SHR or shift_count(count) <= 0 { return None; }
+    let reverse = literal(a) >= 0;
+    let n = if reverse { literal(a) } else { literal(b) };
+    let arg = if reverse { b } else { a };
+    if n < 0 or not same_word(p, v, arg, taken) { return None; }
+    let limit = 1 << shift_count(count);
+    let m = outcomes(op, reverse);
+    let small = interval_orders(0, limit - 1, n);
+    if (m & small) == 0 { return Some(EInt(0, TyUInt, ln)); }
+    if (m & small) == small { return Some(equal_word(BIN_EQ, x, 0, TyInt, ln)); }
+    if (m & interval_orders(limit, 4294967295, n)) == 0 { return Some(y); }
+  }
+  None
+}
+
 // A nonzero word strictly decreases on an unsigned right shift.
 // Doubling a word makes it smaller exactly when the top bit is set.
 // An unsigned word can be below a comparison result only at zero.
@@ -373,6 +398,7 @@ fn below(env: TypeEnv, p: Plan, x: Expr, y: Expr, taken: List[bool], ln: i64) ->
   }
   if let EBin(op, a, b, _, _) = y {
     if comparison(y) {
+      if let Some(v) = shifted_test(p, x, y, op, a, b, taken, ln) { return Some(v); }
       let k = test_at(env, p, op, a, b, x, 0, taken);
       if k == 0 { return Some(EInt(0, TyUInt, ln)); }
       if k == 1 { return Some(equal_word(BIN_EQ, x, 0, TyInt, ln)); }
@@ -454,6 +480,63 @@ fn shift_boundary(m: i64, k: i64, delta: i64) -> i64 {
   -1
 }
 
+fn order_test(m: i64, a: Expr, b: Expr, ln: i64) -> Expr {
+  if m == 0 or m == 7 { return EInt(m & 1, TyUInt, ln); }
+  let op = match m { 1 => BIN_LT, 2 => BIN_EQ, 3 => BIN_LE, 4 => BIN_GT, 5 => BIN_NE, _ => BIN_GE };
+  EBin(op, a, b, TyInt, ln)
+}
+
+// Compare x * (x R y) with y. When R holds the product is x.
+// Otherwise compare zero with y. For positive y this gives <, and
+// for y == 0 it gives =. Unsigned x cannot be smaller than zero.
+fn gated_test(p: Plan, op: i64, product: Expr, y: Expr, reverse: bool, taken: List[bool], ln: i64) -> Option[Expr] {
+  if let EBin(mul, lhs, rhs, _, _) = product {
+    if mul != BIN_MUL { return None; }
+    let left = comparison(lhs);
+    let test = if left { lhs } else { rhs };
+    let x = if left { rhs } else { lhs };
+    if not comparison(test) { return None; }
+    if let EBin(cmp, a, b, _, _) = test {
+      let swap = same_word(p, x, b, taken) and same_word(p, y, a, taken);
+      if not swap and not (same_word(p, x, a, taken) and same_word(p, y, b, taken)) { return None; }
+      let guard = outcomes(cmp, swap);
+      let outer = outcomes(op, reverse);
+      let yes = outer & guard;
+      let positive = if (outer & 1) != 0 { yes | (7 ^ guard) } else { yes };
+      let zero = (if (outer & 2) != 0 { yes | (7 ^ guard) } else { yes }) & 6;
+      if (positive & 6) == zero { return Some(order_test(positive, x, y, ln)); }
+      // When y == 0, equality also requires x == 0.
+      if positive == 0 or positive == 7 {
+        let eq = positive == 0;
+        let cmp0 = if eq { BIN_EQ } else { BIN_NE };
+        if zero == 0 or zero == 6 { return Some(equal_word(cmp0, y, 0, TyInt, ln)); }
+        if (eq and zero == 2) or (not eq and zero == 4) {
+          return Some(equal_word(cmp0, EBin(BIN_BOR, x, y, TyUInt, ln), 0, TyInt, ln));
+        }
+      }
+    }
+  }
+  None
+}
+
+// (x == n) & test(x, seed) can use test(n, seed) for the whole
+// loop. With OR, the test matters only when x != n is false.
+fn fixed_test(p: Plan, op: i64, guard: Expr, test: Expr, taken: List[bool], ln: i64) -> Option[Expr] {
+  if let EBin(eq, x, n, _, _) = guard {
+    let needs_equal = op == BIN_BAND or op == BIN_MUL;
+    if not ((eq == BIN_EQ and needs_equal) or (eq == BIN_NE and op == BIN_BOR)) { return None; }
+    if literal(n) < 0 or invariant_tree(x, 6) { return None; }
+    if let EBin(cmp, a, b, ty, line) = test {
+      let swap = same_word(p, x, b, taken);
+      if not swap and not same_word(p, x, a, taken) { return None; }
+      if not invariant_tree(if swap { a } else { b }, 6) { return None; }
+      let fixed = if swap { EBin(cmp, a, n, ty, line) } else { EBin(cmp, n, b, ty, line) };
+      return Some(EBin(op, guard, fixed, TyUInt, ln));
+    }
+  }
+  None
+}
+
 fn combine_tests(p: Plan, op: i64, x: Expr, y: Expr, taken: List[bool], ln: i64) -> Option[Expr] {
   if let EBin(left, a, b, _, _) = x {
     if let EBin(right, c, d, _, _) = y {
@@ -489,8 +572,7 @@ fn combine_tests(p: Plan, op: i64, x: Expr, y: Expr, taken: List[bool], ln: i64)
       if result == 0 or result == 7 { return Some(EInt(result & 1, TyUInt, ln)); }
       if result == m { return Some(x); }
       if result == n { return Some(y); }
-      let test = match result { 1 => BIN_LT, 2 => BIN_EQ, 3 => BIN_LE, 4 => BIN_GT, 5 => BIN_NE, _ => BIN_GE };
-      return Some(EBin(test, a, pivot, TyInt, ln));
+      return Some(order_test(result, a, pivot, ln));
     }
   }
   None
@@ -499,6 +581,8 @@ fn combine_tests(p: Plan, op: i64, x: Expr, y: Expr, taken: List[bool], ln: i64)
 // All surviving comparisons order unsigned operands and yield int 0 or 1.
 fn compare_word(env: TypeEnv, p: Plan, op: i64, x: Expr, y: Expr, taken: List[bool], ln: i64) -> Expr {
   let ty = TyInt;
+  if let Some(t) = gated_test(p, op, x, y, false, taken, ln) { return t; }
+  if let Some(t) = gated_test(p, op, y, x, true, taken, ln) { return t; }
   let a_bits = word_bits(x);
   let b_bits = word_bits(y);
   if op == BIN_EQ or op == BIN_NE {
@@ -639,6 +723,44 @@ fn cancel_word(p: Plan, op: i64, x: Expr, y: Expr, taken: List[bool], ln: i64) -
   EBin(op, x, y, TyUInt, ln)
 }
 
+// Follow the observed bits back through a sequence of logical shifts.
+// Surviving bits all move by the same distance. A final mask accounts
+// for bits that were shifted out before the direction changed.
+fn shift_run(env: TypeEnv, p: Plan, e: Expr, taken: List[bool], want: i64, ln: i64) -> Option[Expr] {
+  var src = e;
+  var need = want;
+  var distance = 0;
+  var steps = 0;
+  loop {
+    match src {
+      // word_expr permits casts to uint32_t that preserve all 32 bits.
+      ECast(x, _, _) => { src = x; }
+      EBin(op, x, y, _, _) if op == BIN_SHL or op == BIN_SHR => {
+        let k = shift_count(y);
+        if op == BIN_SHL {
+          need = need >> k;
+          distance += k;
+        } else {
+          need = (need << k) & 4294967295;
+          distance -= k;
+        }
+        if need == 0 { return Some(EInt(0, TyUInt, ln)); }
+        steps += 1;
+        src = x;
+      }
+      _ => break
+    }
+  }
+  if steps < 3 { return None; }
+  let x = fold_bits(env, p, src, taken, need);
+  let mask = if distance >= 0 { (need << distance) & 4294967295 } else { need >> (0 - distance) };
+  let shifted = if distance > 0 { EBin(BIN_SHL, x, EInt(distance, TyInt, ln), TyUInt, ln) }
+    else if distance < 0 { EBin(BIN_SHR, x, EInt(0 - distance, TyInt, ln), TyUInt, ln) }
+    else { x };
+  if (possible_bits(shifted) & want & (4294967295 ^ mask)) == 0 { return Some(shifted); }
+  Some(EBin(BIN_BAND, shifted, EInt(mask, TyUInt, ln), TyUInt, ln))
+}
+
 // The parent observes only the bits in want. Propagate that mask through
 // shifts, bitwise operators and arithmetic. Only comparisons may depend
 // on all bits of either input.
@@ -651,6 +773,9 @@ fn fold_bits(env: TypeEnv, p: Plan, e: Expr, taken: List[bool], want: i64) -> Ex
     EInt(n, _, ln) => EInt(n & want, TyUInt, ln)
     ECast(x, _, _) => fold_bits(env, p, x, taken, want)
     EBin(op, a, b, ty, ln) => {
+      if op == BIN_SHL or op == BIN_SHR {
+        if let Some(v) = shift_run(env, p, e, taken, want, ln) { return v; }
+      }
       let bitwise = op == BIN_BAND or op == BIN_BOR or op == BIN_BXOR;
       let need = if op == BIN_SHL { want >> shift_count(b) }
                  else if op == BIN_SHR { (want << shift_count(b)) & 4294967295 }
@@ -678,6 +803,10 @@ fn fold_bits(env: TypeEnv, p: Plan, e: Expr, taken: List[bool], want: i64) -> Ex
       }
       if (cmp or bitwise or op == BIN_MUL) and comparison(x) and comparison(y) {
         if let Some(v) = combine_tests(p, op, x, y, taken, ln) { return v; }
+        if op == BIN_BAND or op == BIN_BOR or op == BIN_MUL {
+          if let Some(v) = fixed_test(p, op, x, y, taken, ln) { return v; }
+          if let Some(v) = fixed_test(p, op, y, x, taken, ln) { return v; }
+        }
       }
       if cmp { return compare_word(env, p, op, x, y, taken, ln); }
       if bitwise and (l >= 0 or r >= 0) {
