@@ -279,7 +279,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
   if tu.env.code_bits == 64 and (tu.env.branch_thunk != 0 or tu.env.return_thunk) {
     be::keep_control(u);
   }
-  let fn_defs = Map[Text, FuncDef]();
+  let fn_defs = tu.fn_defs;
   for f in tu.funcs {
     if f.has_body {
       fn_defs.put(f.name, f);
@@ -1827,29 +1827,56 @@ fn simple_fill(body: Stmt) -> bool {
   }
 }
 
+// A direct call with fixed arguments can expose a short, constant
+// trip count after inlining. Do not trust a mutable or escaped bound.
+fn inline_bound(lo: Lowerer, e: Expr) -> i64 {
+  match e {
+    EInt(n, TyInt, _) => n
+    EVar(_, id, false, false, false, t, _) if lo.in_inline and is_integer(t)
+          and id >= 0 and id < len(lo.taken) and not lo.taken[id] and not lo.written[id]
+          and not is_volatile_ty(t) and not is_atomic_object_ty(t) and lo.inline_args.has?(id) => {
+      let v = kconst::eval_const(lo.env, substitute_args(lo, e));
+      if v.ok and not v.is_float and not v.is_addr { v.iv } else { -1 }
+    }
+    _ => -1
+  }
+}
+
+fn short_step(lo: Lowerer, s: Stmt) -> bool {
+  match s {
+    SBlock(ss, _) if len(ss) == 1 => short_step(lo, ss[0])
+    SExpr(ECall(EVar(name, _, true, true, _, _, _), _, _, _), _) => {
+      let f = match lo.fn_defs.find(name) { Some(defined) => defined, None => return false };
+      force_inline(lo.tu, f) and inline_cost(lo.tu, f) <= 2 * INLINE_FREQUENT_LIMIT
+    }
+    _ => false
+  }
+}
+
 // Full unrolling makes a small constant range visible to inlined code.
 // Retain the initializer, each step and the final counter value.
 fn try_fixed_for(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Option[Expr], body: Stmt) -> bool {
   if lo.opt < 2 { return false; }
   let limit = match cond {
-    Some(EBin(8, _, EInt(n, TyInt, _), _, _)) if n > 0 and n <= 16 => n
+    Some(EBin(8, _, rhs, _, _)) => inline_bound(lo, rhs)
     _ => return false
   };
-  if limit > 4 and not simple_fill(body) { return false; }
+  if limit < 1 or limit > 16 { return false; }
+  if limit > 4 and not simple_fill(body) and (limit > 8 or not short_step(lo, body)) { return false; }
   let vid = safe_for_inc_vid(lo, cond, step, body);
   if vid < 0 or stmt_cost(body) > 12 or not fixed_body(body) { return false; }
   let first = match init { Some(x) => x, None => return false };
   let one = match first { SBlock(ss, _) if len(ss) == 1 => ss[0], _ => first };
-  match one {
-    SExpr(EAssign(EVar(_, id, false, false, false, _, _), EInt(0, _, _), _, _), _) if id == vid => {}
-    SLocalInit(id, _, items, true, _) if id == vid and len(items) == 1 => {
-      match items[0].expr { EInt(0, _, _) => {} _ => return false }
-    }
+  let start = match one {
+    SExpr(EAssign(EVar(_, id, false, false, false, _, _), EInt(n, _, _), _, _), _) if id == vid => n
+    SLocalInit(id, _, items, true, _) if id == vid and len(items) == 1 =>
+      match items[0].expr { EInt(n, _, _) => n, _ => return false }
     _ => return false
-  }
+  };
+  if start < 0 or start >= limit { return false; }
   let inc = match step { Some(x) => x, None => return false };
   lower_stmt(lo, first);
-  for _ in 0..limit {
+  for _ in start..limit {
     if be::terminated?(lo.u) { break; }
     lower_stmt(lo, body);
     if not be::terminated?(lo.u) { lower_expr(lo, inc); }

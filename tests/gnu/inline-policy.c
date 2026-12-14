@@ -18,6 +18,9 @@ unsigned many_calls(unsigned);
 unsigned lookup_calls(unsigned);
 unsigned taken_call(unsigned);
 unsigned shared_calls(unsigned);
+unsigned nested_calls(unsigned);
+unsigned repeated_calls(unsigned);
+unsigned nested_once(unsigned);
 unsigned alias_call(unsigned);
 unsigned other_name(unsigned);
 unsigned used_call(unsigned);
@@ -40,6 +43,10 @@ int main(void) {
     unsigned count = 0;
     if (config_call(&count) != 23 || count != 1) return 9;
     if (original_recurse(3) != 102 || original_accumulate(3) != 104) return 10;
+    if (nested_calls(x) != LONG(first) || nested_once(x) != first) return 12;
+    unsigned repeated = x;
+    for (int i = 0; i < 12; ++i) repeated = SIXTEEN(repeated);
+    if (repeated_calls(x) != repeated) return 13;
     for (unsigned i = 0; i < 64; i++) {
         unsigned v = i;
         for (int j = 0; j < 5; ++j)
@@ -134,6 +141,22 @@ unsigned taken_call(unsigned x) { return taken(x); }
 static unsigned shared(unsigned x) { return LONG(x); }
 static unsigned wrapper(unsigned x) { return shared(x); }
 unsigned shared_calls(unsigned x) { return wrapper(wrapper(x)); }
+
+// A small wrapper can hide a large mandatory expansion. Retain the
+// two reusable wrappers, while keeping the forced calls inlined.
+#define FORCE static inline __attribute__((always_inline))
+FORCE unsigned nested(unsigned x) { return required(x); }
+static unsigned big_wrapper(unsigned x) { return nested(x); }
+unsigned nested_calls(unsigned x) { return big_wrapper(big_wrapper(x)); }
+static unsigned one_wrapper(unsigned x) { return nested(x); }
+unsigned nested_once(unsigned x) { return one_wrapper(x); }
+
+// Even small mandatory callees add up through multiple layers.
+FORCE unsigned medium(unsigned x) { return SIXTEEN(x); }
+FORCE unsigned pair(unsigned x) { return medium(medium(x)); }
+static unsigned repeated(unsigned x) { return pair(pair(pair(x))); }
+unsigned repeated_calls(unsigned x) { return repeated(repeated(x)); }
+
 static unsigned aliasee(unsigned x) { return LONG(x); }
 unsigned other_name(unsigned) __attribute__((alias("aliasee")));
 unsigned alias_call(unsigned x) { return aliasee(x); }

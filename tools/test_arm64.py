@@ -60,7 +60,9 @@ def test_inlining(cc, ref, runner, opt):
         run(*cc, opt, *flags, "-fno-pie", "-c", src, "-o", "inline.o")
         run(*ref, "-no-pie", "-DDRIVER", src, "inline.o", "-o", "inline")
         run(*runner, "./inline")
-        expected = {"run": 3, "force_call": 0, "once_call": int(kept_once)}
+        expected = {"run": 3, "force_call": 0, "once_call": int(kept_once),
+                    "nested_calls": 2, "repeated_calls": 2, "nested_once": int(kept_once),
+                    "big_wrapper": 0, "repeated": 0}
         if opt == "-O2":
             # Inlining lookup introduces branches inside the wrapper.
             # Check for the private definition instead of counting jumps.
@@ -173,7 +175,8 @@ def main():
                             TESTS / "68_unsigned_streams.c", TESTS / "69_word_vectors.c",
                             TESTS / "70_unsigned_division.c", TESTS / "71_narrow_arithmetic.c",
                             TESTS / "72_membership.c", TESTS / "73_counted_loops.c",
-                            TESTS / "74_word_factors.c", TESTS / "76_word_masks.c"):
+                            TESTS / "74_word_factors.c", TESTS / "76_word_masks.c",
+                            TESTS / "77_inline_loops.c"):
                     run(*cc, opt, src, "-o", src.stem)
                     run(*runner, f"./{src.stem}")
                     print(f"PASS {opt} {src.name}")

@@ -327,7 +327,9 @@ def test_inlining(flags=()):
                 return False, f"FAIL inline {opt} expected {kept} out of line\n{r.stdout}{r.stderr}"
             if "forward" not in kept and "section_start" in symbols:
                 return False, f"FAIL inline {opt} retained unused section reference\n{r.stdout}"
-            expected = {"run": 3, "force_call": 0, "once_call": int("once" in kept)}
+            expected = {"run": 3, "force_call": 0, "once_call": int("once" in kept),
+                        "nested_calls": 2, "repeated_calls": 2, "nested_once": int("once" in kept),
+                        "big_wrapper": 0, "repeated": 0}
             if options[0] == "-O2":
                 expected.update(many_calls=6, taken_call=1,
                                 shared_calls=2, alias_call=1, used_call=1)
@@ -1128,7 +1130,7 @@ def test_i386_hosted():
                      "62_bitfield_width.c", "63_packed.c", "65_narrow_return.c",
                      "68_unsigned_streams.c", "69_word_vectors.c", "70_unsigned_division.c",
                      "71_narrow_arithmetic.c", "72_membership.c", "73_counted_loops.c",
-                     "74_word_factors.c", "76_word_masks.c"):
+                     "74_word_factors.c", "76_word_masks.c", "77_inline_loops.c"):
             ok, msg = test_single(os.path.join(TESTS_DIR, name), flags=flags)
             if not ok:
                 return False, "FAIL i386 " + msg

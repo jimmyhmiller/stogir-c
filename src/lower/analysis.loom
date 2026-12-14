@@ -294,6 +294,25 @@ fn diagnostic_call(tu: TransUnit, s: Stmt) -> bool {
   }
 }
 
+// Inlining a wrapper also duplicates the mandatory expansions it
+// contains. Charge their bodies to the wrapper, even through other
+// mandatory wrappers. This never changes the forced call's own policy.
+fn expansion_cost(tu: TransUnit, name: Text) -> i64 {
+  if tu.cost_depth >= 24 { return INLINE_HINT_LIMIT + 1; }
+  let f = match tu.fn_defs.find(name) { Some(def) => def, None => return 10 };
+  tu.cost_depth += 1;
+  let cost = inline_cost(tu, f);
+  tu.cost_depth -= 1;
+  // Never discount a truncated estimate back into the inline range.
+  if cost > INLINE_HINT_LIMIT { return cost; }
+  // Accessors and constant checks often fold into the arguments.
+  // Bound the discount both per expansion and across the whole wrapper.
+  var credit = if cost < INLINE_FREQUENT_LIMIT { cost } else { INLINE_FREQUENT_LIMIT };
+  if credit > tu.expansion_credit { credit = tu.expansion_credit; }
+  tu.expansion_credit -= credit;
+  cost - credit
+}
+
 // Count work in the expression tree. The number of statements misses
 // both large return expressions and calls hidden in macro expansions.
 // Stop once the largest discretionary limit is exceeded.
@@ -322,7 +341,7 @@ fn expression_cost(tu: TransUnit, e: Expr, left: i64) -> i64 {
       var k = match e {
         ECall(EVar(name, _, true, true, _, _, _), _, _, _) =>
           match tu.symbol_attrs.find(name) {
-            Some(a) if a.always_inline and not a.weak and not a.noinline => 0
+            Some(a) if a.always_inline and not a.weak and not a.noinline => expansion_cost(tu, name)
             _ => 10
           }
         ECall(callee, _, _, _) => 10 + expression_cost(tu, callee, left - 10)
@@ -397,15 +416,26 @@ fn body_cost(tu: TransUnit, s: Stmt, left: i64) -> i64 {
 // for the selected early return when only declarations precede it. Stop
 // looking at the first other statement, which might jump past the return.
 fn function_cost(tu: TransUnit, f: FuncDef, limit: i64) -> i64 {
+  let saved = tu.expansion_credit;
+  // Charge nested mandatory calls at full cost. Only the outer
+  // discretionary caller gets a discount for folding arguments.
+  tu.expansion_credit = if force_inline(tu, f) { 0 } else { 2 * INLINE_FREQUENT_LIMIT };
+  let cost = estimate_body(tu, f, limit);
+  tu.expansion_credit = saved;
+  cost
+}
+
+fn estimate_body(tu: TransUnit, f: FuncDef, limit: i64) -> i64 {
   if let SBlock(ss, _) = f.body {
     var k = 0;
-    for s in ss {
-      match s {
+    for i in 0..len(ss) {
+      match ss[i] {
         SLocalInit(_, _, items, _, _) => {
           k += init_cost(tu, items, limit - k);
           if k > limit { return k; }
+          continue;
         }
-        SEmpty(_) => {}
+        SEmpty(_) => continue
         SIf(c, y, n, _) => {
           let v = kconst::eval_const(tu.env, c);
           if v.ok and not v.is_addr {
@@ -414,11 +444,17 @@ fn function_cost(tu: TransUnit, f: FuncDef, limit: i64) -> i64 {
               if let SReturn(_, _) = ret { return k + body_cost(tu, ret, limit - k); }
             }
           }
-          break;
         }
-        _ => break
+        _ => {}
       }
+      // Finish the block without charging the initializer prefix twice.
+      for j in i..len(ss) {
+        k += body_cost(tu, ss[j], limit - k);
+        if k > limit { break; }
+      }
+      return k;
     }
+    return k;
   }
   body_cost(tu, f.body, limit)
 }
@@ -461,7 +497,14 @@ const INLINE_PUBLIC_LIMIT: i64 = 16;
 
 fn inline_cost(tu: TransUnit, f: FuncDef) -> i64 {
   if f.inline_cost < 0 {
-    f.inline_cost = function_cost(tu, f, INLINE_HINT_LIMIT);
+    var limit = INLINE_HINT_LIMIT;
+    if let Some(trial) = tu.inline_trial {
+      if trial.trace { limit = 4096; }
+      if trial.limit > limit { limit = trial.limit; }
+    }
+    // Encountering the same body while costing it implies recursion.
+    f.inline_cost = limit + 1;
+    f.inline_cost = function_cost(tu, f, limit);
     if f.direct_calls > 4 and not f.is_inline and
        f.inline_cost > INLINE_FREQUENT_LIMIT and f.inline_cost <= INLINE_HINT_LIMIT {
       // A long arithmetic expression on each path is still expensive
@@ -476,7 +519,7 @@ fn inline_cost(tu: TransUnit, f: FuncDef) -> i64 {
 // GNU always_inline also applies to direct calls at -O0. In C99 an
 // inline definition alone may provide no out-of-line symbol to call.
 fn force_inline(tu: TransUnit, f: FuncDef) -> bool {
-  match tu.symbol_attrs.find(f.name) { Some(a) => a.always_inline, None => false }
+  match tu.symbol_attrs.find(f.name) { Some(a) => a.always_inline and not a.noinline and not a.weak, None => false }
 }
 
 // A strong definition in the executable or with non-default ELF
@@ -541,7 +584,13 @@ fn can_inline_func(tu: TransUnit, defs: Map[Text, FuncDef], stack: List[Text], f
   }
   let once = tu.env.inline_once and one_copy(defs, stack, f);
   if not (force or once) and len(stack) >= 4 {
-    if len(stack) >= 12 or not f.is_inline or inline_cost(tu, f) > 36 { return false; }
+    // A chain of mandatory wrappers can leave one operation, such as
+    // a mask or identity, behind a call in the innermost loop.
+    if len(stack) >= 12 { return false; }
+    let cost = inline_cost(tu, f);
+    if f.is_inline {
+      if cost > 36 { return false; }
+    } else if cost > 4 or leaf_exits(f.body) != 1 { return false; }
   }
   if aggregate_storage(f.ret_ty) and (not (force or once) or type_size(tu.env, f.ret_ty) <= 0 or type_size(tu.env, f.ret_ty) > 512) { return false; }
   // A function called once can still inflate every other call path
@@ -574,10 +623,7 @@ fn can_inline_func(tu: TransUnit, defs: Map[Text, FuncDef], stack: List[Text], f
     let top = if depth == 0 { "" } else { stack[0] };
     if (trial.callee == "" or trial.callee == f.name) and (depth == 0 or trial.caller == "" or trial.caller == top) {
       let limit = if trial.limit < 0 { normal } else { trial.limit };
-      var cost = inline_cost(tu, f);
-      if cost > INLINE_HINT_LIMIT and (trial.trace or limit > INLINE_HINT_LIMIT) {
-        cost = function_cost(tu, f, if trial.trace { 4096 } else { limit });
-      }
+      let cost = inline_cost(tu, f);
       let take = limit < 0 or (limit > 0 and cost <= limit);
       if trial.trace and depth != 0 {
         let name = f.name;

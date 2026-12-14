@@ -327,6 +327,9 @@ record InlineTrial {
 }
 
 record TransUnit {
+  fn_defs: Map[Text, FuncDef],
+  cost_depth: i64,
+  expansion_credit: i64,
   inline_trial: Option[InlineTrial],
   next_label_id: i64,
   filename: Text,

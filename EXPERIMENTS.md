@@ -85,6 +85,43 @@ bridge submits one function at a time to the backend. Module clients of
 the backend have separate controls for forbidden and requested inlining
 and a separate single-use budget.
 
+### What if a small wrapper hides a large body?
+
+A direct `always_inline` call used to cost only its arguments. In Linux
+7.3, `HUF_compress1X_usingCTable_internal` appeared nine times after
+inlining its callers. The two internal variants each looked like a
+one-operation wrapper, so each copy could bring in the whole forced
+compression loop. Setting `STOGIR_INLINE_FOR=HUF_compress1X_usingCTable_internal`
+and `STOGIR_INLINE_LIMIT=0` on the earlier compiler reduced the Kbuild
+object's `.text` from 174,597 to 39,077 bytes.
+
+The estimate now includes nested mandatory bodies. Small accessors and
+constant checks often disappear into their arguments, so the outer
+candidate can discount up to 32 operations per expansion and 64 total.
+Inner forced calls share that allowance. A body larger than the largest
+ordinary budget receives no discount. The decision applies to copying
+the wrapper. The forced calls still expand inside it. A tiny leaf can
+inline through several layers of wrappers, and a fixed argument can
+expose a short counted loop. A separate range check handles a Linux
+signedness assertion even when the containing helper stays out of line.
+
+On a Ryzen AI Max+ 395, 21 shuffled rounds compiling
+`lib/zstd/compress/huf_compress.o` with the respective x86-64
+`allmodconfig` commands gave these medians. The machine was also
+building kernels. Instruction counts help distinguish less compiler
+work from shifts in CPU frequency.
+
+| Compiler | CPU ms | Million instructions | Object `.text` bytes |
+|---|---:|---:|---:|
+| Stogir C `0a0e982`, backend `cb3ba04` | 411.71 | 1,859 | 174,597 |
+| With the wrapper and loop changes | 68.24 | 489 | 38,050 |
+| Clang 20 | 354.68 | 2,190 | 23,288 |
+
+SQLite 3.47.2 at `-O2 -fPIC` went from 888,558 to 888,430 bytes of
+`.text`. The large saving above is specific to a file where forced
+expansion dominated. The direct-call cutoffs in the table above still
+apply.
+
 ### How does compilation scale with a single large helper?
 
 Run `python3 tools/probe_inlining.py --clang clang-20 --large 512 4096 16384 --repeat 5`.
