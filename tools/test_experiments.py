@@ -6,6 +6,7 @@ from pathlib import Path
 import platform
 import random
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,7 @@ from compare_revisions import Layout, check_text, revision_layout
 from compare_sqlite import profile
 from fuzz_perf import DRIVER, Kernel, generate, is_pruning, minimize, probe, qualifies, saved_cases
 from hybrid import Exchange, data_alignments, declarations, digest, expose, run, symbols
+import replay_atof as atof
 from sqlite_trials import differences
 from stogir_asm import Assembly, functions, linked_text, match_symbols, shared_data
 from user_counters import parse_counters
@@ -37,6 +39,16 @@ CLANG = os.getenv("CLANG", "clang")
 
 
 class Analysis(unittest.TestCase):
+    def test_parser_boundaries(self):
+        with self.assertRaisesRegex(ValueError, "SQLite 3.47.2"):
+            atof.capture_source("int main(void) {}")
+        with self.assertRaisesRegex(ValueError, "sqlite3CtypeMap"):
+            list(atof.pieces(""))
+        with self.assertRaisesRegex(ValueError, "call 2"):
+            atof.check_answers("mixed", bytes(24), bytes(23) + b"\x80")
+        with self.assertRaisesRegex(ValueError, "expected 24"):
+            atof.check_answers("mixed", bytes(24), bytes(12))
+
     def test_compiler_timings(self):
         commands = [["a"], ["b"]]
         rows = [(b"ok", {"wall_ms": i + 5, "cpu_ms": i}) for i in (101, 100, 2, 1, 3, 4)]
@@ -310,6 +322,40 @@ class Compiled(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.work = Path(tmp.name)
         self.src = self.work / "unit.c"
+
+    def test_parser_capture_and_replay(self):
+        src = atof.SIGNATURE + """
+            *pResult = -0.0;
+            if (!length) return -1;
+            *pResult = (unsigned char)z[length-1] + enc;
+            return length;
+}
+"""
+        header = "#define SQLITE_PRIVATE\n typedef unsigned char u8;\n"
+        self.src.write_text(header + atof.capture_source("SQLITE_PRIVATE " + src) + r"""
+int main(void) {
+    double d;
+    sqlite3AtoF("", &d, 0, 1);
+    sqlite3AtoF("1\0B", &d, 3, 2);
+}
+""")
+        inputs, answers = self.work / "inputs", self.work / "answers"
+        exe = self.work / "test"
+        run([CLANG, "-DCAPTURE", f'-DINPUTS="{inputs}"', f'-DANSWERS="{answers}"',
+             self.src, atof.DRIVER, "-o", exe])
+        run([exe])
+        data = inputs.read_bytes()
+        self.assertEqual(data, struct.pack("=II", 1, (3 << 8) + 2) + b"1\0B")
+        expected = struct.pack("=idid", -1, -0.0, 3, 68.0)
+        self.assertEqual(answers.read_bytes(), expected)
+        self.src.write_text(header + src)
+        run([CLANG, self.src, atof.DRIVER, "-o", exe])
+        atof.check_answers("replay", expected, run([exe, inputs, "dump"]))
+        self.assertIn(b"Verification Hash: 4 ", run([exe, inputs, "2"]))
+        for size in (2, 7, 10):
+            inputs.write_bytes(data[:size])
+            with self.assertRaisesRegex(ValueError, "exited 3"):
+                run([exe, inputs, "dump"])
 
     def test_inline_controls(self):
         self.src.write_text("""

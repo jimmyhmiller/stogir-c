@@ -386,6 +386,58 @@ The latter comparison checked 1,542 function addresses. Keeping only
 `out2Prerelease` out of line gave opposite signs across two builds.
 Treat small effects as uncertain until they repeat.
 
+### Which part of decimal parsing costs cycles?
+
+Use the SQLite 3.47.2 amalgamation and matching speedtest1 source. The
+capture runs the actual parser inside a Clang build and records the length,
+encoding and bytes of each input. It saves the return code and all 64
+result bits for every call, including early returns and signed zero.
+
+```sh
+python3 tools/replay_atof.py --clang clang-20 --cpu 3 --perf \
+  --sqlite "$sql" --speedtest "$driver" --testset fp --size 10 \
+  --cc "$before" --candidate "$after" --no-semantic-interposition \
+  --repeat 13 --layouts 4 --json out/experiments/parser.json
+```
+
+The tool extracts the parser from the preprocessed source and rejects
+unrecognized boundaries. Use `--keep` with a new directory to inspect the
+corpus and all generated sources. `--whole-only` skips the artificial
+call boundaries. With no `--candidate` the tool compares just Stogir and
+Clang. All variants must reproduce the entire answer file before timing.
+Every timed process verifies an aggregate checksum, with two passes over
+the corpus by default. The timings include startup and reading the input
+file. The JSON contains raw process measurements and per-pass medians.
+
+On the Ryzen system, all 76 executables matched **525,128** return codes
+and doubles (6,301,536 bytes) on `fp`. The table gives millions of cycles
+per pass, taking the median over four placement medians. Each row uses a
+separate split with its own same-compiler controls. The first letter
+selects the parser up to the split, the second selects the remaining
+calculation. S means Stogir with C `158b473` and backend `9b71913`.
+C means Clang 20.1.8. The last row just exchanges the multiply helper.
+
+| Split after | SS | SC | CS | CC |
+| --- | ---: | ---: | ---: | ---: |
+| Reading the digits and exponent | 408.07 | 373.58 | 378.36 | 311.86 |
+| Normalizing powers of ten | 408.09 | 372.57 | 379.52 | 311.36 |
+| Converting the significand to a pair of doubles | 407.53 | 385.18 | 350.60 | 311.10 |
+| Everything except `dekkerMul2` | 406.72 | 407.15 | 342.41 | 335.52 |
+
+Moving just the multiply helper to Clang removed 58.3 million instructions
+with essentially no cycle savings in the Stogir body. The Clang control
+also slowed down when forced to call the helper. Treat each split as a
+comparison at a fixed boundary. The deltas cannot be added together.
+
+The intact Stogir parser took 406.56 million cycles against Clang's 307.41.
+Backend `73468a5` keeps masked floating-point values in SIMD registers on
+x86-64. The new parser took 395.16 million cycles, executing **4.16 million
+more** instructions per pass. Paired savings were 11.43 to 12.00 million
+cycles over the four placements. A second intact run with default linking
+and 17 rounds found 11.43 to 12.52 million cycles saved. This leaves a
+substantial gap. The original workload also runs SQL, formatting and
+verification code that the replay omits.
+
 ## Isolate a change between two Stogir builds
 
 Build the same frontend with backend `810dcaa` and `8dd11a1`, saving the

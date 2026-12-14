@@ -79,13 +79,14 @@ def workload(args):
     return test
 
 
-def measure(args, paths, reference):
+def measure(args, paths, reference, *, test=None):
     """Verify every execution. Use the original build as our checksum oracle."""
     if args.cpu is not None:
         if args.cpu not in os.sched_getaffinity(0):
             raise ValueError(f"CPU {args.cpu} is outside the available affinity mask")
         os.sched_setaffinity(0, {args.cpu})
-    test = workload(args)
+    if test is None:
+        test = workload(args)
     _, expected, _ = verified([paths[reference], *test], None)
     rng = random.Random(args.seed)
     samples = {key: [] for key in paths}
