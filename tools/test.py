@@ -2163,6 +2163,13 @@ def test_o3_controls():
             ("132_parallel_reductions.c", "neighbor", cross, "LOAD v128", ((("-O3",), False),)),
             ("133_subscript_ranges.c", "signed_rows", x64, "VMUL32", ((("-O3",), True),)),
             ("133_subscript_ranges.c", "wide_rows", cross, "VMUL32", ((("-O3",), True),)),
+            ("134_ordered_rows.c", "floats", cross, "VFADD32", (
+                (("-O3",), True),
+                (("-O3", "-ffp-contract=off"), True),
+                (("-O3", "-ffp-model=strict"), False))),
+            ("134_ordered_rows.c", "doubles", x64, "VFSUB64", (
+                (("-O3",), True),
+                (("-O3", "-frounding-math"), False))),
             ("93_reductions.c", "indexed", cross, "VPAIRSUM32", (
                 (("-O3",), True),
                 (("-O3", "-fno-vectorize"), False),

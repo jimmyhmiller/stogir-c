@@ -3145,7 +3145,8 @@ fn indexed_reduction(lo: Lowerer, body: Stmt, counter: i64) -> bool {
   if not lo.env.aggressive or not lo.env.vectorize_loops or lo.no_sse or len(lo.cont_stack) == 0 { return false; }
   match vec::single(body) {
     SExpr(ECompoundAssign(_, EDeref(addr, t, _), _, _, _, _), _)
-        if is_integer(t) and type_size(lo.env, t) == 4 and not is_volatile_ty(t) and not is_atomic_object_ty(t) => {
+        if not is_volatile_ty(t) and not is_atomic_object_ty(t) and
+           ((is_integer(t) and type_size(lo.env, t) == 4) or (not lo.env.strict_fp and vec::fp_bytes(t) > 0)) => {
       if let EBin(op, _, _, _, _) = addr {
         return op == BIN_ADD and vec::row_address(addr, lo.taken, List[i64](), counter, 8);
       }
