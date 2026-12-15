@@ -52,6 +52,7 @@ const OP_ISCONST: i64 = 135;
 const OP_VADD8: i64 = 138;
 const OP_TLSADDR: i64 = 139;
 const OP_OBSERVE: i64 = 140;
+const OP_FRESH: i64 = 169;
 const OP_GUARDADDR: i64 = 156;
 const OP_FSLOAD: i64 = 157;
 const OP_GSLOAD: i64 = 158;
@@ -193,6 +194,7 @@ record Lowerer {
   asm_scratch: List[i64],
   asm_depth: i64,
   inline_scratch: i64,
+  inline_records: i64,
   inline_size: i64,
   u: i64,
   env: TypeEnv,
@@ -333,7 +335,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
     direct_symbols: direct_symbols,
     assembly: gas::new_assembly(),
     asm_scratch: List[i64](), asm_depth: 0,
-    inline_scratch: -1, inline_size: 0,
+    inline_scratch: -1, inline_size: 0, inline_records: 0,
     u: u,
     env: tu.env,
     tu: tu,
@@ -1204,6 +1206,7 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
   lo.asm_scratch = List[i64]();
   lo.asm_depth = 0;
   lo.inline_scratch = -1;
+  lo.inline_records = 0;
   lo.inline_size = 0;
   lo.dispatch_block = -1;
   lo.dispatch_slot = if len(f.addr_labels) >= 5 { be::alloca(u, 8, 8) } else { -1 };
@@ -6913,7 +6916,14 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType, p
       let al = if lv.align < 1 { 1 } else { lv.align };
       // Small records can be returned in registers. Keep their individual
       // slots visible to copy propagation and constant field folding.
-      if sz > 8 and al <= 16 and is_aggregate_ty(lv.ty) and (sz > 16 or not is_record_ty(lv.ty)) {
+      if lo.env.aggressive and sz > 16 and al <= 16 and is_record_ty(lv.ty) and lo.inline_records + sz <= 512 {
+        // Preserve the identity of records with escaping fields through
+        // inlining. Start a new lifetime on every entry, including calls
+        // in loops. Bound the additional frame cost across call sites.
+        lo.inline_records += sz;
+        let storage = be::alloca(u, sz, al);
+        lo.local_slots.push(be::op1(u, OP_FRESH, T_I64, storage, 0, 0));
+      } else if sz > 8 and al <= 16 and is_aggregate_ty(lv.ty) and (sz > 16 or not is_record_ty(lv.ty)) {
         lo.local_slots.push(inline_object(lo, sz, al));
       } else {
         lo.local_slots.push(be::alloca(u, if sz < 1 { 1 } else { sz }, al));
