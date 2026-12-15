@@ -1,5 +1,8 @@
 # Locating runtime differences
 
+For the O3 comparison on macOS or Linux, see the
+[program workloads and smaller suites](benchmarks/programs/README.md).
+
 These experiments separate three questions. Which C function bodies
 cost cycles? Which transformations matter inside one of those functions?
 How fast is the compiler itself when built with each backend?

@@ -1,0 +1,72 @@
+# Comparing O3 on complete C programs
+
+Run these commands from the stogir-c root with a release build of
+`out/bin/stogir-cc`. Use Python 3.10 or later, Clang, curl and tar with
+xz support. The preparation step verifies SHA-256 hashes before unpacking
+the upstream archives into a new directory. Reuse that directory across
+runs. The comparison itself works offline.
+
+```sh
+python3 benchmarks/programs/fetch.py out/o3-sources
+python3 tools/compare_o3.py --suite programs --sources out/o3-sources \
+    --clang-opt 2 --builds 3 --repeat 5 --json out/o3-results/programs.json
+```
+
+Use `--cc` and `--clang` to choose specific binaries. The default Clang
+level is `-O3`. The command above compares both Stogir levels with Clang
+`-O2`. On macOS add `--counters` to report cycles and save retired
+instruction counts from `/usr/bin/time -l`. On Linux pin the process to
+one available core with `taskset -c` and keep its SMT sibling idle.
+Use a different JSON path for each experiment.
+
+## Workloads
+
+Use `--case quickjs` to run a single workload. Repeat `--case` for a subset.
+
+| Case | Sources and input | Output compared |
+| --- | --- | --- |
+| `lua` | Lua 5.4.7 running [work.lua](work.lua) | All printed results |
+| `quickjs` | QuickJS 2025-04-26 running [work.js](work.js) | All printed results |
+| `sqlite` | SQLite 3.47.2 amalgamation and matching speedtest1, in memory at size 100 | Verification length and hash |
+| `bzip2.compress` | bzip2 1.0.8 at level 9 on 16 MiB of seeded text | Entire stream, with an independent round trip of the reference |
+| `bzip2.decompress` | bzip2 1.0.8 on the same text compressed by Python's bz2 module | Entire original input |
+| `zlib` | zlib 1.3.1 and [zbench.c](zbench.c) at levels 1, 6 and 9 | Sizes and checksums after each round trip |
+| `coremark` | CoreMark 96a71e47, POSIX port, 600,000 iterations | Five CRC lines and successful built-in validation on every run |
+
+The QuickJS preparation step uses Clang to build qjsc and generates
+the REPL source once for all three builds. Input generation and source
+preparation take place outside the timers. CoreMark must run for at
+least ten seconds to validate. A failed validation stops the comparison.
+
+## Reading results
+
+Each case starts with a warmup in reference order. Measured trials
+rotate the order of the three compilers and then the three executables.
+Compilation counts the sum of individual C-to-object times, including
+driver startup. Clang links all executables outside that timer. Execution
+includes process startup and writing output. The default clock for both
+phases is child CPU time. `--wall` selects elapsed time. With `--counters`
+the runtime ratio uses cycles and the extra timing process contributes
+to the saved CPU and wall times.
+
+Compile speedup divides Clang time by Stogir O3 time. Runtime ratios
+divide Stogir O3 time by the indicated baseline. Smaller runtime ratios
+are better. The summary gives each case equal weight in a geometric
+mean of ratios of medians. Both bzip2 rows build the same sources.
+Check individual rows for outliers and repeat small differences on an
+idle host. This harness does not control function address alignment.
+
+The JSON records tool versions, options, sample times, object sizes,
+and hashes of the compiler, sources, inputs, objects, executables and
+checked outputs. A changed object between builds of one mode or a
+different program result aborts the run. Finished cases are saved as
+the comparison progresses.
+
+The smaller suite combines seven microbenchmarks and 54 variants from
+[benchmarks/small](../small). Each small variant shares a Clang-built
+driver across all modes. It needs no external source downloads.
+
+```sh
+python3 tools/compare_o3.py --suite all --clang-opt 2 --builds 6 --repeat 9 \
+    --json out/o3-results/all.json
+```
