@@ -3138,11 +3138,23 @@ fn widening_sum(lo: Lowerer, body: Stmt) -> bool {
   }
 }
 
-// Leave an indexed accumulator in a nested loop intact for the
-// backend's range checks. Four copies of the inner update would
-// obscure both the single recurrence and the adjacent outputs.
+// Leave an indexed accumulator or a sum of consecutive terms intact
+// for the backend's range checks. Four copies of the inner update
+// would obscure both the single recurrence and the adjacent outputs.
 fn indexed_reduction(lo: Lowerer, body: Stmt, counter: i64) -> bool {
-  if not lo.env.aggressive or not lo.env.vectorize_loops or lo.no_sse or len(lo.cont_stack) == 0 { return false; }
+  if not lo.env.aggressive or not lo.env.vectorize_loops or lo.no_sse { return false; }
+  if let SExpr(ECompoundAssign(op, EDeref(addr, t, _), term, _, _, _), _) = vec::single(body) {
+    if op == BIN_ADD and is_integer(t) and type_size(lo.env, t) == 4 and
+       not is_volatile_ty(t) and not is_atomic_object_ty(t) and
+       vec::row_address(addr, lo.taken, List[i64](), counter, 8) {
+      if consecutive_factor(lo, term, counter) { return true; }
+      if let EBin(mul, a, b, _, _) = term {
+        if mul == BIN_MUL and consecutive_factor(lo, a, counter) and
+           consecutive_factor(lo, b, counter) { return true; }
+      }
+    }
+  }
+  if len(lo.cont_stack) == 0 { return false; }
   match vec::single(body) {
     // The inner product can already use a local sum which is stored
     // once after the loop. It still benefits from parallel outputs.
@@ -3161,6 +3173,15 @@ fn indexed_reduction(lo: Lowerer, body: Stmt, counter: i64) -> bool {
     }
     _ => false
   }
+}
+
+fn consecutive_factor(lo: Lowerer, e: Expr, counter: i64) -> bool {
+  if let ECast(x, t, _) = e {
+    return is_integer(t) and type_size(lo.env, t) >= 4 and consecutive_factor(lo, x, counter);
+  }
+  let t = expr_ty(e);
+  vec::stream(e, counter, lo.taken) >= 0 and is_integer(t) and
+    (type_size(lo.env, t) == 2 or type_size(lo.env, t) == 4)
 }
 
 fn reduction_factor(e: Expr) -> bool {

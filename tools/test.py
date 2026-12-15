@@ -2175,6 +2175,17 @@ def test_o3_controls():
             ("135_reduction_seeds.c", "add", cross, "VFADD64", ((("-O3",), True),)),
             ("135_reduction_seeds.c", "sum", x64, "VFADD32", ((("-O3",), True),)),
             ("136_reduction_edges.c", "quadratic", (), "VADD32", ((("-O3",), True),)),
+            ("137_guarded_sums.c", "sum", cross, "VPAIRSUM32", (
+                (("-O2",), False),
+                (("-O3",), True),
+                (("-O3", "-fno-vectorize"), False),
+                (("-O3", "-fno-unroll-loops"), False))),
+            ("137_guarded_sums.c", "dot", x64, "VMUL32", (
+                (("-O3",), True),
+                (("-O3", "-mno-sse"), False))),
+            ("137_guarded_sums.c", "halves", cross, "VSXHI16", ((("-O3",), True),)),
+            ("137_guarded_sums.c", "dependent", x64, "VADD32", ((("-O3",), False),)),
+            ("137_guarded_sums.c", "ordered", cross, "VFADD32", ((("-O3",), False),)),
             ("93_reductions.c", "indexed", cross, "VPAIRSUM32", (
                 (("-O3",), True),
                 (("-O3", "-fno-vectorize"), False),
