@@ -2184,6 +2184,8 @@ def test_o3_controls():
                 (("-O3",), True),
                 (("-O3", "-mno-sse"), False))),
             ("137_guarded_sums.c", "halves", cross, "VSXHI16", ((("-O3",), True),)),
+            ("137_guarded_sums.c", "halves", x64, "VDOT16", ((("-O3",), True),)),
+            ("132_parallel_reductions.c", "signed_terms", x64, "VDOT16", ((("-O3",), False),)),
             ("137_guarded_sums.c", "dependent", x64, "VADD32", ((("-O3",), False),)),
             ("137_guarded_sums.c", "ordered", cross, "VFADD32", ((("-O3",), False),)),
             ("138_overlap_segments.c", "accumulate", x64, "VZXHI16", ((("-O3",), True),)),

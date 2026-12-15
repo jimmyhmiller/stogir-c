@@ -54,6 +54,9 @@ int main(void)
         t[i] = (int)(i * 719) - 31163;
         f[i] = i % 3 == 0 ? 16777216.0f : i % 3 == 1 ? 1.0f : -16777216.0f;
     }
+    // The sum of these two signed products is 0x80000000. The
+    // accumulator is unsigned and must retain that low word.
+    s[1] = t[0] = t[1] = -32768;
     for (U n = 0; n <= 63; ++n) {
         U pos[] = {0, 31, 32, 33, 32+n/2, 31+n, 32+n, 127, 128, 130, 127+n, 128+n, 255};
         for (U j = 0; j < sizeof pos / sizeof *pos; ++j) {
