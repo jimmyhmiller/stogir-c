@@ -2148,6 +2148,19 @@ def test_o3_controls():
             ("116_word_indices.c", "choose", cross, "COND i32", ((("-O3",), True),)),
             ("116_word_indices.c", "choose_word", x64, "COND i32", ((("-O3",), True),)),
             ("116_word_indices.c", "mixed", x64, "COND ptr", ((("-O3",), True),)),
+            ("131_guarded_ranges.c", "dot", x64, "ULE bool", (
+                (("-O2",), False),
+                (("-O3",), True))),
+            ("131_guarded_ranges.c", "product", cross, "VMUL32", (
+                (("-O2",), False),
+                (("-O3",), True),
+                (("-O3", "-fno-vectorize"), False))),
+            ("132_parallel_reductions.c", "signed_terms", x64, "VSXHI16", (
+                (("-O3",), True),
+                (("-O3", "-fno-unroll-loops"), False))),
+            ("132_parallel_reductions.c", "unsigned_terms", cross, "VZXLO16", ((("-O3",), True),)),
+            ("132_parallel_reductions.c", "filtered", x64, "VLSHR32", ((("-O3",), True),)),
+            ("132_parallel_reductions.c", "neighbor", cross, "LOAD v128", ((("-O3",), False),)),
             ("93_reductions.c", "indexed", cross, "VPAIRSUM32", (
                 (("-O3",), True),
                 (("-O3", "-fno-vectorize"), False),
