@@ -3138,6 +3138,23 @@ fn widening_sum(lo: Lowerer, body: Stmt) -> bool {
   }
 }
 
+// Leave an indexed accumulator in a nested loop intact for the
+// backend's range checks. Four copies of the inner update would
+// obscure both the single recurrence and the adjacent outputs.
+fn indexed_reduction(lo: Lowerer, body: Stmt, counter: i64) -> bool {
+  if not lo.env.aggressive or not lo.env.vectorize_loops or lo.no_sse or len(lo.cont_stack) == 0 { return false; }
+  match vec::single(body) {
+    SExpr(ECompoundAssign(_, EDeref(addr, t, _), _, _, _, _), _)
+        if is_integer(t) and type_size(lo.env, t) == 4 and not is_volatile_ty(t) and not is_atomic_object_ty(t) => {
+      if let EBin(op, _, _, _, _) = addr {
+        return op == BIN_ADD and vec::row_address(addr, lo.taken, List[i64](), counter, 8);
+      }
+      false
+    }
+    _ => false
+  }
+}
+
 // A postfix countdown decrements even on the failing test. Keep the
 // original loop for the final test and any remaining trips. A short
 // guarded loop can profit from more independent branch sites. Give each
@@ -3244,6 +3261,7 @@ fn try_lower_unrolled_for(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], s
       }
       if not unsigned_unroll_body(lo, body, 16, false) { return false; }
     } else if not is_simple_unroll_body(body) { return false; }
+    if indexed_reduction(lo, body, safe_inc) { return false; }
     if let Some(is) = init { lower_stmt(lo, is); }
     if be::terminated?(u) { return true; }
     let slot_i = lo.local_slots[safe_inc];

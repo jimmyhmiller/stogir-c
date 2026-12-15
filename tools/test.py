@@ -2161,6 +2161,8 @@ def test_o3_controls():
             ("132_parallel_reductions.c", "unsigned_terms", cross, "VZXLO16", ((("-O3",), True),)),
             ("132_parallel_reductions.c", "filtered", x64, "VLSHR32", ((("-O3",), True),)),
             ("132_parallel_reductions.c", "neighbor", cross, "LOAD v128", ((("-O3",), False),)),
+            ("133_subscript_ranges.c", "signed_rows", x64, "VMUL32", ((("-O3",), True),)),
+            ("133_subscript_ranges.c", "wide_rows", cross, "VMUL32", ((("-O3",), True),)),
             ("93_reductions.c", "indexed", cross, "VPAIRSUM32", (
                 (("-O3",), True),
                 (("-O3", "-fno-vectorize"), False),
