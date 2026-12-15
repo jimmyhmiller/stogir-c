@@ -2273,7 +2273,21 @@ fn vector_byte_store(lo: Lowerer, init: Option[Stmt], p: vec::ByteStore) {
   be::set_block(u, tail);
 }
 
-fn word_vector(lo: Lowerer, word: i64) -> i64 { word_series(lo, word, 0) }
+fn word_vector(lo: Lowerer, word: i64) -> i64 {
+  // An AArch64 modified immediate can fill the lanes without
+  // addressing a constant pool entry. Preserve the exact bit pattern.
+  if lo.env.aggressive and not lo.env.is_x64 {
+    let bits = word & 4294967295;
+    for j in 0..4 {
+      let rest = 4294967295 ^ (255 << (8 * j));
+      if (bits & rest) == 0 or (bits & rest) == rest {
+        let lane = be::op1(lo.u, OP_BITCAST, T_F32, be::iconst(lo.u, bits), 0, 0);
+        return be::op1(lo.u, OP_VSPLAT32, T_V128, lane, 0, 0);
+      }
+    }
+  }
+  word_series(lo, word, 0)
+}
 
 fn word_series(lo: Lowerer, first: i64, step: i64) -> i64 {
   let pattern = List[i64]();
@@ -2554,13 +2568,17 @@ fn vector_stores(lo: Lowerer, p: vec::Plan, expr: Expr, off: i64, group: i64, fi
   // writing the first so loads and stores from the same stream can pair.
   let staged = lo.env.aggressive and not lo.env.is_x64 and not lo.env.strict_fp;
   let values = List[i64]();
+  let first = if len(indices) == 1 { be::use_var(u, indices[0]) } else { -1 };
   for k in 0..(group / 16) {
-    let index = if p.indexed { be::use_var(u, indices[k]) } else { -1 };
+    let index = if not p.indexed { -1 }
+                else if first < 0 { be::use_var(u, indices[k]) }
+                else if k == 0 { first }
+                else { be::op2(u, OP_VADD32, T_V128, first, word_vector(lo, k * 4), 0, 0) };
     let value = if filled >= 0 { filled } else if p.words { vector_word(lo, p, expr, off, k * 16, false, index) }
                 else { vector_fp(lo, p, expr, off, k * 16, None) };
     if staged { values.push(value); }
     else { be::store_mem(u, at, value, k * 16, 16, false); }
-    if p.indexed and stride >= 0 { be::def_var(u, indices[k], be::op2(u, OP_VADD32, T_V128, index, stride, 0, 0)); }
+    if p.indexed and stride >= 0 and k < len(indices) { be::def_var(u, indices[k], be::op2(u, OP_VADD32, T_V128, index, stride, 0, 0)); }
   }
   for k in 0..len(values) { be::store_mem(u, at, values[k], k * 16, 16, false); }
 }
@@ -2753,11 +2771,13 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
   // two-stream loops. Use fewer when many streams compete for registers.
   let gate = if p.words and not p.indexed and not reduction and len(p.sources) <= 2 { vec::store_gate(p.expression) } else { None };
   let split = match gate { Some(_) => true, None => false };
-  // Two vectors suffice for a simple binary store. They also handle
-  // short inputs without a separate half-group path.
+  // For simple stores, use two vectors unless a final pair can
+  // cover the remainder without a scalar loop.
   let simple = lo.env.aggressive and p.words and not p.indexed and not reduction
                and len(p.sources) == 2 and vec::simple_store(p.expression);
-  let group = if not simple and not split and len(p.sources) <= 2 { 64 } else { 32 };
+  let final_group = lo.env.aggressive and not lo.env.is_x64 and (p.indexed or simple) and
+                    len(p.sources) <= 2 and not vec::reads_output(p, p.expression, lo.taken);
+  let group = if final_group or (not simple and not split and len(p.sources) <= 2) { 64 } else { 32 };
   let lanes = group / p.bytes;
   let start = vector_pointer(lo, index);
   let limit = be::addi(u, lower_expr(lo, p.bound), if p.inclusive { 1 } else { 0 });
@@ -2765,10 +2785,10 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
   // The folded value of a fill no longer reads a source stream.
   let fill = p.words and not p.indexed and not reduction and vec::invariant_word(p.expression);
   // Limit the extra copy of the body to simple stores and to the
-  // indexed case where two induction vectors are already available.
+  // indexed case where the induction vector is already available.
   let half_group = group == 64 and (p.indexed or
     (p.words and not reduction and not fill and vec::simple_store(p.expression)));
-  let minimum = if half_group { 8 } else { lanes };
+  let minimum = if half_group { lanes / 2 } else { lanes };
   var ok = has_iterations(lo, start, limit, remaining, minimum, unsigned);
   if wide and not unsigned {
     // An empty signed 64-bit range can have a positive wrapped length.
@@ -2855,10 +2875,12 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
     }
     if p.indexed {
       // The first group contains start + [0,1,2,3], start + [4,5,6,7],
-      // and so on. Advance each vector independently in unsigned lanes.
+      // and so on. With immediate vector offsets only the first
+      // vector needs loop-carried state and a literal load.
       let bits = be::op1(u, OP_BITCAST, T_F32, start, 0, 0);
       let base = be::op1(u, OP_VSPLAT32, T_V128, bits, 0, 0);
-      for k in 0..(group / 16) {
+      let series = if lo.env.aggressive and not lo.env.is_x64 { 1 } else { group / 16 };
+      for k in 0..series {
         let v = be::new_var(u, T_V128);
         indices.push(v);
         let pattern = word_series(lo, k * 4, 1);
@@ -2992,18 +3014,60 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
   }
   var processed = end;
   if half_group {
-    // Finish eight more words when possible. Indexed stores reuse
-    // the first two index vectors without another induction loop.
-    let count = be::op2(u, OP_AND, T_I64, remaining, be::iconst(u, 8), 0, 0);
-    let eight = be::new_block(u);
-    let finish = be::new_block(u);
-    be::condbr(u, count, eight, finish);
-    be::set_block(u, eight);
-    let off = be::op2(u, OP_MUL, T_I64, end, be::iconst(u, 4), 0, 0);
-    vector_stores(lo, p, p.expression, off, 32, -1, indices, -1);
-    be::br(u, finish);
-    be::set_block(u, finish);
-    processed = be::op2(u, OP_ADD, T_I64, end, count, 0, 0);
+    // Use a whole pair whenever possible. Only one to seven elements
+    // remain, so an overlapping final pair fits inside the range.
+    let half = be::new_block(u);
+    let extra = be::new_block(u);
+    let count = be::op2(u, OP_AND, T_I64, remaining, be::iconst(u, minimum), 0, 0);
+    be::condbr(u, count, half, extra);
+    be::set_block(u, half);
+    let at = be::op2(u, OP_MUL, T_I64, end, be::iconst(u, 4), 0, 0);
+    vector_stores(lo, p, p.expression, at, group / 2, -1, indices, -1);
+    be::br(u, extra);
+    be::set_block(u, extra);
+    if final_group {
+      let finish = be::new_block(u);
+      let partial = be::op2(u, OP_AND, T_I64, remaining, be::iconst(u, minimum - 1), 0, 0);
+      let pending = be::new_block(u);
+      be::condbr(u, partial, pending, finish);
+      be::set_block(u, pending);
+      // A source just above the output or at the same address is safe
+      // in the main loop. An overlapping final pair might read a value
+      // already overwritten. Finish those few elements in scalar order.
+      for id in p.sources {
+        if restricted_stream(lo, p.dest, id) { continue; }
+        let dest = vector_pointer(lo, p.dest);
+        let d = be::op2(u, OP_SUB, T_I64, vector_pointer(lo, id), dest, 0, 0);
+        let safe = be::op2(u, OP_ICMP, T_I64, d, be::iconst(u, group / 2), P_UGE, 0);
+        let passed = be::new_block(u);
+        let scalar = be::new_block(u);
+        be::condbr(u, safe, passed, scalar);
+        be::set_block(u, scalar);
+        let scalar_start = be::op2(u, OP_SUB, T_I64, limit, partial, 0, 0);
+        be::store_mem(u, lo.local_slots[index], scalar_start, 0, 8, false);
+        be::br(u, tail);
+        be::set_block(u, passed);
+      }
+      let last = be::addi(u, limit, 0 - minimum);
+      if p.indexed {
+        let rest = be::op2(u, OP_AND, T_I64, remaining, be::iconst(u, lanes - 1), 0, 0);
+        let delta = be::addi(u, rest, 0 - minimum);
+        let bits = be::op1(u, OP_BITCAST, T_F32, delta, 0, 0);
+        let base = be::op1(u, OP_VSPLAT32, T_V128, bits, 0, 0);
+        let current = be::use_var(u, indices[0]);
+        be::def_var(u, indices[0], be::op2(u, OP_VADD32, T_V128, current, base, 0, 0));
+      }
+      let off = be::op2(u, OP_MUL, T_I64, last, be::iconst(u, 4), 0, 0);
+      vector_stores(lo, p, p.expression, off, group / 2, -1, indices, -1);
+      be::br(u, finish);
+      be::set_block(u, finish);
+      processed = limit;
+    } else {
+      processed = if lo.env.aggressive and not lo.env.is_x64 {
+        let used = be::op2(u, OP_AND, T_I64, remaining, be::iconst(u, 0 - minimum), 0, 0);
+        be::op2(u, OP_ADD, T_I64, start, used, 0, 0)
+      } else { be::op2(u, OP_ADD, T_I64, end, count, 0, 0) };
+    }
   }
   be::store_mem(u, lo.local_slots[index], processed, 0, 8, false);
   // Only a completed group can bypass the post-test loop. If the

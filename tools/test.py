@@ -2113,6 +2113,14 @@ def test_o3_controls():
             ("93_reductions.c", "indexed", x64, "VZIPLO32", (
                 (("-O3",), True),
                 (("-O3", "-fno-vectorize"), False))),
+            ("100_bounds.c", "indexed", x64, "ULT bool", (
+                (("-O2",), False),
+                (("-O3",), True))),
+            ("100_bounds.c", "retry", cross, "AND bool", (
+                (("-O2",), False),
+                (("-O3",), True))),
+            ("100_bounds.c", "either", cross, "OR bool", ((("-O3",), True),)),
+            ("100_bounds.c", "guarded", cross, "AND bool", ((("-O3",), False),)),
             ("99_assembled.c", "big", cross, "LOAD u64", (
                 (("-O2",), False),
                 (("-O3",), True))),

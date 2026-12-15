@@ -1766,6 +1766,7 @@ fn row_address(e: Expr, taken: List[bool], declared: List[i64], fixed: i64, dept
 
 fn reads_output(p: Plan, e: Expr, taken: List[bool]) -> bool {
   match e {
+    ECast(x, _, _) => reads_output(p, x, taken)
     EBin(_, a, b, _, _) => reads_output(p, a, taken) or reads_output(p, b, taken)
     _ => stream(e, p.index, taken) == p.dest
   }
