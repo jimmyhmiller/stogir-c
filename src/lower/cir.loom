@@ -4425,10 +4425,14 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
       let raw_p = be::load_mem(u, T_I64, ap_addr, 0, 8, false, false);
       let sz = type_size(lo.env, arg_ty);
       let al = type_align(lo.env, arg_ty);
+      let cls = abi_class(lo.env, arg_ty);
+      // The caller evaluates an empty record but passes no bytes.
+      // Its va_arg must leave the cursor at the next real argument.
+      if let AbiVoid = cls { return be::alloca(u, 1, al); }
       let cur_p = if al > 8 {
         be::op2(u, OP_AND, T_I64, be::addi(u, raw_p, 15), be::iconst(u, -16), 0, 0)
       } else { raw_p };
-      let indirect = match abi_class(lo.env, arg_ty) { AbiIndirect(_, _) => true, _ => false };
+      let indirect = match cls { AbiIndirect(_, _) => true, _ => false };
       let step = if indirect or sz <= 8 { 8 } else { ((sz + 7) / 8) * 8 };
       be::store_mem(u, ap_addr, be::addi(u, cur_p, step), 0, 8, false);
       let src = if indirect { be::load_mem(u, T_I64, cur_p, 0, 8, false, false) } else { cur_p };
@@ -6048,6 +6052,18 @@ fn lower_call_common(lo: Lowerer, callee_e: Expr, args_e: List[Expr], ret_ty: CT
       }
       AbiHfa(cnt, eb) => {
         let src = lower_lval_or_temp(lo, ae);
+        if is_unnamed and not lo.env.arm_linux and not lo.env.is_x64 {
+          // Darwin puts an unnamed homogeneous aggregate on the stack
+          // as one contiguous object. In particular two floats share
+          // a single eightbyte, including the parts of float _Complex.
+          let size = cnt * eb;
+          for k in 0..((size + 7) / 8) {
+            let align = if k == 0 and type_align(lo.env, aty) > 8 { AF_ALIGN16 } else { 0 };
+            c_args.push(load_partial_word(u, src, k * 8, size - k * 8));
+            c_flags.push(var_bit | align);
+          }
+          continue;
+        }
         let cty = if eb <= 4 { T_F32 } else if eb == 16 { T_V128 } else { T_F64 };
         for k in 0..cnt {
           let fl = (if k == 0 and cnt > 1 { (cnt - 1) << 16 } else { 0 }) | var_bit;

@@ -95,3 +95,26 @@ __float128 mix128(double x, __float128 y, long z, __float128 w)
     return x * y - w + z;
 }
 #endif
+
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <stdarg.h>
+
+struct Empty { char bytes[0]; };
+struct Hfa3 { float x, y, z; };
+
+int variadic_records(int start, ...) {
+  va_list ap;
+  va_start(ap, start);
+  struct Hfa2 pair = va_arg(ap, struct Hfa2);
+  struct Empty empty = va_arg(ap, struct Empty);
+  int a = va_arg(ap, int);
+  struct Hfa3 triple = va_arg(ap, struct Hfa3);
+  int b = va_arg(ap, int);
+  struct Hfa4 quad = va_arg(ap, struct Hfa4);
+  int end = va_arg(ap, int);
+  va_end(ap);
+  return start == 10 && pair.x == 1 && pair.y == 2 && a == 20
+      && triple.x == 3 && triple.y == 4 && triple.z == 5 && b == 30
+      && quad.a == 6 && quad.b == 7 && quad.c == 8 && quad.d == 9 && end == 40;
+}
+#endif

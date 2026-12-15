@@ -40,6 +40,14 @@ long many_args(int a1, short a2, char a3, int a4, long a5, int a6, long a7, int 
                int a9, short a10, char a11, long a12);
 
 int main(void) {
+#if defined(__APPLE__) && defined(__aarch64__)
+  struct Empty { char bytes[0]; };
+  struct Hfa3 { float x, y, z; };
+  extern int variadic_records(int, ...);
+  if (!variadic_records(10, (struct Hfa2){1, 2}, (struct Empty){}, 20,
+                        (struct Hfa3){3, 4, 5}, 30, (struct Hfa4){6, 7, 8, 9}, 40))
+    return 1;
+#endif
   struct Small s = make_small(100, -20, 5);
   printf("small=%d\n", sum_small(s));
 

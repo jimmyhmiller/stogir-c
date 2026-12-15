@@ -96,7 +96,7 @@ def test_abi_crosslink():
             return False, f"abi_cross ref cc failed:\n{r.stderr}"
         ref_run = run_cmd([ref_bin])
 
-        for opt in ("-O0", "-O2"):
+        for opt in ("-O0", "-O2", "-O3"):
             for mode in ("stogir_callee", "stogir_caller", "both_stogir"):
                 o1 = os.path.join(td, f"callee_{opt}_{mode}.o")
                 o2 = os.path.join(td, f"caller_{opt}_{mode}.o")
@@ -126,7 +126,7 @@ def test_abi_crosslink():
                         f"  ref  rc={ref_run.returncode} out={ref_run.stdout!r}\n"
                         f"  cand rc={rr.returncode} out={rr.stdout!r}"
                     )
-    return True, "PASS abi_cross (clang<->stogir-cc both directions, -O0 & -O2)"
+    return True, "PASS abi_cross (clang<->stogir-cc both directions, -O0, -O2 & -O3)"
 
 
 def test_array_abi():
