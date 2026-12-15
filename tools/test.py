@@ -2139,6 +2139,15 @@ def test_o3_controls():
             ("113_shift_bytes.c", "observable", cross, "LOAD u32", ((("-O3",), False),)),
             ("113_shift_bytes.c", "other_index", cross, "LOAD u32", ((("-O3",), False),)),
             ("113_shift_bytes.c", "broken", x64, "LOAD u32", ((("-O3",), False),)),
+            ("115_bounded_difference.c", "classify", cross, "ULT bool", (
+                (("-O2",), False),
+                (("-O3",), True))),
+            ("115_bounded_difference.c", "bounded", x64, "SUB", ((("-O3",), False),)),
+            ("115_bounded_difference.c", "wrapping", cross, "SUB", ((("-O3",), True),)),
+            ("115_bounded_difference.c", "wider", x64, "SUB", ((("-O3",), True),)),
+            ("116_word_indices.c", "choose", cross, "COND i32", ((("-O3",), True),)),
+            ("116_word_indices.c", "choose_word", x64, "COND i32", ((("-O3",), True),)),
+            ("116_word_indices.c", "mixed", x64, "COND ptr", ((("-O3",), True),)),
             ("93_reductions.c", "indexed", cross, "VPAIRSUM32", (
                 (("-O3",), True),
                 (("-O3", "-fno-vectorize"), False),
