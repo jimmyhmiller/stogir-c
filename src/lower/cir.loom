@@ -3144,6 +3144,13 @@ fn widening_sum(lo: Lowerer, body: Stmt) -> bool {
 fn indexed_reduction(lo: Lowerer, body: Stmt, counter: i64) -> bool {
   if not lo.env.aggressive or not lo.env.vectorize_loops or lo.no_sse or len(lo.cont_stack) == 0 { return false; }
   match vec::single(body) {
+    // The inner product can already use a local sum which is stored
+    // once after the loop. It still benefits from parallel outputs.
+    SExpr(ECompoundAssign(op, dest, EBin(mul, a, b, _, _), _, _, _), _)
+        if op == BIN_ADD and mul == BIN_MUL and vec::local(dest, lo.taken) >= 0 =>
+      reduction_factor(a) and reduction_factor(b) and
+        ((is_integer(expr_ty(dest)) and type_size(lo.env, expr_ty(dest)) == 4) or
+         (not lo.env.strict_fp and vec::fp_bytes(expr_ty(dest)) > 0))
     SExpr(ECompoundAssign(_, EDeref(addr, t, _), _, _, _, _), _)
         if not is_volatile_ty(t) and not is_atomic_object_ty(t) and
            ((is_integer(t) and type_size(lo.env, t) == 4) or (not lo.env.strict_fp and vec::fp_bytes(t) > 0)) => {
@@ -3152,6 +3159,14 @@ fn indexed_reduction(lo: Lowerer, body: Stmt, counter: i64) -> bool {
       }
       false
     }
+    _ => false
+  }
+}
+
+fn reduction_factor(e: Expr) -> bool {
+  match e {
+    ECast(x, _, _) => reduction_factor(x)
+    EDeref(_, t, _) => not is_volatile_ty(t) and not is_atomic_object_ty(t)
     _ => false
   }
 }

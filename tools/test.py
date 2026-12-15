@@ -2170,6 +2170,10 @@ def test_o3_controls():
             ("134_ordered_rows.c", "doubles", x64, "VFSUB64", (
                 (("-O3",), True),
                 (("-O3", "-frounding-math"), False))),
+            ("135_reduction_seeds.c", "update", x64, "VADD32", ((("-O3",), True),)),
+            ("135_reduction_seeds.c", "local_sum", cross, "VADD32", ((("-O3",), True),)),
+            ("135_reduction_seeds.c", "add", cross, "VFADD64", ((("-O3",), True),)),
+            ("135_reduction_seeds.c", "sum", x64, "VFADD32", ((("-O3",), True),)),
             ("93_reductions.c", "indexed", cross, "VPAIRSUM32", (
                 (("-O3",), True),
                 (("-O3", "-fno-vectorize"), False),
