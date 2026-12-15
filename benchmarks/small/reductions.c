@@ -1,5 +1,5 @@
-// Rectangular reductions across independent outputs, plus the two
-// scalar fallback cases. Build the driver separately so the compiler
+// Rectangular reductions across independent outputs, including
+// narrow rows and overlap. Build the driver separately so the compiler
 // of the kernel sees neither the dimensions nor the relative addresses.
 typedef unsigned U;
 #if defined(DOUBLE)
