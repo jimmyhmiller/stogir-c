@@ -480,6 +480,7 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
   var fentry = false;
   var trace_pc = false;
   var strict_fp = false;
+  var fp_contract = true;
   var debug_level = 0;
   var signaling_nans = false;
   var library_builtins = true;
@@ -498,6 +499,7 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
   // Explicit controls override the optimization level in either order.
   var unroll_loops = -1;
   var vectorize_loops = -1;
+  var vectorize_slp = true;
   var zero_in_bss = true;
   var short_wchar = false;
   let as_options = List[Text]();
@@ -560,9 +562,17 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
     else if a == "-funroll-loops" or a == "-fno-unroll-loops" {
       unroll_loops = if a == "-funroll-loops" { 1 } else { 0 }; i += 1;
     }
-    else if a == "-fvectorize" or a == "-ftree-vectorize" or a == "-ftree-loop-vectorize"
-        or a == "-fno-vectorize" or a == "-fno-tree-vectorize" or a == "-fno-tree-loop-vectorize" {
+    else if a == "-ftree-vectorize" or a == "-fno-tree-vectorize" {
+      vectorize_slp = a == "-ftree-vectorize";
+      vectorize_loops = if vectorize_slp { 1 } else { 0 }; i += 1;
+    }
+    else if a == "-fvectorize" or a == "-ftree-loop-vectorize"
+        or a == "-fno-vectorize" or a == "-fno-tree-loop-vectorize" {
       vectorize_loops = if starts_with(a, "-fno-") { 0 } else { 1 }; i += 1;
+    }
+    else if a == "-fslp-vectorize" or a == "-ftree-slp-vectorize"
+        or a == "-fno-slp-vectorize" or a == "-fno-tree-slp-vectorize" {
+      vectorize_slp = not starts_with(a, "-fno-"); i += 1;
     }
     else if a == "-fgnu89-inline" or a == "-fno-gnu89-inline" {
       inline_mode = if a == "-fgnu89-inline" { 1 } else { 0 };
@@ -666,7 +676,10 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
     else if a == "-frounding-math" or a == "-ftrapping-math" or a == "-ffp-model=strict" { strict_fp = true; i += 1; }
     else if a == "-fsignaling-nans" or a == "-fno-signaling-nans" { signaling_nans = a == "-fsignaling-nans"; i += 1; }
     else if a == "-fno-rounding-math" { strict_fp = false; i += 1; }
-    else if a == "-ffast-math" { strict_fp = false; signaling_nans = false; i += 1; }
+    else if a == "-ffast-math" { strict_fp = false; signaling_nans = false; fp_contract = true; i += 1; }
+    else if a == "-ffp-contract=off" or a == "-ffp-contract=on" or a == "-ffp-contract=fast" {
+      fp_contract = a != "-ffp-contract=off"; i += 1;
+    }
     else if starts_with(a, "-ffixed-") {
       reserved_regs.push(loom::slice_text(a, len("-ffixed-"), len(a)));
       i += 1;
@@ -1368,16 +1381,21 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
       env.trace_pc = trace_pc;
       env.c23 = c23;
       env.strict_fp = strict_fp or signaling_nans;
+      env.fp_contract = fp_contract and not env.strict_fp;
       env.signaling_nans = signaling_nans and not strict_fp;
       env.optimized = opt > 0;
+      env.aggressive = opt >= 3 and code_bits == 64;
       env.inline_functions = opt > 0 and inline_functions and not no_inline;
       env.inline_once = inline_once;
       env.default_visibility = default_vis;
       env.semantic_interposition = if interposition >= 0 { interposition == 1 }
-        else { not (no_pic or pie or kernel_model) };
+        // Strong Mach-O definitions bind within the same image. Keep
+        // the conservative policy at lower levels and for shared ELF.
+        else { not (no_pic or pie or kernel_model or (env.aggressive and spec::target_macos(target))) };
       env.unroll_loops = if unroll_loops < 0 { not optimize_size } else { unroll_loops == 1 };
       env.zero_in_bss = zero_in_bss;
       env.vectorize_loops = if vectorize_loops < 0 { not optimize_size } else { vectorize_loops == 1 };
+      env.vectorize_slp = vectorize_slp;
       env.protection = protection;
       env.auto_fill = auto_fill;
       env.library_builtins = library_builtins and not freestanding;

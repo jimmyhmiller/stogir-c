@@ -16,6 +16,7 @@ data TokKind {
   TkPunct,
   TkDigraph(spelling: Text),
   TkDirective, // directive in -E -dD or -E -dM output only
+  TkReplacement, // unexpanded source of a plain #define replacement list
   TkPragmaPack(arg: Text), // internal synthetic token emitted for `#pragma pack(...)`
   TkPragmaName(symbol: Text, replacement: Text), // #pragma redefine_extname
   TkPragmaVis(arg: Text),  // internal synthetic token for `#pragma GCC visibility push(V)` ("V") or `pop` ("")
@@ -215,10 +216,30 @@ record LexMode {
 // Pasting can form a comment opener while probing whether the result
 // is one token. Only source files report unterminated comments here.
 fn tokenize(raw: Text, file: Text, mode: LexMode, system: bool) -> List[Token] {
-  tokenize_source(raw, file, mode, system, None)
+  tokenize_source(raw, file, mode, system, None, false)
 }
 
-fn tokenize_source(raw: Text, file: Text, mode: LexMode, system: bool, errors: Option[List[Text]]) -> List[Token] {
+// Many headers define large families of macros that are never expanded.
+// Keep the raw replacement until first use if it occupies one physical
+// line. Always lex anything that could carry a definition-time diagnostic
+// (#, ##, %:, comments, variadic parameters) or repeat phase 1 or 2 when
+// tokenized on demand. The name and parameters are still parsed normally.
+fn replacement(toks: List[Token], src: Text, at: i64, file: Text, line: i64, limit: i64, empty: List[i64]) -> i64 {
+  var i = at;
+  while i < limit and (src[i] == ' ' or src[i] == '\t') { i += 1; }
+  let start = i;
+  while i < limit {
+    let c = src[i];
+    if c == '\n' { break; }
+    if c == '/' or c == '#' or c == '%' or c == '?' or c == '\\' { return at; }
+    i += 1;
+  }
+  if i - start < 32 or (i == limit and limit != len(src)) { return at; }
+  toks.push(mk_tok_h(TkReplacement, loom::slice_text(src, start, i), file, line, false, false, empty));
+  i
+}
+
+fn tokenize_source(raw: Text, file: Text, mode: LexMode, system: bool, errors: Option[List[Text]], defer: bool) -> List[Token] {
   let sp = phase2_splice(raw);
   let src = sp.text;
   let n = len(src);
@@ -236,6 +257,8 @@ fn tokenize_source(raw: Text, file: Text, mode: LexMode, system: bool, errors: O
   let k_punct = TkPunct;
   let k_char = TkChar;
   let empty_hide = List[i64]();
+  var name_at = -1;
+  var params_at = -1;
   var i = 0;
   var bol = true;
   var has_space = false;
@@ -249,6 +272,8 @@ fn tokenize_source(raw: Text, file: Text, mode: LexMode, system: bool, errors: O
       continue;
     }
     if c == '\n' {
+      name_at = -1;
+      params_at = -1;
       while sp_idx < sp_len and splice_pos[sp_idx] <= i {
         line += 1;
         sp_idx += 1;
@@ -337,6 +362,13 @@ fn tokenize_source(raw: Text, file: Text, mode: LexMode, system: bool, errors: O
         name = loom::finish_text(buf);
       }
       toks.push(mk_tok_h(k_ident, name, file, ln, bol, has_space, empty_hide));
+      if name_at >= 0 and len(toks) == name_at + 1 and toks[name_at - 1].text == "define" {
+        if i < n and src[i] == '(' { params_at = len(toks); }
+        else {
+          let end = if sp_idx < sp_len { splice_pos[sp_idx] } else { n };
+          i = replacement(toks, src, i, file, ln, end, empty_hide);
+        }
+      }
       bol = false;
       has_space = false;
       continue;
@@ -458,6 +490,14 @@ fn tokenize_source(raw: Text, file: Text, mode: LexMode, system: bool, errors: O
     let pk = if pstep > len(ptxt) { TkDigraph(loom::slice_text(src, i, i+pstep)) } else { k_punct };
     i += pstep;
     toks.push(mk_tok_h(pk, ptxt, file, ln, bol, has_space, empty_hide));
+    if defer and bol and ptxt == "#" { name_at = len(toks) + 1; }
+    if params_at >= 0 {
+      if ptxt == ")" {
+        let end = if sp_idx < sp_len { splice_pos[sp_idx] } else { n };
+        i = replacement(toks, src, i, file, ln, end, empty_hide);
+        params_at = -1;
+      } else if len(toks) != params_at + 1 and ptxt != "," { params_at = -1; }
+    }
     bol = false;
     has_space = false;
   }

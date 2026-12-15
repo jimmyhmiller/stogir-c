@@ -316,7 +316,7 @@ fn guarded_diagnostic(tu: TransUnit, s: Stmt) -> bool {
 // mandatory wrappers. This never changes the forced call's own policy.
 fn expansion_cost(tu: TransUnit, name: Text) -> i64 {
   if tu.omit_expansions { return 0; }
-  if tu.cost_depth >= 24 { return INLINE_HINT_LIMIT + 1; }
+  if tu.cost_depth >= 24 { return INLINE_SITE_LIMIT + 1; }
   let f = match tu.fn_defs.find(name) { Some(def) => def, None => return 10 };
   tu.cost_depth += 1;
   let cost = inline_cost(tu, f);
@@ -518,13 +518,14 @@ fn leaf_exits(s: Stmt) -> i64 {
   }
 }
 
+const INLINE_SITE_LIMIT: i64 = 192;
 const INLINE_HINT_LIMIT: i64 = 100;
 const INLINE_FREQUENT_LIMIT: i64 = 32;
 const INLINE_PUBLIC_LIMIT: i64 = 16;
 
 fn inline_cost(tu: TransUnit, f: FuncDef) -> i64 {
   if f.inline_cost < 0 {
-    var limit = INLINE_HINT_LIMIT;
+    var limit = if tu.env.aggressive { INLINE_SITE_LIMIT } else { INLINE_HINT_LIMIT };
     if let Some(trial) = tu.inline_trial {
       if trial.trace { limit = 4096; }
       if trial.limit > limit { limit = trial.limit; }
@@ -579,6 +580,14 @@ fn one_copy(defs: Map[Text, FuncDef], stack: List[Text], f: FuncDef) -> bool {
 }
 
 fn can_inline_func(tu: TransUnit, defs: Map[Text, FuncDef], stack: List[Text], f: FuncDef, nargs: i64) -> bool {
+  // The frame guard is planned before lowering, with an empty stack.
+  // It has to cover the largest budget any real call site could earn.
+  let ceiling = if tu.env.aggressive and len(stack) == 0 { INLINE_SITE_LIMIT } else { 0 };
+  inline_at(tu, defs, stack, f, nargs, ceiling, ceiling, false)
+}
+
+fn inline_at(tu: TransUnit, defs: Map[Text, FuncDef], stack: List[Text], f: FuncDef,
+             nargs: i64, bonus: i64, room: i64, peel: bool) -> bool {
   if f.apply_id >= 0 or has_runtime_size(tu.env, f.ret_ty) { return false; }
   // Static local data can contain the original label identities.
   if len(f.addr_labels) > 0 {
@@ -607,10 +616,11 @@ fn can_inline_func(tu: TransUnit, defs: Map[Text, FuncDef], stack: List[Text], f
   if not (force or f.is_inline or binds_locally(tu, f)) { return false; }
   if nargs != len(f.params) { return false; }
   for nm in stack {
-    if nm == f.name { return false; }
+    if nm == f.name and not peel { return false; }
   }
   let once = tu.env.inline_once and one_copy(defs, stack, f);
-  if not (force or once) and len(stack) >= 4 {
+  let deeper = bonus >= 32 and room >= INLINE_FREQUENT_LIMIT and len(stack) < 6;
+  if not (force or once or deeper) and len(stack) >= 4 {
     // A chain of mandatory wrappers can leave one operation, such as
     // a mask or identity, behind a call in the innermost loop.
     if len(stack) >= 12 { return false; }
@@ -619,7 +629,17 @@ fn can_inline_func(tu: TransUnit, defs: Map[Text, FuncDef], stack: List[Text], f
       if cost > 36 { return false; }
     } else if cost > 4 or leaf_exits(f.body) != 1 { return false; }
   }
-  if aggregate_storage(f.ret_ty) and (not (force or once) or type_size(tu.env, f.ret_ty) <= 0 or type_size(tu.env, f.ret_ty) > 512) { return false; }
+  // Register-sized records keep independent result and argument
+  // slots, allowing field copies to disappear after substitution.
+  var small_record = false;
+  if aggregate_storage(f.ret_ty) {
+    let sz = type_size(tu.env, f.ret_ty);
+    if sz <= 0 or sz > 512 { return false; }
+    if not (force or once) {
+      if room <= 0 or sz > 16 or not is_record_ty(f.ret_ty) or is_volatile_ty(f.ret_ty) { return false; }
+      small_record = true;
+    }
+  }
   // A function called once can still inflate every other call path
   // through its caller. On i386 the fixed frame includes scalar homes
   // as well as aggregates. Keep large, optional callees out of it.
@@ -636,15 +656,27 @@ fn can_inline_func(tu: TransUnit, defs: Map[Text, FuncDef], stack: List[Text], f
       let sz = type_size(tu.env, lv.ty);
       if lv.is_param {
         if not aggregate_storage(lv.ty) or sz > (if force { 512 } else { 16 }) or is_volatile_ty(lv.ty) { return false; }
-      } else if not (force or once) or sz > 512 { return false; }
+      } else if not (force or once) {
+        if room <= 0 or sz <= 0 or sz > 16 or not is_record_ty(lv.ty) or is_volatile_ty(lv.ty) { return false; }
+        local_bytes += sz;
+        if local_bytes > 32 { return false; }
+        small_record = true;
+      } else if sz > 512 { return false; }
     }
   }
   if force { return true; }
   let estimate = if once { 0 } else { inline_cost(tu, f) };
   // Keep a copy of each exported function for external callers.
-  let normal = if once { -1 } else if not f.is_static and not f.is_inline { INLINE_PUBLIC_LIMIT }
+  let base = if once { -1 } else if not f.is_static and not f.is_inline { INLINE_PUBLIC_LIMIT }
     else if f.is_inline or f.inline_tree { INLINE_HINT_LIMIT }
     else if f.direct_calls <= 4 { 80 } else { INLINE_FREQUENT_LIMIT };
+  var normal = base;
+  if not once and room > 0 {
+    var limit = base + bonus;
+    if limit > INLINE_SITE_LIMIT { limit = INLINE_SITE_LIMIT; }
+    if limit > room { limit = room; }
+    if limit > base or small_record or len(stack) >= 4 { normal = limit; }
+  }
   if let Some(trial) = tu.inline_trial {
     let depth = len(stack);
     let top = if depth == 0 { "" } else { stack[0] };

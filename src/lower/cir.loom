@@ -1,4 +1,5 @@
 use c.analysis *;
+use c.recurrence *;
 use c.extents as extents;
 use c.limits as limits;
 use c.bounds as bounds;
@@ -242,9 +243,13 @@ record Lowerer {
   case_blocks: Map[i64, i64],
   // Inlining state
   inline_stack: List[Text],
+  inline_room: i64,       // shared across the entire inline tree
+  inline_reserve: i64,    // small inlined helpers in loops near the end of large functions
+  inline_loop_depth: i64, // enclosing loops across inlined calls
+  unroll_room: i64,       // additional expansion budget of the emitted function
   in_inline: bool,
   inline_ret_slot: i64,
-  inline_ret_blk: i64,
+  inline_ret_blk: i64, // -1 when returning directly to the original caller
   // Associative recursive tail-call accumulation state
   tail_acc_op: i64,
   tail_acc_slot: i64,
@@ -273,7 +278,10 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
   if tu.env.no_jump_tables { be::no_jump_tables(u); }
   if tu.env.no_sibling_calls { be::no_sibling_calls(u); }
   if no_sse { be::no_implicit_simd(u); }
+  if tu.env.fp_contract { be::fp_contract(u); }
   if opt < 2 or not tu.env.vectorize_loops { be::no_loop_simd(u); }
+  if not tu.env.vectorize_slp { be::no_slp(u); }
+  if not tu.env.unroll_loops { be::no_unroll(u); }
   if tu.env.arm_pac != 0 { be::return_signing(u, tu.env.arm_pac); }
   if x64 and tu.env.code_bits == 64 and (opt >= 2 or (kernel_model and opt == 1)) {
     be::pointer_tables(u);
@@ -374,7 +382,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
     dispatch_block: -1,
     dispatch_slot: -1,
     case_blocks: Map[i64, i64](),
-    inline_stack: List[Text](),
+    inline_stack: List[Text](), inline_room: 0, inline_reserve: 0, inline_loop_depth: 0, unroll_room: 0,
     in_inline: false,
     inline_ret_slot: -1,
     inline_ret_blk: -1,
@@ -983,6 +991,73 @@ fn is_self_call(e: Expr, fname: Text, nparams: i64) -> bool {
   }
 }
 
+fn plan_recurrence(lo: Lowerer, f: FuncDef) -> Option[Recurrence] {
+  if not lo.env.aggressive or lo.env.no_sibling_calls or lo.env.debug_level != 0
+      or len(f.params) != 1 or len(f.locals) != 1 or not binds_locally(lo.tu, f) { return None; }
+  if let Some(a) = lo.tu.symbol_attrs.find(f.name) {
+    if a.weak or a.call_error != "" { return None; }
+  }
+  recurrence(lo.env, f)
+}
+
+fn recurrence_return(lo: Lowerer, v: i64) {
+  if lo.inline_ret_blk >= 0 {
+    store_scalar(lo, lo.inline_ret_slot, lo.cur_fn.ret_ty, v);
+    be::br(lo.u, lo.inline_ret_blk);
+  } else { return_one(lo, v); }
+}
+
+fn recurrence_value(lo: Lowerer, term: RecTerm, i: i64, history: List[i64]) -> i64 {
+  match term {
+    RecIndex => i
+    RecLiteral(n) => be::iconst(lo.u, n)
+    RecEarlier(lag) => history[lag - 1]
+    RecOp(op, l, r) => {
+      let a = recurrence_value(lo, l, i, history);
+      let b = recurrence_value(lo, r, i, history);
+      apply_bin_val(lo, op, a, b, lo.cur_fn.ret_ty)
+    }
+  }
+}
+
+fn lower_recurrence(lo: Lowerer, p: Recurrence) {
+  let u = lo.u;
+  let n = lower_expr(lo, p.index);
+  let small = be::new_block(u);
+  let setup = be::new_block(u);
+  let loop_body = be::new_block(u);
+  let done = be::new_block(u);
+  be::condbr(u, lower_expr(lo, p.test), small, setup);
+  be::set_block(u, small);
+  recurrence_return(lo, recurrence_value(lo, p.base, n, List[i64]()));
+
+  be::set_block(u, setup);
+  let counter = be::new_var(u, T_I64);
+  be::def_var(u, counter, be::iconst(u, p.first));
+  let window = List[i64]();
+  for j in 0..p.span {
+    let slot = be::new_var(u, T_I64);
+    window.push(slot);
+    let arg = be::iconst(u, p.first - 1 - j);
+    be::def_var(u, slot, recurrence_value(lo, p.base, arg, List[i64]()));
+  }
+  be::br(u, loop_body);
+  be::set_block(u, loop_body);
+  // Read the entire old window before advancing any element.
+  let history = List[i64]();
+  for slot in window { history.push(be::use_var(u, slot)); }
+  let i = be::use_var(u, counter);
+  let result = recurrence_value(lo, p.step, i, history);
+  for j in 1..p.span { be::def_var(u, window[j], history[j - 1]); }
+  be::def_var(u, window[0], result);
+  be::def_var(u, counter, be::addi(u, i, 1));
+  // Test i itself. Neither n+1 nor a narrowed induction variable is
+  // needed, and the last increment is never observed.
+  be::condbr(u, be::op2(u, OP_ICMP, T_I64, i, n, P_EQ, 0), done, loop_body);
+  be::set_block(u, done);
+  recurrence_return(lo, result);
+}
+
 fn scan_tail_acc_stmt(s: Stmt, fname: Text, nparams: i64, found_op: List[i64]) -> bool {
   match s {
     SBlock(ss, _) | SVlaScope(ss, _) => {
@@ -1100,6 +1175,10 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
   lo.label_blocks = Map[Text, i64]();
   lo.case_blocks = Map[i64, i64]();
   lo.inline_stack = List[Text]();
+  lo.inline_room = if lo.env.aggressive { 2048 } else { 0 };
+  lo.inline_reserve = if lo.env.aggressive { 1024 } else { 0 };
+  lo.inline_loop_depth = 0;
+  lo.unroll_room = 2400;
   lo.inline_stack.push(f.name);
   lo.inline_args = Map[i64, Expr]();
   lo.nonnull = Map[i64, bool]();
@@ -1351,7 +1430,12 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
   // 4b. Associative recursive tail-call accumulation loop header
   // An alias can enter this body even if the linker replaces its
   // public name. Recursive calls must still go to that definition.
-  let ta_op = if weak { 0 } else { detect_tail_acc_op(lo, f, taken) };
+  let history = plan_recurrence(lo, f);
+  let ta_op = match history {
+    Some(_) => 0
+    None => if weak or (lo.env.aggressive and not binds_locally(lo.tu, f)) { 0 }
+            else { detect_tail_acc_op(lo, f, taken) }
+  };
   if ta_op != 0 {
     let acc_slot = be::alloca(u, 8, 8);
     be::store_mem(u, acc_slot, be::iconst(u, if ta_op == BIN_MUL { 1 } else { 0 }), 0, 8, false);
@@ -1365,7 +1449,10 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
 
   // 5. Lower function body
   let direct = lo.opt >= 2 and ta_op == 0 and not lo.env.no_sibling_calls;
-  lower_stmt(lo, if direct { forward_result(lo.env, f, taken) } else { f.body });
+  match history {
+    Some(p) => lower_recurrence(lo, p)
+    None => lower_stmt(lo, if direct { forward_result(lo.env, f, taken) } else { f.body })
+  }
 
   // 6. Implicit return at end of function if block not terminated
   if not be::terminated?(u) {
@@ -1465,14 +1552,15 @@ fn emit_return_val(lo: Lowerer, e: Expr) {
       return_void(lo);
     }
     AbiInt(bytes, signed) => {
-      // A 32-bit result passes through eax or w0 unchanged. Encoding
-      // the caller's extension here would prevent a sibling call, even
-      // though only the eventual consumer needs the upper 32 bits.
+      // Only the eventual consumer of a 32-bit result needs its upper
+      // bits extended. An inlined call may itself emit all the returns.
       let v = match e {
-        ECall(_, _, ty, _) if (lo.env.is_x64 or lo.env.arm_linux) and bytes == 4
-                              and is_integer(ty) and type_size(lo.env, ty) == 4 => lower_call_scalar(lo, e, true)
+        ECall(_, _, ty, _) if is_integer(ty) and type_size(lo.env, ty) == bytes
+            and ((bytes == 4 and (lo.env.is_x64 or lo.env.arm_linux)) or
+                 (lo.env.aggressive and (bytes == 4 or bytes == 8))) => lower_call_scalar(lo, e, true)
         _ => extend_int_val(lo, lower_expr(lo, e), rty)
       };
+      if be::terminated?(u) { return; }
       vla_unwind(lo, lo.vla_base);
       return_one(lo, v);
     }
@@ -1786,13 +1874,25 @@ fn safe_for_inc_vid(lo: Lowerer, cond: Option[Expr], step: Option[Expr], body: S
   vid
 }
 
-fn is_pure_unroll_expr(e: Expr) -> bool {
+fn is_pure_unroll_expr(e: Expr) -> bool { unroll_expr(e, None) }
+
+// Expansion can include a scalar math intrinsic, even when nested in
+// the RHS of an assignment. Never duplicate a call to another inline
+// tree, a statement expression or a hidden control transfer.
+fn unroll_expr(e: Expr, expansion: Option[Lowerer]) -> bool {
   match e {
     EInt(_, _, _) | EFloat(_, _, _, _) | EStr(_, _, _, _) | EVar(_, _, _, _, _, _, _) | EZero(_, _) => true
-    EUnary(_, x, _, _) | ECast(x, _, _) | EAddr(x, _, _) | EDeref(x, _, _) | EIncDec(x, _, _, _, _) => is_pure_unroll_expr(x)
-    EBin(_, l, r, _, _) | EAssign(l, r, _, _) | ECompoundAssign(_, l, r, _, _, _) | EComma(l, r, _, _) => is_pure_unroll_expr(l) and is_pure_unroll_expr(r)
-    ECond(c, y, n, _, _) => is_pure_unroll_expr(c) and is_pure_unroll_expr(y) and is_pure_unroll_expr(n)
-    EMember(b, _, _, _, _, _, _, _, _, _) => is_pure_unroll_expr(b)
+    EUnary(_, x, _, _) | ECast(x, _, _) | EAddr(x, _, _) | EDeref(x, _, _) | EIncDec(x, _, _, _, _) => unroll_expr(x, expansion)
+    EBin(_, l, r, _, _) | EAssign(l, r, _, _) | ECompoundAssign(_, l, r, _, _, _) | EComma(l, r, _, _) => unroll_expr(l, expansion) and unroll_expr(r, expansion)
+    ECond(c, y, n, _, _) => unroll_expr(c, expansion) and unroll_expr(y, expansion) and unroll_expr(n, expansion)
+    EMember(b, _, _, _, _, _, _, _, _, _) => unroll_expr(b, expansion)
+    ECall(EVar(name, _, true, true, _, _, _), args, _, _) if len(args) == 1 and (name == "sqrt" or name == "sqrtf") =>
+      match expansion {
+        Some(lo) => not lo.fn_defs.has?(name) and is_pure_unroll_expr(args[0])
+        None => false
+      }
+    EBuiltin(12, args, _, _) if len(args) == 1 =>
+      match expansion { Some(_) => is_pure_unroll_expr(args[0]), None => false }
     _ => false
   }
 }
@@ -1933,6 +2033,138 @@ fn try_fixed_for(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
   true
 }
 
+// Every value in [0,16] survives any sequence of these conversions.
+// _Bool, bit-precise integers and enum storage need separate proofs.
+fn fits_small_range(t: CType) -> bool {
+  match unqual(t) {
+    TyChar | TySChar | TyUChar | TyShort | TyUShort | TyInt | TyUInt |
+    TyLong | TyULong | TyLLong | TyULLong => true
+    _ => false
+  }
+}
+
+fn small_operand(e: Expr) -> Expr {
+  match e {
+    ECast(x, t, _) if fits_small_range(t) => small_operand(x)
+    _ => e
+  }
+}
+
+// Expand small counted nests before building CIR. The inner initializer
+// may depend on the outer counter (for example a pairwise traversal).
+// Keep the original initializers, body evaluations and increments. Only
+// the proven tests disappear. All decisions are made before emitting CIR.
+fn expansion_start(e: Expr, outer: i64, value: i64) -> i64 {
+  match small_operand(e) {
+    EInt(n, t, _) if fits_small_range(t) => n
+    EVar(_, id, false, false, false, TyInt, _) if outer >= 0 and id == outer => value
+    EBin(op, EVar(_, id, false, false, false, TyInt, _), EInt(k, TyInt, _), TyInt, _)
+        if outer >= 0 and id == outer and op == BIN_ADD and k >= 0 and k <= 16 => value + k
+    _ => -1
+  }
+}
+
+// For a proved range within [0,16] the counter and its final value
+// fit all of C's ordinary integer types, even a signed char. Do not
+// generalize safe_for_inc_vid, whose other callers need the wider
+// overflow proof for dynamic bounds.
+fn small_counter(lo: Lowerer, cond: Option[Expr], step: Option[Expr], body: Stmt) -> i64 {
+  let id = match step {
+    Some(EIncDec(x, true, _, _, _)) => vec::local(x, lo.taken)
+    Some(ECompoundAssign(op, x, EInt(1, _, _), _, _, _)) if op == BIN_ADD => vec::local(x, lo.taken)
+    _ => return -1
+  };
+  if id < 0 or id >= len(lo.cur_fn.locals) or lo.taken[id] { return -1; }
+  let t = lo.cur_fn.locals[id].ty;
+  if is_volatile_ty(t) or is_atomic_object_ty(t) { return -1; }
+  if not fits_small_range(t) { return -1; }
+  let test = match cond { Some(EBin(op, x, _, _, _)) if op == BIN_LT => x, _ => return -1 };
+  if vec::local(small_operand(test), lo.taken) != id or stmt_writes_var(body, id) { return -1; }
+  id
+}
+
+// Remaining operation budget, or -1 on failure. Each statement costs
+// at least one, so a large block of assignments cannot escape the cap.
+fn expansion_plan(lo: Lowerer, s: Stmt, outer: i64, value: i64, depth: i64,
+                  out: List[Stmt], left: i64) -> i64 {
+  if left <= 0 { return -1; }
+  match s {
+    SFor(init, cond, step, body, ln) => {
+      if depth >= 2 { return -1; }
+      let limit = match cond {
+        Some(EBin(op, _, rhs, _, _)) if op == BIN_LT => {
+          let end = small_operand(rhs);
+          match end {
+            EInt(n, t, _) if fits_small_range(t) => n
+            _ => inline_bound(lo, end)
+          }
+        }
+        _ => return -1
+      };
+      if limit < 1 or limit > 16 { return -1; }
+      let id = small_counter(lo, cond, step, body);
+      if id < 0 or bounds::has_entry(body) { return -1; }
+      let first = match init { Some(x) => x, None => return -1 };
+      let one = match first { SBlock(ss, _) if len(ss) == 1 => ss[0], _ => first };
+      let start = match one {
+        SExpr(EAssign(EVar(_, i, false, false, false, _, _), e, _, _), _) if i == id =>
+          expansion_start(e, outer, value)
+        SLocalInit(i, _, items, true, _) if i == id and len(items) == 1 =>
+          expansion_start(items[0].expr, outer, value)
+        _ => -1
+      };
+      if start < 0 or start > limit { return -1; }
+      let inc = match step { Some(x) => SExpr(x, ln), None => return -1 };
+      out.push(first);
+      var room = left - 1;
+      for i in start..limit {
+        room = expansion_plan(lo, body, id, i, depth + 1, out, room);
+        if room <= 0 { return -1; }
+        out.push(inc);
+        room -= 1;
+      }
+      return room;
+    }
+    SBlock(xs, _) => {
+      var room = left - 1;
+      for x in xs {
+        room = expansion_plan(lo, x, outer, value, depth, out, room);
+        if room < 0 { return -1; }
+      }
+      return room;
+    }
+    SExpr(e, _) => { if not unroll_expr(e, Some(lo)) { return -1; } }
+    SIf(_, _, _, _) => { if not is_simple_unroll_body(s) { return -1; } }
+    SLocalInit(id, t, items, true, _) => {
+      if lo.taken[id] or lo.local_is_vla[id] or is_aggregate_ty(t) or is_volatile_ty(t)
+          or is_atomic_object_ty(t) or len(items) != 1 or not unroll_expr(items[0].expr, Some(lo)) { return -1; }
+    }
+    SEmpty(_) => return left - 1
+    _ => return -1
+  }
+  out.push(s);
+  left - 1 - body_cost(lo.tu, s, left)
+}
+
+fn expand_nest(lo: Lowerer, s: Stmt) -> bool {
+  if not lo.env.aggressive or lo.cur_fn.returns_twice or lo.unroll_room <= 0 { return false; }
+  // A surrounding loop can amortize the code size. An inlined visit
+  // over a caller's local object is also valuable: eliminating the last
+  // variable-index access can make the entire object promotable.
+  var local = false;
+  if lo.in_inline {
+    for p in lo.cur_fn.params { if lo.nonnull.has?(p.id) { local = true; break; } }
+  }
+  let cap = if local or len(lo.cont_stack) > 0 or lo.inline_loop_depth > 0 { 1200 } else { 288 };
+  let room = if lo.unroll_room < cap { lo.unroll_room } else { cap };
+  let plan = List[Stmt]();
+  let rest = expansion_plan(lo, s, -1, 0, 0, plan, room);
+  if rest < 0 { return false; }
+  lo.unroll_room -= room - rest;
+  for stmt in plan { lower_stmt(lo, stmt); }
+  true
+}
+
 fn is_inv_bound(lo: Lowerer, e: Expr, body: Stmt) -> bool {
   match e {
     EInt(_, _, _) => true
@@ -1945,12 +2177,19 @@ fn vector_pointer(lo: Lowerer, id: i64) -> i64 {
   be::load_mem(lo.u, T_I64, lo.local_slots[id], 0, 8, false, false)
 }
 
-fn vector_fp(lo: Lowerer, p: vec::Plan, e: Expr, off: i64, disp: i64) -> i64 {
+record RowInput {
+  source: i64,
+  scalar: i64,
+  factor: i64,
+  value: i64,
+}
+
+fn vector_fp(lo: Lowerer, p: vec::Plan, e: Expr, off: i64, disp: i64, row: Option[RowInput]) -> i64 {
   let u = lo.u;
   match e {
     EBin(op, x, y, _, _) => {
-      let a = vector_fp(lo, p, x, off, disp);
-      let b = vector_fp(lo, p, y, off, disp);
+      let a = vector_fp(lo, p, x, off, disp, row);
+      let b = vector_fp(lo, p, y, off, disp, row);
       let code = if p.bytes == 4 {
         match op { 14 => OP_VFADD32, 15 => OP_VFSUB32, 16 => OP_VFMUL32, _ => OP_VFDIV32 }
       } else {
@@ -1959,13 +2198,21 @@ fn vector_fp(lo: Lowerer, p: vec::Plan, e: Expr, off: i64, disp: i64) -> i64 {
       be::op2(u, code, T_V128, a, b, 0, 0)
     }
     EDeref(_, _, _) => {
-      let base = vector_pointer(lo, vec::stream(e, p.index, lo.taken));
+      let id = vec::stream(e, p.index, lo.taken);
+      let base = match row {
+        Some(v) => { if id == p.dest { return v.value; } v.source }
+        None => vector_pointer(lo, id)
+      };
       let addr = be::op2(u, OP_ADD, T_I64, base, off, 0, 0);
       be::load_mem(u, T_V128, addr, disp, 16, false, false)
     }
     _ => {
       let op = if p.bytes == 4 { OP_VSPLAT32 } else { OP_VSPLAT64 };
-      be::op1(u, op, T_V128, lower_expr(lo, e), 0, 0)
+      let x = match row {
+        Some(v) if v.scalar >= 0 and vec::local(e, lo.taken) == v.scalar => v.factor
+        _ => lower_expr(lo, e)
+      };
+      be::op1(u, op, T_V128, x, 0, 0)
     }
   }
 }
@@ -2303,13 +2550,159 @@ fn vector_stores(lo: Lowerer, p: vec::Plan, expr: Expr, off: i64, group: i64, fi
                  indices: List[i64], stride: i64) {
   let u = lo.u;
   let at = be::op2(u, OP_ADD, T_I64, vector_pointer(lo, p.dest), off, 0, 0);
+  // The overlap check covers the whole group. Read all lanes before
+  // writing the first so loads and stores from the same stream can pair.
+  let staged = lo.env.aggressive and not lo.env.is_x64 and not lo.env.strict_fp;
+  let values = List[i64]();
   for k in 0..(group / 16) {
     let index = if p.indexed { be::use_var(u, indices[k]) } else { -1 };
     let value = if filled >= 0 { filled } else if p.words { vector_word(lo, p, expr, off, k * 16, false, index) }
-                else { vector_fp(lo, p, expr, off, k * 16) };
-    be::store_mem(u, at, value, k * 16, 16, false);
+                else { vector_fp(lo, p, expr, off, k * 16, None) };
+    if staged { values.push(value); }
+    else { be::store_mem(u, at, value, k * 16, 16, false); }
     if p.indexed and stride >= 0 { be::def_var(u, indices[k], be::op2(u, OP_VADD32, T_V128, index, stride, 0, 0)); }
   }
+  for k in 0..len(values) { be::store_mem(u, at, values[k], k * 16, 16, false); }
+}
+
+// Count a group of 64-byte blocks in byte lanes. A comparison yields
+// 0 or 255, so subtracting its mask increments just the matching lanes.
+// At most 127 iterations leave room to add two counters (2*127 <= 255)
+// before widening. The outer loop accumulates the widened sums.
+fn byte_count_chunk(lo: Lowerer, p: vec::Plan, iter: i64, end: i64, sums: List[i64], zero: i64) -> i64 {
+  let u = lo.u;
+  let cur = be::use_var(u, iter);
+  let left = be::op2(u, OP_SUB, T_I64, end, cur, 0, 0);
+  let cap = be::iconst(u, 127 * 64);
+  let more = be::op2(u, OP_ICMP, T_I64, left, cap, P_UGT, 0);
+  let stop = be::op3(u, OP_SELECT, T_I64, more, be::op2(u, OP_ADD, T_I64, cur, cap, 0, 0), end, 0, 0);
+  let counters = List[i64]();
+  for k in 0..4 {
+    counters.push(be::new_var(u, T_V128));
+    be::def_var(u, counters[k], zero);
+  }
+  let base = vector_pointer(lo, p.sources[0]);
+  let head = be::new_block(u);
+  let finish = be::new_block(u);
+  be::br(u, head);
+  be::set_block(u, head);
+  let pos = be::use_var(u, iter);
+  let addr = be::op2(u, OP_ADD, T_I64, base, pos, 0, 0);
+  for k in 0..4 {
+    let x = be::load_mem(u, T_V128, addr, k * 16, 16, false, false);
+    let mask = be::op2(u, OP_VCEQ8, T_V128, x, zero, 0, 0);
+    let v = counters[k];
+    be::def_var(u, v, be::op2(u, OP_VSUB8, T_V128, be::use_var(u, v), mask, 0, 0));
+  }
+  let next = be::addi(u, pos, 64);
+  be::def_var(u, iter, next);
+  be::condbr(u, be::op2(u, OP_ICMP, T_I64, next, stop, P_NE, 0), head, finish);
+  be::set_block(u, finish);
+  for k in 0..2 {
+    let pair = be::op2(u, OP_VADD8, T_V128, be::use_var(u, counters[k]), be::use_var(u, counters[k+2]), 0, 0);
+    let sum = be::op2(u, OP_VSAD8, T_V128, pair, zero, 0, 0);
+    let v = sums[k];
+    be::def_var(u, v, be::op2(u, OP_VADD64, T_V128, be::use_var(u, v), sum, 0, 0));
+  }
+  stop
+}
+
+// The output and input are disjoint iff dest - input is outside
+// (−output_bytes, input_bytes). Bias the difference to perform a single
+// unsigned test. Both byte counts fit in 35 bits on this path.
+fn disjoint_rows(lo: Lowerer, dest: i64, input: i64, span: i64, size: i64) -> i64 {
+  let u = lo.u;
+  let delta = be::op2(u, OP_SUB, T_I64, dest, input, 0, 0);
+  let bias = be::addi(u, span, -1);
+  let start = be::op2(u, OP_ADD, T_I64, delta, bias, 0, 0);
+  let end = be::op2(u, OP_ADD, T_I64, size, bias, 0, 0);
+  be::op2(u, OP_ICMP, T_I64, start, end, P_UGE, 0)
+}
+
+// Unroll the outer loop and fuse adjacent updates of the same row.
+// Reuse the normal FP expression lowering, substituting the current
+// vector accumulator for each read of the output. All multiplications
+// and additions in an individual lane retain their original order.
+fn row_prefix(lo: Lowerer, r: vec::Rows) -> LoopCoverage {
+  let u = lo.u;
+  let p = r.plan;
+  let slot = lo.local_slots[r.counter];
+  let depth = 4;
+  let group = 64;
+  let lanes = group / p.bytes;
+  let limit = lower_expr(lo, r.limit);
+  let zero = be::iconst(u, 0);
+  be::store_mem(u, slot, zero, 0, 8, false);
+  let ready = be::new_block(u);
+  let check = be::new_block(u);
+  let load = be::new_block(u);
+  let inner = be::new_block(u);
+  let advance = be::new_block(u);
+  let tail = be::new_block(u);
+  let enough = be::op2(u, OP_ICMP, T_I64, limit, be::iconst(u, depth), P_SGE, 0);
+  be::condbr(u, enough, ready, tail);
+  be::set_block(u, ready);
+  let count = lower_expr(lo, p.bound);
+  let span = be::op2(u, OP_MUL, T_I64, count, be::iconst(u, p.bytes), 0, 0);
+  let large = be::op2(u, OP_ICMP, T_I64, count, be::iconst(u, lanes * 2), P_SGE, 0);
+  let rest = be::op2(u, OP_AND, T_I64, count, be::iconst(u, lanes - 1), 0, 0);
+  let full = be::op2(u, OP_ICMP, T_I64, rest, zero, P_EQ, 0);
+  let dest = match r.dest { Some(e) => lower_expr(lo, e), None => vector_pointer(lo, p.dest) };
+  be::condbr(u, be::op2(u, OP_AND, T_I64, large, full, 0, 0), check, tail);
+
+  // Form addresses without speculatively loading any input. The ordinary
+  // outer loop resumes at k if even one of the four iterations aliases.
+  be::set_block(u, check);
+  let k = vector_pointer(lo, r.counter);
+  let rows = List[i64]();
+  let scalars = List[i64]();
+  var ok = be::iconst(u, 1);
+  for i in 0..depth {
+    if i > 0 { be::store_mem(u, slot, be::addi(u, k, i), 0, 8, false); }
+    let src = match r.source { Some(e) => lower_expr(lo, e), None => vector_pointer(lo, p.sources[0]) };
+    rows.push(src);
+    ok = be::op2(u, OP_AND, T_I64, ok, disjoint_rows(lo, dest, src, span, span), 0, 0);
+    if let Some(e) = r.address {
+      let addr = lower_expr(lo, e);
+      scalars.push(addr);
+      let safe = disjoint_rows(lo, dest, addr, span, be::iconst(u, p.bytes));
+      ok = be::op2(u, OP_AND, T_I64, ok, safe, 0, 0);
+    }
+  }
+  be::store_mem(u, slot, k, 0, 8, false);
+  be::condbr(u, ok, load, tail);
+  be::set_block(u, load);
+  let inputs = List[RowInput]();
+  for i in 0..depth {
+    let ty = if p.bytes == 4 { T_F32 } else { T_F64 };
+    let factor = if r.scalar < 0 { -1 } else { be::load_mem(u, ty, scalars[i], 0, p.bytes, false, false) };
+    inputs.push(RowInput { source: rows[i], scalar: r.scalar, factor: factor, value: -1 });
+  }
+  let pos = be::new_var(u, T_I64);
+  be::def_var(u, pos, zero);
+  be::br(u, inner);
+  be::set_block(u, inner);
+  let off = be::use_var(u, pos);
+  let out = be::op2(u, OP_ADD, T_I64, dest, off, 0, 0);
+  let values = List[i64]();
+  for j in 0..(group / 16) { values.push(be::load_mem(u, T_V128, out, j * 16, 16, false, false)); }
+  for input in inputs {
+    for j in 0..len(values) {
+      input.value = values[j];
+      values[j] = vector_fp(lo, p, p.expression, off, j * 16, Some(input));
+    }
+  }
+  for j in 0..len(values) { be::store_mem(u, out, values[j], j * 16, 16, false); }
+  let next = be::addi(u, off, group);
+  be::def_var(u, pos, next);
+  be::condbr(u, be::op2(u, OP_ICMP, T_I64, next, span, P_NE, 0), inner, advance);
+  be::set_block(u, advance);
+  let step = be::addi(u, k, depth);
+  be::store_mem(u, slot, step, 0, 8, false);
+  let more = be::op2(u, OP_ICMP, T_I64, be::addi(u, step, depth), limit, P_SLE, 0);
+  be::condbr(u, more, check, tail);
+  be::set_block(u, tail);
+  VectorPrefix
 }
 
 // Consume a multiple of a whole vector group. The ordinary scalar loop
@@ -2318,6 +2711,15 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
                  post_exit: i64) -> LoopCoverage {
   let post = post_exit >= 0;
   if lo.opt < 2 or lo.no_sse { return ScalarLoop; }
+  if not post and lo.env.aggressive and lo.env.unroll_loops and not lo.env.strict_fp and not lo.env.is_x64
+      and not lo.cur_fn.returns_twice and lo.unroll_room >= 160 {
+    if let Some(r) = vec::rows(lo.env, init, cond, step, body, lo.taken, lo.local_is_wide) {
+      if expression_cost(lo.tu, r.plan.expression, 10) <= 10 {
+        lo.unroll_room -= 160;
+        return row_prefix(lo, r);
+      }
+    }
+  }
   let ce = match cond { Some(x) => x, None => return ScalarLoop };
   if let Some(plan) = vec::byte_store(lo.env, init, ce, step, body, lo.taken) {
     vector_byte_store(lo, init, plan);
@@ -2339,6 +2741,7 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
     None => return ScalarLoop
   };
   if stores_only and (not p.words or p.combine != 0) { return ScalarLoop; }
+  if lo.env.strict_fp and not p.words and p.bytes > 1 { return ScalarLoop; }
   // The loop-invariant folds assume all nonstream variables are fixed.
   if p.words and not p.indexed { p.expression = vec::fold_word(lo.env, p, p.expression, lo.taken); }
   let u = lo.u;
@@ -2350,7 +2753,11 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
   // two-stream loops. Use fewer when many streams compete for registers.
   let gate = if p.words and not p.indexed and not reduction and len(p.sources) <= 2 { vec::store_gate(p.expression) } else { None };
   let split = match gate { Some(_) => true, None => false };
-  let group = if not split and len(p.sources) <= 2 { 64 } else { 32 };
+  // Two vectors suffice for a simple binary store. They also handle
+  // short inputs without a separate half-group path.
+  let simple = lo.env.aggressive and p.words and not p.indexed and not reduction
+               and len(p.sources) == 2 and vec::simple_store(p.expression);
+  let group = if not simple and not split and len(p.sources) <= 2 { 64 } else { 32 };
   let lanes = group / p.bytes;
   let start = vector_pointer(lo, index);
   let limit = be::addi(u, lower_expr(lo, p.bound), if p.inclusive { 1 } else { 0 });
@@ -2503,25 +2910,31 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
   } else { be::condbr(u, ok, head, tail); }
   be::set_block(u, head);
   let cur = be::use_var(u, iter);
-  let next = be::addi(u, cur, lanes);
-  let off = if p.bytes == 1 { cur } else { be::op2(u, OP_MUL, T_I64, cur, be::iconst(u, p.bytes), 0, 0) };
-  if reduction {
-    let at = if p.words { -1 } else { be::op2(u, OP_ADD, T_I64, vector_pointer(lo, p.sources[0]), off, 0, 0) };
-    for k in 0..(group / 16) {
-      let partial = if p.words {
-        vector_word(lo, p, p.expression, off, k * 16, test, -1)
-      } else {
-        let x = be::load_mem(u, T_V128, at, k * 16, 16, false, false);
-        let mask = be::op2(u, OP_VCEQ8, T_V128, x, identity, 0, 0);
-        be::op2(u, OP_VSAD8, T_V128, mask, identity, 0, 0)
-      };
-      let s = sums[k & (chains - 1)];
-      let update = if count { OP_VSUB32 } else { combine };
-      be::def_var(u, s, be::op2(u, update, T_V128, be::use_var(u, s), partial, 0, 0));
-    }
+  let batched = lo.opt >= 3 and reduction and p.bytes == 1 and group == 64;
+  let next = if batched {
+    byte_count_chunk(lo, p, iter, end, sums, identity)
   } else {
-    vector_stores(lo, p, p.expression, off, group, filled, indices, stride);
-  }
+    let next = be::addi(u, cur, lanes);
+    let off = if p.bytes == 1 { cur } else { be::op2(u, OP_MUL, T_I64, cur, be::iconst(u, p.bytes), 0, 0) };
+    if reduction {
+      let at = if p.words { -1 } else { be::op2(u, OP_ADD, T_I64, vector_pointer(lo, p.sources[0]), off, 0, 0) };
+      for k in 0..(group / 16) {
+        let partial = if p.words {
+          vector_word(lo, p, p.expression, off, k * 16, test, -1)
+        } else {
+          let x = be::load_mem(u, T_V128, at, k * 16, 16, false, false);
+          let mask = be::op2(u, OP_VCEQ8, T_V128, x, identity, 0, 0);
+          be::op2(u, OP_VSAD8, T_V128, mask, identity, 0, 0)
+        };
+        let s = sums[k & (chains - 1)];
+        let update = if count { OP_VSUB32 } else { combine };
+        be::def_var(u, s, be::op2(u, update, T_V128, be::use_var(u, s), partial, 0, 0));
+      }
+    } else {
+      vector_stores(lo, p, p.expression, off, group, filled, indices, stride);
+    }
+    next
+  };
   be::def_var(u, iter, next);
   let more = be::op2(u, OP_ICMP, T_I64, next, end, P_NE, 0);
   be::condbr(u, more, head, done);
@@ -2564,9 +2977,8 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
       }
       reduced
     } else {
-      // Each matching byte contributed 255. With a signed int index
-      // this cannot exceed 255 * (2^32 - 1).
-      let eq = be::op2(u, OP_UDIV, T_I64, total, be::iconst(u, 255), 0, 0);
+      // The direct SAD path sums masks. The batched path counts matches.
+      let eq = if batched { total } else { be::op2(u, OP_UDIV, T_I64, total, be::iconst(u, 255), 0, 0) };
       if p.invert { be::op2(u, OP_SUB, T_I64, size, eq, 0, 0) } else { eq }
     };
     let acc = vector_pointer(lo, p.dest);
@@ -2620,7 +3032,14 @@ fn vector_while(lo: Lowerer, cond: Expr, body: Stmt, post_exit: i64) -> bool {
 // Keep the cost of copying the body bounded even if it consists of a
 // single large expression. Allow a scalar temporary initialized each
 // iteration when its lifetime cannot be observed outside the iteration.
-fn unsigned_unroll_body(lo: Lowerer, s: Stmt, budget: i64) -> bool {
+fn skip_guard(s: Stmt) -> bool {
+  if let SIf(c, y, None, _) = s {
+    if let SContinue(_) = vec::single(y) { return is_pure_unroll_expr(c); }
+  }
+  false
+}
+
+fn unsigned_unroll_body(lo: Lowerer, s: Stmt, budget: i64, allow_skip: bool) -> bool {
   if body_cost(lo.tu, s, budget) > budget { return false; }
   match s {
     SBlock(ss, _) => {
@@ -2630,7 +3049,7 @@ fn unsigned_unroll_body(lo: Lowerer, s: Stmt, budget: i64) -> bool {
             if lo.taken[id] or is_volatile_ty(t) or is_atomic_object_ty(t)
               or not is_pure_unroll_expr(items[0].expr) { return false; }
           }
-          _ => { if not is_simple_unroll_body(sub) { return false; } }
+          _ => { if not (allow_skip and skip_guard(sub)) and not is_simple_unroll_body(sub) { return false; } }
         }
       }
       true
@@ -2639,25 +3058,60 @@ fn unsigned_unroll_body(lo: Lowerer, s: Stmt, budget: i64) -> bool {
   }
 }
 
+// Leave widening sums in canonical form for the backend. It can
+// vectorize these after promotion, including pointer post-increments.
+// Duplicating the scalar body first hides the single reduction phi.
+fn widening_sum(lo: Lowerer, body: Stmt) -> bool {
+  if not lo.env.aggressive or not lo.env.vectorize_loops { return false; }
+  match vec::single(body) {
+    SExpr(ECompoundAssign(op, dest, EDeref(_, t, _), _, _, _), _) if op == BIN_ADD =>
+      vec::local(dest, lo.taken) >= 0 and is_integer(expr_ty(dest)) and type_size(lo.env, expr_ty(dest)) == 8
+        and not is_volatile_ty(t) and not is_atomic_object_ty(t) and (match unqual(t) { TyUInt => true, _ => false })
+    _ => false
+  }
+}
+
 // A postfix countdown decrements even on the failing test. Keep the
-// original loop for the final test and the zero to three remaining trips.
+// original loop for the final test and any remaining trips. A short
+// guarded loop can profit from more independent branch sites. Give each
+// copy a distinct continue target before the next decrement.
 fn countdown_prefix(lo: Lowerer, cond: Expr, body: Stmt) {
-  if lo.opt < 2 or not lo.env.unroll_loops { return; }
+  if lo.opt < 2 or not lo.env.unroll_loops or widening_sum(lo, body) { return; }
   if let EIncDec(x, false, true, t, _) = cond {
     match unqual(t) { TyUInt | TyULong | TyULLong => {}, _ => return }
     let id = vec::local(x, lo.taken);
-    if id < 0 or not unsigned_unroll_body(lo, body, 8) or stmt_writes_var(body, id) { return; }
+    if id < 0 or stmt_writes_var(body, id) { return; }
+    var skip = false;
+    if lo.env.aggressive and lo.unroll_room >= 256 {
+      if let SBlock(ss, _) = body { for s in ss { if skip_guard(s) { skip = true; } } }
+    }
+    // Several independent indirect reads can overlap across adjacent
+    // iterations. Bound the growth of wider bodies across the function.
+    let count = if skip { 8 } else { 4 };
+    let extra = lo.env.aggressive and lo.unroll_room >= 32 * count;
+    let limit = if extra { 32 } else { 8 };
+    if not unsigned_unroll_body(lo, body, limit, skip) { return; }
+    if extra { lo.unroll_room -= count * body_cost(lo.tu, body, limit); }
     let u = lo.u;
     let chunk = be::new_block(u);
     let tail = be::new_block(u);
-    let four = be::iconst(u, 4);
-    be::condbr(u, be::op2(u, OP_ICMP, T_I64, lower_expr(lo, x), four, P_UGE, 0), chunk, tail);
+    let trips = be::iconst(u, count);
+    be::condbr(u, be::op2(u, OP_ICMP, T_I64, lower_expr(lo, x), trips, P_UGE, 0), chunk, tail);
     be::set_block(u, chunk);
-    for k in 0..4 {
+    for k in 0..count {
       lower_expr(lo, cond);
-      lower_stmt(lo, body);
+      if skip {
+        let next = be::new_block(u);
+        lo.cont_stack.push(next);
+        lo.cont_vla.push(len(lo.vla_saves));
+        lower_stmt(lo, body);
+        lo.cont_stack.pop();
+        lo.cont_vla.pop();
+        if not be::terminated?(u) { be::br(u, next); }
+        be::set_block(u, next);
+      } else { lower_stmt(lo, body); }
     }
-    be::condbr(u, be::op2(u, OP_ICMP, T_I64, lower_expr(lo, x), four, P_UGE, 0), chunk, tail);
+    be::condbr(u, be::op2(u, OP_ICMP, T_I64, lower_expr(lo, x), trips, P_UGE, 0), chunk, tail);
     be::set_block(u, tail);
   }
 }
@@ -2699,7 +3153,7 @@ fn byte_prefix(lo: Lowerer, cond: Expr, body: Stmt, one: i64, done: i64) -> bool
 
 // Try 4x unrolling for simple counted inner loops at -O2 (both unit-step `i++` and variable-step `j += step`).
 fn try_lower_unrolled_for(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Option[Expr], body: Stmt) -> bool {
-  if lo.opt < 2 or stmt_cost(body) > 12 { return false; }
+  if lo.opt < 2 or stmt_cost(body) > 12 or widening_sum(lo, body) { return false; }
   let u = lo.u;
   let ce = match cond { Some(x) => x, None => return false };
   let se = match step { Some(x) => x, None => return false };
@@ -2721,7 +3175,7 @@ fn try_lower_unrolled_for(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], s
         TyULong | TyULLong if type_size(lo.env, expr_ty(bnd_e)) == 8 => {}
         _ => return false
       }
-      if not unsigned_unroll_body(lo, body, 16) { return false; }
+      if not unsigned_unroll_body(lo, body, 16, false) { return false; }
     } else if not is_simple_unroll_body(body) { return false; }
     if let Some(is) = init { lower_stmt(lo, is); }
     if be::terminated?(u) { return true; }
@@ -3158,6 +3612,7 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
     SFor(init, cond, step, body, _) => {
       if be::terminated?(u) { return; }
       if lo.env.unroll_loops and try_fixed_for(lo, init, cond, step, body) { return; }
+      if lo.env.unroll_loops and expand_nest(lo, s) { return; }
       let coverage = if lo.env.vectorize_loops { vector_prefix(lo, init, cond, step, body, -1) } else { ScalarLoop };
       match coverage {
         CompleteLoop => { return; }
@@ -3306,7 +3761,7 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
     }
     SReturn(value, _) => {
       if be::terminated?(u) { return; }
-      if lo.in_inline {
+      if lo.inline_ret_blk >= 0 {
         match value {
           Some(e) => {
             if aggregate_storage(lo.cur_fn.ret_ty) {
@@ -6227,7 +6682,44 @@ fn inline_object(lo: Lowerer, size: i64, align: i64) -> i64 {
   else { be::op2(u, OP_ADD, T_I64, lo.inline_scratch, be::iconst(u, off), 0, 0) }
 }
 
-fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType) -> i64 {
+// Value specializing a call without walking the callee at each
+// site. Loop depth survives inlining a wrapper. Literal arguments can
+// remove tests and exposing a function designator can remove a second
+// call. Discount heavily duplicated or deep sites.
+fn inline_bonus(lo: Lowerer, f: FuncDef, args: List[Expr]) -> i64 {
+  let loops = lo.inline_loop_depth + len(lo.cont_stack);
+  var score = if loops > 1 { 64 } else if loops == 1 { 48 } else { 0 };
+  var constants = 0;
+  for arg in args {
+    var x = arg;
+    loop {
+      match x {
+        ECast(inner, _, _) | EAddr(inner, _, _) => { x = inner; }
+        EVar(_, _, true, true, false, _, _) => { constants += 48; break; }
+        EVar(_, id, false, false, false, _, _) if lo.inline_args.has?(id) => { constants += 16; break; }
+        EInt(_, _, _) | EFloat(_, _, _, _) | EStr(_, _, _, _) | EZero(_, _) => { constants += 16; break; }
+        _ => break
+      }
+    }
+    if constants >= 64 { break; }
+  }
+  score += if constants > 64 { 64 } else { constants };
+  if f.direct_calls > 8 { score = score / 2; }
+  if len(lo.inline_stack) > 2 { score = score / 2; }
+  score
+}
+
+// The accumulator transform already closes the tail edge with a loop.
+// Expose base cases on the other edge of a small recursive expression.
+// Cap the depth even for a mandatory inline and never follow a cycle
+// through another function.
+fn peel_recursive(lo: Lowerer, f: FuncDef) -> bool {
+  if lo.tail_acc_op == 0 or len(lo.inline_stack) > 2 or len(f.locals) != len(f.params) { return false; }
+  for name in lo.inline_stack { if f.name != name { return false; } }
+  len(f.addr_labels) == 0 and inline_cost(lo.tu, f) <= 40
+}
+
+fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType, pass_through: bool) -> i64 {
   let fname = match callee {
     EVar(name, id, true, true, false, _, _) if id != -2 => name
     _ => return -1
@@ -6241,7 +6733,23 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType) -
   };
   let trivial = trivial_call(lo, f, args);
   if trivial != -1 { retain_local_statics(lo, f); return trivial; }
-  if not can_inline_func(lo.tu, lo.fn_defs, lo.inline_stack, f, len(args)) { return -1; }
+  let bonus = if lo.inline_room > 0 { inline_bonus(lo, f, args) } else { 0 };
+  let peel = lo.inline_room > 0 and peel_recursive(lo, f);
+  // A large dispatch loop may exhaust the shared budget in the first
+  // few arms. Reserve room for small inline helpers in later arms. In
+  // particular, a pair of word-sized fields can stay in registers when
+  // the call returning the record goes away.
+  let reserve = lo.inline_room < 16 and lo.inline_reserve > 0 and f.is_inline
+                and (lo.inline_loop_depth > 0 or len(lo.cont_stack) > 0);
+  let room = if not reserve { lo.inline_room } else if lo.inline_reserve < 16 { lo.inline_reserve } else { 16 };
+  if not inline_at(lo.tu, lo.fn_defs, lo.inline_stack, f, len(args), bonus, room, peel) { return -1; }
+  if room > 0 and not force_inline(lo.tu, f) and not one_copy(lo.fn_defs, lo.inline_stack, f) {
+    // Charge growth after allowing for the removed call and moves.
+    let cost = inline_cost(lo.tu, f);
+    if reserve {
+      if cost > 5 and cost <= room { lo.inline_reserve -= cost - 5; }
+    } else if cost > 5 { lo.inline_room -= cost - 5; }
+  }
   retain_local_statics(lo, f);
 
   let u = lo.u;
@@ -6265,6 +6773,8 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType) -
 
   // Save caller per-function state
   let old_args = lo.inline_args;
+  let old_loop_depth = lo.inline_loop_depth;
+  lo.inline_loop_depth += len(lo.cont_stack);
   let old_nonnull = lo.nonnull;
   let old_taken = lo.taken;
   let old_written = lo.written;
@@ -6359,8 +6869,14 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType) -
   }
   let rsz = if is_void_ty(f.ret_ty) { 0 } else { type_size(lo.env, f.ret_ty) };
   let ral = type_align(lo.env, f.ret_ty);
-  let ret_slot = if rsz <= 0 { -1 } else { be::alloca(u, if rsz < 8 { 8 } else { rsz }, if ral < 8 { 8 } else { ral }) };
-  let ret_blk = be::new_block(u);
+  // For an unconverted return, every return in the inline body can
+  // end the containing function directly. This exposes sibling calls
+  // through wrappers. Do not bypass the caller's scope exits or guard.
+  let forward = pass_through and lo.env.aggressive and not lo.env.no_sibling_calls
+    and not lo.protected_frame and len(lo.vla_saves) == 0 and lo.tail_acc_op == 0
+    and types_compat(lo.env, ret_ty, f.ret_ty);
+  let ret_slot = if forward or rsz <= 0 { -1 } else { be::alloca(u, if rsz < 8 { 8 } else { rsz }, if ral < 8 { 8 } else { ral }) };
+  let ret_blk = if forward { -1 } else { be::new_block(u) };
 
   lo.break_stack = List[i64]();
   lo.cont_stack = List[i64]();
@@ -6375,7 +6891,11 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType) -
   lo.inline_stack.push(f.name);
 
   inline_labels(lo.tu, f, true);
-  lower_stmt(lo, f.body);
+  match plan_recurrence(lo, f) {
+    Some(p) => lower_recurrence(lo, p)
+    None => lower_stmt(lo, f.body)
+  }
+  if not be::terminated?(u) and forward { emit_default_ret(lo); }
   if not be::terminated?(u) {
     if ret_slot != -1 and not aggregate_storage(f.ret_ty) {
       let z = if is_x87_ty(lo.env, f.ret_ty) { x87_const(lo, x80_zero(false)) } else {
@@ -6402,6 +6922,7 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType) -
   lo.inline_stack.pop();
   lo.cur_fn = old_fn;
   lo.inline_args = old_args;
+  lo.inline_loop_depth = old_loop_depth;
   lo.nonnull = old_nonnull;
   lo.taken = old_taken;
   lo.written = old_written;
@@ -6422,6 +6943,9 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType) -
   lo.inline_size = old_size;
   lo.inline_ret_blk = old_rblk;
 
+  // No value is read on a terminated path. emit_return_val checks
+  // termination before emitting an outer return.
+  if forward { return 0; }
   be::set_block(u, ret_blk);
   if ret_slot == -1 { be::iconst(u, 0) }
   else if aggregate_storage(f.ret_ty) { ret_slot }
@@ -6577,7 +7101,7 @@ fn lower_call_scalar(lo: Lowerer, e: Expr, pass_through: bool) -> i64 {
         }
       }
       let direct = inline_callee(lo, callee);
-      let inl = try_inline_call(lo, direct, args, ret_ty);
+      let inl = try_inline_call(lo, direct, args, ret_ty, pass_through);
       if inl != -1 { return inl; }
       let cv = lower_call_common(lo, callee, args, ret_ty, -1);
       if is_void_ty(ret_ty) {
@@ -6613,7 +7137,7 @@ fn lower_call_record(lo: Lowerer, e: Expr) -> i64 {
   match e {
     ECall(callee, actual, ret_ty, _) => {
       let args = expand_args(lo.cur_fn, actual);
-      let inl = try_inline_call(lo, inline_callee(lo, callee), args, ret_ty);
+      let inl = try_inline_call(lo, inline_callee(lo, callee), args, ret_ty, false);
       if inl != -1 { return inl; }
       let sz = type_size(lo.env, ret_ty);
       let al = type_align(lo.env, ret_ty);

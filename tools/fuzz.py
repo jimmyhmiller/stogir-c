@@ -14,7 +14,8 @@ Differential oracle:
   1. Apple Clang -O1 -fsanitize=undefined -fno-sanitize-recover=all (verifies 0 UB!)
   2. stogir-cc -O0
   3. stogir-cc -O2
-Compares exit codes and 64-bit FNV-1a checksums across all three runs.
+  4. stogir-cc -O3
+Compares exit codes and 64-bit FNV-1a checksums across all four runs.
 """
 
 import argparse
@@ -916,8 +917,6 @@ def test_seed(seed: int, fail_dir: str, use_ubsan: bool, compile_timeout=30, m32
             f.write(src)
 
         cl_bin = os.path.join(tmp, "cl")
-        s0_bin = os.path.join(tmp, "s0")
-        s2_bin = os.path.join(tmp, "s2")
 
         # 1. Compile & run Clang reference (strict -ffp-contract=off + optional UBSan checks)
         cl_cmd = [CLANG, "-O1", *arch, "-ffp-contract=off", "-std=c11", cpath, "-lm", "-o", cl_bin]
@@ -939,8 +938,9 @@ def test_seed(seed: int, fail_dir: str, use_ubsan: bool, compile_timeout=30, m32
         ref_out = r_cl.stdout.strip()
         ref_fma = None
 
-        # 2. Compile & run stogir-cc -O0 and -O2
-        for opt, out_bin in [("-O0", s0_bin), ("-O2", s2_bin)]:
+        # 2. Check all three stogir-c builds against the same reference.
+        for opt in ("-O0", "-O2", "-O3"):
+            out_bin = os.path.join(tmp, opt[1:])
             try:
                 r_cc = subprocess.run(
                     [STOGIR, opt, *arch, cpath, "-lm", "-o", out_bin],
@@ -973,8 +973,8 @@ def test_seed(seed: int, fail_dir: str, use_ubsan: bool, compile_timeout=30, m32
 
             got = r_run.stdout.strip()
             if got != ref_out:
-                # At -O2, C11 §6.5p8 allows FMA contraction (fmadd/fmsub); check against clang -ffp-contract=on.
-                if opt == "-O2":
+                # At optimized levels, C11 §6.5p8 allows FMA contraction (fmadd/fmsub); check against clang -ffp-contract=on.
+                if opt in ("-O2", "-O3"):
                     if ref_fma is None:
                         cl_fma = os.path.join(tmp, "cl_fma")
                         try:

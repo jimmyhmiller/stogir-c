@@ -1,0 +1,141 @@
+// A pure integer function with finite history can be evaluated bottom up.
+// The recursive case must demand f(n-1), so all the intermediate results
+// computed by the loop were also computed by the original call tree.
+// Restrict the base to the index or a literal: initializing unused entries
+// of the small history cannot trap, overflow, or observe anything.
+use c.ast *;
+use c.types *;
+use c.conv *;
+use c.const as k;
+
+data RecTerm {
+  RecIndex,
+  RecLiteral(value: i64),
+  RecEarlier(distance: i64),
+  RecOp(op: i64, lhs: RecTerm, rhs: RecTerm),
+}
+
+record Recurrence {
+  index: Expr,
+  test: Expr,
+  first: i64,
+  span: i64,
+  base: RecTerm,
+  step: RecTerm,
+}
+
+fn rec_word(t: CType) -> bool {
+  if is_volatile_ty(t) or is_atomic_object_ty(t) { return false; }
+  match unqual(t) {
+    TyInt | TyUInt | TyLong | TyULong | TyLLong | TyULLong => true
+    _ => false
+  }
+}
+
+fn rec_literal(env: TypeEnv, e: Expr) -> Option[i64] {
+  match e {
+    EInt(_, _, _) | ECast(EInt(_, _, _), _, _) => {
+      let c = k::eval_const(env, e);
+      if c.ok and not c.is_float and not c.is_addr and is_integer(expr_ty(e)) {
+        return Some(k::trunc_to_ty(env, c.iv, expr_ty(e)));
+      }
+    }
+    _ => {}
+  }
+  None
+}
+
+fn rec_param(f: FuncDef, e: Expr) -> bool {
+  match e {
+    EVar(_, id, false, false, false, t, _) => id == f.params[0].id and rec_word(t)
+    _ => false
+  }
+}
+
+// Invoke only on expressions from the current definition. In particular
+// do not look through conversions of the index or of a recursive result.
+fn rec_term(env: TypeEnv, f: FuncDef, e: Expr, lags: List[i64], depth: i64) -> Option[RecTerm] {
+  if depth > 8 or len(lags) > 8 or not types_compat(env, unqual(expr_ty(e)), unqual(f.ret_ty)) { return None; }
+  if rec_param(f, e) { return Some(RecIndex); }
+  if let Some(n) = rec_literal(env, e) { return Some(RecLiteral(n)); }
+  match e {
+    ECall(EVar(name, id, true, true, false, _, _), args, _, _)
+        if name == f.name and id != -2 and len(args) == 1 => {
+      match args[0] {
+        EBin(op, x, d, t, _) if op == BIN_SUB and rec_param(f, x)
+            and types_compat(env, unqual(t), unqual(f.ret_ty)) => {
+          let n = match rec_literal(env, d) { Some(i) => i, None => return None };
+          if n <= 0 or n > 8 { return None; }
+          lags.push(n);
+          Some(RecEarlier(n))
+        }
+        _ => None
+      }
+    }
+    EBin(op, l, r, _, _) if op == BIN_ADD or op == BIN_SUB or op == BIN_MUL
+        or op == BIN_BXOR or op == BIN_BOR or op == BIN_BAND => {
+      let a = match rec_term(env, f, l, lags, depth + 1) { Some(t) => t, None => return None };
+      let b = match rec_term(env, f, r, lags, depth + 1) { Some(t) => t, None => return None };
+      Some(RecOp(op, a, b))
+    }
+    _ => None
+  }
+}
+
+fn rec_return(s: Stmt) -> Option[Expr] {
+  match s {
+    SBlock(ss, _) if len(ss) == 1 => rec_return(ss[0])
+    SReturn(Some(e), _) => Some(e)
+    _ => None
+  }
+}
+
+fn rec_cases(env: TypeEnv, f: FuncDef, c: Expr, base: Expr, step: Expr) -> Option[Recurrence] {
+  match c {
+    EBin(op, x, rhs, _, _) if (op == BIN_LT or op == BIN_LE) and rec_param(f, x) => {
+      let limit = match rec_literal(env, rhs) { Some(n) => n, None => return None };
+      if limit < 0 or limit > 2147483646 { return None; }
+      let start = if op == BIN_LE { limit + 1 } else { limit };
+      let lags = List[i64]();
+      let seed = match rec_term(env, f, base, lags, 0) {
+        Some(RecIndex) => RecIndex
+        Some(RecLiteral(n)) => RecLiteral(n)
+        _ => return None
+      };
+      let next = match rec_term(env, f, step, lags, 0) { Some(t) => t, None => return None };
+      if len(lags) < 2 { return None; }
+      var span = 0;
+      var contiguous = false;
+      for n in lags {
+        if n == 1 { contiguous = true; }
+        if n > span { span = n; }
+      }
+      // All decrements stay in range even for an unsigned parameter.
+      if not contiguous or span > start { return None; }
+      Some(Recurrence { index: x, test: c, first: start, span: span, base: seed, step: next })
+    }
+    _ => None
+  }
+}
+
+fn recurrence(env: TypeEnv, f: FuncDef) -> Option[Recurrence] {
+  if len(f.params) != 1 or len(f.locals) != 1 or f.returns_twice or f.is_variadic
+      or f.has_alloca or len(f.addr_labels) != 0 or not rec_word(f.params[0].ty)
+      or not rec_word(f.ret_ty) or not types_compat(env, unqual(f.params[0].ty), unqual(f.ret_ty)) { return None; }
+  let ss = match f.body { SBlock(xs, _) => xs, _ => return None };
+  if len(ss) < 1 or len(ss) > 2 { return None; }
+  match ss[0] {
+    SIf(c, yes, no, _) => {
+      let fallback = match no {
+        Some(s) if len(ss) == 1 => s
+        None if len(ss) == 2 => ss[1]
+        _ => return None
+      };
+      let seed = match rec_return(yes) { Some(e) => e, None => return None };
+      let step = match rec_return(fallback) { Some(e) => e, None => return None };
+      rec_cases(env, f, c, seed, step)
+    }
+    SReturn(Some(ECond(c, y, n, _, _)), _) if len(ss) == 1 => rec_cases(env, f, c, y, n)
+    _ => None
+  }
+}

@@ -1712,3 +1712,115 @@ fn byte_update(s: Stmt, ptr: i64, taken: List[bool]) -> bool {
     _ => false
   }
 }
+
+// An outer loop that repeatedly updates the same contiguous destination
+// from successive input rows. Combine iterations in order so each output
+// vector remains in registers across the updates. Only address arithmetic
+// may move before the overlap check. The optional scalar load waits for it.
+record Rows {
+  plan: Plan,
+  counter: i64,
+  limit: Expr,
+  dest: Option[Expr],
+  source: Option[Expr],
+  scalar: i64,
+  address: Option[Expr],
+}
+
+fn counted(init: Option[Stmt], step: Option[Expr], taken: List[bool], wide: List[bool]) -> i64 {
+  let v = match step {
+    Some(EIncDec(x, true, _, _, _)) => local(x, taken)
+    Some(ECompoundAssign(14, x, EInt(1, TyInt, _), _, _, _)) => local(x, taken)
+    _ => return -1
+  };
+  if v < 0 or not wide[v] { return -1; }
+  if let Some(s) = init {
+    if let SLocalInit(id, TyInt, items, true, _) = single(s) {
+      if id == v and len(items) == 1 {
+        if let EInt(0, TyInt, _) = items[0].expr { return id; }
+      }
+    }
+  }
+  -1
+}
+
+// A row address may depend only on unescaped outer locals and, for the
+// source or the scalar, on the outer counter. Never follow a pointer load.
+fn row_address(e: Expr, taken: List[bool], declared: List[i64], fixed: i64, depth: i64) -> bool {
+  let ty = expr_ty(e);
+  if depth == 0 or not (is_ptr_ty(ty) or is_integer(ty)) { return false; }
+  match e {
+    EInt(_, _, _) => true
+    EVar(_, _, _, _, _, _, _) => {
+      let v = local(e, taken);
+      if v < 0 or v == fixed { return false; }
+      for id in declared { if v == id { return false; } }
+      true
+    }
+    ECast(x, _, _) => row_address(x, taken, declared, fixed, depth - 1)
+    EBin(op, x, y, _, _) if op == BIN_ADD or op == BIN_SUB or op == BIN_MUL =>
+      row_address(x, taken, declared, fixed, depth - 1) and row_address(y, taken, declared, fixed, depth - 1)
+    _ => false
+  }
+}
+
+fn reads_output(p: Plan, e: Expr, taken: List[bool]) -> bool {
+  match e {
+    EBin(_, a, b, _, _) => reads_output(p, a, taken) or reads_output(p, b, taken)
+    _ => stream(e, p.index, taken) == p.dest
+  }
+}
+
+fn rows(env: TypeEnv, init: Option[Stmt], cond: Option[Expr], step: Option[Expr], body: Stmt,
+        taken: List[bool], wide: List[bool]) -> Option[Rows] {
+  let ss = match body { SBlock(xs, _) if len(xs) >= 2 and len(xs) <= 4 => xs, _ => return None };
+  let last = len(ss) - 1;
+  let p = match ss[last] {
+    SFor(first, Some(test), inc, update, _) => {
+      let j = counted(first, inc, taken, wide);
+      if j < 0 { return None; }
+      match analyze(env, j, false, false, test, update, taken) { Some(plan) => plan, None => return None }
+    }
+    _ => return None
+  };
+  if p.words or p.bytes <= 1 or p.inclusive or len(p.sources) != 1 or not reads_output(p, p.expression, taken) { return None; }
+  let k = counted(init, step, taken, wide);
+  if k < 0 { return None; }
+  let limit = match cond {
+    Some(EBin(op, x, y, _, _)) if op == BIN_LT and local(x, taken) == k => y
+    _ => return None
+  };
+  let declared = List[i64]();
+  for i in 0..last {
+    match single(ss[i]) {
+      SLocalInit(id, t, items, true, _) if not taken[id] and not is_volatile_ty(t) and not is_atomic_object_ty(t)
+          and len(items) == 1 and (is_ptr_ty(t) or fp_bytes(t) == p.bytes) => declared.push(id)
+      _ => return None
+    }
+  }
+  // Signed 32-bit bounds keep every byte span far below 2^63.
+  for e in [limit, p.bound] {
+    match unqual(expr_ty(e)) { TyInt => {}, _ => return None }
+    if not row_address(e, taken, declared, k, 1) { return None; }
+  }
+  let r = Rows { plan: p, counter: k, limit: limit, dest: None, source: None, scalar: -1, address: None };
+  for i in 0..last {
+    if let SLocalInit(id, t, items, _, _) = single(ss[i]) {
+      let e = items[0].expr;
+      if id == p.dest or id == p.sources[0] {
+        if not is_ptr_ty(t) or not is_ptr_ty(expr_ty(e)) or not row_address(e, taken, declared, if id == p.dest { k } else { -1 }, 8) { return None; }
+        if id == p.dest { r.dest = Some(e); } else { r.source = Some(e); }
+      } else {
+        match e {
+          EDeref(addr, ty, _) if r.scalar < 0 and fp_bytes(t) == p.bytes and fp_bytes(ty) == p.bytes
+              and not is_volatile_ty(ty) and not is_atomic_object_ty(ty) and row_address(addr, taken, declared, -1, 8) => {
+            r.scalar = id;
+            r.address = Some(addr);
+          }
+          _ => return None
+        }
+      }
+    }
+  }
+  Some(r)
+}

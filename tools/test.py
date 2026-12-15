@@ -649,6 +649,68 @@ def test_builtin_flags():
     return True, "PASS library builtin flags and explicit intrinsics"
 
 
+def test_header_macros():
+    """A header and the same definitions in the main file must expand identically."""
+    definitions = r"""
+#define FACTOR 13
+#define SCALE(x, y) (((x) * FACTOR + (y)) + ((y) * FACTOR + (x)))
+#define CONSTANT (((FACTOR << 1) + FACTOR + 1) * (1 + FACTOR))
+#define DUMP_ONLY (1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9 + 10)
+#define ESCAPED "macro replacement lists with a quoted \" character"
+#define PASTE(a, b) a ## b + CONSTANT + 1 + 2 + 3 + 4 + 5
+#define OPTIONAL(...) SCALE(1, 3) + (15 * 5) __VA_OPT__(+ __VA_ARGS__)
+#define COMMENTED 5 + /* a comment longer than thirty two characters
+                      on two physical lines */ 6
+#define JOINED 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9 + 10 + \
+               11
+#define PLACE ((1 + 2 + 3 + 4 + __LINE__) + (1 + 2 + 3 + 4))
+#if 0
+#define MISSING(x) long unused replacement list (x) with arbitrary tokens
+#endif
+"""
+    # Expansion batches have short-lived arenas. Reuse a replacement
+    # first encountered after entering one, including through push/pop.
+    padding = " + ".join(["FACTOR"] * 1800)
+    use = f"""
+#line 100 "same.c"
+int value = {padding} + CONSTANT + SCALE(4, 5);
+#pragma push_macro("SCALE")
+#undef SCALE
+#define SCALE(x, y) 0
+int zero = SCALE(1, 2);
+#pragma pop_macro("SCALE")
+int x = SCALE(9, 11) + CONSTANT + OPTIONAL(5) + JOINED + COMMENTED + PLACE;
+int y = PASTE(CONST, ANT);
+const char *str = ESCAPED;
+"""
+    with tempfile.TemporaryDirectory() as td:
+        header = os.path.join(td, "definitions.h")
+        source = os.path.join(td, "probe.c")
+        with open(header, "w") as f:
+            f.write(definitions)
+        for flags in ([], ["-dD"], ["-dM"]):
+            outputs = []
+            for prefix in (definitions, '#include "definitions.h"\n'):
+                with open(source, "w") as f:
+                    f.write(prefix + use)
+                result = run_cmd([STOGIR_CC, "-std=c23", "-E", *flags, source])
+                if result.returncode:
+                    return False, f"FAIL header definitions {flags}\n{result.stderr}"
+                outputs.append(result.stdout)
+            if outputs[0] != outputs[1]:
+                return False, f"FAIL header definitions {flags} changed macro expansion"
+        for definition in ("#define BAD(x) # unknown + 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8",
+                           "#define BAD(x) x + 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 ##",
+                           "#define BAD(...) __VA_OPT__(1 + 2 + 3 + 4 + 5 + 6 + 7 + 8",
+                           "#define BAD(x) a long unterminated block comment /*"):
+            with open(header, "w") as f:
+                f.write(definition + "\n")
+            result = run_cmd([STOGIR_CC, "-std=c23", "-E", source])
+            if not result.returncode or "definitions.h" not in result.stderr:
+                return False, f"FAIL missing definition-time error for {definition}"
+    return True, "PASS header macro expansion, dumps and invalid unused definitions"
+
+
 def test_macro_dumps():
     with tempfile.TemporaryDirectory() as td:
         defs = os.path.join(td, "from_macros.h")
@@ -2041,6 +2103,115 @@ def test_stdin_deps():
     return True, "PASS stdin dependency generation"
 
 
+def test_o3_controls():
+    """Check the optimized graph as well as the executable tests above."""
+    cross = ("--target=aarch64-linux-gnu", "-ffreestanding")
+    x64 = ("--target=x86_64-linux-gnu", "-ffreestanding")
+    with tempfile.TemporaryDirectory() as td:
+        obj = os.path.join(td, "check.o")
+        for src, name, target, op, settings in (
+            ("93_reductions.c", "indexed", x64, "VZIPLO32", (
+                (("-O3",), True),
+                (("-O3", "-fno-vectorize"), False))),
+            ("99_assembled.c", "big", cross, "LOAD u64", (
+                (("-O2",), False),
+                (("-O3",), True))),
+            ("99_assembled.c", "changed", cross, "LOAD u64", ((("-O3",), False),)),
+            ("99_assembled.c", "overlap", x64, "LOAD u64", ((("-O3",), False),)),
+            ("93_reductions.c", "indexed", cross, "VPAIRSUM32", (
+                (("-O3",), True),
+                (("-O3", "-fno-vectorize"), False),
+                (("-O3", "-fno-tree-vectorize", "-fvectorize"), True),
+                (("-O3", "-fno-slp-vectorize"), True))),
+            ("96_packed_steps.c", "steps", cross, "VFSUB64", (
+                (("-O2",), False),
+                (("-O3",), True),
+                (("-O3", "-fno-slp-vectorize"), False),
+                (("-O3", "-fno-tree-slp-vectorize", "-fslp-vectorize"), True),
+                (("-O3", "-fno-tree-vectorize", "-ftree-loop-vectorize"), False),
+                (("-O3", "-fno-vectorize"), True))),
+            ("97_return_paths.c", "forward", (), "TAILCALL", (
+                (("-O2",), False),
+                (("-O3",), True),
+                (("-O3", "-fno-optimize-sibling-calls"), False))),
+            ("98_short_loops.c", "suffix", cross, "LOOP", (
+                (("-O2",), True),
+                (("-O3",), False),
+                (("-O3", "-fno-unroll-loops"), True))),
+            ("88_recurrence.c", "two", (), "CALL", (
+                (("-O2",), True),
+                (("-O3",), False),
+                (("-O3", "-fno-optimize-sibling-calls"), True))),
+        ):
+            for flags, expected in settings:
+                cmd = [STOGIR_CC, *target, *flags, "-c", os.path.join(TESTS_DIR, src), "-o", obj]
+                result = subprocess.run(cmd, env=dict(ENV, DECLARATIVE_SHOW=name),
+                                        capture_output=True, text=True, timeout=30)
+                graph = (result.stdout + result.stderr).partition(f"; {name} as compiled")[2]
+                if result.returncode or not graph or (f" {op} " in graph) != expected:
+                    return False, (f"FAIL {src} {flags} expected {op}={expected} in {name}\n"
+                                   + (graph or result.stderr)[:2000])
+    return True, "PASS O3 loop, SLP, load combining and recursive call controls"
+
+
+def test_immediates():
+    """Call generated functions from a separately compiled Clang driver.
+
+    Sweep both signs, sixteen significands and eight exponents of the
+    scalar AArch64 FMOV immediate. Also exercise sparse constants with
+    both zero and all-one halves, including values above UINT32_MAX.
+    """
+    import itertools
+    decls, library, checks = [], [], []
+
+    def check(kind, literal):
+        name = f"value{len(decls)}"
+        decls.append(f"{kind} {name}(void);")
+        library.append(f"{kind} {name}(void) {{ return {literal}; }}")
+        checks.append(f'if ({name}() != {literal}) {{ puts("{name} != {literal}"); return 1; }}')
+
+    for kind in ("float", "double"):
+        for sign, m, exp in itertools.product((1, -1), range(16, 32), range(-3, 5)):
+            check(kind, (sign * m / 16 * 2.0**exp).hex())
+    for parts in itertools.product((0, 0xffff, 0x8000, 0x3579), repeat=4):
+        word = sum(x << (16 * i) for i, x in enumerate(parts))
+        check("unsigned long long", f"0x{word:016x}ULL")
+
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "values.c")
+        driver = os.path.join(td, "driver.c")
+        obj = os.path.join(td, "values.o")
+        exe = os.path.join(td, "immediates")
+        with open(src, "w") as f:
+            print(*library, sep="\n", file=f)
+        with open(driver, "w") as f:
+            print("#include <stdio.h>", *decls, "int main(void) {", *checks, "return 0; }",
+                  sep="\n", file=f)
+        for cmd in ([STOGIR_CC, "-O3", "-c", src, "-o", obj],
+                    [CLANG, "-O0", driver, obj, "-o", exe], [exe]):
+            result = run_cmd(cmd)
+            if result.returncode:
+                return False, f"FAIL constant materialization {cmd}\n{result.stdout}{result.stderr}"
+    return True, "PASS floating-point and sparse integer constants"
+
+
+def test_fp_contract():
+    """Check packed operations, the scalar remainder and a single expression."""
+    src = os.path.join(TESTS_DIR, "fp", "contract.c")
+    modes = (["-ffp-contract=on", "-DEXPECT_FUSED"], ["-ffp-contract=off"],
+             ["-ffp-model=strict"])
+    with tempfile.TemporaryDirectory() as td:
+        exe = os.path.join(td, "contract")
+        for mode in modes:
+            r = run_cmd([STOGIR_CC, "-O3", *mode, src, "-lm", "-o", exe])
+            if r.returncode:
+                return False, f"FAIL fp/contract.c {mode}\n{r.stderr}"
+            r = run_cmd([exe])
+            if r.returncode:
+                return False, f"FAIL fp/contract.c {mode} exit {r.returncode}\n{r.stderr}"
+    return True, "PASS scalar and vector FP contraction controls"
+
+
 def test_fp_comparisons(flags=()):
     with tempfile.TemporaryDirectory() as td:
         exe = os.path.join(td, "compare")
@@ -2155,7 +2326,7 @@ def main():
     passed = 0
     failed = 0
     for f in files:
-        ok, msg = test_single(f)
+        ok, msg = test_single(f, opts=("-O0", "-O2", "-O3"))
         print(msg)
         if ok:
             passed += 1
@@ -2166,7 +2337,7 @@ def main():
             test_abi_crosslink, test_array_abi, test_half_abi, test_multi_tu, test_cmdline_macros, test_dialects,
             test_target_aliases,
             test_conditional_directives, test_preprocessor_diagnostics, test_builtin_flags,
-            test_macro_dumps, test_physical_lines,
+            test_macro_dumps, test_header_macros, test_physical_lines,
             test_large_macros, test_translation_limits,
             test_source_locations, test_asm_preprocessor, test_assembly, test_temporary_files,
             test_link_order, test_visibility, test_private_addresses,
@@ -2175,7 +2346,7 @@ def main():
             test_sse, test_object_limits, test_zero_storage, test_flexible_sizes, test_unsigned_streams,
             test_unsigned_division, test_narrow_arithmetic, test_rotates, test_membership,
             test_x86_kernel_flags, test_kernel_masks, test_kernel_index, test_kernel_branches,
-            test_trace_pc, test_fortify, test_stdin_deps, test_make_deps, test_debug_info, test_fenv,
+            test_trace_pc, test_fortify, test_stdin_deps, test_make_deps, test_debug_info, test_fenv, test_fp_contract, test_immediates, test_o3_controls,
             test_external_names, test_constexpr, test_errors,
         ):
             ok, msg = extra()
