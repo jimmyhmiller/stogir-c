@@ -68,11 +68,13 @@ def cases(args, work):
     if suite == "programs":
         yield from programs(args.clang, args.sources.resolve(), work, args.case)
         return
-    if suite == "reductions":
+    if suite in ("reductions", "sums"):
         # Keep targeted workloads separate from the historical all suite.
-        for name in ("word", "half", "double", "local", "update", "overlap", "skinny"):
-            flags = [] if name == "word" else ["-D" + name.upper()]
-            yield Benchmark("reductions." + name, [ROOT / "reductions.c"], flags, flags)
+        variants = (("word", "half", "double", "local", "update", "overlap", "skinny")
+                    if suite == "reductions" else ("sum", "dot", "half", "overlap"))
+        for name in variants:
+            flags = [] if name in ("word", "dot") else ["-D" + name.upper()]
+            yield Benchmark(f"{suite}.{name}", [ROOT / f"{suite}.c"], flags, flags)
         return
     if suite in ("micro", "all"):
         for name, code in BENCHMARKS.items():
@@ -155,7 +157,7 @@ def main():
     p.add_argument("--clang", default=os.getenv("CLANG", "clang"))
     p.add_argument("--clang-opt", type=int, choices=(2, 3), default=3,
                    help="optimization level for the Clang reference (default 3)")
-    p.add_argument("--suite", choices=("micro", "small", "all", "programs", "reductions"), default="micro")
+    p.add_argument("--suite", choices=("micro", "small", "all", "programs", "reductions", "sums"), default="micro")
     p.add_argument("--sources", type=Path, help="source directory for --suite programs")
     p.add_argument("--case", action="append", help="only this case (can be repeated)")
     p.add_argument("--builds", type=int, default=6)
