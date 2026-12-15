@@ -2190,6 +2190,15 @@ def test_o3_controls():
             ("137_guarded_sums.c", "ordered", cross, "VFADD32", ((("-O3",), False),)),
             ("138_overlap_segments.c", "accumulate", x64, "VZXHI16", ((("-O3",), True),)),
             ("138_overlap_segments.c", "fixed", cross, "VPAIRSUM32", ((("-O3",), True),)),
+            ("139_dependent_rows.c", "fresh", x64, "UDIV ptr", (
+                (("-O2",), False),
+                (("-O3",), True),
+                (("-O3", "-fno-vectorize"), False),
+                (("-O3", "-fno-unroll-loops"), False))),
+            ("139_dependent_rows.c", "update", cross, "UDIV ptr", ((("-O3",), True),)),
+            ("139_dependent_rows.c", "local", x64, "UDIV ptr", ((("-O3",), True),)),
+            ("139_dependent_rows.c", "bytes", cross, "UDIV ptr", ((("-O3",), True),)),
+            ("134_ordered_rows.c", "floats", cross, "UDIV ptr", ((("-O3",), False),)),
             ("93_reductions.c", "indexed", cross, "VPAIRSUM32", (
                 (("-O3",), True),
                 (("-O3", "-fno-vectorize"), False),
