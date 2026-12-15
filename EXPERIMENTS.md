@@ -1,7 +1,8 @@
 # Locating runtime differences
 
 For the O3 comparison on macOS or Linux, see the
-[program workloads and smaller suites](benchmarks/programs/README.md).
+[program workloads and smaller suites](benchmarks/programs/README.md)
+and the [December 15 results and profiling notes](benchmarks/results-2026-12-15.md).
 
 These experiments separate three questions. Which C function bodies
 cost cycles? Which transformations matter inside one of those functions?
