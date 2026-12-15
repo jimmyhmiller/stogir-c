@@ -1455,11 +1455,14 @@ def test_object_limits():
     with tempfile.TemporaryDirectory() as td:
         src = os.path.join(td, "limit.c")
         for bits in (32, 64):
+            # -m32 selects the i386 ABI and requires an x86 target even
+            # for syntax-only tests on an AArch64 host.
+            target = ["--target=x86_64-linux-gnu"] if bits == 32 else []
             matrix = ("int a[65536][65536];", "array is too large" if bits == 32 else "")
             for code, error in (*cases, matrix):
                 with open(src, "w") as f:
                     f.write(code + "\n")
-                r = run_cmd([STOGIR_CC, f"-m{bits}", "-fsyntax-only", src])
+                r = run_cmd([STOGIR_CC, *target, f"-m{bits}", "-fsyntax-only", src])
                 if r.returncode != int(bool(error)) or error not in r.stderr:
                     return False, f"FAIL -m{bits} {code} expected {error!r}, got {r.returncode}\n{r.stderr}"
     return True, "PASS array, record and initialized object limits on -m32 and -m64"
