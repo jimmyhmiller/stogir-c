@@ -11,7 +11,7 @@
 (import "native.buf" :as buf)
 (import "native.asm" :as asm)
 
-(extern system :cc (cc/C) [(ptr i8)] (-> i32))
+(extern system :cc (cc/NativeCc::C) [(ptr i8)] (-> i32))
 
 (defn push-i64! [(sb (mut StringBuilder)) (v i64)] (-> void)
   (if (< v 0)

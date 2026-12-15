@@ -182,7 +182,7 @@
             (let [types (kid (mut c) id 0)
                   (mut params) (p/code-list-new)]
               (for ty (kids (mut c) types) (push! (mut params) (compile-type (mut c) ty)))
-              `(fnptr (coil.cc.C) [~@(p/code-list-done params)]
+              `(fnptr (coil.cc.NativeCc::C) [~@(p/code-list-done params)]
                       ~(compile-type (mut c) (kid (mut c) id 1))))
           :else (fail (mut c) id "expected a type"))))
 

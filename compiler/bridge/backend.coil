@@ -476,22 +476,22 @@
   (eprintln "{}" msg)
   0)
 
-(extern exit :cc (cc/C) [i32] (-> never))
-(extern strtod :cc (cc/C) [(ptr i8) (ptr (ptr i8))] (-> f64))
-(extern strtof :cc (cc/C) [(ptr i8) (ptr (ptr i8))] (-> f32))
-(extern access :cc (cc/C) [(ptr i8) i32] (-> i32))
-(extern getenv :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
-(extern unlink :cc (cc/C) [(ptr i8)] (-> i32))
+(extern exit :cc (cc/NativeCc::C) [i32] (-> never))
+(extern strtod :cc (cc/NativeCc::C) [(ptr i8) (ptr (ptr i8))] (-> f64))
+(extern strtof :cc (cc/NativeCc::C) [(ptr i8) (ptr (ptr i8))] (-> f32))
+(extern access :cc (cc/NativeCc::C) [(ptr i8) i32] (-> i32))
+(extern getenv :cc (cc/NativeCc::C) [(ptr i8)] (-> (ptr i8)))
+(extern unlink :cc (cc/NativeCc::C) [(ptr i8)] (-> i32))
 (defstruct ClockTime [(sec i64) (nsec i64)])
-(extern clock_gettime :cc (cc/C) [i32 (ptr ClockTime)] (-> i32))
+(extern clock_gettime :cc (cc/NativeCc::C) [i32 (ptr ClockTime)] (-> i32))
 
 ;; On both supported hosts RLIMIT_STACK is 3 and rlim_t is 64 bits.
 ;; Deeply nested C types and expressions use the compiler's own call
 ;; stack. Allow it to grow on demand, respecting the user's hard limit.
 ;; Restore the original limit before launching any linker or assembler.
 (defstruct StackLimit [(soft u64) (hard u64)])
-(extern getrlimit :cc (cc/C) [i32 (ptr StackLimit)] (-> i32))
-(extern setrlimit :cc (cc/C) [i32 (ptr StackLimit)] (-> i32))
+(extern getrlimit :cc (cc/NativeCc::C) [i32 (ptr StackLimit)] (-> i32))
+(extern setrlimit :cc (cc/NativeCc::C) [i32 (ptr StackLimit)] (-> i32))
 
 (defn compiler-stack [] (-> i64)
   (let [limits (primitive/alloc-stack StackLimit)]
@@ -520,9 +520,9 @@
       (panic "stogir-cc: clock_gettime(CLOCK_MONOTONIC) failed"))
     (+ (* (.sec ts) 1000000) (/ (.nsec ts) 1000))))
 
-(extern localtime_r :cc (cc/C) [(ptr i64) (ptr i8)] (-> (ptr i8)))
-(extern gmtime_r :cc (cc/C) [(ptr i64) (ptr i8)] (-> (ptr i8)))
-(extern strftime :cc (cc/C) [(ptr i8) u64 (ptr i8) (ptr i8)] (-> u64))
+(extern localtime_r :cc (cc/NativeCc::C) [(ptr i64) (ptr i8)] (-> (ptr i8)))
+(extern gmtime_r :cc (cc/NativeCc::C) [(ptr i64) (ptr i8)] (-> (ptr i8)))
+(extern strftime :cc (cc/NativeCc::C) [(ptr i8) u64 (ptr i8) (ptr i8)] (-> u64))
 
 ;;; The local wall clock or, given an epoch, that instant in UTC.
 ;;; Keep struct tm opaque to the bridge, with space and alignment for
@@ -553,7 +553,7 @@
           (mut size) (: 4096 u32)]
       (if (= (primitive/cast i64 get) 0)
           (primitive/cast (ptr i8) 0)
-          (if (= (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr i8) (ptr u32)] i32) get)
+          (if (= (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [(ptr i8) (ptr u32)] i32) get)
                                      buf (mut size))
                  (: 0 i32))
               buf
@@ -756,8 +756,8 @@
           (= which 3) (cast i64 (.kind r))
           :else (.addend r))))
 
-(extern mkstemps :cc (cc/C) [(ptr i8) i32] (-> i32))
-(extern close :cc (cc/C) [i32] (-> i32))
+(extern mkstemps :cc (cc/NativeCc::C) [(ptr i8) i32] (-> i32))
+(extern close :cc (cc/NativeCc::C) [i32] (-> i32))
 (defn temporary-file [(object bool)] (-> String)
   (let [tmp (env-get "TMPDIR")
         dir (if (= (len tmp) 0) "/tmp" tmp)

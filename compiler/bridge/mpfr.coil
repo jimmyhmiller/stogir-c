@@ -12,8 +12,8 @@
 (import "coil.libc" :as libc)
 (import "loom.rt" :as loom)
 
-(extern dlopen :cc (cc/C) [(ptr i8) i32] (-> (ptr i8)))
-(extern dlclose :cc (cc/C) [(ptr i8)] (-> i32))
+(extern dlopen :cc (cc/NativeCc::C) [(ptr i8) i32] (-> (ptr i8)))
+(extern dlclose :cc (cc/NativeCc::C) [(ptr i8)] (-> i32))
 
 (defn library [] (-> i64)
   (let [slot (primitive/alloc-static i64)
@@ -32,15 +32,15 @@
 (defn missing [(p (ptr i8))] (-> bool) (= (primitive/cast i64 p) 0))
 
 (defn init [(fn (ptr i8)) (x (ptr Number)) (bits i64)] (-> void)
-  (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr Number) i64] void) fn) x bits))
+  (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [(ptr Number) i64] void) fn) x bits))
 
 (defn clear [(fn (ptr i8)) (x (ptr Number))] (-> void)
-  (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr Number)] void) fn) x))
+  (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [(ptr Number)] void) fn) x))
 
 (defn read-number [(fn (ptr i8)) (x (ptr Number)) (value String)] (-> bool)
   (let [s (str/to-cstr (malloc-allocator) value)
         status (primitive/call-ptr
-                 (primitive/cast (fnptr (cc/C) [(ptr Number) (ptr i8) i32 i32] i32) fn)
+                 (primitive/cast (fnptr (cc/NativeCc::C) [(ptr Number) (ptr i8) i32 i32] i32) fn)
                  x s (: 2 i32) (: 0 i32))]
     (primitive/free (primitive/cast (ptr i8) s))
     (= status (: 0 i32))))
@@ -52,28 +52,28 @@
   (let [rnd (: 1 i32)]
     (cond
       (= kind 0) (primitive/call-ptr
-                   (primitive/cast (fnptr (cc/C) [(ptr Number) (ptr Number)] i32) fn) dst a)
+                   (primitive/cast (fnptr (cc/NativeCc::C) [(ptr Number) (ptr Number)] i32) fn) dst a)
       (= kind 1) (primitive/call-ptr
-                   (primitive/cast (fnptr (cc/C) [(ptr Number) (ptr Number) i32] i32) fn) dst a rnd)
+                   (primitive/cast (fnptr (cc/NativeCc::C) [(ptr Number) (ptr Number) i32] i32) fn) dst a rnd)
       (= kind 2) (primitive/call-ptr
-                   (primitive/cast (fnptr (cc/C) [(ptr Number) (ptr Number) (ptr Number) i32] i32) fn)
+                   (primitive/cast (fnptr (cc/NativeCc::C) [(ptr Number) (ptr Number) (ptr Number) i32] i32) fn)
                    dst a b rnd)
       (= kind 3) (primitive/call-ptr
-                   (primitive/cast (fnptr (cc/C) [(ptr Number) (ptr Number) (ptr Number) (ptr Number) i32] i32) fn)
+                   (primitive/cast (fnptr (cc/NativeCc::C) [(ptr Number) (ptr Number) (ptr Number) (ptr Number) i32] i32) fn)
                    dst a b c rnd)
       :else (primitive/call-ptr
-              (primitive/cast (fnptr (cc/C) [(ptr Number) (ptr Number) i64 i32] i32) fn)
+              (primitive/cast (fnptr (cc/NativeCc::C) [(ptr Number) (ptr Number) i64 i32] i32) fn)
               dst a scale rnd))))
 
 (defn binary-result [(get (ptr i8)) (release (ptr i8)) (x (ptr Number)) (inexact bool)] (-> String)
   (let [(mut exponent) (: 0 i64)
         digits (primitive/call-ptr
-                 (primitive/cast (fnptr (cc/C) [(ptr i8) (ptr i64) i32 i64 (ptr Number) i32] (ptr i8)) get)
+                 (primitive/cast (fnptr (cc/NativeCc::C) [(ptr i8) (ptr i64) i32 i64 (ptr Number) i32] (ptr i8)) get)
                  (primitive/cast (ptr i8) 0) (mut exponent) (: 2 i32) 0 x (: 0 i32))]
     (if (missing digits) ""
       (let [result (loom/text-builder)]
         (loom/add-text result (str/from-cstr digits))
-        (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr i8)] void) release) digits)
+        (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [(ptr i8)] void) release) digits)
         (when inexact (loom/add-text result "1"))
         (loom/add-text result "@")
         (loom/add-int result (load exponent))
@@ -108,7 +108,7 @@
                            (or (!= kind 3) (read-number parse z c)))
                     (let [status (apply-op operation kind dst x y z scale)]
                       (if (= (: 0 i32) (primitive/call-ptr
-                              (primitive/cast (fnptr (cc/C) [(ptr Number)] i32) finite) dst)) ""
+                              (primitive/cast (fnptr (cc/NativeCc::C) [(ptr Number)] i32) finite) dst)) ""
                         (binary-result print release dst (!= status (: 0 i32)))))
                     "")]
               (clear dispose x)

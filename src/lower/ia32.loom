@@ -4121,7 +4121,7 @@ fn assembly(f: Frame, a: InlineAsm) {
     let cv = known(f, a.args[i]);
     if cv.ok and k::cv_is_str(cv) and (ia::contains(a.constraints[i], 'i') or ia::contains(a.constraints[i], 's')) {
       cv.sym = string_name(f, k::cv_bytes(cv), k::cv_elem_size(cv));
-      cv.payload = k::PlainValue;
+      cv.payload = k::ConstPayload::PlainValue;
     }
     constants.push(cv);
   }

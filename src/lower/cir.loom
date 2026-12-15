@@ -7538,7 +7538,7 @@ fn lower_asm(lo: Lowerer, a: InlineAsm, fallthrough: Text) {
     if cv.ok and kconst::cv_is_str(cv) and (ia::contains(a.constraints[i], 'i') or ia::contains(a.constraints[i], 's')) {
       let sym = intern_bytes_const(lo, kconst::cv_bytes(cv), kconst::cv_elem_size(cv));
       cv.sym = be::symbol_name(u, sym);
-      cv.payload = kconst::PlainValue;
+      cv.payload = kconst::ConstPayload::PlainValue;
     }
     constants.push(cv);
   }
