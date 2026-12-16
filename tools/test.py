@@ -2346,6 +2346,17 @@ def test_o3_controls():
             ("105_saturation.c", "mismatch", cross, "VQSUB16", ((("-O3",), False),)),
             ("105_saturation.c", "stride", x64, "VQSUB16", ((("-O3",), False),)),
             ("105_saturation.c", "ordered", cross, "VQSUB8", ((("-O3",), False),)),
+            ("154_sliding_windows.c", "residual", cross, "VASR32BY", (
+                (("-O2",), False),
+                (("-O3",), True),
+                (("-O3", "-fno-vectorize"), False),
+                (("-O3", "-fno-slp-vectorize"), True))),
+            ("154_sliding_windows.c", "predict", x64, "VASR32BY", (
+                (("-O3",), True),
+                (("-O3", "-mno-sse"), False))),
+            ("154_sliding_windows.c", "constant_shift", cross, "VASR32", ((("-O3",), True),)),
+            ("154_sliding_windows.c", "strided", x64, "VASR32BY", ((("-O3",), False),)),
+            ("154_sliding_windows.c", "observed", cross, "VASR32BY", ((("-O3",), False),)),
             ("96_packed_steps.c", "steps", cross, "VFSUB64", (
                 (("-O2",), False),
                 (("-O3",), True),
