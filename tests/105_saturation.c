@@ -54,6 +54,44 @@ KEEP void ordered(volatile unsigned char *p, unsigned n, unsigned amount)
     } while (--n);
 }
 
+// Fixed bounds exercise exact groups and single element tails. Keep
+// the last value live, with untouched elements on either side.
+KEEP unsigned positions(unsigned short *p)
+{
+    unsigned i, x;
+    for (i = 3; i < 131; ++i) {
+        x = p[i];
+        p[i] = (unsigned short)(x >= 32768u ? x - 32768u : 0);
+    }
+    return (i << 16) | x;
+}
+
+KEEP unsigned pixels(unsigned char *p, unsigned amount)
+{
+    unsigned i, x;
+    for (i = 0; i < 129; ++i) {
+        x = p[i];
+        p[i] = (unsigned char)(x < amount ? 0 : x - amount);
+    }
+    return x;
+}
+
+KEEP void mismatch(unsigned short *p)
+{
+    for (unsigned i = 0; i < 131; ++i) {
+        unsigned x = p[i];
+        p[i] = (unsigned short)(x >= 32768u ? x - 32767u : 0);
+    }
+}
+
+KEEP void stride(unsigned short *p)
+{
+    for (unsigned i = 0; i < 81; ++i) {
+        unsigned x = p[i * 2];
+        p[i * 2] = (unsigned short)(x >= 7u ? x - 7u : 0);
+    }
+}
+
 int main(void)
 {
     static const unsigned amounts[] = {
@@ -64,6 +102,19 @@ int main(void)
     unsigned hash = 0;
     for (unsigned j = 0; j < sizeof amounts / sizeof amounts[0]; ++j) {
         unsigned amount = amounts[j];
+        for (unsigned i = 0; i < 211; ++i) {
+            words[i] = (unsigned short)(32767u + (i - 3) * (j + 1) * 1051);
+            bytes[i] = (unsigned char)(i * 215 + amount);
+        }
+        words[19] = 32768;
+        words[20] = 32769;
+        hash += positions(words) + pixels(bytes + 1, amount);
+        for (unsigned i = 0; i < 211; ++i)
+            hash = hash * 131 + words[i] + (bytes[i] << 16);
+        mismatch(words + 45);
+        stride(words);
+        for (unsigned i = 0; i < 211; ++i)
+            hash = hash * 31 + words[i] + (bytes[i] << 16);
         for (unsigned n = 1; n <= 200; ++n) {
             for (unsigned i = 0; i < 211; ++i) {
                 words[i] = (unsigned short)(~0u - 1697 * i + n);

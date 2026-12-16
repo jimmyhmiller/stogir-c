@@ -2334,6 +2334,17 @@ def test_o3_controls():
                 (("-O3", "-fno-vectorize"), False),
                 (("-O3", "-fno-tree-vectorize", "-fvectorize"), True),
                 (("-O3", "-fno-slp-vectorize"), True))),
+            ("105_saturation.c", "positions", cross, "VQSUB16", (
+                (("-O2",), False),
+                (("-O3",), True),
+                (("-O3", "-fno-vectorize"), False),
+                (("-O3", "-fno-slp-vectorize"), True))),
+            ("105_saturation.c", "pixels", x64, "VQSUB8", (
+                (("-O3",), True),
+                (("-O3", "-mno-sse"), False))),
+            ("105_saturation.c", "mismatch", cross, "VQSUB16", ((("-O3",), False),)),
+            ("105_saturation.c", "stride", x64, "VQSUB16", ((("-O3",), False),)),
+            ("105_saturation.c", "ordered", cross, "VQSUB8", ((("-O3",), False),)),
             ("96_packed_steps.c", "steps", cross, "VFSUB64", (
                 (("-O2",), False),
                 (("-O3",), True),
