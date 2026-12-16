@@ -90,6 +90,8 @@ __STOGIR_INTRIN int _mm_cvttss_si32(__m128 __a) {
     __asm__("cvttss2si %1,%0" : "=r"(__r) : "x"(__a));
     return __r;
 }
+__STOGIR_INTRIN int _mm_cvt_ss2si(__m128 __a) { return _mm_cvtss_si32(__a); }
+__STOGIR_INTRIN int _mm_cvtt_ss2si(__m128 __a) { return _mm_cvttss_si32(__a); }
 __STOGIR_INTRIN unsigned _mm_getcsr(void) {
     unsigned __r;
     __asm__ __volatile__("stmxcsr %0" : "=m"(__r));

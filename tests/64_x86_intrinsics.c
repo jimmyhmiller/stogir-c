@@ -46,6 +46,9 @@ static __attribute__((noinline)) void floats(float x) {
     dump(_mm_castps_si128(_mm_shuffle_ps(a, b, _MM_SHUFFLE(0, 1, 2, 3))));
     dump(_mm_cvttps_epi32(c));
     dump(_mm_cvtps_epi32(c));
+    __m128 low = _mm_setr_ps(-x - 0.75f, 3, 4, 5);
+    printf("%d %d %d %d\n", _mm_cvt_ss2si(low), _mm_cvtt_ss2si(low),
+           _mm_cvtss_si32(low), _mm_cvttss_si32(low));
     dump(_mm_castps_si128(_mm_add_ss(b, c)));
     dump(_mm_castps_si128(_mm_cmple_ps(b, _mm_set1_ps(2))));
     __m128d d = _mm_cvtps_pd(a);
