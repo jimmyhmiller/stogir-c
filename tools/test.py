@@ -2381,6 +2381,15 @@ def test_o3_controls():
             ("156_window_sums.c", "ordered", cross, "VABS32", ((("-O3",), False),)),
             ("156_window_sums.c", "wrong_sign", x64, "VABS32", ((("-O3",), False),)),
             ("156_window_sums.c", "strided", cross, "VABS32", ((("-O3",), False),)),
+            ("157_weighted_samples.c", "weight", cross, "VSITOF32", (
+                (("-O2",), False),
+                (("-O3",), True),
+                (("-O3", "-fno-vectorize"), False),
+                (("-O3", "-fno-slp-vectorize"), True))),
+            ("157_weighted_samples.c", "offset", x64, "VSITOF32", ((("-O3",), True),)),
+            ("157_weighted_samples.c", "two_indices", cross, "VSITOF32", ((("-O3",), True),)),
+            ("157_weighted_samples.c", "observed", x64, "VSITOF32", ((("-O3",), False),)),
+            ("157_weighted_samples.c", "strided", cross, "VSITOF32", ((("-O3",), False),)),
             ("96_packed_steps.c", "steps", cross, "VFSUB64", (
                 (("-O2",), False),
                 (("-O3",), True),
