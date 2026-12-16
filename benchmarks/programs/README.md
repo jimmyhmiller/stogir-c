@@ -85,7 +85,7 @@ These suites use the same separate Clang driver and output checks. They
 need no external downloads and do not change the 61 cases in `all`.
 
 ```sh
-for suite in reductions sums products calls
+for suite in reductions sums products calls intervals
 do
     python3 tools/compare_o3.py --suite "$suite" --clang-opt 3 --builds 6 --repeat 9 \
         --json "out/o3-results/$suite.json"
@@ -107,6 +107,11 @@ done
   receives its mode from the separate driver. A fourth case cycles
   through seven operations. The general definitions have hidden
   visibility so both compilers can bind to them on ELF.
+- [intervals](../small/intervals.c) checks the cost of the short and long
+  paths through a single dot product. The driver changes the lower bound
+  on every call. It alone knows the length and whether the output overlaps
+  the first stream. Compare each length separately, for example with
+  `--suite intervals --case intervals.disjoint.8 --case intervals.overlap.8`.
 
 Use separate summaries for these kernels and for the applications.
 A reduction can dominate a kernel and occupy a small part of an application.

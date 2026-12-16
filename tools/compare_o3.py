@@ -75,6 +75,14 @@ def cases(args, work):
     if suite == "programs":
         yield from programs(args.clang, args.sources.resolve(), work, args.case)
         return
+    if suite == "intervals":
+        for terms in (1, 4, 8, 16, 32, 48, 64, 256, 1021):
+            for mode in ("disjoint", "overlap"):
+                driver = [f"-DTERMS={terms}"]
+                if mode == "overlap":
+                    driver.append("-DOVERLAP")
+                yield Benchmark(f"intervals.{mode}.{terms}", [ROOT / "intervals.c"], [], driver)
+        return
     if suite in FOCUSED:
         for name in FOCUSED[suite]:
             flags = [] if name in ("word", "dot") else ["-D" + name.upper()]
@@ -167,7 +175,8 @@ def main():
     p.add_argument("--clang", default=os.getenv("CLANG", "clang"))
     p.add_argument("--clang-opt", type=int, choices=(2, 3), default=3,
                    help="optimization level for the Clang reference (default 3)")
-    p.add_argument("--suite", choices=("micro", "small", "all", "programs", *FOCUSED), default="micro")
+    p.add_argument("--suite", choices=("micro", "small", "all", "programs", "intervals", *FOCUSED),
+                   default="micro")
     p.add_argument("--sources", type=Path, help="source directory for --suite programs")
     p.add_argument("--case", action="append", help="only this case (can be repeated)")
     p.add_argument("--builds", type=int, default=6)
