@@ -85,7 +85,7 @@ These suites use the same separate Clang driver and output checks. They
 need no external downloads and do not change the 61 cases in `all`.
 
 ```sh
-for suite in reductions sums products
+for suite in reductions sums products calls
 do
     python3 tools/compare_o3.py --suite "$suite" --clang-opt 3 --builds 6 --repeat 9 \
         --json "out/o3-results/$suite.json"
@@ -102,6 +102,10 @@ done
   signed and unsigned products, absolute byte differences, widening sums
   and full-width carries. Both single-output suites use 1,021 terms and
   change one input between calls.
+- [calls](../small/calls.c) computes the same dot product three ways.
+  The first two wrappers supply a known callback or mode. The third
+  receives its mode from the separate driver. The general definitions
+  have hidden visibility so both compilers can bind to them on ELF.
 
 Use separate summaries for these kernels and for the applications.
 A reduction can dominate a kernel and occupy a small part of an application.

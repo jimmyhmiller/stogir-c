@@ -34,6 +34,7 @@ FOCUSED = {
     "sums": ("sum", "dot", "half", "overlap"),
     "products": ("signed_half", "unsigned_half", "bytes", "contrast",
                  "wide", "signed_wide", "extend", "total"),
+    "calls": ("callback", "mode", "runtime"),
 }
 
 
