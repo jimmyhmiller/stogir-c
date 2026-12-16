@@ -544,6 +544,30 @@ def test_conditional_directives():
         r = run_cmd([STOGIR_CC, "-E", "-P", "-std=c23", queries])
         if r.returncode or r.stdout.strip().splitlines() != ["1", "202003L", "1"]:
             return False, f"FAIL feature query line boundaries\n{r.stdout}{r.stderr}"
+        # A probe can be an object-like alias. Resolve quoted names and
+        # include_next at the use site, even when the alias came from outside.
+        first, second = (os.path.join(td, s) for s in ("first", "second"))
+        os.mkdir(first)
+        os.mkdir(second)
+        for folder, name in ((first, "local.h"), (second, "next.h")):
+            with open(os.path.join(folder, name), "w") as f:
+                f.write("#error a header probe must not include its operand\n")
+        with open(os.path.join(first, "probe.h"), "w") as f:
+            f.write('''#define TARGET "local.h"
+#define local renamed
+#define OPEN HAS(
+#define QUOTE(x) #x
+#if !HAS(TARGET) || !OPEN <local.h>) || HAS(<absent.h>)
+#error header aliases or unexpanded angle name
+#elif !NEXT(QUOTE(next.h)) || NEXT(<local.h>)
+#error wrong include_next starting directory
+#endif
+''')
+        with open(queries, "w") as f:
+            f.write("#define HAS __has_include\n#define NEXT __has_include_next\n#include <probe.h>\n")
+        r = run_cmd([STOGIR_CC, "-E", "-P", "-I", first, "-I", second, queries])
+        if r.returncode:
+            return False, f"FAIL macro-expanded header probes\n{r.stderr}"
         invalid = os.path.join(td, "invalid.c")
         for text, message in (
             ("#elifdef A", "#elifdef without #if"),
@@ -554,6 +578,8 @@ def test_conditional_directives():
             ("#if 1 && (0 ? 1 : 2 / 0)\n#endif", "division by zero"),
             ("#if 0 && (1 + )\n#endif", "preprocessor expression"),
             ("#if defined(3)\n#endif", "defined requires a macro name"),
+            ("#define HAS __has_include\n#if HAS(<stddef.h>\n#endif", "missing ')' after __has_include"),
+            ("#if __has_include()\n#endif", "expected a header name"),
             ("#define BAD(x) x ##", "'##' cannot appear"),
             ("#define BAD(x) # missing", "not followed by a macro parameter"),
             ("#define JOIN(x,y) x ## y\nJOIN(+,*)", "valid preprocessing token"),

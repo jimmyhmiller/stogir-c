@@ -410,6 +410,11 @@ fn pp_error(st: PpState, file: Text, line: i64, msg: Text) {
 // Header resolution (#include / #include_next)
 // ============================================================================
 
+record IncludeSite {
+  file: Text,
+  dir_idx: i64,
+}
+
 record FoundHeader {
   found: bool,
   path: Text,
@@ -644,7 +649,7 @@ fn expanded_arg(st: PpState, cache: List[Option[Expansion]], slot: i64, raw: Lis
   // large expansion. Adjacent tokens commonly have the same hide set.
   let ts = List[Token]();
   loom::reserve(ts, len(raw));
-  let trailing = expand_into(st, raw, 0, len(raw), ts, List[Token](), 0, false) == -2;
+  let trailing = expand_into(st, raw, 0, len(raw), ts, List[Token](), 0, None) == -2;
   var prior = hide;
   var combined = hide;
   for k in 0..len(ts) {
@@ -921,7 +926,7 @@ record ArgsParse {
 }
 
 // O(arg_tokens) non-destructive stream macro argument scanner reading from `pend` (LIFO) then `input[pos..end]`.
-fn parse_macro_args_stream(pend: List[Token], input: List[Token], pos: i64, end: i64, m: Macro) -> ArgsParse {
+fn parse_macro_args_stream(pend: List[Token], input: List[Token], pos: i64, end: i64, nfixed: i64, variadic: bool) -> ArgsParse {
   var p_idx = len(pend) - 1;
   var i_idx = pos;
   // First token must be '('
@@ -967,11 +972,10 @@ fn parse_macro_args_stream(pend: List[Token], input: List[Token], pos: i64, end:
       saw_any = true;
     } else if t.text == ")" {
       if depth == 0 {
-        if saw_any or len(m.params) > 0 or m.is_variadic {
+        if saw_any or nfixed > 0 or variadic {
           raw_args.push(cur);
         }
-        let nfixed = len(m.params);
-        if not m.is_variadic or len(raw_args) < nfixed or (saw_any and len(raw_args) == nfixed + 1) {
+        if not variadic or len(raw_args) < nfixed or (saw_any and len(raw_args) == nfixed + 1) {
           return ArgsParse { ok: true, args: raw_args, new_pend_len: p_idx + 1, new_pos: i_idx, close_hide: t.hide };
         }
         let final_args = List[List[Token]]();
@@ -1024,7 +1028,7 @@ fn unexpanded(pend: List[Token], input: List[Token], pos: i64, end: i64, ahead: 
 
 // A nonnegative return resumes a batch. Negative results indicate
 // completion, with -2 preserving a final whitespace gap for the caller.
-fn expand_into(st: PpState, input: List[Token], start: i64, end: i64, out: List[Token], pend: List[Token], depth: i64, conditional: bool) -> i64 {
+fn expand_into(st: PpState, input: List[Token], start: i64, end: i64, out: List[Token], pend: List[Token], depth: i64, condition: Option[IncludeSite]) -> i64 {
   if depth > 64 {
     for k in start..end { out.push(input[k]); }
     return -1;
@@ -1067,34 +1071,59 @@ fn expand_into(st: PpState, input: List[Token], start: i64, end: i64, out: List[
     match t.kind {
       TkIdent => {
         let nm = t.text;
-        if conditional and nm == "defined" {
-          let first = unexpanded(pend, input, pos, end, 0);
-          let parens = first.text == "(";
-          let name = if parens { unexpanded(pend, input, pos, end, 1) } else { first };
-          if not (match name.kind { TkIdent => true, _ => false }) {
-            pp_error(st, t.file, t.line, "defined requires a macro name");
+        if let Some(site) = condition {
+          if nm == "defined" {
+            let first = unexpanded(pend, input, pos, end, 0);
+            let parens = first.text == "(";
+            let name = if parens { unexpanded(pend, input, pos, end, 1) } else { first };
+            if not (match name.kind { TkIdent => true, _ => false }) {
+              pp_error(st, t.file, t.line, "defined requires a macro name");
+              continue;
+            }
+            if parens and unexpanded(pend, input, pos, end, 2).text != ")" {
+              pp_error(st, t.file, t.line, "missing ')' after defined");
+              continue;
+            }
+            let count = if parens { 3 } else { 1 };
+            for k in 0..count {
+              if len(pend) > 0 { pend.pop(); } else { pos += 1; }
+            }
+            let value = if macro_defined(st, name.text) { "1" } else { "0" };
+            out.push(mk_tok(TkNum, value, t.file, t.line, false, t.has_space));
             continue;
           }
-          if parens and unexpanded(pend, input, pos, end, 2).text != ")" {
-            pp_error(st, t.file, t.line, "missing ')' after defined");
+          if (nm == "__has_include" or nm == "__has_include_next") and not st.macros.has?(nm) {
+            // The operator, opening parenthesis and header may be split
+            // between replacement lists and the rest of the source line.
+            // Read a literal header before expanding a computed operand.
+            if unexpanded(pend, input, pos, end, 0).text != "(" {
+              pp_error(st, t.file, t.line, "expected '(' after {nm}");
+              continue;
+            }
+            // A comma inside <...> is part of a single operand.
+            let args = parse_macro_args_stream(pend, input, pos, end, 0, true);
+            if not args.ok {
+              pp_error(st, t.file, t.line, "missing ')' after {nm}");
+              continue;
+            }
+            while len(pend) > args.new_pend_len { pend.pop(); }
+            pos = args.new_pos;
+            let inner = if len(args.args) == 0 { List[Token]() } else { args.args[0] };
+            let h = parse_header_name_from(inner, 0);
+            let hdr = if h.found { h } else { parse_header_name_from(expand_tokens(st, inner, depth + 1), 0) };
+            if not hdr.found { pp_error(st, t.file, t.line, "expected a header name in {nm}"); }
+            let ok = hdr.found and find_header(st, hdr.path, hdr.dir_idx == 1, site.file,
+                                                site.dir_idx, nm == "__has_include_next").found;
+            out.push(mk_tok(TkNum, if ok { "1" } else { "0" }, t.file, t.line, false, t.has_space));
             continue;
           }
-          let count = if parens { 3 } else { 1 };
-          for k in 0..count {
-            if len(pend) > 0 { pend.pop(); } else { pos += 1; }
-          }
-          let value = if macro_defined(st, name.text) { "1" } else { "0" };
-          out.push(mk_tok(TkNum, value, t.file, t.line, false, t.has_space));
-          continue;
         }
         // Fast gate: only check _Pragma and builtin __* macros when identifier starts with '_'
         if not resume and len(nm) >= 7 and nm[0] == '_' {
           // Feature queries can occur after macro expansion and in ordinary
           // C expressions as well as in preprocessing conditionals.
           if query_macro(nm) and not st.macros.has?(nm) {
-            let m = Macro { name: nm, is_func: true, has_paste: false, slots: List[i64](), id: 0, singleton: List[i64](), params: ["name"], pending: None,
-              is_variadic: false, va_name: "", body: List[Token]() };
-            let args = parse_macro_args_stream(pend, input, pos, end, m);
+            let args = parse_macro_args_stream(pend, input, pos, end, 1, false);
             if args.ok and len(args.args) == 1 and len(args.args[0]) > 0 {
               while len(pend) > args.new_pend_len { pend.pop(); }
               pos = args.new_pos;
@@ -1112,9 +1141,7 @@ fn expand_into(st: PpState, input: List[Token], start: i64, end: i64, out: List[
           // C99/C11 _Pragma("...") operator
           if nm == "_Pragma" {
             // Its operand may itself be an invocation, e.g. _Pragma(STR(...)).
-            let pragma = Macro { name: nm, is_func: true, has_paste: false, slots: List[i64](), id: 0, singleton: List[i64](), params: ["s"], pending: None,
-              is_variadic: false, va_name: "", body: List[Token]() };
-            let ap = parse_macro_args_stream(pend, input, pos, end, pragma);
+            let ap = parse_macro_args_stream(pend, input, pos, end, 1, false);
             if ap.ok {
               while len(pend) > ap.new_pend_len { pend.pop(); }
               pos = ap.new_pos;
@@ -1194,7 +1221,7 @@ fn expand_into(st: PpState, input: List[Token], start: i64, end: i64, out: List[
                           else if pos < end { input[pos].text == "(" }
                           else { false };
             if next_lp {
-              let ap = parse_macro_args_stream(pend, input, pos, end, m);
+              let ap = parse_macro_args_stream(pend, input, pos, end, len(m.params), m.is_variadic);
               if ap.ok {
                 while len(pend) > ap.new_pend_len { pend.pop(); }
                 pos = ap.new_pos;
@@ -1295,7 +1322,7 @@ fn keep_token(keep: Keep, t: Token, hide: List[i64]) -> Token {
 }
 
 fn expand_run(st: PpState, input: List[Token], start: i64, end: i64, out: List[Token], pend: List[Token]) {
-  var pos = expand_into(st, input, start, end, out, pend, -1, false);
+  var pos = expand_into(st, input, start, end, out, pend, -1, None);
   if pos < 0 { return; }
   let keep = Keep {
     strings: Map[Text, Text](), lo: 0, hi: 0,
@@ -1311,7 +1338,7 @@ fn expand_run(st: PpState, input: List[Token], start: i64, end: i64, out: List[T
     let stack = List[Token]();
     loom::reserve(batch, 131072);
     for t in pend { stack.push(t); }
-    pos = expand_into(st, input, pos, end, batch, stack, -1, false);
+    pos = expand_into(st, input, pos, end, batch, stack, -1, None);
     st.scratch = false;
     st.unions = parent;
     let temp = loom::heap_arena_close!(before);
@@ -1338,7 +1365,7 @@ fn expand_tokens(st: PpState, input: List[Token], depth: i64) -> List[Token] {
   let out = List[Token]();
   let pend = List[Token]();
   loom::reserve(out, len(input));
-  expand_into(st, input, 0, len(input), out, pend, depth, false);
+  expand_into(st, input, 0, len(input), out, pend, depth, None);
   out
 }
 
@@ -1418,7 +1445,7 @@ fn check_pragma_pack(toks: List[Token], file: Text, line: i64) -> Option[Token] 
 fn pragma_extname(st: PpState, toks: List[Token], start: i64, end: i64,
                   file: Text, line: i64, out: List[Token], depth: i64) {
   let exp = List[Token]();
-  expand_into(st, toks, start, end, exp, List[Token](), depth, false);
+  expand_into(st, toks, start, end, exp, List[Token](), depth, None);
   if len(exp) < 2 { return; }
   match exp[0].kind { TkIdent => {}, _ => return }
   match exp[1].kind { TkIdent => {}, _ => return }
@@ -2049,8 +2076,8 @@ fn asserted(st: PpState, a: Assertion) -> bool {
 }
 
 fn prepare_if_expr(st: PpState, line_toks: List[Token], cur_file: Text, cur_dir_idx: i64) -> List[Token] {
-  // Resolve header and feature queries. Process defined during rescan
-  // so its operand stays unexpanded even if a macro supplies the operator.
+  // Resolve assertions here. Handle defined and header queries during
+  // rescan so a macro may supply the operator without expanding its operand.
   let pre = List[Token]();
   var i = 0;
   let n = len(line_toks);
@@ -2063,34 +2090,12 @@ fn prepare_if_expr(st: PpState, line_toks: List[Token], cur_file: Text, cur_dir_
       i = a.after;
       continue;
     }
-    if (t.text == "__has_include" or t.text == "__has_include_next") and i + 2 < n and line_toks[i + 1].text == "(" {
-      let is_next = t.text == "__has_include_next";
-      var j = i + 2;
-      let inner = List[Token]();
-      var depth = 0;
-      while j < n {
-        if line_toks[j].text == ")" {
-          if depth == 0 { break; }
-          depth -= 1;
-        }
-        if line_toks[j].text == "(" { depth += 1; }
-        inner.push(line_toks[j]);
-        j += 1;
-      }
-      let h = parse_header_name_from(inner, 0);
-      let hdr = if h.found { h } else { parse_header_name_from(expand_tokens(st, inner, 0), 0) };
-      let ok = if hdr.found {
-        find_header(st, hdr.path, hdr.dir_idx == 1, cur_file, cur_dir_idx, is_next).found
-      } else { false };
-      pre.push(mk_tok(TkNum, if ok { "1" } else { "0" }, t.file, t.line, false, true));
-      i = if j < n { j + 1 } else { n };
-      continue;
-    }
     pre.push(t);
     i += 1;
   }
   let out = List[Token]();
-  expand_into(st, pre, 0, len(pre), out, List[Token](), 0, true);
+  let site = IncludeSite { file: cur_file, dir_idx: cur_dir_idx };
+  expand_into(st, pre, 0, len(pre), out, List[Token](), 0, Some(site));
   out
 }
 
