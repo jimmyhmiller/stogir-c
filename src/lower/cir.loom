@@ -3149,12 +3149,19 @@ fn indexed_reduction(lo: Lowerer, body: Stmt, counter: i64) -> bool {
       EDeref(addr, _, _) => vec::row_address(addr, lo.taken, List[i64](), counter, 8)
       _ => vec::local(dest, lo.taken) >= 0
     };
-    if fixed and op == BIN_ADD and is_integer(t) and type_size(lo.env, t) == 4 and
+    let width = if is_integer(t) { type_size(lo.env, t) } else { 0 };
+    if fixed and op == BIN_ADD and (width == 4 or width == 8) and
        not is_volatile_ty(t) and not is_atomic_object_ty(t) {
-      if consecutive_factor(lo, term, counter) { return true; }
+      let bytes = consecutive_bytes(lo, term, counter);
+      if bytes == width or (width == 4 and (bytes == 1 or bytes == 2)) or
+          (width == 8 and bytes == 4) { return true; }
       if let EBin(mul, a, b, _, _) = term {
-        if mul == BIN_MUL and consecutive_factor(lo, a, counter) and
-           consecutive_factor(lo, b, counter) { return true; }
+        if mul == BIN_MUL {
+          let x = consecutive_bytes(lo, a, counter);
+          let y = consecutive_bytes(lo, b, counter);
+          if width == 4 and x > 0 and x <= 4 and y > 0 and y <= 4 { return true; }
+          if width == 8 and x == 4 and y == 4 and type_size(lo.env, expr_ty(term)) == 8 { return true; }
+        }
       }
     }
   }
@@ -3179,13 +3186,14 @@ fn indexed_reduction(lo: Lowerer, body: Stmt, counter: i64) -> bool {
   }
 }
 
-fn consecutive_factor(lo: Lowerer, e: Expr, counter: i64) -> bool {
+fn consecutive_bytes(lo: Lowerer, e: Expr, counter: i64) -> i64 {
   if let ECast(x, t, _) = e {
-    return is_integer(t) and type_size(lo.env, t) >= 4 and consecutive_factor(lo, x, counter);
+    if not is_integer(t) or type_size(lo.env, t) < 4 { return 0; }
+    return consecutive_bytes(lo, x, counter);
   }
   let t = expr_ty(e);
-  vec::stream(e, counter, lo.taken) >= 0 and is_integer(t) and
-    (type_size(lo.env, t) == 1 or type_size(lo.env, t) == 2 or type_size(lo.env, t) == 4)
+  if vec::stream(e, counter, lo.taken) >= 0 and is_integer(t) { return type_size(lo.env, t); }
+  0
 }
 
 fn reduction_factor(e: Expr) -> bool {

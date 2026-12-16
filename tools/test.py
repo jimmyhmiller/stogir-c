@@ -2224,6 +2224,23 @@ def test_o3_controls():
                 (("-O3", "-fno-unroll-loops"), False))),
             ("141_byte_products.c", "inverted", cross, "VSAD8", ((("-O3",), False),)),
             ("141_byte_products.c", "accumulate", x64, "VDOT16", ((("-O3",), True),)),
+            ("142_wide_products.c", "wide", cross, "VDOTU32", (
+                (("-O2",), False),
+                (("-O3",), True),
+                (("-O3", "-fno-vectorize"), False),
+                (("-O3", "-fno-unroll-loops"), False))),
+            ("142_wide_products.c", "narrow", cross, "VDOTU32", ((("-O3",), False),)),
+            ("142_wide_products.c", "previous", x64, "VDOTU32", ((("-O3",), True),)),
+            ("142_wide_products.c", "signed_word", x64, "VDOTU32", ((("-O3",), False),)),
+            ("142_wide_products.c", "signed_word", x64, "VDOTI32", (
+                (("-O3",), True),
+                (("-O3", "-mno-sse"), False))),
+            ("142_wide_products.c", "signed_sum", cross, "VPAIRSUMI32", ((("-O3",), True),)),
+            ("142_wide_products.c", "mixed", cross, "VDOTI32", ((("-O3",), False),)),
+            ("142_wide_products.c", "extend", cross, "VPAIRSUM32", ((("-O3",), True),)),
+            ("142_wide_products.c", "total", x64, "VADD64", ((("-O3",), True),)),
+            ("142_wide_products.c", "accumulate", x64, "VDOTU32", ((("-O3",), True),)),
+            ("142_wide_products.c", "inplace", cross, "VADD64", ((("-O3",), True),)),
             ("93_reductions.c", "indexed", cross, "VPAIRSUM32", (
                 (("-O3",), True),
                 (("-O3", "-fno-vectorize"), False),
