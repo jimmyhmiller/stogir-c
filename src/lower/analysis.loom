@@ -43,7 +43,7 @@ fn protect_frame(tu: TransUnit, f: FuncDef, taken: List[bool]) -> bool {
   false
 }
 
-// The prologue precedes inlining. Propagate requirements along direct
+// The prologue precedes inlining. Propagate requirements along possible
 // calls eligible for substitution, including through wrappers. A call
 // folded away later can leave a redundant check, which is conservative.
 fn inherit_guards(tu: TransUnit, defs: Map[Text, FuncDef]) {

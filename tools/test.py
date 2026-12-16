@@ -2110,6 +2110,13 @@ def test_o3_controls():
     with tempfile.TemporaryDirectory() as td:
         obj = os.path.join(td, "check.o")
         for src, name, target, op, settings in (
+            ("143_callback_frames.c", "passed", x64, "GUARDADDR", (
+                (("-O3", "-fstack-protector-strong"), True),
+                (("-O3", "-fstack-protector"), False),
+                (("-O3", "-fstack-protector-strong", "-fno-inline"), False))),
+            ("143_callback_frames.c", "saved", cross, "GUARDADDR", (
+                (("-O3", "-fstack-protector-strong"), True),
+                (("-O3", "-fno-stack-protector"), False))),
             ("93_reductions.c", "indexed", x64, "VZIPLO32", (
                 (("-O3",), True),
                 (("-O3", "-fno-vectorize"), False))),

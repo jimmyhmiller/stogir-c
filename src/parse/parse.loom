@@ -4033,10 +4033,6 @@ fn finish_call(p: Parser, t: Token, callee: Expr, args: List[Expr]) -> Expr {
           if let Some(idx) = p.func_idx.find(name) {
             let d = p.funcs[idx];
             d.direct_calls += 1;
-            if p.in_func and (p.env.protection.mode == 1 or p.env.protection.mode == 3) {
-              if let Some(xs) = p.guard_callers.find(name) { xs.push(p.cur_func_name); }
-              else { p.guard_callers.put(name, [p.cur_func_name]); }
-            }
             if len(p.nested.stack) > 0 {
               if let Some(f) = p.nested.symbols.find(name) {
                 e = nest::call(p.nested, f, fty, conv_args, t.line);
@@ -4060,6 +4056,19 @@ fn finish_call(p: Parser, t: Token, callee: Expr, args: List[Expr]) -> Expr {
     }
   }
   e
+}
+
+fn reference_function(p: Parser, name: Text) {
+  if let Some(idx) = p.func_idx.find(name) {
+    p.funcs[idx].references += 1;
+    // A designator passed as an argument or saved in an immutable local
+    // can become a direct call during inlining, after the prologue has
+    // been emitted. Include these possible edges in frame planning only.
+    if p.in_func and (p.env.protection.mode == 1 or p.env.protection.mode == 3) {
+      if let Some(xs) = p.guard_callers.find(name) { xs.push(p.cur_func_name); }
+      else { p.guard_callers.put(name, [p.cur_func_name]); }
+    }
+  }
 }
 
 fn parse_postfix_expr(p: Parser) -> Expr {
@@ -4351,7 +4360,7 @@ fn parse_primary_expr(p: Parser) -> Expr {
               if vid < len(p.cur_locals) { p.cur_locals[vid].referenced = true; }
             }
             if is_f and is_g {
-              if let Some(idx) = p.func_idx.find(sname) { p.funcs[idx].references += 1; }
+              reference_function(p, sname);
               if len(p.nested.stack) > 0 and not is_tok(p, "(") {
                 if let Some(f) = p.nested.symbols.find(sname) {
                   return nest::reference(p.env, p.nested, f, vty, t.line);
@@ -6326,7 +6335,7 @@ fn parse_local_decl(p: Parser, out: List[Stmt]) {
         lv.referenced = true;
         match lookup_sym(p, cleanup) {
           Some(SymVar(_, name, true, true, _, fty)) => {
-            if let Some(idx) = p.func_idx.find(name) { p.funcs[idx].references += 1; }
+            reference_function(p, name);
             let fn_ref = EVar(name, -1, true, true, false, fty, ln);
             let arg = EAddr(EVar(dr.name, vid, false, false, false, vty, ln), TyPtr(vty), ln);
             out.push(SCleanup(ECall(fn_ref, [arg], TyVoid, ln), List[Stmt](), ln));
