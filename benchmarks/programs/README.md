@@ -1,5 +1,8 @@
 # Comparing O3 on complete C programs
 
+The [compression results](../compression-2026-12-16.md) include GNU
+gzip, FLAC and an updated run of the six application cases.
+
 See the [16 December 2026 measurements](../results-2026-12-16.md) for
 application timings against Clang O3, Stogir O2 and the previous O3 on
 both targets, including the separate CoreMark object swaps.
