@@ -2368,6 +2368,19 @@ def test_o3_controls():
             ("155_lag_sums.c", "mixed", cross, "VFEXT2", ((("-O3",), False),)),
             ("155_lag_sums.c", "observed", x64, "VFEXT2", ((("-O3",), False),)),
             ("155_lag_sums.c", "ordered", cross, "VFEXT2", ((("-O3",), False),)),
+            ("156_window_sums.c", "differences", cross, "VABS32", (
+                (("-O2",), False),
+                (("-O3",), True),
+                (("-O3", "-fno-vectorize"), False),
+                (("-O3", "-fno-slp-vectorize"), True))),
+            ("156_window_sums.c", "combined", x64, "VABS32", (
+                (("-O3",), True),
+                (("-O3", "-mno-sse"), False))),
+            ("156_window_sums.c", "wide", cross, "VPAIRSUMI32", ((("-O3",), True),)),
+            ("156_window_sums.c", "narrow", x64, "VABS32", ((("-O3",), True),)),
+            ("156_window_sums.c", "ordered", cross, "VABS32", ((("-O3",), False),)),
+            ("156_window_sums.c", "wrong_sign", x64, "VABS32", ((("-O3",), False),)),
+            ("156_window_sums.c", "strided", cross, "VABS32", ((("-O3",), False),)),
             ("96_packed_steps.c", "steps", cross, "VFSUB64", (
                 (("-O2",), False),
                 (("-O3",), True),
