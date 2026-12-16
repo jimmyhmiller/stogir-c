@@ -2140,6 +2140,16 @@ def test_o3_controls():
             ("145_loop_switches.c", "fallthrough", x64, "VMUL32", ((("-O3",), False),)),
             ("145_loop_switches.c", "moving", x64, "VMUL32", ((("-O3",), False),)),
             ("145_loop_switches.c", "observed", x64, "VMUL32", ((("-O3",), False),)),
+            ("146_word_choices.c", "distance", cross, "VABDU32", (
+                (("-O2",), False),
+                (("-O3",), True),
+                (("-O3", "-fno-vectorize"), False))),
+            ("146_word_choices.c", "signed_distance", x64, "VABDI32", ((("-O3",), True),)),
+            ("146_word_choices.c", "reversed", x64, "VABDU32", ((("-O3",), False),)),
+            ("146_word_choices.c", "largest", x64, "VCGT32", ((("-O3",), True),)),
+            ("146_word_choices.c", "least", cross, "VCGT32", ((("-O3",), True),)),
+            ("146_word_choices.c", "different", x64, "VCEQ32", ((("-O3",), True),)),
+            ("146_word_choices.c", "mixed", cross, "VCGT32", ((("-O3",), False),)),
             ("93_reductions.c", "indexed", x64, "VZIPLO32", (
                 (("-O3",), True),
                 (("-O3", "-fno-vectorize"), False))),

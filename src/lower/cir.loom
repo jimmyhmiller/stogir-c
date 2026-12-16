@@ -3103,11 +3103,37 @@ fn widening_sum(lo: Lowerer, body: Stmt) -> bool {
   }
 }
 
+// The comparison and the chosen value may refer to a stream through
+// the same single-assignment temporary. Keep such a loop intact until
+// promotion and load forwarding can share the reads.
+fn compared_stream(lo: Lowerer, body: Stmt, e: Expr, counter: i64) -> bool {
+  if consecutive_bytes(lo, e, counter) == 4 { return true; }
+  let id = vec::local(e, lo.taken);
+  if id < 0 or lo.written[id] { return false; }
+  if let SBlock(xs, _) = body {
+    for s in xs {
+      if let SLocalInit(v, _, items, true, _) = s {
+        if v == id and len(items) == 1 { return consecutive_bytes(lo, items[0].expr, counter) == 4; }
+      }
+    }
+  }
+  false
+}
+
 // Leave an indexed accumulator or a sum of consecutive terms intact
 // for the backend's range checks. Four copies of the inner update
 // would obscure both the single recurrence and the adjacent outputs.
 fn indexed_reduction(lo: Lowerer, body: Stmt, counter: i64) -> bool {
   if not lo.env.aggressive or not lo.env.vectorize_loops or lo.no_sse { return false; }
+  let update = match body { SBlock(xs, _) if len(xs) > 0 => xs[len(xs) - 1], _ => body };
+  if let SExpr(ECompoundAssign(op, dest, ECond(EBin(test, a, b, _, _), _, _, _, _), _, _, _), _) = vec::single(update) {
+    let t = expr_ty(dest);
+    if op == BIN_ADD and test >= BIN_EQ and test <= BIN_GE and is_integer(t)
+        and type_size(lo.env, t) == 4 and vec::local(dest, lo.taken) >= 0 and
+        (compared_stream(lo, body, a, counter) or compared_stream(lo, body, b, counter)) {
+      return true;
+    }
+  }
   if let SExpr(ECompoundAssign(op, dest, term, _, _, _), _) = vec::single(body) {
     let t = expr_ty(dest);
     let fixed = match dest {
