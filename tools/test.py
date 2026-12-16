@@ -2199,6 +2199,15 @@ def test_o3_controls():
             ("139_dependent_rows.c", "local", x64, "UDIV ptr", ((("-O3",), True),)),
             ("139_dependent_rows.c", "bytes", cross, "UDIV ptr", ((("-O3",), True),)),
             ("134_ordered_rows.c", "floats", cross, "UDIV ptr", ((("-O3",), False),)),
+            ("140_local_products.c", "dot", x64, "VDOT16", (
+                (("-O2",), False),
+                (("-O3",), True),
+                (("-O3", "-fno-vectorize"), False),
+                (("-O3", "-mno-sse"), False))),
+            ("140_local_products.c", "squares", cross, "VSXHI16", ((("-O3",), True),)),
+            ("140_local_products.c", "previous", x64, "VPAIRSUM32", ((("-O3",), True),)),
+            ("140_local_products.c", "full", cross, "VPAIRSUM32", ((("-O3",), False),)),
+            ("140_local_products.c", "dependent", x64, "VPAIRSUM32", ((("-O3",), False),)),
             ("93_reductions.c", "indexed", cross, "VPAIRSUM32", (
                 (("-O3",), True),
                 (("-O3", "-fno-vectorize"), False),

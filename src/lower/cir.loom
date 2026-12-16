@@ -3143,10 +3143,14 @@ fn widening_sum(lo: Lowerer, body: Stmt) -> bool {
 // would obscure both the single recurrence and the adjacent outputs.
 fn indexed_reduction(lo: Lowerer, body: Stmt, counter: i64) -> bool {
   if not lo.env.aggressive or not lo.env.vectorize_loops or lo.no_sse { return false; }
-  if let SExpr(ECompoundAssign(op, EDeref(addr, t, _), term, _, _, _), _) = vec::single(body) {
-    if op == BIN_ADD and is_integer(t) and type_size(lo.env, t) == 4 and
-       not is_volatile_ty(t) and not is_atomic_object_ty(t) and
-       vec::row_address(addr, lo.taken, List[i64](), counter, 8) {
+  if let SExpr(ECompoundAssign(op, dest, term, _, _, _), _) = vec::single(body) {
+    let t = expr_ty(dest);
+    let fixed = match dest {
+      EDeref(addr, _, _) => vec::row_address(addr, lo.taken, List[i64](), counter, 8)
+      _ => vec::local(dest, lo.taken) >= 0
+    };
+    if fixed and op == BIN_ADD and is_integer(t) and type_size(lo.env, t) == 4 and
+       not is_volatile_ty(t) and not is_atomic_object_ty(t) {
       if consecutive_factor(lo, term, counter) { return true; }
       if let EBin(mul, a, b, _, _) = term {
         if mul == BIN_MUL and consecutive_factor(lo, a, counter) and
