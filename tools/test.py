@@ -2355,6 +2355,12 @@ def test_o3_controls():
                 (("-O3",), True),
                 (("-O3", "-mno-sse"), False))),
             ("154_sliding_windows.c", "constant_shift", cross, "VASR32", ((("-O3",), True),)),
+            ("154_sliding_windows.c", "residual", x64, "XPMULUDQ", (
+                (("-O3",), True),
+                (("-O3", "-fno-vectorize"), False))),
+            ("154_sliding_windows.c", "sparse", x64, "VZIPLO32", ((("-O3",), True),)),
+            ("154_sliding_windows.c", "sparse", cross, "VMUL32", ((("-O3",), True),)),
+            ("154_sliding_windows.c", "high_bits", x64, "XPMULUDQ", ((("-O3",), False),)),
             ("154_sliding_windows.c", "strided", x64, "VASR32BY", ((("-O3",), False),)),
             ("154_sliding_windows.c", "observed", cross, "VASR32BY", ((("-O3",), False),)),
             ("155_lag_sums.c", "row8", cross, "VFEXT2", (
