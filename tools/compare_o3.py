@@ -29,6 +29,13 @@ from bench_small import CASES, DRIVERS, ROOT
 from compare import timed
 
 MODES = ("clang", "o2", "o3")
+# Keep targeted workloads separate from the historical all suite.
+FOCUSED = {
+    "reductions": ("word", "half", "double", "local", "update", "overlap", "skinny"),
+    "sums": ("sum", "dot", "half", "overlap"),
+    "products": ("signed_half", "unsigned_half", "bytes", "contrast",
+                 "wide", "signed_wide", "extend", "total"),
+}
 
 
 def digest(data):
@@ -68,11 +75,8 @@ def cases(args, work):
     if suite == "programs":
         yield from programs(args.clang, args.sources.resolve(), work, args.case)
         return
-    if suite in ("reductions", "sums"):
-        # Keep targeted workloads separate from the historical all suite.
-        variants = (("word", "half", "double", "local", "update", "overlap", "skinny")
-                    if suite == "reductions" else ("sum", "dot", "half", "overlap"))
-        for name in variants:
+    if suite in FOCUSED:
+        for name in FOCUSED[suite]:
             flags = [] if name in ("word", "dot") else ["-D" + name.upper()]
             yield Benchmark(f"{suite}.{name}", [ROOT / f"{suite}.c"], flags, flags)
         return
@@ -157,7 +161,7 @@ def main():
     p.add_argument("--clang", default=os.getenv("CLANG", "clang"))
     p.add_argument("--clang-opt", type=int, choices=(2, 3), default=3,
                    help="optimization level for the Clang reference (default 3)")
-    p.add_argument("--suite", choices=("micro", "small", "all", "programs", "reductions", "sums"), default="micro")
+    p.add_argument("--suite", choices=("micro", "small", "all", "programs", *FOCUSED), default="micro")
     p.add_argument("--sources", type=Path, help="source directory for --suite programs")
     p.add_argument("--case", action="append", help="only this case (can be repeated)")
     p.add_argument("--builds", type=int, default=6)

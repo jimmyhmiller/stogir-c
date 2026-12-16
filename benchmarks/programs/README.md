@@ -70,3 +70,30 @@ driver across all modes. It needs no external source downloads.
 python3 tools/compare_o3.py --suite all --clang-opt 2 --builds 6 --repeat 9 \
     --json out/o3-results/all.json
 ```
+
+## Focused reduction comparisons
+
+These suites use the same separate Clang driver and output checks. They
+need no external downloads and do not change the 61 cases in `all`.
+
+```sh
+for suite in reductions sums products
+do
+    python3 tools/compare_o3.py --suite "$suite" --clang-opt 3 --builds 6 --repeat 9 \
+        --json "out/o3-results/$suite.json"
+done
+```
+
+- [reductions](../small/reductions.c) varies the input type, seed and
+  overlap in a 47 × 67 output matrix with 53 terms per entry. The narrow
+  case has five columns. The overlapping output starts one word into
+  the second input.
+- [sums](../small/sums.c) updates a caller-visible word on each iteration.
+  The overlap case puts the word halfway through one of the inputs.
+- [products](../small/products.c) returns a local accumulator, covering
+  signed and unsigned products, absolute byte differences, widening sums
+  and full-width carries. Both single-output suites use 1,021 terms and
+  change one input between calls.
+
+Use separate summaries for these kernels and for the applications.
+A reduction can dominate a kernel and occupy a small part of an application.
