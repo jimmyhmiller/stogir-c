@@ -110,3 +110,29 @@ done
 
 Use separate summaries for these kernels and for the applications.
 A reduction can dominate a kernel and occupy a small part of an application.
+
+## Isolating the CoreMark matrix code
+
+To measure how much of a change comes from `core_matrix.c`, keep the
+other five objects fixed and swap just the matrix object. Use the same
+source directory and release compilers as for `--previous-o3`.
+
+```sh
+python3 tools/matrix_swap.py --sources out/o3-sources \
+    --cc out/bin/stogir-cc --previous-o3 path/to/old-stogir-cc \
+    --repeat 4 --json out/o3-results/matrix.json
+```
+
+The tool links the matrix last with four amounts of padding. It uses
+`nm` to check the addresses of the entry point, the list and state
+benchmarks and the first matrix function in each pair. Both matrix
+multiply functions must move by 16 bytes modulo 64 between placements.
+If any other objects differ, the tool repeats the experiment with the
+other set of fixed objects. Use `--check-layout` with a separate output
+path to verify the link without timing.
+
+Every timed executable must reproduce the five CRC lines from the
+validated Clang build. After one warmup, run order alternates within
+each pair. Pick an even repeat count. The ratio divides the median with
+the new matrix object by the median with the old one. The tool uses
+cycles on macOS and child CPU time on Linux.
