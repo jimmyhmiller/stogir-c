@@ -6312,6 +6312,111 @@ fn null_pointer(env: TypeEnv, x: Expr) -> bool {
   cv.ok and not cv.is_addr and not cv.is_float and not kconst::cv_truth(cv)
 }
 
+record ByteTest {
+  load: Expr,
+  base: i64,
+  index: Expr,
+  expected: Expr,
+}
+
+fn promoted_byte(e: Expr) -> Expr {
+  match e {
+    ECast(x, TyInt, _) => x
+    _ => e
+  }
+}
+
+fn byte_test(lo: Lowerer, e: Expr, pred: i64) -> Option[ByteTest] {
+  match e {
+    EBin(op, x, y, _, _) if op == pred => {
+      let a = promoted_byte(x);
+      let b = promoted_byte(y);
+      match b {
+        EDeref(_, _, _) => byte_operands(lo, b, a)
+        _ => byte_operands(lo, a, b)
+      }
+    }
+    _ => None
+  }
+}
+
+fn byte_operands(lo: Lowerer, load: Expr, expected: Expr) -> Option[ByteTest] {
+  match expected {
+    EInt(n, TyInt, _) if n >= 0 and n <= 255 => {}
+    EVar(_, _, _, _, _, t, _) if vec::local(expected, lo.taken) >= 0 =>
+      match unqual(t) { TyUChar => {}, _ => return None }
+    _ => return None
+  }
+  match load {
+    EDeref(EBin(add, p, i, _, _), t, _) if add == BIN_ADD and is_ptr_ty(expr_ty(p))
+        and not is_volatile_ty(t) and not is_atomic_object_ty(t) => {
+      match unqual(t) { TyUChar => {}, _ => return None }
+      let base = vec::local(p, lo.taken);
+      if base < 0 { return None; }
+      Some(ByteTest { load: load, base: base, index: i, expected: expected })
+    }
+    _ => None
+  }
+}
+
+// p[i] != hi || p[i-1] != lo, or the dual equality. A valid first
+// read with i > 0 proves the preceding byte lies between p and p+i.
+// The other operands are private scalars or literals. Keep the original
+// tests at nonpositive indices, including unsigned wrap, and at page
+// boundaries where the preceding page may have different permissions.
+fn guarded_byte_test(lo: Lowerer, op: i64, lhs: Expr, rhs: Expr) -> i64 {
+  let pred = if op == BIN_LOR { BIN_NE } else { BIN_EQ };
+  let high = match byte_test(lo, lhs, pred) { Some(x) => x, None => return -1 };
+  let idx = vec::local(high.index, lo.taken);
+  if idx < 0 { return -1; }
+  let t = unqual(expr_ty(high.index));
+  match t { TyInt | TyUInt | TyLong | TyULong | TyLLong | TyULLong => {}, _ => return -1 }
+  let low = match byte_test(lo, rhs, pred) { Some(x) => x, None => return -1 };
+  if high.base != low.base { return -1; }
+  match low.index {
+    EBin(sub, x, EInt(1, _, _), ty, _) if sub == BIN_SUB and vec::local(x, lo.taken) == idx
+      and types_compat(lo.env, t, ty) => {}
+    _ => return -1
+  }
+  let u = lo.u;
+  let res = be::new_var(u, T_I64);
+  let fast = be::new_block(u);
+  let slow = be::new_block(u);
+  let second = be::new_block(u);
+  let yes = be::new_block(u);
+  let no = be::new_block(u);
+  let done = be::new_block(u);
+  let ptr = lower_lval_addr(lo, high.load);
+  let index = lower_expr(lo, high.index);
+  let zero = be::iconst(u, 0);
+  let positive = be::op2(u, OP_ICMP, T_I64, index, zero, P_SGT, 0);
+  // Both native targets use pages of at least 4096 bytes.
+  let within = be::op2(u, OP_AND, T_I64, ptr, be::iconst(u, 4095), 0, 0);
+  be::condbr(u, be::op3(u, OP_SELECT, T_I64, positive, within, zero, 0, 0), fast, slow);
+  be::set_block(u, fast);
+  let pair = be::load_mem(u, T_I64, ptr, -1, 2, false, false);
+  let hi = be::op2(u, OP_SHL, T_I64, lower_expr(lo, high.expected), be::iconst(u, 8), 0, 0);
+  // Even if the second scalar was never initialized on a path where
+  // the high bytes differ, its bits must not change the high byte.
+  let bottom = be::op2(u, OP_AND, T_I64, lower_expr(lo, low.expected), be::iconst(u, 255), 0, 0);
+  let want = be::op2(u, OP_OR, T_I64, hi, bottom, 0, 0);
+  be::condbr(u, compare_scalar(lo, pred, pair, want, TyUInt), yes, no);
+  be::set_block(u, slow);
+  let test = to_bool_cond(lo, lhs);
+  if op == BIN_LOR { be::condbr(u, test, yes, second); }
+  else { be::condbr(u, test, second, no); }
+  be::set_block(u, second);
+  be::condbr(u, to_bool_cond(lo, rhs), yes, no);
+  be::set_block(u, yes);
+  be::def_var(u, res, be::iconst(u, 1));
+  be::br(u, done);
+  be::set_block(u, no);
+  be::def_var(u, res, zero);
+  be::br(u, done);
+  be::set_block(u, done);
+  be::use_var(u, res)
+}
+
 fn lower_bin(lo: Lowerer, op: i64, lhs: Expr, rhs: Expr, ty: CType) -> i64 {
   let u = lo.u;
   if lo.opt > 0 and op >= BIN_EQ and op <= BIN_GE {
@@ -6347,6 +6452,10 @@ fn lower_bin(lo: Lowerer, op: i64, lhs: Expr, rhs: Expr, ty: CType) -> i64 {
       let yes = kconst::cv_truth(known);
       if yes == (op == BIN_LOR) { return be::iconst(u, if yes { 1 } else { 0 }); }
       return to_bool_cond(lo, rhs);
+    }
+    if lo.env.aggressive {
+      let pair = guarded_byte_test(lo, op, lhs, rhs);
+      if pair >= 0 { return pair; }
     }
     let res = be::new_var(u, T_I64);
     let b_rhs = be::new_block(u);
