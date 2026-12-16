@@ -112,6 +112,14 @@ unrolling. `-fno-vectorize`, `-fno-tree-vectorize` and
 them individually. Explicit loop flags take precedence in either order.
 Explicit vector operations remain available.
 
+At `-O3` on x86-64 and Arm64, the inliner gives more room to calls that
+resolve a callback or a decision inside a loop. A small loop that still
+tests an unchanged integer parameter can move that decision outside
+the loop and optimize each arm separately. Use `-fno-unswitch-loops`
+to disable this transformation or `-funswitch-loops` to request it at
+`-O2`. The loop keeps its original form when moving the test could
+introduce a load or a trapping operation on a zero-trip path.
+
 Atomic objects of 1, 2, 4 or 8 bytes are done inline. Other sizes (`long
 double` on x86-64, `__int128`, most records) go through the generic `__atomic_*`
 routines: macOS has them in libSystem, and on Linux they are in libatomic, so

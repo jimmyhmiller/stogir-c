@@ -1,0 +1,159 @@
+// Move an invariant decision outside a small loop. Keep C types, switch
+// conversions and the original loop header so each selected loop still
+// evaluates its initializer, tests and updates in precisely the same order.
+use c.ast *;
+use c.types *;
+use c.conv *;
+use c.analysis *;
+
+record Plan {
+  tree: Stmt,
+  cost: i64,
+}
+
+// No labels, hidden transfers, dynamic storage or calls to duplicate.
+// Normal reads, updates and stores stay in the selected loop.
+fn simple(s: Stmt) -> bool {
+  match s {
+    SBlock(xs, _) => {
+      if len(xs) > 12 { return false; }
+      for x in xs { if not simple(x) { return false; } }
+      true
+    }
+    SLocalInit(_, t, items, _, _) => {
+      if not (is_integer(t) or is_floating(t)) or is_atomic_object_ty(t) or is_volatile_ty(t)
+         or len(items) > 1 { return false; }
+      len(items) == 0 or is_pure_unroll_expr(items[0].expr)
+    }
+    _ => is_simple_unroll_body(s)
+  }
+}
+
+record Arm {
+  id: i64,
+  is_default: bool,
+  line: i64,
+  items: List[Stmt],
+}
+
+// The parser already gives consecutive case labels the same target.
+// Require each group except the last to end with an unconditional break.
+// A nested switch, conditional break, fallthrough or jump keeps the
+// original loop intact.
+fn groups(body: Stmt, out: List[Arm]) -> bool {
+  let xs = match body { SBlock(items, _) => items, _ => return false };
+  var ended = true;
+  for x in xs {
+    var inner = x;
+    match x {
+      SCase(id, stmt, line) | SDefault(id, stmt, line) => {
+        if not ended or len(out) >= 8 { return false; }
+        let fallback = match x { SDefault(_, _, _) => true, _ => false };
+        out.push(Arm { id: id, is_default: fallback, line: line, items: List[Stmt]() });
+        inner = stmt;
+        ended = false;
+      }
+      _ => {}
+    }
+    if ended { return false; }
+    if let SBreak(_) = inner { ended = true; continue; }
+    if not simple(inner) { return false; }
+    out[len(out) - 1].items.push(inner);
+  }
+  len(out) > 0
+}
+
+fn version(loop_stmt: Stmt, items: List[Stmt], at: i64, code: Stmt, line: i64) -> Stmt {
+  let copy = List[Stmt]();
+  for i in 0..len(items) { copy.push(if i == at { code } else { items[i] }); }
+  let body = SBlock(copy, line);
+  match loop_stmt {
+    SFor(init, cond, step, _, ln) => SFor(init, cond, step, body, ln)
+    SWhile(c, _, ln) => SWhile(c, body, ln)
+    SDoWhile(_, c, ln) => SDoWhile(body, c, ln)
+    _ => loop_stmt
+  }
+}
+
+fn plan(tu: TransUnit, f: FuncDef, taken: List[bool], written: List[bool],
+        bindings: Map[i64, Expr], loop_stmt: Stmt, body: Stmt, room: i64) -> Option[Plan] {
+  let xs = match body { SBlock(items, _) => items, _ => [body] };
+  if len(xs) > 12 { return None; }
+  var at = -1;
+  for i in 0..len(xs) {
+    let id = match xs[i] {
+      SIf(c, _, _, _) | SSwitch(c, _, _, _, _, _) => decision_input(c)
+      _ => -1
+    };
+    if id < 0 or id >= len(f.locals) or taken[id] or written[id] or bindings.has?(id) { continue; }
+    let param = f.locals[id];
+    // Unlike a local, an integer parameter is initialized even if the
+    // loop is never entered. Do not speculate a read through a pointer.
+    if param.is_param and is_integer(param.ty) and not is_volatile_ty(param.ty)
+       and not is_atomic_object_ty(param.ty) { at = i; break; }
+  }
+  if at < 0 { return None; }
+
+  // Charge the common parts of the loop once per additional copy.
+  // Each arm itself appears just once in the result.
+  var cost = 10;
+  match loop_stmt {
+    SFor(init, Some(c), step, _, _) => {
+      if let Some(first) = init {
+        if not simple(first) { return None; }
+        cost += body_cost(tu, first, room - cost);
+      }
+      if not is_pure_unroll_expr(c) { return None; }
+      cost += expression_cost(tu, c, room - cost);
+      if let Some(e) = step {
+        if not is_pure_unroll_expr(e) { return None; }
+        cost += expression_cost(tu, e, room - cost);
+      }
+    }
+    SWhile(c, _, _) | SDoWhile(_, c, _) => {
+      if not is_pure_unroll_expr(c) { return None; }
+      cost += expression_cost(tu, c, room - cost);
+    }
+    _ => return None
+  }
+  for i in 0..len(xs) {
+    if i == at { continue; }
+    if not simple(xs[i]) { return None; }
+    cost += 1 + body_cost(tu, xs[i], room - cost);
+  }
+  if cost > room { return None; }
+
+  match xs[at] {
+    SIf(c, y, n, ln) => {
+      let other = match n { Some(s) => s, None => SEmpty(ln) };
+      if not simple(y) or not simple(other) { return None; }
+      let yes = version(loop_stmt, xs, at, y, ln);
+      let no = version(loop_stmt, xs, at, other, ln);
+      Some(Plan { tree: SIf(c, yes, Some(no), ln), cost: cost })
+    }
+    SSwitch(c, b, cases, has_default, def_id, ln) => {
+      let arms = List[Arm]();
+      if len(cases) == 0 or len(cases) > 16 or not groups(b, arms) { return None; }
+      var fallback = def_id;
+      if not has_default {
+        // Parser case ids are nonnegative and distinct. Reserve their
+        // negative counterparts for the implicit no-match path, which
+        // must still run the loop header and the surrounding statements.
+        fallback = -2 - cases[0].case_id;
+        arms.push(Arm { id: fallback, is_default: true, line: ln, items: List[Stmt]() });
+      }
+      let extra = cost * (len(arms) - 1);
+      if extra > room { return None; }
+      let outer = List[Stmt]();
+      for a in arms {
+        let copy = version(loop_stmt, xs, at, SBlock(a.items, a.line), a.line);
+        if a.is_default { outer.push(SDefault(a.id, copy, a.line)); }
+        else { outer.push(SCase(a.id, copy, a.line)); }
+        outer.push(SBreak(a.line));
+      }
+      let tree = SSwitch(c, SBlock(outer, ln), cases, true, fallback, ln);
+      Some(Plan { tree: tree, cost: extra })
+    }
+    _ => None
+  }
+}

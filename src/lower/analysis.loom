@@ -225,6 +225,46 @@ fn stmt_cost(s: Stmt) -> i64 {
   }
 }
 
+fn is_pure_unroll_expr(e: Expr) -> bool { unroll_expr(e, None) }
+
+// Expansion can include a scalar math intrinsic, even when nested in
+// the RHS of an assignment. Never duplicate a call to another inline
+// tree, a statement expression or a hidden control transfer.
+fn unroll_expr(e: Expr, expansion: Option[Map[Text, FuncDef]]) -> bool {
+  match e {
+    EInt(_, _, _) | EFloat(_, _, _, _) | EStr(_, _, _, _) | EVar(_, _, _, _, _, _, _) | EZero(_, _) => true
+    EUnary(_, x, _, _) | ECast(x, _, _) | EAddr(x, _, _) | EDeref(x, _, _) | EIncDec(x, _, _, _, _) => unroll_expr(x, expansion)
+    EBin(_, l, r, _, _) | EAssign(l, r, _, _) | ECompoundAssign(_, l, r, _, _, _) | EComma(l, r, _, _) => unroll_expr(l, expansion) and unroll_expr(r, expansion)
+    ECond(c, y, n, _, _) => unroll_expr(c, expansion) and unroll_expr(y, expansion) and unroll_expr(n, expansion)
+    EMember(b, _, _, _, _, _, _, _, _, _) => unroll_expr(b, expansion)
+    ECall(EVar(name, _, true, true, _, _, _), args, _, _) if len(args) == 1 and (name == "sqrt" or name == "sqrtf") =>
+      match expansion {
+        Some(defs) => not defs.has?(name) and is_pure_unroll_expr(args[0])
+        None => false
+      }
+    EBuiltin(12, args, _, _) if len(args) == 1 =>
+      match expansion { Some(_) => is_pure_unroll_expr(args[0]), None => false }
+    _ => false
+  }
+}
+
+fn is_simple_unroll_body(s: Stmt) -> bool {
+  if stmt_cost(s) > 12 { return false; }
+  match s {
+    SEmpty(_) => true
+    SExpr(e, _) => is_pure_unroll_expr(e)
+    SBlock(ss, _) => {
+      for x in ss { if not is_simple_unroll_body(x) { return false; } }
+      true
+    }
+    SIf(c, y, n, _) => {
+      is_pure_unroll_expr(c) and is_simple_unroll_body(y)
+      and match n { Some(ns) => is_simple_unroll_body(ns), None => true }
+    }
+    _ => false
+  }
+}
+
 // Use the ordinary inline parameter machinery for each actual unnamed
 // argument. It evaluates expressions once in the caller, including when
 // a wrapper forwards the same pack twice or on only one branch.
@@ -402,20 +442,36 @@ fn block_cost(tu: TransUnit, ss: List[Stmt], left: i64) -> i64 {
   k
 }
 
-// Collect opportunities during the bounded cost walk. A constant
-// parameter can eliminate a decision on every iteration. Ignore complex
-// expressions involving other values and locals outside the bit set.
-// This is only a profitability hint. Lowering still evaluates the C code.
-fn note_loop_input(tu: TransUnit, e: Expr) {
+// Only accept total operations here. The inliner uses this as a
+// profitability hint, but unswitching can evaluate a test on a zero-trip
+// path. Reject memory reads, division, shifts and signed negation. A
+// literal may carry a cast inserted by the usual arithmetic conversions.
+fn integer_literal(e: Expr) -> bool {
   match e {
-    EVar(_, id, false, false, false, t, _) if id >= 0 and id < 63
-        and not is_volatile_ty(t) and not is_atomic_object_ty(t) => {
-      tu.cost_inputs = tu.cost_inputs | (1 << id);
-    }
-    ECast(x, _, _) | EUnary(_, x, _, _) => note_loop_input(tu, x)
-    EBin(_, x, EInt(_, _, _), _, _) | EBin(_, EInt(_, _, _), x, _, _) => note_loop_input(tu, x)
-    _ => {}
+    EInt(_, _, _) => true
+    ECast(x, t, _) if is_integer(t) => integer_literal(x)
+    _ => false
   }
+}
+
+fn decision_input(e: Expr) -> i64 {
+  match e {
+    EVar(_, id, false, false, false, t, _)
+        if not is_volatile_ty(t) and not is_atomic_object_ty(t) => id
+    ECast(x, t, _) if is_integer(t) => decision_input(x)
+    EUnary(op, x, _, _) if op == UN_NOT or op == UN_BITNOT or op == UN_POS => decision_input(x)
+    EBin(op, x, y, _, _) if op >= BIN_LOR and op <= BIN_GE => {
+      if integer_literal(y) { return decision_input(x); }
+      if integer_literal(x) { return decision_input(y); }
+      -1
+    }
+    _ => -1
+  }
+}
+
+fn note_loop_input(tu: TransUnit, e: Expr) {
+  let id = decision_input(e);
+  if id >= 0 and id < 63 { tu.cost_inputs = tu.cost_inputs | (1 << id); }
 }
 
 fn body_cost(tu: TransUnit, s: Stmt, left: i64) -> i64 {

@@ -62,5 +62,6 @@ native-backend = { path = "../coil-stogir-declarative" }
 "c.arm_asm" = "src/lower/arm_asm.loom"
 "c.recurrence" = "src/lower/recurrence.loom"
 "c.vector" = "src/lower/vector.loom"
+"c.unswitch" = "src/lower/unswitch.loom"
 "c.fold" = "src/check/fold.loom"
 "c.local_eval" = "src/check/local_eval.loom"

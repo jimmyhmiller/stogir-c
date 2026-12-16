@@ -2129,6 +2129,17 @@ def test_o3_controls():
                 (("-O3", "-fno-semantic-interposition", "-DREPLACEABLE"), False))),
             ("144_loop_arguments.c", "changing", x64, "TAILCALL", ((("-O3",), True),)),
             ("144_loop_arguments.c", "dynamic", x64, "TAILCALL", ((("-O3",), True),)),
+            ("145_loop_switches.c", "choices", x64, "VMUL32", (
+                (("-O2",), False),
+                (("-O3",), True),
+                (("-O3", "-fno-unswitch-loops"), False),
+                (("-O3", "-fno-unswitch-loops", "-funswitch-loops"), True),
+                (("-O3", "-fno-vectorize"), False))),
+            ("145_loop_switches.c", "choices", cross, "VXOR", ((("-O3",), True),)),
+            ("145_loop_switches.c", "binary", cross, "VMUL32", ((("-O3",), True),)),
+            ("145_loop_switches.c", "fallthrough", x64, "VMUL32", ((("-O3",), False),)),
+            ("145_loop_switches.c", "moving", x64, "VMUL32", ((("-O3",), False),)),
+            ("145_loop_switches.c", "observed", x64, "VMUL32", ((("-O3",), False),)),
             ("93_reductions.c", "indexed", x64, "VZIPLO32", (
                 (("-O3",), True),
                 (("-O3", "-fno-vectorize"), False))),

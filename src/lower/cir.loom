@@ -9,6 +9,7 @@ use c.arm_asm as arm_asm;
 use c.gas as gas;
 use c.dwarf as dwarf;
 use c.vector as vec;
+use c.unswitch as unswitch;
 use c.fold as fold;
 // Declarative Lowering from Typed C11/C17 AST + ABI Classification -> CIR + native.asm
 //
@@ -249,6 +250,8 @@ record Lowerer {
   inline_reserve: i64,    // small inlined helpers in loops near the end of large functions
   inline_loop_depth: i64, // enclosing loops across inlined calls
   unroll_room: i64,       // additional expansion budget of the emitted function
+  unswitch_room: i64,     // operation budget for moving decisions outside loops
+  in_unswitch: bool,
   in_inline: bool,
   inline_ret_slot: i64,
   inline_ret_blk: i64, // -1 when returning directly to the original caller
@@ -385,6 +388,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
     dispatch_slot: -1,
     case_blocks: Map[i64, i64](),
     inline_stack: List[Text](), inline_room: 0, inline_reserve: 0, inline_loop_depth: 0, unroll_room: 0,
+    unswitch_room: 0, in_unswitch: false,
     in_inline: false,
     inline_ret_slot: -1,
     inline_ret_blk: -1,
@@ -1181,6 +1185,7 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
   lo.inline_reserve = if lo.env.aggressive { 1024 } else { 0 };
   lo.inline_loop_depth = 0;
   lo.unroll_room = 2400;
+  lo.unswitch_room = if lo.env.unswitch_loops and not f.returns_twice { 512 } else { 0 };
   lo.inline_stack.push(f.name);
   lo.inline_args = Map[i64, Expr]();
   lo.nonnull = Map[i64, bool]();
@@ -1877,46 +1882,6 @@ fn safe_for_inc_vid(lo: Lowerer, cond: Option[Expr], step: Option[Expr], body: S
   vid
 }
 
-fn is_pure_unroll_expr(e: Expr) -> bool { unroll_expr(e, None) }
-
-// Expansion can include a scalar math intrinsic, even when nested in
-// the RHS of an assignment. Never duplicate a call to another inline
-// tree, a statement expression or a hidden control transfer.
-fn unroll_expr(e: Expr, expansion: Option[Lowerer]) -> bool {
-  match e {
-    EInt(_, _, _) | EFloat(_, _, _, _) | EStr(_, _, _, _) | EVar(_, _, _, _, _, _, _) | EZero(_, _) => true
-    EUnary(_, x, _, _) | ECast(x, _, _) | EAddr(x, _, _) | EDeref(x, _, _) | EIncDec(x, _, _, _, _) => unroll_expr(x, expansion)
-    EBin(_, l, r, _, _) | EAssign(l, r, _, _) | ECompoundAssign(_, l, r, _, _, _) | EComma(l, r, _, _) => unroll_expr(l, expansion) and unroll_expr(r, expansion)
-    ECond(c, y, n, _, _) => unroll_expr(c, expansion) and unroll_expr(y, expansion) and unroll_expr(n, expansion)
-    EMember(b, _, _, _, _, _, _, _, _, _) => unroll_expr(b, expansion)
-    ECall(EVar(name, _, true, true, _, _, _), args, _, _) if len(args) == 1 and (name == "sqrt" or name == "sqrtf") =>
-      match expansion {
-        Some(lo) => not lo.fn_defs.has?(name) and is_pure_unroll_expr(args[0])
-        None => false
-      }
-    EBuiltin(12, args, _, _) if len(args) == 1 =>
-      match expansion { Some(_) => is_pure_unroll_expr(args[0]), None => false }
-    _ => false
-  }
-}
-
-fn is_simple_unroll_body(s: Stmt) -> bool {
-  if stmt_cost(s) > 12 { return false; }
-  match s {
-    SEmpty(_) => true
-    SExpr(e, _) => is_pure_unroll_expr(e)
-    SBlock(ss, _) => {
-      for x in ss { if not is_simple_unroll_body(x) { return false; } }
-      true
-    }
-    SIf(c, y, n, _) => {
-      is_pure_unroll_expr(c) and is_simple_unroll_body(y)
-      and match n { Some(ns) => is_simple_unroll_body(ns), None => true }
-    }
-    _ => false
-  }
-}
-
 // Permit a direct call in an exactly counted loop, while excluding
 // statement expressions with control transfers or labels. A call does
 // not change a counter that never has its address taken.
@@ -2136,11 +2101,11 @@ fn expansion_plan(lo: Lowerer, s: Stmt, outer: i64, value: i64, depth: i64,
       }
       return room;
     }
-    SExpr(e, _) => { if not unroll_expr(e, Some(lo)) { return -1; } }
+    SExpr(e, _) => { if not unroll_expr(e, Some(lo.fn_defs)) { return -1; } }
     SIf(_, _, _, _) => { if not is_simple_unroll_body(s) { return -1; } }
     SLocalInit(id, t, items, true, _) => {
       if lo.taken[id] or lo.local_is_vla[id] or is_aggregate_ty(t) or is_volatile_ty(t)
-          or is_atomic_object_ty(t) or len(items) != 1 or not unroll_expr(items[0].expr, Some(lo)) { return -1; }
+          or is_atomic_object_ty(t) or len(items) != 1 or not unroll_expr(items[0].expr, Some(lo.fn_defs)) { return -1; }
     }
     SEmpty(_) => return left - 1
     _ => return -1
@@ -3549,6 +3514,21 @@ fn direct_condition(lo: Lowerer, cond: Expr) -> i64 {
   }
 }
 
+fn try_unswitch(lo: Lowerer, s: Stmt, body: Stmt) -> bool {
+  if lo.in_unswitch or lo.unswitch_room <= 0 { return false; }
+  if let Some(plan) = unswitch::plan(lo.tu, lo.cur_fn, lo.taken, lo.written, lo.inline_args,
+                                    s, body, lo.unswitch_room) {
+    // Never multiply versions recursively. All other loop optimizations
+    // can see each independent arm through the ordinary lowering path.
+    lo.unswitch_room -= plan.cost;
+    lo.in_unswitch = true;
+    lower_stmt(lo, plan.tree);
+    lo.in_unswitch = false;
+    return true;
+  }
+  false
+}
+
 fn lower_branch(lo: Lowerer, chosen: Stmt, other: Stmt) {
   if not bounds::has_entry(other) { lower_stmt(lo, chosen); return; }
   // A case or goto can still enter the other arm. Start it with no
@@ -3698,6 +3678,7 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
     }
     SWhile(cond, body, _) => {
       if be::terminated?(u) { return; }
+      if try_unswitch(lo, s, body) { return; }
       if vector_while(lo, cond, body, -1) { return; }
       countdown_prefix(lo, cond, body);
       let b_head = be::new_block(u);
@@ -3722,6 +3703,7 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
     }
     SDoWhile(body, cond, _) => {
       if be::terminated?(u) { return; }
+      if try_unswitch(lo, s, body) { return; }
       let b_body = be::new_block(u);
       let b_cond = be::new_block(u);
       let b_exit = be::new_block(u);
@@ -3747,12 +3729,15 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
       if be::terminated?(u) { return; }
       if lo.env.unroll_loops and try_fixed_for(lo, init, cond, step, body) { return; }
       if lo.env.unroll_loops and expand_nest(lo, s) { return; }
+      if try_unswitch(lo, s, body) { return; }
       let coverage = if lo.env.vectorize_loops { vector_prefix(lo, init, cond, step, body, -1) } else { ScalarLoop };
       match coverage {
         CompleteLoop => { return; }
         VectorPrefix => {}
         ScalarLoop => {
-          if lo.env.unroll_loops and try_lower_unrolled_for(lo, init, cond, step, body) { return; }
+          // Scalar unrolling multiplies the copied code and can obscure
+          // a reduction that only becomes visible after promoting locals.
+          if lo.env.unroll_loops and not lo.in_unswitch and try_lower_unrolled_for(lo, init, cond, step, body) { return; }
           if let Some(is) = init { lower_stmt(lo, is); }
         }
       }
