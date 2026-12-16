@@ -120,6 +120,16 @@ to disable this transformation or `-funswitch-loops` to request it at
 `-O2`. The loop keeps its original form when moving the test could
 introduce a load or a trapping operation on a zero-trip path.
 
+The same targets at `-O3` can keep a repeated update such as
+`*out += a[i] * b[i]` in registers. The optimizer checks whether
+stores can affect later reads. It can split a sum around an overlap
+and use SIMD on either side. A short loop can still use ordered
+scalar updates. In matrix products, separate columns can run in
+parallel while each floating-point sum retains its evaluation order.
+See the [O3 benchmarks](benchmarks/programs/README.md) for comparisons
+against a previous compiler, including overlapping inputs and short
+intervals.
+
 Atomic objects of 1, 2, 4 or 8 bytes are done inline. Other sizes (`long
 double` on x86-64, `__int128`, most records) go through the generic `__atomic_*`
 routines: macOS has them in libSystem, and on Linux they are in libatomic, so
