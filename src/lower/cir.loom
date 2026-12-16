@@ -56,6 +56,9 @@ const OP_OBSERVE: i64 = 140;
 const OP_FRESH: i64 = 169;
 const OP_FCVTNS32: i64 = 170;
 const OP_XCVTSS32: i64 = 171;
+const OP_XPSHUFD: i64 = 172;
+const OP_XPMULUDQ: i64 = 173;
+const OP_XPSHIFTQ: i64 = 174;
 const OP_GUARDADDR: i64 = 156;
 const OP_FSLOAD: i64 = 157;
 const OP_GSLOAD: i64 = 158;
@@ -8101,6 +8104,17 @@ fn lower_builtin(lo: Lowerer, op: i64, args: List[Expr], ty: CType) -> i64 {
   if op == BI_CVTSS2SI or op == BI_CVTTSS2SI {
     let mode = if op == BI_CVTSS2SI { 0 } else { 1 };
     return be::op1(u, OP_XCVTSS32, T_I64, lower_expr(lo, args[0]), mode, 0);
+  }
+  if op == BI_PSHUFD {
+    let lanes = kconst::eval_const(lo.env, args[1]).iv;
+    return be::op1(u, OP_XPSHUFD, T_V128, lower_expr(lo, args[0]), lanes, 0);
+  }
+  if op == BI_PMULUDQ {
+    return be::op2(u, OP_XPMULUDQ, T_V128, lower_expr(lo, args[0]), lower_expr(lo, args[1]), 0, 0);
+  }
+  if op == BI_PSLLQI or op == BI_PSRLQI {
+    let right = if op == BI_PSRLQI { 1 } else { 0 };
+    return be::op2(u, OP_XPSHIFTQ, T_V128, lower_expr(lo, args[0]), lower_expr(lo, args[1]), right, 0);
   }
   if op == BI_THREAD_POINTER {
     if lo.env.arm_linux { return arm_system_register(lo, "tpidr_el0"); }

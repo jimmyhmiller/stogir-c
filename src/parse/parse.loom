@@ -5471,6 +5471,26 @@ fn try_parse_builtin(p: Parser) -> Option[Expr] {
     let op = if w == "__builtin_frame_address" { BI_FRAME_ADDR } else { BI_RETURN_ADDR };
     return Some(EBuiltin(op, [lvl], TyPtr(TyVoid), ln));
   }
+  if p.env.is_x64 and p.env.code_bits == 64 and pp::sse2_builtin(w) {
+    if p.env.x86_sse < 2 { p_err(p, t, "integer vector operation requires SSE2"); }
+    adv(p); expect(p, "(");
+    let x = parse_assign_expr(p); expect(p, ",");
+    let y = parse_assign_expr(p); expect(p, ")");
+    let words = TyVector(TyInt, 16);
+    let quads = TyVector(TyLLong, 16);
+    if w == "__builtin_ia32_pshufd" {
+      let k = kconst::eval_const(p.env, y);
+      if not is_integer(expr_ty(y)) or not k.ok or k.is_addr or k.is_float or k.iv < 0 or k.iv > 255 {
+        p_err(p, t, "word shuffle requires an 8-bit immediate");
+      }
+      return Some(EBuiltin(BI_PSHUFD, [convert_argument(p, t, x, words), EInt(k.iv, TyInt, ln)], words, ln));
+    }
+    if w == "__builtin_ia32_pmuludq128" {
+      return Some(EBuiltin(BI_PMULUDQ, [convert_argument(p, t, x, words), convert_argument(p, t, y, words)], quads, ln));
+    }
+    let op = if w == "__builtin_ia32_psllqi128" { BI_PSLLQI } else { BI_PSRLQI };
+    return Some(EBuiltin(op, [convert_argument(p, t, x, quads), convert_argument(p, t, y, TyInt)], quads, ln));
+  }
   if (w == "__builtin_ia32_cvtss2si" or w == "__builtin_ia32_cvttss2si") and p.env.is_x64 and p.env.code_bits == 64 {
     if p.env.no_sse { p_err(p, t, "scalar SSE conversion requires SSE"); }
     adv(p); expect(p, "(");

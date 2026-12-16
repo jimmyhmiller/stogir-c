@@ -8,7 +8,7 @@ use c.abi *;
 use c.ast *;
 use c.context as ctx;
 
-fn has_sse(env: TypeEnv) -> bool { not env.no_sse and (env.code_bits == 64 or env.i386_sse != 0) }
+fn has_sse(env: TypeEnv) -> bool { not env.no_sse and (env.code_bits == 64 or env.x86_sse != 0) }
 
 // A normal C call boundary keeps the registers used to repack the call
 // out of the enclosing function's live ranges. Leave callee-saved registers

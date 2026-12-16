@@ -51,7 +51,7 @@ record PpConfig {
   c90: bool,
   stdc_version: Text,
   code_bits: i64,
-  no_sse: bool,
+  x86_sse: i64,
   char_signed: bool,
   prefix_maps: List[PrefixMap],
   target: Text,
@@ -1978,6 +1978,11 @@ fn c_attribute(st: PpState, arg: List[Token]) -> Text {
   "0"
 }
 
+fn sse2_builtin(name: Text) -> bool {
+  name == "__builtin_ia32_pshufd" or name == "__builtin_ia32_pmuludq128"
+    or name == "__builtin_ia32_psllqi128" or name == "__builtin_ia32_psrlqi128"
+}
+
 fn query_result(st: PpState, kind: Text, name: Text) -> bool {
   if kind == "__has_builtin" and (name == "__builtin_apply_args" or name == "__builtin_apply" or name == "__builtin_return") {
     return not spec::target_macos(st.cfg.target);
@@ -1986,7 +1991,10 @@ fn query_result(st: PpState, kind: Text, name: Text) -> bool {
   if kind == "__has_builtin" and name == "__builtin_bswap128" { return st.cfg.code_bits == 64; }
   if kind == "__has_builtin" and name == "__builtin_neon_vcvtns_s32_f32" { return not spec::target_x64(st.cfg.target); }
   if kind == "__has_builtin" and (name == "__builtin_ia32_cvtss2si" or name == "__builtin_ia32_cvttss2si") {
-    return spec::target_x64(st.cfg.target) and st.cfg.code_bits == 64 and not st.cfg.no_sse;
+    return spec::target_x64(st.cfg.target) and st.cfg.code_bits == 64 and st.cfg.x86_sse >= 1;
+  }
+  if kind == "__has_builtin" and sse2_builtin(name) {
+    return spec::target_x64(st.cfg.target) and st.cfg.code_bits == 64 and st.cfg.x86_sse >= 2;
   }
   if kind == "__has_builtin" { supported_builtin(name) }
   else if kind == "__has_attribute" { supported_attribute(name) }

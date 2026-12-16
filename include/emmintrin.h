@@ -125,7 +125,13 @@ __STOGIR_BIN(__m128i, _mm_subs_epu8, "psubusb")
 __STOGIR_BIN(__m128i, _mm_subs_epu16, "psubusw")
 __STOGIR_BIN(__m128i, _mm_mulhi_epi16, "pmulhw")
 __STOGIR_BIN(__m128i, _mm_mulhi_epu16, "pmulhuw")
+#if __has_builtin(__builtin_ia32_pmuludq128)
+__STOGIR_INTRIN __m128i _mm_mul_epu32(__m128i __a, __m128i __b) {
+    return __builtin_ia32_pmuludq128((__stogir_i32)__a, (__stogir_i32)__b);
+}
+#else
 __STOGIR_BIN(__m128i, _mm_mul_epu32, "pmuludq")
+#endif
 __STOGIR_BIN(__m128i, _mm_madd_epi16, "pmaddwd")
 __STOGIR_BIN(__m128i, _mm_avg_epu8, "pavgb")
 __STOGIR_BIN(__m128i, _mm_avg_epu16, "pavgw")
@@ -154,34 +160,46 @@ __STOGIR_BIN(__m128i, _mm_srl_epi64, "psrlq")
 __STOGIR_BIN(__m128i, _mm_sra_epi16, "psraw")
 __STOGIR_BIN(__m128i, _mm_sra_epi32, "psrad")
 __STOGIR_INTRIN __m128i _mm_slli_epi16(__m128i __a, int __n) {
-    return _mm_sll_epi16(__a, _mm_cvtsi32_si128((unsigned char)__n));
+    return _mm_sll_epi16(__a, _mm_cvtsi32_si128(__n));
 }
 __STOGIR_INTRIN __m128i _mm_slli_epi32(__m128i __a, int __n) {
-    return _mm_sll_epi32(__a, _mm_cvtsi32_si128((unsigned char)__n));
+    return _mm_sll_epi32(__a, _mm_cvtsi32_si128(__n));
 }
 __STOGIR_INTRIN __m128i _mm_slli_epi64(__m128i __a, int __n) {
-    return _mm_sll_epi64(__a, _mm_cvtsi32_si128((unsigned char)__n));
+#if __has_builtin(__builtin_ia32_psllqi128)
+    return __builtin_ia32_psllqi128(__a, __n);
+#else
+    return _mm_sll_epi64(__a, _mm_cvtsi32_si128(__n));
+#endif
 }
 __STOGIR_INTRIN __m128i _mm_srli_epi16(__m128i __a, int __n) {
-    return _mm_srl_epi16(__a, _mm_cvtsi32_si128((unsigned char)__n));
+    return _mm_srl_epi16(__a, _mm_cvtsi32_si128(__n));
 }
 __STOGIR_INTRIN __m128i _mm_srli_epi32(__m128i __a, int __n) {
-    return _mm_srl_epi32(__a, _mm_cvtsi32_si128((unsigned char)__n));
+    return _mm_srl_epi32(__a, _mm_cvtsi32_si128(__n));
 }
 __STOGIR_INTRIN __m128i _mm_srli_epi64(__m128i __a, int __n) {
-    return _mm_srl_epi64(__a, _mm_cvtsi32_si128((unsigned char)__n));
+#if __has_builtin(__builtin_ia32_psrlqi128)
+    return __builtin_ia32_psrlqi128(__a, __n);
+#else
+    return _mm_srl_epi64(__a, _mm_cvtsi32_si128(__n));
+#endif
 }
 __STOGIR_INTRIN __m128i _mm_srai_epi16(__m128i __a, int __n) {
-    return _mm_sra_epi16(__a, _mm_cvtsi32_si128((unsigned char)__n));
+    return _mm_sra_epi16(__a, _mm_cvtsi32_si128(__n));
 }
 __STOGIR_INTRIN __m128i _mm_srai_epi32(__m128i __a, int __n) {
-    return _mm_sra_epi32(__a, _mm_cvtsi32_si128((unsigned char)__n));
+    return _mm_sra_epi32(__a, _mm_cvtsi32_si128(__n));
 }
 #define _mm_slli_si128(a, n) __STOGIR_IMM(__m128i, "pslldq", a, n)
 #define _mm_srli_si128(a, n) __STOGIR_IMM(__m128i, "psrldq", a, n)
 #define _mm_bslli_si128(a, n) _mm_slli_si128(a, n)
 #define _mm_bsrli_si128(a, n) _mm_srli_si128(a, n)
+#if __has_builtin(__builtin_ia32_pshufd)
+#define _mm_shuffle_epi32(a, n) ((__m128i)__builtin_ia32_pshufd((__stogir_i32)(a), (int)(n)))
+#else
 #define _mm_shuffle_epi32(a, n) __STOGIR_BIN_IMM(__m128i, "pshufd", _mm_setzero_si128(), a, n)
+#endif
 #define _mm_shufflelo_epi16(a, n) __STOGIR_BIN_IMM(__m128i, "pshuflw", _mm_setzero_si128(), a, n)
 #define _mm_shufflehi_epi16(a, n) __STOGIR_BIN_IMM(__m128i, "pshufhw", _mm_setzero_si128(), a, n)
 #define _mm_extract_epi16(a, i) ((int)((__stogir_u16)(a))[(i) & 7])
