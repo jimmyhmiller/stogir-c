@@ -102,6 +102,40 @@ Decode uses the Clang level 9 stream and must reproduce the original file.
 Use e.g. `--case sqlite.9 --case quickjs.decode` to select cases.
 The `--counters` and `--previous-o3` options work as above.
 
+## FLAC
+
+[compare_flac.py](../../tools/compare_flac.py) takes an unpacked,
+unconfigured FLAC 1.5.0 source tree and signed, little-endian stereo
+PCM at 48 kHz and 16 bits per channel. The recorded run uses the
+FLAC 1.5.0 release tarball and the RFC 8251 Opus test vectors.
+
+| File | SHA-256 |
+| --- | --- |
+| `flac-1.5.0.tar.xz` | `f2c1c76592a82ffff8413ba3c4a1299b6c7ab06c734dee03fd88630485c2b920` |
+| `opus_testvectors-rfc8251.tar.gz` | `6b26a22f9ba87b2b836906a9bb7afec5f8e54d49553b1200382520ee6fedfa55` |
+| `all.pcm` | `708b5523c9f7ad056a7c898f82f5d5ba03f36a7d1ec9158531422db2a91f30f2` |
+
+With those archives in `out/audio`, run the following from the project root.
+
+```sh
+tar -xf out/audio/flac-1.5.0.tar.xz -C out/audio
+tar -xf out/audio/opus_testvectors-rfc8251.tar.gz -C out/audio
+cat out/audio/opus_newvectors/testvector[01][0-9].dec > out/audio/all.pcm
+python3 tools/compare_flac.py --flac out/audio/flac-1.5.0 --pcm out/audio/all.pcm \
+    --builds 3 --repeat 6 --json out/o3-results/flac.json
+```
+
+Use `--previous-o3 PATH` to replace the Stogir O2 baseline with an
+earlier compiler at O3. Use `--counters` for cycles on macOS or pin
+the command with `taskset` on Linux. Pass `--level 8` to run just level 8.
+The default measures levels 0, 5 and 8. All modes share one Clang
+configuration with FLAC's assembly optimizations disabled. Each builds
+the 51 C units for the CLI and libraries with `-ffp-contract=off`.
+Clang links outside the timer. Each reference stream must decode to the
+input, and every timed stream must match that level's reference hash.
+
+## Smaller programs
+
 The smaller suite combines seven microbenchmarks and 54 variants from
 [benchmarks/small](../small). Each small variant shares a Clang-built
 driver across all modes. It needs no external source downloads.
