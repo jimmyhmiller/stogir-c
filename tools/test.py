@@ -2205,6 +2205,8 @@ def test_o3_controls():
                 (("-O3", "-fno-vectorize"), False),
                 (("-O3", "-mno-sse"), False))),
             ("140_local_products.c", "squares", cross, "VSXHI16", ((("-O3",), True),)),
+            ("140_local_products.c", "positive", x64, "VMULHIU16", ((("-O3",), True),)),
+            ("132_parallel_reductions.c", "unsigned_terms", x64, "VZIPHI16", ((("-O3",), True),)),
             ("140_local_products.c", "previous", x64, "VPAIRSUM32", ((("-O3",), True),)),
             ("140_local_products.c", "full", cross, "VPAIRSUM32", ((("-O3",), False),)),
             ("140_local_products.c", "dependent", x64, "VPAIRSUM32", ((("-O3",), False),)),
