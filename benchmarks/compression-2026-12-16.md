@@ -1,7 +1,7 @@
 # Compression and application results, 16 December 2026
 
-Stogir O3 beat Clang O3 on GNU gzip at level 9 and on the zlib
-workload on both platforms. The advantage depends on compression
+Stogir O3 beat Clang O3 on GNU gzip at level 9, FLAC at level 8 and
+the zlib workload on both platforms. The advantage depends on compression
 level and target. The six application cases together remain slightly
 behind. The [earlier measurements](results-2026-12-16.md) cover
 CPython, CoreMark and the comparison to Stogir O2.
@@ -59,30 +59,60 @@ cycles on Mac and 10–11% less CPU time on Linux.
 
 ## FLAC 1.5.0 encoding
 
-This separate trial compares the sliding filter change at `be52fc2`
-and `0d6c8a0` with the compiler pair from the six application cases.
-It runs four adjacent outputs together when neither samples nor
-coefficients overlap the output range. Short loops, tails and possible
-overlap use the scalar code.
+Stogir O3 used **8.0% fewer cycles on the Mac and 5.8% less CPU time
+on Linux** than Clang O3 at level 8. It finished ahead in all six
+rotations on each machine. Levels 0 and 5 still favored Clang.
+
+The [FLAC comparison](programs/README.md#flac) used stogir-c
+`3fe7b12` and coil-stogir-declarative `ed4fdfb`. Prior refers to
+`be52fc2` and `0d6c8a0`, the first sliding filter build. The six
+application and gzip measurements above predate these changes.
+
+| Host and level | Clang O3 | Prior Stogir O3 | Stogir O3 | Run / Clang | Run / prior |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Mac 0, million cycles | 907 | 1,488 | 1,091 | 1.204 | 0.733 |
+| Mac 5, million cycles | 1,499 | 3,012 | 1,543 | 1.029 | 0.512 |
+| Mac 8, million cycles | 3,775 | 7,179 | 3,471 | 0.920 | 0.484 |
+| Linux 0, CPU ms | 183 | 307 | 205 | 1.121 | 0.668 |
+| Linux 5, CPU ms | 354 | 811 | 373 | 1.054 | 0.460 |
+| Linux 8, CPU ms | 1,035 | 2,348 | 974 | 0.942 | 0.415 |
+
+| Build CPU seconds | Clang O3 | Prior Stogir O3 | Stogir O3 | Compile speed |
+| --- | ---: | ---: | ---: | ---: |
+| Mac arm64 | 5.220 | 1.186 | 1.175 | 4.44× |
+| Linux x86-64 | 3.966 | 0.568 | 0.572 | 6.94× |
+
+The largest changes kept independent autocorrelation sums in paired
+registers in their original rounding order, shared reads across
+predictors, and vectorized magnitude sums and weighted samples.
+The x86 filter accumulates even and odd products separately. Scheduling
+independent additions before a dependent term shortened the checksum
+calculation. These changes apply to matching C loops and expressions.
+
+All three builds used the same 51 C files with `-O3 -ffp-contract=off`
+and FLAC's assembly optimizations disabled. The input was 61,561,920
+bytes of signed little-endian stereo PCM at 48 kHz, from the 12 RFC
+8251 test vectors. The table gives medians of three builds and six
+runs after warmup. Apple Clang 21 and Clang 20.1.8 linked the Mac and
+Linux executables respectively. Both machines were shared. The Mac
+also had background tests running during the comparison.
+
+Every compressed stream matched the Clang reference for that level
+and the hashes also agreed across machines. Decoding the reference
+streams reproduced the input exactly. The final compiler passed
+192 C suite checks on the Mac with 25 platform skips and 217 on Linux.
+
+### Earlier sliding filter trial
+
+The first sliding filter build runs four adjacent outputs together
+when neither samples nor coefficients overlap the output range. The
+table below uses the compiler pair from the six application cases as
+the baseline for the last two columns.
 
 | Level | Mac run | Linux run | Fewer Mac cycles vs prior | Less Linux CPU time vs prior |
 | --- | ---: | ---: | ---: | ---: |
 | 5 | 2.025 | 2.293 | 8.4% | 6.7% |
 | 8 | 1.930 | 2.251 | 32.2% | 23.8% |
 
-Both compilers rebuilt 51 C files with `-O3 -ffp-contract=off`
-and the same FLAC configuration, including `--disable-shared`,
-`--disable-asm-optimizations`, `--disable-cpplibs` and `--disable-ogg`.
-The input concatenates the RFC 8251 Opus test vectors matching
-`testvector[01][0-9].dec` in filename order, 61,561,920 bytes of
-signed little-endian stereo PCM at 48 kHz and 16 bits per sample.
-After a warmup, three runs rotated compiler order. All output hashes
-matched Clang for each level. The numbers above use the final run
-of this experiment. A separate three-run trial produced identical
-executables and level 8 savings of 33.2% on Mac and 23.9% on Linux.
-FLAC still takes roughly twice as long as Clang.
-
-The six application and gzip measurements predate the filter pass.
-The final filter change passed the O3 control checks and the new C
-regression at O0 through O3 on both targets. The full compiler suite
-and randomized tests were last run before this change.
+This earlier trial used three runs per level after warmup. All output
+hashes matched Clang for each level.
