@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare stogir-c -O2 and -O3 with Clang -O2 or -O3 on the same host.
+"""Compare Stogir O3 against Clang and either O2 or an earlier O3 build.
 
 Rotate compilers and executables independently. Discard one warmup, time
 object production separately from linking, and compare every program's
@@ -28,7 +28,6 @@ from bench_programs import Benchmark, programs
 from bench_small import CASES, DRIVERS, ROOT
 from compare import timed
 
-MODES = ("clang", "o2", "o3")
 # Keep targeted workloads separate from the historical all suite.
 FOCUSED = {
     "reductions": ("word", "half", "double", "local", "update", "overlap", "skinny"),
@@ -42,13 +41,13 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def rotate(repeat, rng):
+def rotate(repeat, rng, modes):
     """A warmup in reference order, then a balanced rotation."""
-    yield False, MODES
+    yield False, modes
     for i in range(repeat):
-        k = i % len(MODES)
+        k = i % len(modes)
         if k == 0:
-            order = rng.sample(MODES, len(MODES))
+            order = rng.sample(modes, len(modes))
         yield True, order[k:] + order[:k]
 
 
@@ -96,16 +95,17 @@ def cases(args, work):
 def measure(args, commands, work, case):
     name = case.name
     rng = random.Random(name)
-    paths = {m: work / f"{name}-{m}" for m in MODES}
-    objects = {m: [work / f"{name}-{m}-{i}.o" for i in range(len(case.sources))] for m in MODES}
+    modes = tuple(commands)
+    paths = {m: work / f"{name}-{m}" for m in modes}
+    objects = {m: [work / f"{name}-{m}-{i}.o" for i in range(len(case.sources))] for m in modes}
     result = {
         "sources": {f.name: digest(f.read_bytes()) for f in case.sources},
         "inputs": {f.name: digest(f.read_bytes()) for f in case.inputs},
         "flags": case.flags, "driver_flags": case.driver, "args": list(map(str, case.args)),
-        "compile": {m: [] for m in MODES}, "run": {m: [] for m in MODES},
+        "compile": {m: [] for m in modes}, "run": {m: [] for m in modes},
         "object_sha256": {}, "executable_sha256": {}, "object_bytes": {},
     }
-    for keep, order in rotate(args.builds, rng):
+    for keep, order in rotate(args.builds, rng, modes):
         for m in order:
             total = {"cpu_ms": 0, "wall_ms": 0}
             flags = case.flags
@@ -127,12 +127,12 @@ def measure(args, commands, work, case):
                        check=True)
         common.append(path)
         result["driver_sha256"] = digest(path.read_bytes())
-    for m in MODES:
+    for m in modes:
         subprocess.run([args.clang, *common, *objects[m], "-lm", "-o", paths[m]], check=True)
         result["executable_sha256"][m] = digest(paths[m].read_bytes())
         result["object_bytes"][m] = sum(obj.stat().st_size for obj in objects[m])
     expected = None
-    for keep, order in rotate(args.repeat, rng):
+    for keep, order in rotate(args.repeat, rng, modes):
         for m in order:
             raw, sample = execute([paths[m], *case.args], args.counters)
             output = case.checked_output(raw)
@@ -148,16 +148,21 @@ def measure(args, commands, work, case):
 
 
 def ratios(record, clock, run_clock):
+    baseline = "previous" if "previous" in record["compile"] else "o2"
+
     def times(phase, key):
-        return [median(s[key] for s in record[phase][m]) for m in MODES]
-    clang, o2, o3 = times("compile", clock)
+        return [median(s[key] for s in record[phase][m]) for m in ("clang", baseline, "o3")]
+
+    clang, prior, current = times("compile", clock)
     ref, old, new = times("run", run_clock)
-    return clang / o3, o3 / o2, new / ref, new / old
+    return clang / current, current / prior, new / ref, new / old
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--cc", default=os.getenv("STOGIR_CC", STOGIR_CC))
+    p.add_argument("--previous-o3", metavar="PATH",
+                   help="compare against a previous Stogir compiler at -O3 in place of Stogir -O2")
     p.add_argument("--clang", default=os.getenv("CLANG", "clang"))
     p.add_argument("--clang-opt", type=int, choices=(2, 3), default=3,
                    help="optimization level for the Clang reference (default 3)")
@@ -177,28 +182,41 @@ def main():
         p.error("repeat and builds must be positive")
     if args.counters and platform.system() != "Darwin":
         p.error("time -l counters require macOS")
-    for cc in (args.cc, args.clang):
+    compilers = [args.cc, args.clang]
+    if args.previous_o3:
+        compilers.append(args.previous_o3)
+    for cc in compilers:
         if not shutil.which(cc):
             p.error(f"cannot find {cc}")
     clock = "wall_ms" if args.wall else "cpu_ms"
     run_clock = "cycles" if args.counters else clock
     reference = f"-O{args.clang_opt}"
-    commands = {"o2": [args.cc, "-O2"], "o3": [args.cc, "-O3"], "clang": [args.clang, reference]}
+    # The first warmup establishes the checked Clang output.
+    commands = {"clang": [args.clang, reference]}
+    if args.previous_o3:
+        commands["previous"] = [args.previous_o3, "-O3"]
+    else:
+        commands["o2"] = [args.cc, "-O2"]
+    commands["o3"] = [args.cc, "-O3"]
     versions = {cc: subprocess.check_output([cc, "--version"], text=True).splitlines()[0]
-                for cc in (args.cc, args.clang)}
+                for cc in compilers}
     data = {"commands": commands, "versions": versions, "platform": platform.platform(),
             "suite": args.suite, "builds": args.builds, "repeat": args.repeat,
             "stogir_sha256": digest(Path(shutil.which(args.cc)).read_bytes()),
             "compile_clock": clock, "run_clock": run_clock, "programs": {}}
+    if args.previous_o3:
+        data["previous_sha256"] = digest(Path(shutil.which(args.previous_o3)).read_bytes())
     print(*versions.values(), sep="\n")
-    print(f"Stogir -O3 vs Clang {reference}. Stogir -O2 is the baseline for the O3/O2 columns.")
+    baseline = "prior" if args.previous_o3 else "O2"
+    description = "Previous Stogir -O3" if args.previous_o3 else "Stogir -O2"
+    print(f"Stogir -O3 vs Clang {reference}. {description} is the baseline for the O3/{baseline} columns.")
     builds = "build" if args.builds == 1 else "builds"
     runs = "run" if args.repeat == 1 else "runs"
     print(f"{args.builds} {builds} ({clock}), {args.repeat} {runs} ({run_clock}), ratios of medians")
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
     label = f"run O3/Clang{args.clang_opt}"
-    print(f"{'case':24} {'compile speedup':>15} {'build O3/O2':>12} {label:>13} {'run O3/O2':>11}")
+    print(f"{'case':24} {'compile speedup':>15} {'build O3/' + baseline:>14} {label:>13} {'run O3/' + baseline:>12}")
     rows = []
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
@@ -213,11 +231,11 @@ def main():
             result = data["programs"][name] = measure(args, commands, work, case)
             row = ratios(result, clock, run_clock)
             rows.append(row)
-            print(f"{name:24} {row[0]:14.2f}x {row[1]:11.3f}x {row[2]:12.3f}x {row[3]:10.3f}x", flush=True)
+            print(f"{name:24} {row[0]:14.2f}x {row[1]:13.3f}x {row[2]:12.3f}x {row[3]:11.3f}x", flush=True)
             if args.json:
                 args.json.write_text(json.dumps(data, indent=2) + "\n")
     avg = [geometric_mean(col) for col in zip(*rows)]
-    print(f"{'Geometric mean':24} {avg[0]:14.2f}x {avg[1]:11.3f}x {avg[2]:12.3f}x {avg[3]:10.3f}x")
+    print(f"{'Geometric mean':24} {avg[0]:14.2f}x {avg[1]:13.3f}x {avg[2]:12.3f}x {avg[3]:11.3f}x")
     print(f"{sum(r[2] < 1 for r in rows)}/{len(rows)} faster than Clang {reference} at runtime, "
           f"{sum(r[0] >= 2 and r[2] < 1 for r in rows)} also compile at least twice as fast")
 

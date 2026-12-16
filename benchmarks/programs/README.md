@@ -19,6 +19,14 @@ instruction counts from `/usr/bin/time -l`. On Linux pin the process to
 one available core with `taskset -c` and keep its SMT sibling idle.
 Use a different JSON path for each experiment.
 
+To isolate optimizer changes, save the previous release compiler and
+pass its path with `--previous-o3 path/to/old-stogir-cc`. This replaces
+the Stogir O2 comparison with that compiler at O3. The O3/prior columns
+divide the current compiler's median by the earlier compiler's median,
+so lower is better. The JSON records both compiler hashes, stores
+the earlier measurements under `previous`, and keeps the Clang
+comparison and output checks in the same rotation.
+
 ## Workloads
 
 Use `--case quickjs` to run a single workload. Repeat `--case` for a subset.
