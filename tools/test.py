@@ -2137,6 +2137,9 @@ def test_o3_controls():
                 (("-O3", "-fno-vectorize"), False))),
             ("145_loop_switches.c", "choices", cross, "VXOR", ((("-O3",), True),)),
             ("145_loop_switches.c", "binary", cross, "VMUL32", ((("-O3",), True),)),
+            ("145_loop_switches.c", "ternary", x64, "VMUL32", (
+                (("-O3",), True),
+                (("-O3", "-fno-unswitch-loops"), False))),
             ("145_loop_switches.c", "fallthrough", x64, "VMUL32", ((("-O3",), False),)),
             ("145_loop_switches.c", "moving", x64, "VMUL32", ((("-O3",), False),)),
             ("145_loop_switches.c", "observed", x64, "VMUL32", ((("-O3",), False),)),

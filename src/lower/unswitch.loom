@@ -83,6 +83,8 @@ fn plan(tu: TransUnit, f: FuncDef, taken: List[bool], written: List[bool],
   for i in 0..len(xs) {
     let id = match xs[i] {
       SIf(c, _, _, _) | SSwitch(c, _, _, _, _, _) => decision_input(c)
+      SExpr(EAssign(_, ECond(c, _, _, t, _), _, _), _)
+        | SExpr(ECompoundAssign(_, _, ECond(c, _, _, t, _), _, _, _), _) if is_integer(t) => decision_input(c)
       _ => -1
     };
     if id < 0 or id >= len(f.locals) or taken[id] or written[id] or bindings.has?(id) { continue; }
@@ -121,9 +123,28 @@ fn plan(tu: TransUnit, f: FuncDef, taken: List[bool], written: List[bool],
     if not simple(xs[i]) { return None; }
     cost += 1 + body_cost(tu, xs[i], room - cost);
   }
+  // Parsing already converted both operands of ?: to the common type.
+  // Copy the update around those converted operands. Only one copy
+  // executes, including when the lvalue itself has side effects.
+  var decision = xs[at];
+  match decision {
+    SExpr(EAssign(lhs, ECond(c, a, b, _, _), t, l), ln) => {
+      cost += 1 + expression_cost(tu, lhs, room - cost);
+      let y = SExpr(EAssign(lhs, a, t, l), ln);
+      let n = SExpr(EAssign(lhs, b, t, l), ln);
+      decision = SIf(c, y, Some(n), ln);
+    }
+    SExpr(ECompoundAssign(op, lhs, ECond(c, a, b, _, _), ot, t, l), ln) => {
+      cost += 1 + expression_cost(tu, lhs, room - cost);
+      let y = SExpr(ECompoundAssign(op, lhs, a, ot, t, l), ln);
+      let n = SExpr(ECompoundAssign(op, lhs, b, ot, t, l), ln);
+      decision = SIf(c, y, Some(n), ln);
+    }
+    _ => {}
+  }
   if cost > room { return None; }
 
-  match xs[at] {
+  match decision {
     SIf(c, y, n, ln) => {
       let other = match n { Some(s) => s, None => SEmpty(ln) };
       if not simple(y) or not simple(other) { return None; }

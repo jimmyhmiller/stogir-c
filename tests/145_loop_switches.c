@@ -31,6 +31,21 @@ U binary(const U *a, const U *b, N n, U h, int mode)
     return h;
 }
 
+U ternary(const U *a, const U *b, N n, U h, int mode)
+{
+    for (N i = 0; i < n; ++i)
+        h += mode < 0 ? a[i] * b[i] : a[i] ^ b[i];
+    return h;
+}
+
+U converted(U *out, U n, int mode)
+{
+    U j = 0;
+    for (U i = 0; i < n; ++i)
+        out[j++] = mode ? -(int)(i & 255) : i + 12u;
+    return j;
+}
+
 static volatile U tests, starts, updates;
 U missing(U n, int mode)
 {
@@ -100,7 +115,7 @@ U observed(const U *a, const U *b, N n, volatile U mode)
 
 int main(void)
 {
-    U a[71], b[71];
+    U a[71], b[71], out[72];
     for (U i = 0; i < 71; ++i) {
         a[i] = 0xff112233u * i - 1;
         b[i] = i * 1177u + 31;
@@ -129,6 +144,11 @@ int main(void)
             if (missing(n, k) != miss || starts != 1 || tests != n + 1 || updates != n) return 2;
             if (repeated(a, n, k) != rep || fallthrough(a, b, n, k) != fall) return 3;
             if (moving(a, b, n, k) != move || observed(a, b, n, k) != obs) return 4;
+            if (ternary(a, b, n, 17, k) != bin) return 5;
+            out[n] = 123;
+            if (converted(out, n, k) != n || out[n] != 123) return 6;
+            for (U i = 0; i < n; ++i)
+                if (out[i] != (k ? 0u - i : i + 12)) return 7;
         }
     }
     return 0;
