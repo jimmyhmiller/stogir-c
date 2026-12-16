@@ -4394,7 +4394,8 @@ fn parse_primary_expr(p: Parser) -> Expr {
         // its ABI prototype, including pointer and floating-point results.
         if p.env.implicit_funcs and p.env.library_builtins and not p.env.disabled_builtins.has?(w) {
           let builtin = "__builtin_{w}";
-          if pp::library_builtin(builtin) or w == "memcpy" or w == "memmove" or w == "memset" {
+          if pp::library_builtin(builtin) or intrinsic_math_stem(w) != ""
+              or w == "memcpy" or w == "memmove" or w == "memset" {
             // An implicit declaration supplies no prototype. Keep the
             // library return ABI, but accept legacy calls through it.
             let fn_ref = library_builtin(p, t, builtin);
@@ -4620,6 +4621,16 @@ fn checked_libc(p: Parser, t: Token) -> Expr {
   EVar(name, -2, true, true, false, ty, t.line)
 }
 
+// The explicit builtins for these functions have dedicated parsers.
+// An implicit library call still needs the ordinary math prototype,
+// including the conversions for the float and long double variants.
+fn intrinsic_math_stem(name: Text) -> Text {
+  if name == "fabs" or name == "fabsf" or name == "fabsl" { return "fabs"; }
+  if name == "sqrt" or name == "sqrtf" or name == "sqrtl" { return "sqrt"; }
+  if name == "copysign" or name == "copysignf" or name == "copysignl" { return "copysign"; }
+  ""
+}
+
 // Explicit library builtins have their own prototypes even when the
 // source has no headers or defines an extern inline wrapper.
 fn library_builtin(p: Parser, t: Token, builtin: Text) -> Expr {
@@ -4679,7 +4690,8 @@ fn library_builtin(p: Parser, t: Token, builtin: Text) -> Expr {
     result = if name == "abs" { TyInt } else if name == "labs" { TyLong } else { TyLLong };
     args.push(result);
   } else {
-    let stem = pp::math_stem(name);
+    let intrinsic = intrinsic_math_stem(name);
+    let stem = if intrinsic == "" { pp::math_stem(name) } else { intrinsic };
     if stem != "" {
       let suffix = loom::slice_text(name, len(stem), len(name));
       result = if suffix == "" { TyDouble } else if suffix == "f" { TyFloat }

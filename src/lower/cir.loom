@@ -7259,25 +7259,20 @@ fn lower_call_scalar(lo: Lowerer, e: Expr, pass_through: bool) -> i64 {
         }
         _ => {}
       }
-      // Lower standard IEEE-754 hardware math intrinsics at -O2
+      // A library name alone cannot establish the argument or result
+      // representation. Preserve ordinary calls through other declarations.
       if lo.opt > 0 and lo.env.library_builtins and len(args) == 1 {
         match callee {
-          EVar(name, _, true, true, false, _, _) if not lo.env.disabled_builtins.has?(name) => {
-            if name == "sqrt" and not lo.fn_defs.has?(name) {
+          EVar(name, _, true, true, false, _, _)
+              if (name == "sqrt" or name == "sqrtf" or name == "fabs" or name == "fabsf")
+                  and not lo.env.disabled_builtins.has?(name) and not lo.fn_defs.has?(name) => {
+            let narrow = name == "sqrtf" or name == "fabsf";
+            let ty = if narrow { TyFloat } else { TyDouble };
+            if types_compat(lo.env, ret_ty, ty) and types_compat(lo.env, expr_ty(args[0]), ty) {
+              let ft = if narrow { T_F32 } else { T_F64 };
               let v = lower_expr(lo, args[0]);
-              return fp_convert(lo, OP_FSQRT, T_F64, T_F64, v, 0);
-            }
-            if name == "sqrtf" and not lo.fn_defs.has?(name) {
-              let v = lower_expr(lo, args[0]);
-              return fp_convert(lo, OP_FSQRT, T_F32, T_F32, v, 0);
-            }
-            if name == "fabs" and not lo.fn_defs.has?(name) {
-              let v = lower_expr(lo, args[0]);
-              return be::op1(lo.u, OP_FABS, T_F64, v, 0, 0);
-            }
-            if name == "fabsf" and not lo.fn_defs.has?(name) {
-              let v = lower_expr(lo, args[0]);
-              return be::op1(lo.u, OP_FABS, T_F32, v, 0, 0);
+              if name == "sqrt" or name == "sqrtf" { return fp_convert(lo, OP_FSQRT, ft, ft, v, 0); }
+              return be::op1(lo.u, OP_FABS, ft, v, 0, 0);
             }
           }
           _ => {}

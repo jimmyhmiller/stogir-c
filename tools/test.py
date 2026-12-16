@@ -486,6 +486,17 @@ def test_dialects():
             cc = run_cmd([STOGIR_CC, *opts, "-fgnu89-inline", "-c", src, "-o", exe])
             if not cc.returncode or "call to undeclared function 'later'" not in cc.stderr:
                 return False, f"FAIL implicit declaration diagnostic with {opts} {cc.stderr}"
+        src = os.path.join(TESTS_DIR, "cmdline", "implicit_math.c")
+        for opts in (["-std=gnu89"], ["-std=gnu17", "-Wno-implicit-function-declaration"]):
+            for level in ("-O0", "-O2", "-O3"):
+                cc = run_cmd([STOGIR_CC, *opts, level, src, "-lm", "-o", exe])
+                if cc.returncode or run_cmd([exe]).returncode:
+                    return False, f"FAIL implicit math declarations {opts} {level} {cc.stderr}"
+        for opts in (["-DOTHER_DECLARATIONS"], ["-DDISABLED", "-fno-builtin"],
+                     ["-DDISABLED", "-fno-builtin-sqrt", "-fno-builtin-fabs"]):
+            cc = run_cmd([STOGIR_CC, "-std=gnu89", "-O3", *opts, "-c", src, "-o", exe])
+            if cc.returncode:
+                return False, f"FAIL nonstandard math declarations {opts} {cc.stderr}"
         src = os.path.join(TESTS_DIR, "cmdline", "tokens.c")
         for std in ("c90", "iso9899:199409", "c99"):
             cc = run_cmd([STOGIR_CC, "-std=" + std, "-O2", src, "-o", exe])
