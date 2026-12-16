@@ -15,6 +15,17 @@ KEEP void dot(U *d, const U *a, const U *b, int n)
     for (int i = 0; i < n; ++i) *d += a[i] * b[i];
 }
 
+// A short or negative bound still requires the first update. A failed
+// length check must enter the scalar loop with its original seed.
+KEEP void post(U *d, const U *a, const U *b, long n)
+{
+    long i = 0;
+    do {
+        *d += a[i] * b[i];
+        ++i;
+    } while (i < n);
+}
+
 KEEP void halves(U *d, const short *a, const short *b, unsigned long n)
 {
     for (unsigned long i = 0; i < n; ++i) *d += a[i] * b[i];
@@ -65,6 +76,8 @@ int main(void)
             sum(d, v+32, n);
             h = h * 31 + *d;
             dot(d, v+32, v+128, n);
+            h = h * 31 + *d;
+            post(d, v+32, v+128, (int)n - 8);
             h = h * 31 + *d;
             halves(d, s, t, n);
             h = h * 31 + *d;

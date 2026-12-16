@@ -2237,6 +2237,7 @@ def test_o3_controls():
             ("137_guarded_sums.c", "dot", x64, "VMUL32", (
                 (("-O3",), True),
                 (("-O3", "-mno-sse"), False))),
+            ("137_guarded_sums.c", "post", x64, "VMUL32", ((("-O3",), True),)),
             ("137_guarded_sums.c", "halves", cross, "VSXHI16", ((("-O3",), True),)),
             ("137_guarded_sums.c", "halves", x64, "VDOT16", ((("-O3",), True),)),
             ("132_parallel_reductions.c", "signed_terms", x64, "VDOT16", ((("-O3",), False),)),
