@@ -356,7 +356,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
       apply_id: -1, pack_start: -1,
       label_table: None,
       used_statics: List[Text](),
-      references: 0, callers: List[CallSite](), direct_calls: 0, inline_cost: -1, inline_tree: false,
+      references: 0, callers: List[CallSite](), direct_calls: 0, inline_cost: -1, inline_tree: false, loop_inputs: 0,
       name: "", ty: TyVoid, ret_ty: TyVoid,
       params: List[LocalVar](), locals: List[LocalVar](),
       is_static: false, is_inline: false, is_gnu_inline: false, inline_only: false, has_ext_decl: false, is_variadic: false,
@@ -6816,6 +6816,36 @@ fn inline_object(lo: Lowerer, size: i64, align: i64) -> i64 {
   else { be::op2(u, OP_ADD, T_I64, lo.inline_scratch, be::iconst(u, off), 0, 0) }
 }
 
+// Spend the full site allowance when we can resolve a decision in
+// the callee's loop. Leave frequently copied routines and deep chains
+// to the ordinary policy. The caller still pays the whole estimated
+// cost, and inline_at still checks visibility, frame and recursion.
+fn specialize_loop(lo: Lowerer, f: FuncDef, args: List[Expr], score: i64) -> bool {
+  if not f.has_body or f.direct_calls > 8 or len(lo.inline_stack) > 2 or len(args) != len(f.params)
+     or f.pack_start >= 0 or not lo.env.inline_functions { return false; }
+  let cost = inline_cost(lo.tu, f);
+  if cost <= INLINE_PUBLIC_LIMIT + score or cost > INLINE_SITE_LIMIT or cost > lo.inline_room
+      or f.loop_inputs == 0 { return false; }
+  for i in 0..len(args) {
+    let p = f.params[i];
+    if p.id < 0 or p.id >= 63 or (f.loop_inputs & (1 << p.id)) == 0
+        or is_volatile_ty(p.ty) or is_atomic_object_ty(p.ty) { continue; }
+    // A wrapper may already have bound the argument at the outer site.
+    var x = substitute_args(lo, args[i]);
+    loop {
+      match x {
+        ECast(inner, _, _) | EAddr(inner, _, _) => { x = inner; }
+        EInt(_, _, _) | EVar(_, _, true, true, false, _, _) => {
+          if not limits::writes(lo.ranges.program, f)[p.id] { return true; }
+          break;
+        }
+        _ => break
+      }
+    }
+  }
+  false
+}
+
 // Value specializing a call without walking the callee at each
 // site. Loop depth survives inlining a wrapper. Literal arguments can
 // remove tests and exposing a function designator can remove a second
@@ -6838,6 +6868,7 @@ fn inline_bonus(lo: Lowerer, f: FuncDef, args: List[Expr]) -> i64 {
     if constants >= 64 { break; }
   }
   score += if constants > 64 { 64 } else { constants };
+  if constants > 0 and specialize_loop(lo, f, args, score) { return INLINE_SITE_LIMIT; }
   if f.direct_calls > 8 { score = score / 2; }
   if len(lo.inline_stack) > 2 { score = score / 2; }
   score

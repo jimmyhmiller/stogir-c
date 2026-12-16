@@ -6660,7 +6660,7 @@ fn register_func_decl(p: Parser, name: Text, sym_name: Text, ty: CType, is_stati
       apply_id: -1, pack_start: -1,
       label_table: None,
       used_statics: List[Text](),
-      references: 0, callers: List[CallSite](), direct_calls: 0, inline_cost: -1, inline_tree: false,
+      references: 0, callers: List[CallSite](), direct_calls: 0, inline_cost: -1, inline_tree: false, loop_inputs: 0,
       name: sym_name, ty: ty, ret_ty: ret,
       params: List[LocalVar](), locals: List[LocalVar](),
       is_static: is_static, is_inline: is_inline, is_gnu_inline: is_gnu_inline, inline_only: false,
@@ -7383,6 +7383,7 @@ fn parse_unit(toks: List[Token], env: TypeEnv, filename: Text, renamed: bool) ->
   }
   TransUnit {
     fn_defs: Map[Text, FuncDef](), cost_depth: 0, expansion_credit: 0, omit_expansions: false,
+    cost_in_loop: false, cost_inputs: 0,
     inline_trial: None,
     next_label_id: p.next_label_id,
     filename: filename,

@@ -257,6 +257,7 @@ record CallSite {
 
 record FuncDef {
   inline_tree: bool,  // a frequently called, small decision tree
+  loop_inputs: i64,   // local ids used to choose a branch or call target in a loop
   inline_cost: i64,  // estimated operations in a reusable body, -1 until queried
   has_alloca: bool,
   apply_id: i64,     // saved incoming arguments or -1
@@ -334,6 +335,8 @@ record InlineTrial {
 record TransUnit {
   fn_defs: Map[Text, FuncDef],
   cost_depth: i64,
+  cost_in_loop: bool,
+  cost_inputs: i64,
   expansion_credit: i64,
   omit_expansions: bool,
   inline_trial: Option[InlineTrial],

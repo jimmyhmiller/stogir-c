@@ -2117,6 +2117,18 @@ def test_o3_controls():
             ("143_callback_frames.c", "saved", cross, "GUARDADDR", (
                 (("-O3", "-fstack-protector-strong"), True),
                 (("-O3", "-fno-stack-protector"), False))),
+            ("144_loop_arguments.c", "direct", x64, "VMUL32", (
+                (("-O2",), False),
+                (("-O3",), True),
+                (("-O3", "-fno-inline"), False),
+                (("-O3", "-fno-vectorize"), False))),
+            ("144_loop_arguments.c", "forwarded", cross, "VMUL32", ((("-O3",), True),)),
+            ("144_loop_arguments.c", "selected", x64, "VMUL32", (
+                (("-O3", "-fsemantic-interposition"), False),
+                (("-O3", "-fno-semantic-interposition"), True),
+                (("-O3", "-fno-semantic-interposition", "-DREPLACEABLE"), False))),
+            ("144_loop_arguments.c", "changing", x64, "TAILCALL", ((("-O3",), True),)),
+            ("144_loop_arguments.c", "dynamic", x64, "TAILCALL", ((("-O3",), True),)),
             ("93_reductions.c", "indexed", x64, "VZIPLO32", (
                 (("-O3",), True),
                 (("-O3", "-fno-vectorize"), False))),

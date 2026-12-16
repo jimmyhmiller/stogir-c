@@ -246,7 +246,7 @@ fn with_pack(env: TypeEnv, f: FuncDef, args: List[Expr]) -> FuncDef {
   FuncDef {
     apply_id: f.apply_id, pack_start: f.pack_start, references: f.references, callers: f.callers,
     label_table: f.label_table, used_statics: f.used_statics, direct_calls: f.direct_calls,
-    inline_cost: f.inline_cost, inline_tree: f.inline_tree,
+    inline_cost: f.inline_cost, inline_tree: f.inline_tree, loop_inputs: f.loop_inputs,
     name: f.name, ty: f.ty, ret_ty: f.ret_ty, params: params, locals: locals,
     is_static: f.is_static, is_inline: true, is_gnu_inline: f.is_gnu_inline,
     inline_only: true, has_ext_decl: f.has_ext_decl, is_variadic: false,
@@ -349,6 +349,7 @@ fn expression_cost(tu: TransUnit, e: Expr, left: i64) -> i64 {
       n + expression_cost(tu, y, left - n)
     }
     ECond(c, y, n, _, _) => {
+      if tu.cost_in_loop { note_loop_input(tu, c); }
       var k = 2 + expression_cost(tu, c, left - 2);
       k += expression_cost(tu, y, left - k);
       k + expression_cost(tu, n, left - k)
@@ -362,7 +363,10 @@ fn expression_cost(tu: TransUnit, e: Expr, left: i64) -> i64 {
             Some(a) if a.always_inline and not a.weak and not a.noinline => expansion_cost(tu, name)
             _ => 10
           }
-        ECall(callee, _, _, _) => 10 + expression_cost(tu, callee, left - 10)
+        ECall(callee, _, _, _) => {
+          if tu.cost_in_loop { note_loop_input(tu, callee); }
+          10 + expression_cost(tu, callee, left - 10)
+        }
         _ => 1
       };
       for arg in args {
@@ -398,6 +402,22 @@ fn block_cost(tu: TransUnit, ss: List[Stmt], left: i64) -> i64 {
   k
 }
 
+// Collect opportunities during the bounded cost walk. A constant
+// parameter can eliminate a decision on every iteration. Ignore complex
+// expressions involving other values and locals outside the bit set.
+// This is only a profitability hint. Lowering still evaluates the C code.
+fn note_loop_input(tu: TransUnit, e: Expr) {
+  match e {
+    EVar(_, id, false, false, false, t, _) if id >= 0 and id < 63
+        and not is_volatile_ty(t) and not is_atomic_object_ty(t) => {
+      tu.cost_inputs = tu.cost_inputs | (1 << id);
+    }
+    ECast(x, _, _) | EUnary(_, x, _, _) => note_loop_input(tu, x)
+    EBin(_, x, EInt(_, _, _), _, _) | EBin(_, EInt(_, _, _), x, _, _) => note_loop_input(tu, x)
+    _ => {}
+  }
+}
+
 fn body_cost(tu: TransUnit, s: Stmt, left: i64) -> i64 {
   if left <= 0 { return 1; }
   match s {
@@ -407,21 +427,35 @@ fn body_cost(tu: TransUnit, s: Stmt, left: i64) -> i64 {
     SLocalInit(_, _, items, _, _) => init_cost(tu, items, left)
     SIf(_, y, None, _) if diagnostic_call(tu, y) => 0
     SIf(c, y, n, _) => {
+      if tu.cost_in_loop { note_loop_input(tu, c); }
       var k = 3 + expression_cost(tu, c, left - 3);
       k += body_cost(tu, y, left - k);
       k + match n { Some(x) => body_cost(tu, x, left - k), None => 0 }
     }
     SDoWhile(b, EInt(0, _, _), _) => body_cost(tu, b, left)
-    SWhile(c, b, _) | SDoWhile(b, c, _) | SSwitch(c, b, _, _, _, _) => {
+    SSwitch(c, b, _, _, _, _) => {
+      if tu.cost_in_loop { note_loop_input(tu, c); }
       let k = 10 + expression_cost(tu, c, left - 10);
       k + body_cost(tu, b, left - k)
+    }
+    SWhile(c, b, _) | SDoWhile(b, c, _) => {
+      let saved = tu.cost_in_loop;
+      tu.cost_in_loop = tu.env.aggressive;
+      var k = 10 + expression_cost(tu, c, left - 10);
+      k += body_cost(tu, b, left - k);
+      tu.cost_in_loop = saved;
+      k
     }
     SFor(init, cond, step, b, _) => {
       var k = 10;
       if let Some(i) = init { k += body_cost(tu, i, left - k); }
+      let saved = tu.cost_in_loop;
+      tu.cost_in_loop = tu.env.aggressive;
       if let Some(c) = cond { k += expression_cost(tu, c, left - k); }
       if let Some(e) = step { k += expression_cost(tu, e, left - k); }
-      k + body_cost(tu, b, left - k)
+      k += body_cost(tu, b, left - k);
+      tu.cost_in_loop = saved;
+      k
     }
     SLabel(_, b, _) | SCase(_, b, _) | SDefault(_, b, _) => 1 + body_cost(tu, b, left - 1)
     SAsm(_) => 3
@@ -435,6 +469,10 @@ fn body_cost(tu: TransUnit, s: Stmt, left: i64) -> i64 {
 // looking at the first other statement, which might jump past the return.
 fn function_cost(tu: TransUnit, f: FuncDef, limit: i64) -> i64 {
   let saved = tu.expansion_credit;
+  let in_loop = tu.cost_in_loop;
+  let inputs = tu.cost_inputs;
+  tu.cost_in_loop = false;
+  tu.cost_inputs = 0;
   // Charge nested mandatory calls at full cost. Only the outer
   // discretionary caller gets a discount for folding arguments.
   let forced = force_inline(tu, f);
@@ -449,6 +487,9 @@ fn function_cost(tu: TransUnit, f: FuncDef, limit: i64) -> i64 {
     tu.omit_expansions = false;
   }
   tu.expansion_credit = saved;
+  f.loop_inputs = tu.cost_inputs;
+  tu.cost_inputs = inputs;
+  tu.cost_in_loop = in_loop;
   cost
 }
 
