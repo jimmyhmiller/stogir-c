@@ -1,5 +1,10 @@
 # Comparing O3 on complete C programs
 
+The [final-build report](../final-o3-2026-12-16.md) covers all 276
+workload and target pairs, including the two full Clang comparisons
+for the 109-case suite. See the [per-case medians](../final-o3-2026-12-16.csv)
+and the [raw samples and logs](../final-o3-2026-12-16-samples.tar.gz).
+
 The [compression results](../compression-2026-12-16.md) include GNU
 gzip, FLAC and an updated run of the six application cases.
 
