@@ -1,5 +1,9 @@
 # Comparing O3 on complete C programs
 
+See the [16 December 2026 measurements](../results-2026-12-16.md) for
+application timings against Clang O3, Stogir O2 and the previous O3 on
+both targets, including the separate CoreMark object swaps.
+
 Run these commands from the stogir-c root with a release build of
 `out/bin/stogir-cc`. Use Python 3.10 or later, Clang, curl and tar with
 xz support. The preparation step verifies SHA-256 hashes before unpacking
