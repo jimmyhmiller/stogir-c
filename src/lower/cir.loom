@@ -54,6 +54,7 @@ const OP_VADD8: i64 = 138;
 const OP_TLSADDR: i64 = 139;
 const OP_OBSERVE: i64 = 140;
 const OP_FRESH: i64 = 169;
+const OP_FCVTNS32: i64 = 170;
 const OP_GUARDADDR: i64 = 156;
 const OP_FSLOAD: i64 = 157;
 const OP_GSLOAD: i64 = 158;
@@ -8092,6 +8093,9 @@ fn lower_builtin(lo: Lowerer, op: i64, args: List[Expr], ty: CType) -> i64 {
     let r = be::call(u, sym, -1, [n, ptr], [0, 0], [T_I64], false);
     // A bool comes back in the low byte alone.
     return be::op2(u, OP_ICMP, T_I64, be::op2(u, OP_AND, T_I64, r, be::iconst(u, 255), 0, 0), be::iconst(u, 0), P_NE, 0);
+  }
+  if op == BI_FCVTNS32 {
+    return be::op1(u, OP_FCVTNS32, T_I64, lower_expr(lo, args[0]), 0, 0);
   }
   if op == BI_THREAD_POINTER {
     if lo.env.arm_linux { return arm_system_register(lo, "tpidr_el0"); }

@@ -5471,6 +5471,11 @@ fn try_parse_builtin(p: Parser) -> Option[Expr] {
     let op = if w == "__builtin_frame_address" { BI_FRAME_ADDR } else { BI_RETURN_ADDR };
     return Some(EBuiltin(op, [lvl], TyPtr(TyVoid), ln));
   }
+  if w == "__builtin_neon_vcvtns_s32_f32" and not p.env.is_x64 {
+    adv(p); expect(p, "(");
+    let x = parse_assign_expr(p); expect(p, ")");
+    return Some(EBuiltin(BI_FCVTNS32, [convert_argument(p, t, x, TyFloat)], TyInt, ln));
+  }
   if w == "__builtin_thread_pointer" and (p.env.is_x64 or p.env.arm_linux) {
     adv(p); expect(p, "("); expect(p, ")");
     return Some(EBuiltin(BI_THREAD_POINTER, List[Expr](), TyPtr(TyVoid), ln));

@@ -1956,6 +1956,7 @@ fn query_result(st: PpState, kind: Text, name: Text) -> bool {
   }
   if kind == "__has_attribute" and (name == "ifunc" or name == "__ifunc__") { return not spec::target_macos(st.cfg.target); }
   if kind == "__has_builtin" and name == "__builtin_bswap128" { return st.cfg.code_bits == 64; }
+  if kind == "__has_builtin" and name == "__builtin_neon_vcvtns_s32_f32" { return not spec::target_x64(st.cfg.target); }
   if kind == "__has_builtin" { supported_builtin(name) }
   else if kind == "__has_attribute" { supported_attribute(name) }
   else if kind == "__has_feature" or kind == "__has_extension" {

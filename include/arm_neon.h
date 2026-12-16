@@ -33,6 +33,11 @@ typedef struct { uint8x8_t val[2]; } uint8x8x2_t;
 
 #define __stogir_neon_inline static __inline__ __attribute__((__always_inline__, __unused__))
 
+__stogir_neon_inline int32_t vcvtns_s32_f32(float x)
+{
+    return __builtin_neon_vcvtns_s32_f32(x);
+}
+
 // Structure loads and stores accept unaligned pointers and do not alias
 // through a differently typed vector lvalue.
 #define __stogir_neon_io(suffix, type, scalar) \

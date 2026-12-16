@@ -95,6 +95,7 @@ const BI_EXTENT_RANGE: i64 = 42; // analysis only: loop direction and possible p
 const BI_PREFETCH: i64 = 43;
 const BI_ISGREATER: i64 = 44;
 const BI_ISGREATEREQUAL: i64 = 45;
+const BI_FCVTNS32: i64 = 46;
 
 // Storage class / linkage flags
 const SC_NONE: i64 = 0;
