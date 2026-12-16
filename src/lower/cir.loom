@@ -2497,10 +2497,16 @@ fn word_shortcut(lo: Lowerer, p: vec::Plan, lanes: i64, ok: i64, start: i64, lim
   if partial { VectorPrefix } else { CompleteLoop }
 }
 
-fn has_iterations(lo: Lowerer, start: i64, limit: i64, remaining: i64, count: i64, unsigned: bool) -> i64 {
+fn has_iterations(lo: Lowerer, start: i64, limit: i64, remaining: i64, count: i64,
+                  cutoff: i64, unsigned: bool) -> i64 {
   let u = lo.u;
   let pred = if unsigned { P_UGE } else { P_SGE };
-  var ok = be::op2(u, OP_ICMP, T_I64, remaining, be::iconst(u, count), pred, 0);
+  // A bounded trip count fits one unsigned interval test. A negative
+  // difference from two widened signed int indices fails this test.
+  var ok = if cutoff > 0 {
+    let extra = be::op2(u, OP_SUB, T_I64, remaining, be::iconst(u, count), 0, 0);
+    be::op2(u, OP_ICMP, T_I64, extra, be::iconst(u, cutoff - count), P_ULT, 0)
+  } else { be::op2(u, OP_ICMP, T_I64, remaining, be::iconst(u, count), pred, 0) };
   if unsigned {
     // For start > limit the scalar loop does nothing. The difference
     // alone can wrap to a value large enough to enter the loop.
@@ -2757,7 +2763,7 @@ fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Opti
   let half_group = group == 64 and (p.indexed or
     (p.words and not reduction and not fill and vec::simple_store(p.expression)));
   let minimum = if half_group { lanes / 2 } else { lanes };
-  var ok = has_iterations(lo, start, limit, remaining, minimum, unsigned);
+  var ok = has_iterations(lo, start, limit, remaining, minimum, 0, unsigned);
   if wide and not unsigned {
     // An empty signed 64-bit range can have a positive wrapped length.
     let ordered = be::op2(u, OP_ICMP, T_I64, limit, start, P_SGE, 0);
@@ -3301,14 +3307,34 @@ fn try_lower_unrolled_for(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], s
       }
       if not unsigned_unroll_body(lo, body, 16, false) { return false; }
     } else if not is_simple_unroll_body(body) { return false; }
-    if indexed_reduction(lo, body, safe_inc) { return false; }
+    var cutoff = 0;
+    if indexed_reduction(lo, body, safe_inc) {
+      // Leave nested rows and register reductions intact. A short
+      // stream updating memory can use the ordinary four-way loop
+      // with each store still in order. For a longer stream the tail
+      // starts at the original index and can take the SIMD path.
+      if len(lo.cont_stack) != 0 { return false; }
+      match vec::single(body) {
+        SExpr(ECompoundAssign(_, EDeref(_, t, _), term, _, _, _), _) if type_size(lo.env, t) == 4 => {
+          // When a word store may update an entire input element,
+          // unrolling avoids paying to find each overlapping group.
+          // Leave narrow products together for packed multiplies.
+          if let EBin(op, a, b, _, _) = term {
+            if op != BIN_MUL or (consecutive_bytes(lo, a, safe_inc) != 4 and
+                consecutive_bytes(lo, b, safe_inc) != 4) { return false; }
+          } else if consecutive_bytes(lo, term, safe_inc) != 4 { return false; }
+          cutoff = if lo.env.is_x64 { 48 } else { 16 };
+        }
+        _ => return false
+      }
+    }
     if let Some(is) = init { lower_stmt(lo, is); }
     if be::terminated?(u) { return true; }
     let slot_i = lo.local_slots[safe_inc];
     let n0 = be::load_mem(u, T_I64, slot_i, 0, 8, false, false);
     let bnd = lower_expr(lo, bnd_e);
     let rem = be::op2(u, OP_SUB, T_I64, bnd, n0, 0, 0);
-    let has4 = has_iterations(lo, n0, bnd, rem, 4, unsigned);
+    let has4 = has_iterations(lo, n0, bnd, rem, 4, cutoff, unsigned);
     let b_u_pre = be::new_block(u);
     let b_u_cond = be::new_block(u);
     let b_u_body = be::new_block(u);

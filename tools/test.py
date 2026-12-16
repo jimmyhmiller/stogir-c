@@ -2245,6 +2245,13 @@ def test_o3_controls():
             ("137_guarded_sums.c", "ordered", cross, "VFADD32", ((("-O3",), False),)),
             ("138_overlap_segments.c", "accumulate", x64, "VZXHI16", ((("-O3",), True),)),
             ("138_overlap_segments.c", "fixed", cross, "VPAIRSUM32", ((("-O3",), True),)),
+            ("147_sum_intervals.c", "interval", x64, "VMUL32", (
+                (("-O3",), True),
+                (("-O3", "-fno-vectorize"), False))),
+            ("147_sum_intervals.c", "post_interval", cross, "VPAIRSUM32", ((("-O3",), True),)),
+            ("147_sum_intervals.c", "local_interval", x64, "VMUL32", ((("-O3",), True),)),
+            ("147_sum_intervals.c", "preceding", cross, "VPAIRSUM32", ((("-O3",), True),)),
+            ("147_sum_intervals.c", "wide_interval", cross, "VDOTU32", ((("-O3",), True),)),
             ("139_dependent_rows.c", "fresh", x64, "UDIV ptr", (
                 (("-O2",), False),
                 (("-O3",), True),
