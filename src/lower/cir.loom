@@ -3185,7 +3185,7 @@ fn consecutive_factor(lo: Lowerer, e: Expr, counter: i64) -> bool {
   }
   let t = expr_ty(e);
   vec::stream(e, counter, lo.taken) >= 0 and is_integer(t) and
-    (type_size(lo.env, t) == 2 or type_size(lo.env, t) == 4)
+    (type_size(lo.env, t) == 1 or type_size(lo.env, t) == 2 or type_size(lo.env, t) == 4)
 }
 
 fn reduction_factor(e: Expr) -> bool {

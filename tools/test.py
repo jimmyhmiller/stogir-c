@@ -2210,6 +2210,20 @@ def test_o3_controls():
             ("140_local_products.c", "previous", x64, "VPAIRSUM32", ((("-O3",), True),)),
             ("140_local_products.c", "full", cross, "VPAIRSUM32", ((("-O3",), False),)),
             ("140_local_products.c", "dependent", x64, "VPAIRSUM32", ((("-O3",), False),)),
+            ("141_byte_products.c", "dot", cross, "VZXHI8", (
+                (("-O2",), False),
+                (("-O3",), True),
+                (("-O3", "-fno-vectorize"), False))),
+            ("141_byte_products.c", "negative", x64, "VSXHI8", ((("-O3",), True),)),
+            ("141_byte_products.c", "mixed", cross, "VDOT16", ((("-O3",), True),)),
+            ("141_byte_products.c", "total", cross, "VSAD8", ((("-O3",), True),)),
+            ("141_byte_products.c", "balance", x64, "VDOT16", ((("-O3",), True),)),
+            ("141_byte_products.c", "contrast", x64, "VSAD8", (
+                (("-O3",), True),
+                (("-O3", "-mno-sse"), False),
+                (("-O3", "-fno-unroll-loops"), False))),
+            ("141_byte_products.c", "inverted", cross, "VSAD8", ((("-O3",), False),)),
+            ("141_byte_products.c", "accumulate", x64, "VDOT16", ((("-O3",), True),)),
             ("93_reductions.c", "indexed", cross, "VPAIRSUM32", (
                 (("-O3",), True),
                 (("-O3", "-fno-vectorize"), False),
