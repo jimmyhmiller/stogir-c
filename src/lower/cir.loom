@@ -289,6 +289,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
   if tu.env.no_sibling_calls { be::no_sibling_calls(u); }
   if no_sse { be::no_implicit_simd(u); }
   if tu.env.fp_contract { be::fp_contract(u); }
+  if tu.env.arm_crc { be::arm_crc(u); }
   if opt < 2 or not tu.env.vectorize_loops { be::no_loop_simd(u); }
   if not tu.env.vectorize_slp { be::no_slp(u); }
   if not tu.env.unroll_loops { be::no_unroll(u); }

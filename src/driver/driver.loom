@@ -132,6 +132,23 @@ fn ends_with(s: Text, suf: Text) -> bool {
   true
 }
 
+// The default Apple arm64 target has CRC instructions. For an explicit
+// CPU or architecture, require an explicit extension and honor +nocrc.
+fn arm_crc_enabled(option: Text, apple: bool) -> bool {
+  if option == "" { return apple; }
+  var crc = false;
+  var start = 0;
+  for i in 0..(len(option) + 1) {
+    if i == len(option) or option[i] == '+' {
+      let feature = loom::slice_text(option, start, i);
+      if feature == "crc" { crc = true; }
+      if feature == "nocrc" { crc = false; }
+      start = i + 1;
+    }
+  }
+  crc
+}
+
 fn replace_ext(path: Text, new_ext: Text) -> Text {
   var dot = -1;
   var slash = -1;
@@ -1157,6 +1174,7 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
   }
   if not no_predefs { integer_macros(macros, spec::target_macos(target), code_bits, short_wchar); }
   var arm_fixed = 0;
+  let arm_crc = not spec::target_x64(target) and arm_crc_enabled(arm_target, spec::target_macos(target));
   if arm_linux {
     for name in reserved_regs {
       let r = arm_asm::register(name);
@@ -1361,6 +1379,7 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
       env.ms_bitfields = ms_bitfields;
       env.code_bits = code_bits;
       env.arm_linux = arm_linux;
+      env.arm_crc = arm_crc;
       if debug_level != 0 and code_bits >= 32 and (is_x64 or arm_linux) {
         env.debug_level = debug_level;
         env.debug_source = inp;

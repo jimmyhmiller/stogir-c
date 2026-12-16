@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 
+import check_crc
 import check_interposition
 import check_sibling_calls
 
@@ -2376,6 +2377,14 @@ def test_o3_controls():
     return True, "PASS O3 loop, SLP, load combining and recursive call controls"
 
 
+def test_table_crc():
+    try:
+        check_crc.check(STOGIR_CC, CLANG, ENV)
+    except (ValueError, subprocess.SubprocessError) as exc:
+        return False, f"FAIL CRC table recognition\n{exc}"
+    return True, "PASS CRC table contents, CPU features, slices and seeded updates"
+
+
 def test_immediates():
     """Call generated functions from a separately compiled Clang driver.
 
@@ -2569,7 +2578,7 @@ def main():
             test_unsigned_division, test_narrow_arithmetic, test_rotates, test_membership,
             test_x86_kernel_flags, test_kernel_masks, test_kernel_index, test_kernel_branches,
             test_trace_pc, test_fortify, test_stdin_deps, test_make_deps, test_debug_info, test_fenv, test_fp_contract, test_immediates, test_o3_controls,
-            test_external_names, test_constexpr, test_errors,
+            test_table_crc, test_external_names, test_constexpr, test_errors,
         ):
             ok, msg = extra()
             print(msg)

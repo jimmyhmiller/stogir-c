@@ -689,6 +689,10 @@
   (set! (.fp-contract (.ta (get-unit h))) true)
   0)
 
+(defn arm-crc [(h i64)] (-> void)
+  (set! (.arm-crc (.ta (get-unit h))) true)
+  0)
+
 (defn no-loop-simd [(h i64)] (-> void)
   (set! (.no-loop-simd (.ta (get-unit h))) true)
   0)
