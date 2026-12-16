@@ -2068,8 +2068,9 @@ fn expansion_plan(lo: Lowerer, s: Stmt, outer: i64, value: i64, depth: i64,
         Some(EBin(op, _, rhs, _, _)) if op == BIN_LT => {
           let end = small_operand(rhs);
           match end {
-            EInt(n, t, _) if fits_small_range(t) => n
-            _ => inline_bound(lo, end)
+            EVar(_, _, _, _, _, _, _) => inline_bound(lo, end)
+            _ if fits_small_range(expr_ty(end)) => constant_count(lo, end)
+            _ => -1
           }
         }
         _ => return -1
@@ -2106,11 +2107,11 @@ fn expansion_plan(lo: Lowerer, s: Stmt, outer: i64, value: i64, depth: i64,
       }
       return room;
     }
-    SExpr(e, _) => { if not unroll_expr(e, Some(lo.fn_defs)) { return -1; } }
+    SExpr(e, _) => { if not unroll_expr(e, Some(lo.tu)) { return -1; } }
     SIf(_, _, _, _) => { if not is_simple_unroll_body(s) { return -1; } }
     SLocalInit(id, t, items, true, _) => {
       if lo.taken[id] or lo.local_is_vla[id] or is_aggregate_ty(t) or is_volatile_ty(t)
-          or is_atomic_object_ty(t) or len(items) != 1 or not unroll_expr(items[0].expr, Some(lo.fn_defs)) { return -1; }
+          or is_atomic_object_ty(t) or len(items) != 1 or not unroll_expr(items[0].expr, Some(lo.tu)) { return -1; }
     }
     SEmpty(_) => return left - 1
     _ => return -1
@@ -6096,21 +6097,21 @@ fn try_byte_load(lo: Lowerer, lhs: Expr, rhs: Expr, ty: CType) -> i64 {
   if sign { field_result(lo, TyInt, 8 * n, v) } else { extend_int_val(lo, v, ty) }
 }
 
-// Recognize constant shift counts such as sizeof(x)*8 - 13. Limit
-// folding to integer arithmetic so dropping a count drops no reads.
-fn rotate_constant(e: Expr) -> bool {
+// Shift counts and short trip counts can be arithmetic expressions
+// involving sizeof. Limit folding so dropping a count drops no reads.
+fn count_expression(e: Expr) -> bool {
   match e {
     EInt(_, _, _) => true
-    ECast(x, t, _) => is_integer(t) and rotate_constant(x)
-    EUnary(_, x, _, _) => rotate_constant(x)
-    EBin(_, x, y, _, _) => rotate_constant(x) and rotate_constant(y)
+    ECast(x, t, _) => is_integer(t) and count_expression(x)
+    EUnary(_, x, _, _) => count_expression(x)
+    EBin(_, x, y, _, _) => count_expression(x) and count_expression(y)
     _ => false
   }
 }
 
-fn rotate_count(lo: Lowerer, e: Expr) -> i64 {
+fn constant_count(lo: Lowerer, e: Expr) -> i64 {
   match e { EInt(n, _, _) => return n, _ => {} }
-  if not rotate_constant(e) { return -1; }
+  if not count_expression(e) { return -1; }
   let n = kconst::eval_const(lo.env, e);
   if n.ok and not n.is_addr and not n.is_float { n.iv } else { -1 }
 }
@@ -6131,14 +6132,14 @@ fn count_bits(e: Expr) -> Expr {
 fn unmask_count(lo: Lowerer, e: Expr, w: i64) -> Expr {
   let v = count_bits(e);
   match v {
-    EBin(op, a, b, _, _) if op == BIN_BAND and rotate_count(lo, b) == w-1 => count_bits(a)
+    EBin(op, a, b, _, _) if op == BIN_BAND and constant_count(lo, b) == w-1 => count_bits(a)
     _ => v
   }
 }
 
 fn complementary_count(lo: Lowerer, a: Expr, b: Expr, w: i64) -> bool {
   match unmask_count(lo, b, w) {
-    EBin(op, width, n, _, _) if op == BIN_SUB and rotate_count(lo, width) == w =>
+    EBin(op, width, n, _, _) if op == BIN_SUB and constant_count(lo, width) == w =>
       same_repeatable(lo, unmask_count(lo, a, w), unmask_count(lo, n, w), 0)
     EUnary(op, n, _, _) if op == UN_NEG =>
       same_repeatable(lo, unmask_count(lo, a, w), unmask_count(lo, n, w), 0)
@@ -6157,8 +6158,8 @@ fn try_lower_rotate(lo: Lowerer, lhs: Expr, rhs: Expr, ty: CType) -> i64 {
         if not is_unsigned_int(unqual(t)) or not is_unsigned_int(unqual(r)) or
             type_size(lo.env, t) * 8 != w or type_size(lo.env, r) * 8 != w or
             not same_repeatable(lo, x, y, 0) { return -1; }
-        let k = rotate_count(lo, a);
-        if not ((k > 0 and k < w and rotate_count(lo, b) == w-k)
+        let k = constant_count(lo, a);
+        if not ((k > 0 and k < w and constant_count(lo, b) == w-k)
                 or complementary_count(lo, a, b, w) or complementary_count(lo, b, a, w)) { return -1; }
         let xv = lower_expr(lo, x);
         let count = unmask_count(lo, a, w);

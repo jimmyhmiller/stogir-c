@@ -227,10 +227,10 @@ fn stmt_cost(s: Stmt) -> i64 {
 
 fn is_pure_unroll_expr(e: Expr) -> bool { unroll_expr(e, None) }
 
-// Expansion can include a scalar math intrinsic, even when nested in
-// the RHS of an assignment. Never duplicate a call to another inline
-// tree, a statement expression or a hidden control transfer.
-fn unroll_expr(e: Expr, expansion: Option[Map[Text, FuncDef]]) -> bool {
+// A bounded expansion can include math intrinsics and short, mandatory
+// vector wrappers. Charge their expansion through body_cost. Reject
+// statement expressions and hidden control transfers in the arguments.
+fn unroll_expr(e: Expr, expansion: Option[TransUnit]) -> bool {
   match e {
     EInt(_, _, _) | EFloat(_, _, _, _) | EStr(_, _, _, _) | EVar(_, _, _, _, _, _, _) | EZero(_, _) => true
     EUnary(_, x, _, _) | ECast(x, _, _) | EAddr(x, _, _) | EDeref(x, _, _) | EIncDec(x, _, _, _, _) => unroll_expr(x, expansion)
@@ -239,9 +239,21 @@ fn unroll_expr(e: Expr, expansion: Option[Map[Text, FuncDef]]) -> bool {
     EMember(b, _, _, _, _, _, _, _, _, _) => unroll_expr(b, expansion)
     ECall(EVar(name, _, true, true, _, _, _), args, _, _) if len(args) == 1 and (name == "sqrt" or name == "sqrtf") =>
       match expansion {
-        Some(defs) => not defs.has?(name) and is_pure_unroll_expr(args[0])
+        Some(tu) => not tu.fn_defs.has?(name) and is_pure_unroll_expr(args[0])
         None => false
       }
+    ECall(EVar(name, _, true, true, _, _, _), args, t, _) if is_vector_ty(t) => {
+      let tu = match expansion { Some(x) => x, None => return false };
+      let f = match tu.fn_defs.find(name) { Some(def) => def, None => return false };
+      if not force_inline(tu, f) or f.returns_twice or inline_cost(tu, f) > INLINE_FREQUENT_LIMIT { return false; }
+      for arg in args { if not unroll_expr(arg, expansion) { return false; } }
+      true
+    }
+    EBuiltin(op, args, _, _) if op == BI_PSHUFD or op == BI_PMULUDQ or op == BI_PSLLQI or op == BI_PSRLQI => {
+      match expansion { None => return false, Some(_) => {} }
+      for arg in args { if not unroll_expr(arg, expansion) { return false; } }
+      true
+    }
     EBuiltin(12, args, _, _) if len(args) == 1 =>
       match expansion { Some(_) => is_pure_unroll_expr(args[0]), None => false }
     _ => false
