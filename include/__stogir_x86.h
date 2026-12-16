@@ -15,7 +15,7 @@ typedef __STOGIR_VEC(unsigned int, 16) __stogir_u32;
 typedef __STOGIR_VEC(unsigned long long, 16) __stogir_u64;
 
 // Keep operations with a vector expression in the normal optimizer.
-// Instructions with special lane or rounding semantics use GNU assembly.
+// Use GNU assembly for instructions without a corresponding builtin.
 #define __STOGIR_BIN(T, name, op) \
     __STOGIR_INTRIN T name(T __a, T __b) { \
         __asm__(op " %1,%0" : "+x"(__a) : "x"(__b)); \

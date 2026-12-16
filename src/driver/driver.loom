@@ -1266,6 +1266,7 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
     c90: c90,
     stdc_version: stdc_version,
     code_bits: code_bits,
+    no_sse: no_sse,
     char_signed: char_signed,
     prefix_maps: prefix_maps,
     target: target,

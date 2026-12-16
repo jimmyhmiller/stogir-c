@@ -5471,6 +5471,13 @@ fn try_parse_builtin(p: Parser) -> Option[Expr] {
     let op = if w == "__builtin_frame_address" { BI_FRAME_ADDR } else { BI_RETURN_ADDR };
     return Some(EBuiltin(op, [lvl], TyPtr(TyVoid), ln));
   }
+  if (w == "__builtin_ia32_cvtss2si" or w == "__builtin_ia32_cvttss2si") and p.env.is_x64 and p.env.code_bits == 64 {
+    if p.env.no_sse { p_err(p, t, "scalar SSE conversion requires SSE"); }
+    adv(p); expect(p, "(");
+    let x = parse_assign_expr(p); expect(p, ")");
+    let op = if w == "__builtin_ia32_cvtss2si" { BI_CVTSS2SI } else { BI_CVTTSS2SI };
+    return Some(EBuiltin(op, [convert_argument(p, t, x, TyVector(TyFloat, 16))], TyInt, ln));
+  }
   if w == "__builtin_neon_vcvtns_s32_f32" and not p.env.is_x64 {
     adv(p); expect(p, "(");
     let x = parse_assign_expr(p); expect(p, ")");

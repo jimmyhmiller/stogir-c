@@ -96,6 +96,8 @@ const BI_PREFETCH: i64 = 43;
 const BI_ISGREATER: i64 = 44;
 const BI_ISGREATEREQUAL: i64 = 45;
 const BI_FCVTNS32: i64 = 46;
+const BI_CVTSS2SI: i64 = 47;
+const BI_CVTTSS2SI: i64 = 48;
 
 // Storage class / linkage flags
 const SC_NONE: i64 = 0;
