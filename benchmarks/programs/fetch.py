@@ -23,6 +23,9 @@ ARCHIVES = (
      "ea88c9859f58d4831784b2523a7cde7b4706b7024d8605a7adeae0867bcef240"),
 )
 
+GZIP = ("gzip", "https://ftp.gnu.org/gnu/gzip/gzip-1.15.tar.gz",
+        "545886cf57fa88a65e967fbf705903d7fcb2567c82c7342493e82e8d7b1a210b")
+
 
 def download(path, url, expected):
     print(f"Fetching {url}", flush=True)
@@ -36,14 +39,17 @@ def download(path, url, expected):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="destination, must not already exist")
-    dest = parser.parse_args().directory
+    parser.add_argument("--with-gzip", action="store_true", help="include GNU gzip for compare_gzip.py")
+    args = parser.parse_args()
+    dest = args.directory
     if dest.exists() or dest.is_symlink():
         parser.error(f"{dest} already exists")
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
         root = Path(tmp) / "sources"
         root.mkdir()
-        for name, url, digest in ARCHIVES:
+        archives = (*ARCHIVES, GZIP) if args.with_gzip else ARCHIVES
+        for name, url, digest in archives:
             archive = Path(tmp) / name
             download(archive, url, digest)
             unpack = Path(tmp) / "unpack"

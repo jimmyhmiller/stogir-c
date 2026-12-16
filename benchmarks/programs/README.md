@@ -74,6 +74,31 @@ checked outputs. A changed object between builds of one mode or a
 different program result aborts the run. Finished cases are saved as
 the comparison progresses.
 
+## GNU gzip
+
+The separate gzip comparison requires a POSIX shell, make and ar. Use
+a fresh source directory to include GNU gzip 1.15 in the download.
+
+```sh
+python3 benchmarks/programs/fetch.py --with-gzip out/o3-with-gzip
+python3 tools/compare_gzip.py --sources out/o3-with-gzip \
+    --builds 3 --repeat 6 --json out/o3-results/gzip.json
+```
+
+All modes use one Clang-configured build tree, the gnulib fallback headers
+for stdckdint.h and stdcountof.h, and portable C CRC code with the optional
+x86 PCLMUL implementation disabled. Each compiler rebuilds every C object
+in the executable and its two archives under the same configuration.
+Preparation, archiving and linking are outside the compile timer.
+
+The inputs are SQLite's sqlite3.c, QuickJS's quickjs.c and the same 16 MiB
+of seeded text used by bzip2. Each run reads a file and writes the result
+to a pipe. Compression at levels 1, 6 and 9 must reproduce the Clang O3
+stream byte for byte. Python independently decompresses that reference.
+Decode uses the Clang level 9 stream and must reproduce the original file.
+Use e.g. `--case sqlite.9 --case quickjs.decode` to select cases.
+The `--counters` and `--previous-o3` options work as above.
+
 The smaller suite combines seven microbenchmarks and 54 variants from
 [benchmarks/small](../small). Each small variant shares a Clang-built
 driver across all modes. It needs no external source downloads.
