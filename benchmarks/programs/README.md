@@ -104,8 +104,9 @@ done
   change one input between calls.
 - [calls](../small/calls.c) computes the same dot product three ways.
   The first two wrappers supply a known callback or mode. The third
-  receives its mode from the separate driver. The general definitions
-  have hidden visibility so both compilers can bind to them on ELF.
+  receives its mode from the separate driver. A fourth case cycles
+  through seven operations. The general definitions have hidden
+  visibility so both compilers can bind to them on ELF.
 
 Use separate summaries for these kernels and for the applications.
 A reduction can dominate a kernel and occupy a small part of an application.

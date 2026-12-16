@@ -71,7 +71,11 @@ int main(void)
     }
     for (U i = 0; i < COUNT; ++i) {
         a[i % N] = h;
+#ifdef MIXED
+        h = run(a, b, N, h, i % 7) * 31 + 5;
+#else
         h = run(a, b, N, h, 0) * 31 + 5;
+#endif
     }
     printf("%u\n", h);
     return 0;
