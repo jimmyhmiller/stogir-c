@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import platform
 import random
+import re
 import shutil
 import struct
 import subprocess
@@ -41,6 +42,11 @@ from user_counters import parse_counters
 
 CC = os.getenv("STOGIR_CC", STOGIR_CC)
 CLANG = os.getenv("CLANG", "clang")
+
+
+def inline_env():
+    """The environment without other limits on inlining."""
+    return {k: v for k, v in os.environ.items() if not k.startswith(("DECLARATIVE_SMALL", "DECLARATIVE_ONCE"))}
 
 
 class Analysis(unittest.TestCase):
@@ -475,30 +481,29 @@ int main(void) {
             unsigned second(unsigned x) {return step(fixed(x));}
         """)
         cmd = [CC, "-O2", "-fPIC", "-S", self.src, "-o", "-"]
-        env = {k: v for k, v in os.environ.items() if not k.startswith("STOGIR_INLINE_")}
+        env = inline_env()
         base = run(cmd, env=env)
-        trace = dict(env, STOGIR_INLINE_TRACE="1", STOGIR_INLINE_CALLER="first",
-                     STOGIR_INLINE_FOR="step")
-        p = subprocess.run(cmd, env=trace, capture_output=True, check=True)
+        p = subprocess.run(cmd, env=dict(env, DECLARATIVE_CALLS="1"), capture_output=True, check=True)
         self.assertEqual(p.stdout, base)
-        self.assertEqual(p.stderr.splitlines(), [b"stogir-inline first 1 step 2 3 80 80 inline"])
-        trial = run(cmd, env=dict(trace, STOGIR_INLINE_LIMIT="0"))
+        self.assertIn(b"first calls step: size ", p.stderr)
+        trial = run(cmd, env=dict(env, DECLARATIVE_SMALL="0", DECLARATIVE_SMALL_IN="first",
+                                  DECLARATIVE_SMALL_OF="step"))
         self.assertNotIn("step", functions(base))
         self.assertIn("step", functions(trial))
         variants, unused = common_helpers({"base": base, "trial": trial}, "first")
         self.assertEqual(unused, {"base": ["step"], "trial": []})
         self.assertEqual(functions(variants["base"])["second"], functions(variants["trial"])["second"])
         for limit in ("0", "4096"):
-            blocks = functions(run(cmd, env=dict(env, STOGIR_INLINE_LIMIT=limit)))
+            blocks = functions(run(cmd, env=dict(env, DECLARATIVE_SMALL=limit)))
             self.assertNotIn("must", blocks)
             self.assertIn("fixed", blocks)
-        for invalid in ("-1", "4097", "a"):
-            with self.assertRaisesRegex(ValueError, "STOGIR_INLINE_LIMIT"):
-                run(cmd, env=dict(env, STOGIR_INLINE_LIMIT=invalid))
+        with self.assertRaisesRegex(ValueError, "DECLARATIVE_SMALL"):
+            run(cmd, env=dict(env, DECLARATIVE_SMALL="a"))
 
     def test_frequent_decision_tree(self):
-        # The normal budget is 32. Extra room for short alternatives
-        # must not also admit calls, loops, global stores or long paths.
+        # i386 is inlined by the C front end, with a normal budget of 32.
+        # Extra room for short alternatives must not also admit calls,
+        # loops, global stores or long paths.
         inputs = {
             "lookup": ("", 5),
             "calls": ("x = query(x);", 5),
@@ -520,11 +525,9 @@ int main(void) {
             sites = f"x = {name}(x); " * 5
             source.append(f"unsigned use_{name}(unsigned x) {{ {sites} return x; }}")
         self.src.write_text("\n".join(source))
-        cmd = [CC, "-O2", "-S", self.src, "-o", "-"]
-        env = {k: v for k, v in os.environ.items() if not k.startswith("STOGIR_INLINE_")}
-        self.assertEqual(functions(run(cmd, env=env)).keys() & inputs.keys(), inputs.keys() - {"lookup"})
-        env.update(STOGIR_INLINE_LIMIT="32", STOGIR_INLINE_FOR="lookup")
-        self.assertIn("lookup", functions(run(cmd, env=env)))
+        cmd = [CC, "-m32", "-O2", "-S", self.src, "-o", "-"]
+        kept = {m.decode() for m in re.findall(rb"^\.type (\w+),@function$", run(cmd), re.M)}
+        self.assertEqual(kept & inputs.keys(), inputs.keys() - {"lookup"})
 
     def test_large_single_use(self):
         probe = Path(__file__).with_name("probe_inlining.py")
@@ -549,15 +552,12 @@ int main(void) {
             unsigned cold(unsigned x) { return helper(x); }
         """)
         cmd = [CC, "-O2", "-fPIC", "-fstack-protector-strong", "-S", self.src, "-o", "-"]
-        env = {k: v for k, v in os.environ.items() if not k.startswith("STOGIR_INLINE_")}
-        base = functions(run(cmd, env=env))
-        self.assertIn(b"__stack_chk_fail", base["helper"])
-        self.assertNotIn(b"__stack_chk_fail", base["hot"])
-        env.update(STOGIR_INLINE_CALLER="hot", STOGIR_INLINE_FOR="helper", STOGIR_INLINE_LIMIT="128")
-        trial = functions(run(cmd, env=env))
-        self.assertIn(b"__stack_chk_fail", trial["hot"])
-        self.assertIn(b"touch", trial["hot"])
-        self.assertEqual(trial["cold"], base["cold"])
+        # A function with a guard keeps its own frame, whatever the limit.
+        for limit in ("0", "4096"):
+            blocks = functions(run(cmd, env=dict(inline_env(), DECLARATIVE_SMALL=limit)))
+            self.assertIn(b"__stack_chk_fail", blocks["helper"])
+            for caller in ("hot", "cold"):
+                self.assertNotIn(b"__stack_chk_fail", blocks[caller])
 
     def test_inline_comparison(self):
         self.src.with_suffix(".h").touch()
@@ -577,7 +577,7 @@ int main(void) {
              "--cc", CC, "--clang", CLANG, "--sqlite", self.src, "--speedtest", driver,
              "--function", "hot", "--inline", "local=0", "--layouts", "2",
              "--repeat", "1", "--json", out],
-            env=dict(os.environ, STOGIR_INLINE_LIMIT="0"))
+            env=dict(os.environ, DECLARATIVE_SMALL="0"))
         report = json.loads(out.read_text())
         self.assertEqual(report["verification"], "2 1b")
         self.assertEqual(report["variants"]["base"]["extra_definitions"], ["local"])

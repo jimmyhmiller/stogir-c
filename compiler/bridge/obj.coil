@@ -51,6 +51,11 @@
     (for [i (range 0 (len bs))] (buf/emit8! b (get bs i)))
     (buf/emit8! b (: 0 u8))))
 
+;; A branch within a function that was marked for an assembler, which might put
+;; instructions in between. Where no assembler is used there is nothing to fill
+;; in: the code has its distance already.
+(defn settled? [(kind i64)] (-> bool) (= kind asm/R-LOCAL32))
+
 (defn write-bytes! [(path String) (b (ptr buf/Buf))] (-> bool)
   (let [sl (buf/as-slice b)]
     (match (fs/write-file (malloc-allocator) path sl)
@@ -144,7 +149,7 @@
           (for [i (range 0 (len (.relocs a)))]
             (let [r (get (.relocs a) i)
                   ord (get sect-ord (.sect r))]
-              (when (> ord 0)
+              (when (and (> ord 0) (not (settled? (cast i64 (.kind r)))))
                 (let [k (- ord 1)
                       rb (elem (mut sec-relocs) k)
                       db (elem (mut sec-data) k)
@@ -174,7 +179,7 @@
                                     (= kind asm/R-GOT-PAGE21) (: 5 u32)
                                     (= kind asm/R-GOT-PAGEOFF12) (: 6 u32)
                                     (= kind asm/R-ABS64) (: 0 u32)
-                                    :else (: 0 u32))
+                                    :else (panic "unsupported AArch64 Mach-O relocation"))
                         word (| (cast u32 sym-i)
                                 (| (<< pcrel 24)
                                    (| (<< rlen 25)
@@ -432,7 +437,7 @@
         (for [i (range 0 (len (.relocs a)))]
           (let [r (get (.relocs a) i)
                 s (.sect r)]
-            (when (and (>= s 0) (< s asm/SEC-COUNT))
+            (when (and (and (>= s 0) (< s asm/SEC-COUNT)) (not (settled? (cast i64 (.kind r)))))
               (let [rb (elem (mut rela-bufs) s)
                     sym-i (get sym-map (cast i64 (.sym r)))
                     kind (cast i64 (.kind r))
@@ -443,7 +448,7 @@
                                 (= kind asm/R-GOTPCREL32) (: 9 u64)
                                 (= kind asm/R-ABS32) (: 10 u64)
                                 (= kind asm/R-ABS32S) (: 11 u64)
-                                :else (: 1 u64))
+                                :else (panic "unsupported x86-64 ELF relocation"))
                     addend (if (or (= kind asm/R-PCREL32) (or (= kind asm/R-PLT32) (= kind asm/R-GOTPCREL32)))
                                (- (.addend r) 4)
                                (.addend r))]

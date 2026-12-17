@@ -43,7 +43,7 @@ def experiment(p, compare):
     args.offsets = list(range(0, 64, 64 // args.layouts))
     # Never inherit experimental settings from the shell in a control build.
     for key in ("DECLARATIVE_OFF", "DECLARATIVE_OFF_AT", "DECLARATIVE_OFF_FOR",
-                "STOGIR_INLINE_FOR", "STOGIR_INLINE_CALLER", "STOGIR_INLINE_LIMIT", "STOGIR_INLINE_TRACE"):
+                "DECLARATIVE_SMALL", "DECLARATIVE_SMALL_IN", "DECLARATIVE_SMALL_OF", "DECLARATIVE_ONCE", "DECLARATIVE_CALLS"):
         os.environ.pop(key, None)
     os.environ["LC_ALL"] = "C"
     try:

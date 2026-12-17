@@ -86,6 +86,7 @@ record Lowerer {
   static_data: Map[Text, GlobalVar],
   readonly_data: Map[Text, GlobalVar],
   described_data: Map[Text, bool],
+  described: Map[i64, Described],   // by symbol; with -g only
   inline_args: Map[i64, Expr],
   nonnull: Map[i64, bool],
   ranges: limits::Scope,
@@ -127,8 +128,6 @@ record Lowerer {
   case_blocks: Map[i64, i64],
   // Inlining state
   inline_stack: List[Text],
-  inline_room: i64,       // shared across the entire inline tree
-  inline_reserve: i64,    // small inlined helpers in loops near the end of large functions
   inline_loop_depth: i64, // enclosing loops across inlined calls
   unroll_room: i64,       // additional expansion budget of the emitted function
   unswitch_room: i64,     // operation budget for moving decisions outside loops
@@ -154,13 +153,24 @@ fn cir_ty_of(t: CType) -> i64 {
   }
 }
 
+// The most instructions a function may come to and be put in place of its
+// calls by the backend for that alone, as it counts them once they are
+// simplified for the call. See EXPERIMENTS.md for what each costs and buys.
+const INLINE_SMALL_SIZE: i64 = 15;
+const INLINE_SMALL: i64 = 25;
+const INLINE_SMALL_O3: i64 = 60;
+
 fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: bool, direct_symbols: bool, kernel_model: bool, no_sse: bool, obj_path: Text) -> bool {
   // At -O1 let the backend promote locals, fold constants and
   // remove dead paths. Reserve automatic inlining and unrolling for -O2.
-  // With debug information each function is compiled as it is made, and its
-  // frame described before the next.
-  let whole = opt >= 2 and tu.env.code_bits == 64 and tu.env.debug_level == 0;
-  let u = be::unit_new(x64, tu.env.arm_linux, if opt == 1 { 2 } else { opt }, whole);
+  // It has the unit's functions as one module, so that it can inline them.
+  let u = be::unit_new(x64, tu.env.arm_linux, if opt == 1 { 2 } else { opt }, tu.env.backend_inlines);
+  if tu.env.backend_inlines {
+    // More of it buys speed for size, which is what -O3 is for.
+    let small = if tu.env.optimize_size { INLINE_SMALL_SIZE } else if opt >= 3 { INLINE_SMALL_O3 } else { INLINE_SMALL };
+    be::inline_limits(u, small, tu.env.inline_once);
+    if tu.env.debug_level != 0 { be::describe_module(u); }
+  }
   if direct_symbols { be::direct_symbols(u, kernel_model); }
   if tu.env.omit_frame { be::omit_frame_pointer(u); }
   if tu.env.fixed_registers != 0 { be::fixed_registers(u, tu.env.fixed_registers); }
@@ -232,6 +242,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
     static_data: static_data,
     readonly_data: readonly_data,
     described_data: Map[Text, bool](),
+    described: Map[i64, Described](),
     inline_args: Map[i64, Expr](),
     nonnull: Map[i64, bool](),
     ranges: limits::scope(limits::program(tu, fn_defs)),
@@ -244,7 +255,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
       apply_id: -1, pack_start: -1,
       label_table: None,
       used_statics: List[Text](),
-      references: 0, callers: List[CallSite](), direct_calls: 0, inline_cost: -1, inline_tree: false, loop_inputs: 0,
+      references: 0, callers: List[CallSite](), direct_calls: 0, inline_cost: -1, inline_tree: false, per_call: false,
       name: "", ty: TyVoid, ret_ty: TyVoid,
       params: List[LocalVar](), locals: List[LocalVar](),
       is_static: false, is_inline: false, is_gnu_inline: false, inline_only: false, has_ext_decl: false, is_variadic: false,
@@ -272,7 +283,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
     dispatch_block: -1,
     dispatch_slot: -1,
     case_blocks: Map[i64, i64](),
-    inline_stack: List[Text](), inline_room: 0, inline_reserve: 0, inline_loop_depth: 0, unroll_room: 0,
+    inline_stack: List[Text](), inline_loop_depth: 0, unroll_room: 0,
     unswitch_room: 0, in_unswitch: false,
     in_inline: false,
     inline_ret_slot: -1,
@@ -380,7 +391,12 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
       } else if let Some(g) = static_data.find(name) { offer_items(lo, offer, g.items); }
       continue;
     }
-    if not be::compile_reached(u) { break; }
+    let count = be::compile_reached(u);
+    if count == 0 { break; }
+    for i in 0..count {
+      let id = be::place_reached(u, i);
+      if let Some(d) = lo.described.find(id) { dwarf::capture(lo.assembly.debug, tu.env, u, d.def, id, d.slots); }
+    }
   }
 
   // On targets without native TLS support, emit one lookup helper per unit.
@@ -404,6 +420,12 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
   let ok = gas::emit(u, tu, lo.assembly, obj_path, text_only);
   be::unit_free(u);
   ok
+}
+
+// What a debugger is told of a function once the backend has compiled it.
+record Described {
+  def: FuncDef,
+  slots: List[i64],
 }
 
 // The functions and static data that what is lowered so far names.
@@ -449,13 +471,13 @@ fn offer_items(lo: Lowerer, o: Offer, items: List[InitItem]) {
 // Whether the backend may put the function in place of its calls. It must not
 // if the source says so, if another definition could be the one called, or if
 // the body has to stay in one copy or in a frame of its own.
-fn stays_called(lo: Lowerer, f: FuncDef, has_sites: bool) -> bool {
-  if has_sites or f.is_variadic or f.apply_id >= 0 or lo.protected_frame or not binds_locally(lo.tu, f) { return true; }
+fn stays_called(lo: Lowerer, f: FuncDef, has_asm: bool) -> bool {
+  if has_asm or f.is_variadic or f.apply_id >= 0 or lo.protected_frame or not binds_locally(lo.tu, f) { return true; }
   if let Some(a) = lo.tu.symbol_attrs.find(f.name) {
     if a.noinline or a.weak or a.keep_indirect or a.call_error != "" { return true; }
     if a.noreturn and not (a.always_inline or f.is_inline or f.is_static) { return true; }
   }
-  not lo.env.inline_functions and not force_inline(lo.tu, f)
+  (not lo.env.inline_functions or (lo.opt == 1 and not f.is_inline)) and not force_inline(lo.tu, f)
 }
 
 fn intern_bytes_const(lo: Lowerer, bytes: List[i64], align: i64) -> i64 {
@@ -712,6 +734,7 @@ fn emit_global(lo: Lowerer, g: GlobalVar) {
   }
   let bind = if g.is_static { 0 } else { 1 };
   let sym = be::sym_intern(lo.u, g.sym_name, bind);
+  if not g.is_static and preemptible(lo.tu, g.sym_name) { be::sym_replaceable(lo.u, sym); }
   let sz0 = storage_bytes(lo.env, g.sym_name, g.ty);
   var sz = if sz0 < 1 { 1 } else { sz0 };
   for it in g.items {
@@ -1071,6 +1094,13 @@ fn detect_tail_acc_op(lo: Lowerer, f: FuncDef, taken: List[bool]) -> i64 {
   found[0]
 }
 
+// Whether a loop that fills memory may become a call to memset: not when the
+// name means nothing special, nor in the unit that defines it, where the loop
+// may be what it is made of.
+fn fills_with_memset(lo: Lowerer) -> bool {
+  lo.env.library_builtins and not lo.env.disabled_builtins.has?("memset") and not lo.fn_defs.has?("memset")
+}
+
 fn retain_local_statics(lo: Lowerer, f: FuncDef) {
   for name in f.used_statics { lo.assembly.refs.push(name); }
 }
@@ -1127,6 +1157,13 @@ fn return_void(lo: Lowerer) { check_guard(lo); be::ret0(lo.u); }
 fn return_one(lo: Lowerer, v: i64) { check_guard(lo); be::ret1(lo.u, v); }
 fn return_many(lo: Lowerer, vs: List[i64]) { check_guard(lo); be::ret_many(lo.u, vs); }
 
+// A parameter on arrival. Keep the store available to a debugger. Other
+// frame objects remain eligible for promotion at -O1 and above.
+fn store_home(lo: Lowerer, slot: i64, v: i64, off: i64, bytes: i64) {
+  let at = be::store_mem(lo.u, slot, v, off, bytes, false);
+  if lo.env.debug_level >= 2 and lo.opt > 0 { be::show_store(lo.u, at); }
+}
+
 fn compile_func(lo: Lowerer, f: FuncDef) {
   retain_local_statics(lo, f);
   let u = lo.u;
@@ -1149,8 +1186,6 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
   lo.label_blocks = Map[Text, i64]();
   lo.case_blocks = Map[i64, i64]();
   lo.inline_stack = List[Text]();
-  lo.inline_room = if lo.env.aggressive { 2048 } else { 0 };
-  lo.inline_reserve = if lo.env.aggressive { 1024 } else { 0 };
   lo.inline_loop_depth = 0;
   lo.unroll_room = 2400;
   lo.unswitch_room = if lo.env.unswitch_loops and not f.returns_twice { 512 } else { 0 };
@@ -1167,10 +1202,11 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
   let bind = if f.is_static { 0 } else { 1 };
   let fsym = be::sym_intern(u, f.name, bind);
   let weak = match lo.tu.symbol_attrs.find(f.name) { Some(a) => a.weak, None => false };
-  let sites = len(lo.assembly.fragments) + len(lo.assembly.diagnostics);
+  let statements = lo.assembly.statements;
   be::func_begin(u, f.name);
   if lo.env.debug_level != 0 { be::set_location(u, dwarf::line(f.body)); }
   if f.returns_twice { be::func_mark_returns_twice(u); }
+  if not fills_with_memset(lo) { be::func_no_routines(u); }
 
   let entry = be::new_block(u);
   be::set_block(u, entry);
@@ -1267,9 +1303,6 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
   // 3. Incoming parameters per Apple AAPCS64 / SysV AMD64
   for pv in f.params {
     let slot = lo.local_slots[pv.id];
-    // Keep the initial parameter stores available to a debugger. Other
-    // frame objects remain eligible for promotion at -O1 and above.
-    let home = lo.env.debug_level >= 2 and lo.opt > 0;
     let pcls = abi_class(lo.env, param_abi_ty(lo.env, pv.ty));
     match pcls {
       AbiVoid => {}
@@ -1277,26 +1310,26 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
         let fl = if bytes < 8 { be::arg_flags_size(bytes, signed) } else { 0 };
         let v = be::arg(u, T_I64, false, fl);
         if lo.local_is_wide[pv.id] {
-          be::store_mem(u, slot, extend_int_val(lo, v, pv.ty), 0, 8, home);
+          store_home(lo, slot, extend_int_val(lo, v, pv.ty), 0, 8);
         } else {
-          be::store_mem(u, slot, v, 0, bytes, home);
+          store_home(lo, slot, v, 0, bytes);
         }
       }
       AbiFloat(bytes) => {
         let cty = if bytes == 16 { T_V128 } else if bytes <= 4 { T_F32 } else { T_F64 };
         let v = be::arg(u, cty, false, 0);
-        store_fp_slot(u, slot, v, 0, bytes, home);
+        store_home(lo, slot, if bytes == 2 { be::op1(u, OP_BITCAST, T_I64, v, 0, 0) } else { v }, 0, bytes);
       }
       AbiWide => {
         let v = be::arg(u, T_I128, false, 0);
-        be::store_mem(u, slot, v, 0, 16, home);
+        store_home(lo, slot, v, 0, 16);
       }
       AbiHfa(cnt, eb) => {
         let cty = if eb <= 4 { T_F32 } else if eb == 16 { T_V128 } else { T_F64 };
         for i in 0..cnt {
           let fl = if i == 0 and cnt > 1 { (cnt - 1) << 16 } else { 0 };
           let v = be::arg(u, cty, false, fl);
-          store_fp_slot(u, slot, v, i * eb, eb, home);
+          store_home(lo, slot, if eb == 2 { be::op1(u, OP_BITCAST, T_I64, v, 0, 0) } else { v }, i * eb, eb);
         }
       }
       AbiWord(sz) => {
@@ -1450,13 +1483,15 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
   }
   if weak { be::sym_weak(u, fsym); }
   if not binds_locally(lo.tu, f) { be::sym_interposable(u, fsym); }
+  if not f.is_static and preemptible(lo.tu, f.name) { be::sym_replaceable(u, fsym); }
   // An inline definition (C11 §6.7.4p7) is here only for its calls in this unit.
-  be::func_mark_inline(u, stays_called(lo, f, len(lo.assembly.fragments) + len(lo.assembly.diagnostics) != sites),
-                       force_inline(lo.tu, f), f.is_static or f.inline_only);
-  if lo.env.debug_level != 0 {
+  be::func_mark_inline(u, stays_called(lo, f, lo.assembly.statements != statements),
+                       force_inline(lo.tu, f), only_called(f) or f.inline_only);
+  if lo.env.debug_level != 0 and not lo.env.backend_inlines {
     be::func_debug_compile(u, fsym);
     dwarf::capture(lo.assembly.debug, lo.env, u, f, fsym, lo.local_slots);
   } else {
+    if lo.env.debug_level != 0 { lo.described.put(fsym, Described { def: f, slots: lo.local_slots }); }
     be::func_compile(u, fsym);
   }
 }
@@ -2422,8 +2457,7 @@ fn word_shortcut(lo: Lowerer, p: vec::Plan, lanes: i64, ok: i64, start: i64, lim
   // A library fill covers the entire remaining range, including the
   // last partial vector. Avoid calling a user definition recursively.
   let fill = op == 0 and k >= 0 and k == (k & 255) * 16843009
-    and lo.env.library_builtins and not lo.env.disabled_builtins.has?("memset")
-    and not lo.fn_defs.has?("memset");
+    and fills_with_memset(lo);
   if op == 0 {
     if not fill and vec::stream(p.expression, p.index, lo.taken) != p.dest { return ScalarLoop; }
   } else if not zero {
@@ -6936,74 +6970,6 @@ fn inline_object(lo: Lowerer, size: i64, align: i64) -> i64 {
   else { be::op2(u, OP_ADD, T_I64, lo.inline_scratch, be::iconst(u, off), 0, 0) }
 }
 
-// Spend the full site allowance when we can resolve a decision in
-// the callee's loop. Leave frequently copied routines and deep chains
-// to the ordinary policy. The caller still pays the whole estimated
-// cost, and inline_at still checks visibility, frame and recursion.
-fn specialize_loop(lo: Lowerer, f: FuncDef, args: List[Expr], score: i64) -> bool {
-  if not f.has_body or f.direct_calls > 8 or len(lo.inline_stack) > 2 or len(args) != len(f.params)
-     or f.pack_start >= 0 or not lo.env.inline_functions { return false; }
-  let cost = inline_cost(lo.tu, f);
-  if cost <= INLINE_PUBLIC_LIMIT + score or cost > INLINE_SITE_LIMIT or cost > lo.inline_room
-      or f.loop_inputs == 0 { return false; }
-  for i in 0..len(args) {
-    let p = f.params[i];
-    if p.id < 0 or p.id >= 63 or (f.loop_inputs & (1 << p.id)) == 0
-        or is_volatile_ty(p.ty) or is_atomic_object_ty(p.ty) { continue; }
-    // A wrapper may already have bound the argument at the outer site.
-    var x = substitute_args(lo, args[i]);
-    loop {
-      match x {
-        ECast(inner, _, _) | EAddr(inner, _, _) => { x = inner; }
-        EInt(_, _, _) | EVar(_, _, true, true, false, _, _) => {
-          if not limits::writes(lo.ranges.program, f)[p.id] { return true; }
-          break;
-        }
-        _ => break
-      }
-    }
-  }
-  false
-}
-
-// Value specializing a call without walking the callee at each
-// site. Loop depth survives inlining a wrapper. Literal arguments can
-// remove tests and exposing a function designator can remove a second
-// call. Discount heavily duplicated or deep sites.
-fn inline_bonus(lo: Lowerer, f: FuncDef, args: List[Expr]) -> i64 {
-  let loops = lo.inline_loop_depth + len(lo.cont_stack);
-  var score = if loops > 1 { 64 } else if loops == 1 { 48 } else { 0 };
-  var constants = 0;
-  for arg in args {
-    var x = arg;
-    loop {
-      match x {
-        ECast(inner, _, _) | EAddr(inner, _, _) => { x = inner; }
-        EVar(_, _, true, true, false, _, _) => { constants += 48; break; }
-        EVar(_, id, false, false, false, _, _) if lo.inline_args.has?(id) => { constants += 16; break; }
-        EInt(_, _, _) | EFloat(_, _, _, _) | EStr(_, _, _, _) | EZero(_, _) => { constants += 16; break; }
-        _ => break
-      }
-    }
-    if constants >= 64 { break; }
-  }
-  score += if constants > 64 { 64 } else { constants };
-  if constants > 0 and specialize_loop(lo, f, args, score) { return INLINE_SITE_LIMIT; }
-  if f.direct_calls > 8 { score = score / 2; }
-  if len(lo.inline_stack) > 2 { score = score / 2; }
-  score
-}
-
-// The accumulator transform already closes the tail edge with a loop.
-// Expose base cases on the other edge of a small recursive expression.
-// Cap the depth even for a mandatory inline and never follow a cycle
-// through another function.
-fn peel_recursive(lo: Lowerer, f: FuncDef) -> bool {
-  if lo.tail_acc_op == 0 or len(lo.inline_stack) > 2 or len(f.locals) != len(f.params) { return false; }
-  for name in lo.inline_stack { if f.name != name { return false; } }
-  len(f.addr_labels) == 0 and inline_cost(lo.tu, f) <= 40
-}
-
 fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType, pass_through: bool) -> i64 {
   let fname = match callee {
     EVar(name, id, true, true, false, _, _) if id != -2 => name
@@ -7018,23 +6984,7 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType, p
   };
   let trivial = trivial_call(lo, f, args);
   if trivial != -1 { retain_local_statics(lo, f); return trivial; }
-  let bonus = if lo.inline_room > 0 { inline_bonus(lo, f, args) } else { 0 };
-  let peel = lo.inline_room > 0 and peel_recursive(lo, f);
-  // A large dispatch loop may exhaust the shared budget in the first
-  // few arms. Reserve room for small inline helpers in later arms. In
-  // particular, a pair of word-sized fields can stay in registers when
-  // the call returning the record goes away.
-  let reserve = lo.inline_room < 16 and lo.inline_reserve > 0 and f.is_inline
-                and (lo.inline_loop_depth > 0 or len(lo.cont_stack) > 0);
-  let room = if not reserve { lo.inline_room } else if lo.inline_reserve < 16 { lo.inline_reserve } else { 16 };
-  if not inline_at(lo.tu, lo.fn_defs, lo.inline_stack, f, len(args), bonus, room, peel) { return -1; }
-  if room > 0 and not force_inline(lo.tu, f) and not one_copy(lo.fn_defs, lo.inline_stack, f) {
-    // Charge growth after allowing for the removed call and moves.
-    let cost = inline_cost(lo.tu, f);
-    if reserve {
-      if cost > 5 and cost <= room { lo.inline_reserve -= cost - 5; }
-    } else if cost > 5 { lo.inline_room -= cost - 5; }
-  }
+  if not can_inline_func(lo.tu, lo.fn_defs, lo.inline_stack, f, len(args)) { return -1; }
   retain_local_statics(lo, f);
 
   let u = lo.u;
@@ -8369,6 +8319,7 @@ fn lower_asm(lo: Lowerer, a: InlineAsm, fallthrough: Text) {
   let state = lo.assembly;
   let id = state.count;
   state.count += 1;
+  state.statements += 1;
   let constants = List[kconst::ConstVal]();
   for i in 0..len(a.args) {
     let arg = substitute_args(lo, a.args[i]);

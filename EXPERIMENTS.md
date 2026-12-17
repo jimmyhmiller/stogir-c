@@ -401,7 +401,42 @@ integer loop took 0.883× Clang's CPU time with computed goto and
 1.124× and 1.123×. These comparisons include any layout changes
 caused by recompiling the VM.
 
+## What does the backend inline?
+
+On 64-bit targets the C front end hands Stogir the whole translation unit.
+Stogir simplifies each function, then decides at each call whether the
+callee, counted as it would be after simplifying it for that call, is small
+enough. A private function with one call and no other use may have up to
+2,000 instructions. The front end expands only what has to be expanded
+before the backend sees it: `always_inline` calls, argument packs, and
+functions whose meaning can depend on the call. The estimates described in
+the next section now decide for i386 only.
+
+These are the limits, in the backend's instructions, and what each did to
+`-O2` with the front end's inliner that came before. Run time is cycles on
+an Apple M2 Max. Each figure is the geometric mean of Lua, QuickJS,
+SQLite and bzip2 in both directions. The text column is SQLite.
+
+| Limit | Used at | Run cycles | Compile instructions | SQLite text |
+| ---: | --- | ---: | ---: | ---: |
+| 15 | `-Os` | 0.881 | 1.147 | 0.868 |
+| 25 | `-O2` | 0.872 | 1.222 | 1.023 |
+| 60 | `-O3` | 0.882 | 1.340 | 1.325 |
+
+At 60 these programs gain nothing over 25 and grow. CoreMark and zlib do
+gain: CoreMark ran in 0.525 of the old `-O2` cycles at `-O3` against 0.571
+at `-O2` (one run), and zlib in 0.864 against 1.004. That is why `-O3` keeps
+the larger limit. `DECLARATIVE_SMALL=N` tries another one.
+
+With the probe below, a helper called from two or more places stays
+out of line from 12 steps on, where Clang 21 stops at 42. Adding `inline`
+moves Clang's cutoff to 64 and does not move Stogir's, except at `-O1`,
+which inlines only such functions.
+
 ## Does the C inliner duplicate large bodies?
+
+The numbers in this section and the next were measured while the front end
+made these decisions for every target. It still does for i386.
 
 Run `python3 tools/probe_inlining.py --clang clang-20` on Linux x86-64.
 The probe builds and executes 320 helpers and their callers at `-O2`.
@@ -446,10 +481,7 @@ A private function with a single direct use can exceed the normal size
 budget, including along a chain of single-use wrappers. Taking its address,
 naming it in an alias or assembly, marking it `used`, or duplicating a
 caller can require another copy. The checks for recursion, calling
-conventions, dynamic allocation and frame growth still apply. The C
-bridge submits one function at a time to the backend. Module clients of
-the backend have separate controls for forbidden and requested inlining
-and a separate single-use budget.
+conventions, dynamic allocation and frame growth still apply.
 
 ### What if a small wrapper hides a large body?
 
@@ -457,8 +489,8 @@ A direct `always_inline` call used to cost only its arguments. In Linux
 7.3, `HUF_compress1X_usingCTable_internal` appeared nine times after
 inlining its callers. The two internal variants each looked like a
 one-operation wrapper, so each copy could bring in the whole forced
-compression loop. Setting `STOGIR_INLINE_FOR=HUF_compress1X_usingCTable_internal`
-and `STOGIR_INLINE_LIMIT=0` on the earlier compiler reduced the Kbuild
+compression loop. Keeping `HUF_compress1X_usingCTable_internal` out of
+line on the earlier compiler reduced the Kbuild
 object's `.text` from 174,597 to 39,077 bytes.
 
 The estimate now includes nested mandatory bodies. Small accessors and
@@ -804,8 +836,8 @@ in the hybrid. A single favorable placement would be weak evidence.
 Trace a single decision or compare budgets in one emitted function.
 
 ```sh
-STOGIR_INLINE_CALLER=sqlite3AtoF STOGIR_INLINE_FOR=dekkerMul2 \
-  STOGIR_INLINE_TRACE=1 out/bin/stogir-cc -O2 -fPIC -c "$sql" -o out/trace.o
+DECLARATIVE_CALLS=1 out/bin/stogir-cc -O2 -fPIC -c "$sql" -o out/trace.o \
+  2>&1 | grep '^sqlite3AtoF calls dekkerMul2'
 python3 tools/ablate_sqlite.py --clang clang-20 --cpu 3 \
   --sqlite "$sql" --speedtest "$driver" --function sqlite3AtoF --testset fp \
   --inline dekkerMul2=85 --inline sqlite3IsNaN=0 --perf --repeat 21 \
@@ -816,21 +848,19 @@ python3 tools/ablate_sqlite.py --clang clang-20 --cpu 3 \
   --testset main --perf --repeat 27 --json out/experiments/vm-inline.json
 ```
 
-The trace describes eligible discretionary calls. After `stogir-inline`
-each line records the emitted function, depth, callee, direct use count,
-estimated cost, default limit, effective limit and `inline` or `call`.
-For example, `sqlite3AtoF 1 dekkerMul2 12 85 32 32 call` means a direct
-call in the parser exceeded its ordinary budget. The cost estimate stops
-once it exceeds 4,096. A limit of -1 in the trace is the special case
-for private single-use bodies.
+The trace has a line for each call the backend looks at: the function
+being compiled, the callee, the callee's size, anything that rules it out
+or makes the call unlikely, and last its price at that call and the limit.
+A price above the limit leaves the call. These settings belong to the
+backend, so they do nothing for i386.
 
-`STOGIR_INLINE_LIMIT` takes 0 to 4,096. Zero disables discretionary
-expansion, including that single-use exception. Constant evaluation and
-dead code removal can still eliminate calls. The two optional name
-filters are exact matches. The caller filter names the outer function
-being compiled, including its nested expansions. A larger budget cannot
-override recursion checks, calling conventions, stack limits, weak
-binding or `noinline`. A smaller budget cannot turn off `always_inline`.
+`DECLARATIVE_SMALL` sets the limit. `DECLARATIVE_SMALL_IN` and
+`DECLARATIVE_SMALL_OF` narrow it to one function being compiled and to
+calls of one function; both are exact matches. For those calls it is the
+only limit, and zero leaves them all, including the single-use exception.
+The other calls keep the usual limits. A larger limit cannot override
+recursion checks, calling conventions, stack guards, weak binding or
+`noinline`. A smaller one cannot turn off `always_inline`.
 
 Each `--inline` setting gets an independent build. If a helper disappears
 in one build, the harness keeps its unused definition there too. It
@@ -840,7 +870,8 @@ and every text byte outside the caller's reserved space**. The comparison
 fails if another function changes or the shared data cannot be matched.
 Results include a checksum of the remaining linked text for each layout.
 
-On SQLite 3.47.2, four layouts and 21 rounds per layout, raising the
+The following was measured with the front end's inliner and its units. On
+SQLite 3.47.2, four layouts and 21 rounds per layout, raising the
 parser's budget for `dekkerMul2` to 85 removed 67.4 million instructions
 from `fp` and **added** 7.9 million cycles in that run. In the formatter,
 the same change removed 14.5 million instructions from `orm` with a

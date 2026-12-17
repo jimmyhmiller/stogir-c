@@ -298,7 +298,7 @@ def probe(args, source, directory, driver, *, confirm=False, controls=False):
     timings, objects = {}, {}
     clean = {k: v for k, v in os.environ.items()
              if k not in ("DECLARATIVE_OFF", "DECLARATIVE_OFF_AT", "DECLARATIVE_OFF_FOR",
-                          "STOGIR_INLINE_FOR", "STOGIR_INLINE_CALLER", "STOGIR_INLINE_LIMIT", "STOGIR_INLINE_TRACE")}
+                          "DECLARATIVE_SMALL", "DECLARATIVE_SMALL_IN", "DECLARATIVE_SMALL_OF", "DECLARATIVE_ONCE")}
     for name, cmd in flags.items():
         obj = objects[name] = directory / f"{name}.o"
         env = (dict(clean, DECLARATIVE_OFF=str(args.against_off), DECLARATIVE_OFF_FOR="kernel")

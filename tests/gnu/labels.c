@@ -1,5 +1,6 @@
-/* Each inline expansion owns its local labels. A static initializer
-   retains the identities in the original function. */
+/* A label's address is the same each time it is taken in one function.
+   In two copies of the function it may be, and need not be, the same. A
+   static initializer retains the identities in the original function. */
 static void *first, *second;
 
 static inline void remember(void **slot, int on)
@@ -53,9 +54,9 @@ int main(void)
     left(1);
     right(1);
     if (!first || !second) return 1;
-#ifdef __OPTIMIZE__
-    if (first == second) return 2;
-#endif
+    void *was = first;
+    left(1);
+    if (first != was) return 2;
     if (go(1) != 15 || go(0) != 24) return 3;
     if (fixed(0) != 3 || fixed(1) != 7) return 4;
     if (attributed(17) != 18) return 5;

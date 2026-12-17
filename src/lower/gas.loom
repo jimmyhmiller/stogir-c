@@ -15,12 +15,13 @@ record Assembly {
   // A string symbol needs a unique name but no assembler fragment.
   literal_count: i64,
   count: i64,
+  statements: i64,   // asm statements lowered so far; one may define labels, so none is copied
   failed: bool,
   tls: bool,
 }
 
 fn new_assembly() -> Assembly {
-  Assembly { debug: dwarf::new_info(), literals: Map[Text, i64](), diagnostics: Map[i64, Text](), refs: List[Text](), fragments: Map[i64, Text](), literal_count: 0, count: 0, tls: false, failed: false }
+  Assembly { debug: dwarf::new_info(), literals: Map[Text, i64](), diagnostics: Map[i64, Text](), refs: List[Text](), fragments: Map[i64, Text](), literal_count: 0, count: 0, statements: 0, tls: false, failed: false }
 }
 
 // Repeated lowering of the same string literal, including the copies of

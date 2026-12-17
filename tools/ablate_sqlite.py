@@ -90,8 +90,8 @@ def build(args, work, label, setting):
     env = os.environ.copy()
     if isinstance(setting, tuple):
         callee, limit = setting
-        env.update(STOGIR_INLINE_FOR=callee, STOGIR_INLINE_CALLER=args.function,
-                   STOGIR_INLINE_LIMIT=str(limit))
+        env.update(DECLARATIVE_SMALL_OF=callee, DECLARATIVE_SMALL_IN=args.function,
+                   DECLARATIVE_SMALL=str(limit))
         options = {"callee": callee, "limit": limit}
     else:
         env.update(DECLARATIVE_OFF=str(setting), DECLARATIVE_OFF_FOR=args.function)

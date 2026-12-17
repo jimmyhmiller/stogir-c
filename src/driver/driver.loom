@@ -305,24 +305,6 @@ fn compile_input(cfg: PpConfig, inp: Text, env: TypeEnv, obj_file: Text, deps: D
   if not write_deps(deps, inp, pr.deps) { return false; }
   if syntax_only { return true; }
 
-  let inline_limit = be::env_get("STOGIR_INLINE_LIMIT");
-  let trace = be::env_get("STOGIR_INLINE_TRACE") == "1";
-  if inline_limit != "" or trace {
-    var limit = -1;
-    if inline_limit != "" {
-      match guard_number(inline_limit, 0) {
-        Some(n) if n >= 0 and n <= 4096 => { limit = n; }
-        _ => {
-          be::write_stderr("stogir-cc: expected STOGIR_INLINE_LIMIT between 0 and 4096");
-          return false;
-        }
-      }
-    }
-    tu.inline_trial = Some(InlineTrial {
-      limit: limit, trace: trace, callee: be::env_get("STOGIR_INLINE_FOR"),
-      caller: be::env_get("STOGIR_INLINE_CALLER"),
-    });
-  }
   if not lower_unit(tu, is_x64, opt, default_vis, text_only, (is_x64 or tu.env.arm_linux) and (no_pic or kernel_model), kernel_model, no_sse, obj_file) {
     be::write_stderr("stogir-cc: failed to emit object {obj_file}");
     return false;
@@ -1411,7 +1393,10 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
       env.aggressive = opt >= 3 and code_bits == 64;
       env.inline_functions = opt > 0 and inline_functions and not no_inline;
       env.inline_once = inline_once;
+      env.backend_inlines = opt > 0 and code_bits == 64;
+      env.optimize_size = optimize_size;
       env.default_visibility = default_vis;
+      env.shared_object = (is_x64 or arm_linux) and code_bits == 64 and not (no_pic or pie or kernel_model);
       env.semantic_interposition = if interposition >= 0 { interposition == 1 }
         // Strong Mach-O definitions bind within the same image. Keep
         // the conservative policy at lower levels and for shared ELF.

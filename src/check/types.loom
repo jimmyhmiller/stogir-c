@@ -173,7 +173,11 @@ record TypeEnv {
   aggressive: bool,
   inline_functions: bool,
   inline_once: bool,
+  // The backend has the whole unit and inlines in it (64-bit targets, from -O1).
+  backend_inlines: bool,
+  optimize_size: bool,
   semantic_interposition: bool,
+  shared_object: bool,   // position-independent ELF code that may go into a shared library
   default_visibility: i64,
   unroll_loops: bool,
   unswitch_loops: bool,
@@ -267,7 +271,10 @@ fn new_type_env(is_x64: bool, char_signed: bool) -> TypeEnv {
     aggressive: false,
     inline_functions: true,
     inline_once: true,
+    backend_inlines: false,
+    optimize_size: false,
     semantic_interposition: true,
+    shared_object: false,
     default_visibility: 0,
     unroll_loops: true,
     unswitch_loops: false,

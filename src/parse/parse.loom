@@ -146,6 +146,8 @@ record Parser {
   apply_id: i64,
   open_packs: i64,
   cur_alloca: bool,
+  cur_per_call: bool,       // see FuncDef.per_call; the second is of an inline callee
+  cur_calls_per_call: bool,
   cur_returns_twice: bool,
   cur_has_return: bool,
   next_label_id: i64,
@@ -226,6 +228,8 @@ fn new_parser(toks: List[Token], env: TypeEnv) -> Parser {
     apply_id: -1,
     open_packs: 0,
     cur_alloca: false,
+    cur_per_call: false,
+    cur_calls_per_call: false,
     cur_returns_twice: false,
     cur_has_return: false,
     next_label_id: 0,
@@ -4033,6 +4037,8 @@ fn finish_call(p: Parser, t: Token, callee: Expr, args: List[Expr]) -> Expr {
           if let Some(idx) = p.func_idx.find(name) {
             let d = p.funcs[idx];
             d.direct_calls += 1;
+            if d.per_call and d.is_inline { p.cur_calls_per_call = true; }
+            if let Some(a) = p.symbol_attrs.find(name) { if a.call_error != "" { p.cur_per_call = true; } }
             if len(p.nested.stack) > 0 {
               if let Some(f) = p.nested.symbols.find(name) {
                 e = nest::call(p.nested, f, fty, conv_args, t.line);
@@ -5449,7 +5455,7 @@ fn try_parse_builtin(p: Parser) -> Option[Expr] {
     expect(p, ")");
     let cv = kconst::eval_const(p.env, x);
     if cv.ok { return Some(EInt(if not cv.is_addr or kconst::cv_is_str(cv) { 1 } else { 0 }, TyInt, ln)); }
-    if p.in_func { return Some(EBuiltin(BI_CONSTANT, [x], TyInt, ln)); }
+    if p.in_func { p.cur_per_call = true; return Some(EBuiltin(BI_CONSTANT, [x], TyInt, ln)); }
     return Some(EInt(0, TyInt, ln));
   }
   if w == "__builtin_types_compatible_p" {
@@ -5570,6 +5576,7 @@ fn try_parse_builtin(p: Parser) -> Option[Expr] {
     // A pointer parameter may have a known size at the call site.
     if size < 0 and p.in_func {
       p.env.size_queries.put(p.cur_func_name, true);
+      p.cur_per_call = true;
       return Some(EBuiltin(BI_OBJECT_SIZE, [ptr, EInt(mode, TyInt, ln)], size_type(p.env), ln));
     }
     return Some(EInt(kconst::size_result(size, tv.iv), size_type(p.env), ln));
@@ -6405,6 +6412,7 @@ fn parse_asm(p: Parser) -> Stmt {
   expect(p, "(");
   let template = parse_string_text(p);
   p.asm_templates.push(template);
+  p.cur_per_call = true;
   let a = InlineAsm {
     template: template, basic: not (is_tok(p, ":") or is_tok(p, "::")), outputs: 0, names: List[Text](),
     constraints: List[Text](), args: List[Expr](), clobbers: List[Text](), labels: List[Text](), label_names: List[Text](),
@@ -6704,7 +6712,7 @@ fn register_func_decl(p: Parser, name: Text, sym_name: Text, ty: CType, is_stati
       apply_id: -1, pack_start: -1,
       label_table: None,
       used_statics: List[Text](),
-      references: 0, callers: List[CallSite](), direct_calls: 0, inline_cost: -1, inline_tree: false, loop_inputs: 0,
+      references: 0, callers: List[CallSite](), direct_calls: 0, inline_cost: -1, inline_tree: false, per_call: false,
       name: sym_name, ty: ty, ret_ty: ret,
       params: List[LocalVar](), locals: List[LocalVar](),
       is_static: is_static, is_inline: is_inline, is_gnu_inline: is_gnu_inline, inline_only: false,
@@ -6887,6 +6895,8 @@ fn parse_nested(p: Parser, t: Token, ds: DeclSpecs, dr: DeclResult, attrs: AttrI
   let saved_apply = p.apply_id;
   let saved_open_packs = p.open_packs;
   let saved_cur_alloca = p.cur_alloca;
+  let saved_cur_per_call = p.cur_per_call;
+  let saved_cur_calls_per_call = p.cur_calls_per_call;
   let saved_cur_returns_twice = p.cur_returns_twice;
   let saved_cur_addr_labels = p.cur_addr_labels;
   let saved_cur_label_table = p.cur_label_table;
@@ -6915,6 +6925,8 @@ fn parse_nested(p: Parser, t: Token, ds: DeclSpecs, dr: DeclResult, attrs: AttrI
   p.apply_id = saved_apply;
   p.open_packs = saved_open_packs;
   p.cur_alloca = saved_cur_alloca;
+  p.cur_per_call = saved_cur_per_call;
+  p.cur_calls_per_call = saved_cur_calls_per_call;
   p.cur_returns_twice = saved_cur_returns_twice;
   p.cur_addr_labels = saved_cur_addr_labels;
   p.cur_label_table = saved_cur_label_table;
@@ -7041,6 +7053,8 @@ fn parse_func_def(p: Parser, ds: DeclSpecs, dr: DeclResult, sym_name: Text, retu
   p.apply_id = -1;
   p.open_packs = 0;
   p.cur_alloca = false;
+  p.cur_per_call = false;
+  p.cur_calls_per_call = false;
   p.cur_returns_twice = returns_twice or ds.returns_twice;
   p.cur_addr_labels = Map[Text, i64]();
   p.cur_label_table = None;
@@ -7145,6 +7159,8 @@ fn parse_func_def(p: Parser, ds: DeclSpecs, dr: DeclResult, sym_name: Text, retu
     fd.is_variadic = is_var;
     fd.has_body = true;
     fd.has_alloca = p.cur_alloca;
+    // An inline wrapper passes its own arguments on to such a body.
+    fd.per_call = p.cur_per_call or (ds.is_inline and p.cur_calls_per_call);
     fd.returns_twice = p.cur_returns_twice;
     fd.addr_labels = p.cur_addr_label_list;
     if let Some(table) = p.cur_label_table {
@@ -7427,8 +7443,6 @@ fn parse_unit(toks: List[Token], env: TypeEnv, filename: Text, renamed: bool) ->
   }
   TransUnit {
     fn_defs: Map[Text, FuncDef](), cost_depth: 0, expansion_credit: 0, omit_expansions: false,
-    cost_in_loop: false, cost_inputs: 0,
-    inline_trial: None,
     next_label_id: p.next_label_id,
     filename: filename,
     symbol_attrs: p.symbol_attrs,

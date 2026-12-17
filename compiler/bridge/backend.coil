@@ -45,18 +45,22 @@
    ;; (`sealed`); what is made later is compiled on its own.
    (module (ptr nb/Module))
    (sealed bool)
+   ;; By symbol: the function, null if the module has none; and whether it has
+   ;; one not yet reached. Then the symbols reached and not yet compiled, and
+   ;; those compiled last.
    (added (ArrayList (ptr cir/Func)))
-   ;; By symbol: whether the module has it, and whether it must be in the
-   ;; object. The symbols last reached and not yet compiled.
    (waiting (ArrayList bool))
    (pending (ArrayList u32))
+   (compiled (ArrayList u32))
    ;; The symbols the function last added names.
    (mentions (ArrayList u32))
    (sym-map (HashMap String u32))
    ;; ELF visibility by symbol number (STV: 0 default, 1 internal, 2 hidden,
    ;; 3 protected); a symbol past the end is default.
    (vis (ArrayList u8))
-   ;; Per-function source rows and frame locations. Empty without -g.
+   ;; Source rows and frame locations of the function last put in the object.
+   ;; Empty without -g.
+   (describing bool)
    (rows (ArrayList u64))
    (offsets (ArrayList i64))])
 
@@ -85,8 +89,10 @@
                       :added (ArrayList::new [(ptr cir/Func)] (malloc-allocator))
                       :waiting (ArrayList::new [bool] (malloc-allocator))
                       :pending (ArrayList::new [u32] (malloc-allocator))
+                      :compiled (ArrayList::new [u32] (malloc-allocator))
                       :mentions (ArrayList::new [u32] (malloc-allocator))
                       :sym-map (HashMap::new [String u32] (malloc-allocator))
+                      :describing false
                       :rows (ArrayList::new [u64] (malloc-allocator))
                       :offsets (ArrayList::new [i64] (malloc-allocator))
                       :vis (ArrayList::new [u8] (malloc-allocator))))]
@@ -237,6 +243,10 @@
     (set! (.returns-twice (.func u)) true)
     0))
 
+;; Nothing in it becomes a call of a library routine the source doesn't call.
+(defn func-no-routines [(h i64)] (-> void)
+  (set! (.no-routines (.func (get-unit h))) true))
+
 (defn func-mark-inline [(h i64) (never bool) (always bool) (private bool)] (-> void)
   (let [u (get-unit h)]
     (set! (.private u) private)
@@ -257,8 +267,10 @@
     (if (adding? u)
         (do (note-mentions! u f)
             (nb/module-add! (.module u) f (cast u32 sym) (.never u) (.always u) (.private u))
-            (push! (mut (field u added)) f)
-            (while (<= (len (field u waiting)) sym) (push! (mut (field u waiting)) false))
+            (while (<= (len (field u waiting)) sym)
+              (push! (mut (field u waiting)) false)
+              (push! (mut (field u added)) (primitive/cast (ptr cir/Func) 0)))
+            (set! (mut (field u added)) sym f)
             (set! (mut (field u waiting)) sym true))
         (do (nb/compile! f (.ta u) (cast u32 sym) (.opt u) (.work u))
             (cir/func-free! f)
@@ -287,25 +299,59 @@
       (push! (mut (field u pending)) (cast u32 sym)))
     0))
 
-;; Compiles the module's functions reached since the last time and puts them in
-;; the object, in the order they were reached. Their relocations are what may be
-;; reached next. Whether there were any.
-(defn compile-reached [(h i64)] (-> bool)
-  (let [u (get-unit h)
-        pending (field u pending)]
+;; How much the module puts in place of calls for its size alone: functions of
+;; up to `small` instructions; and, if `once`, as large as the backend allows
+;; one to be that is called from one place only.
+(defn inline-limits [(h i64) (small i64) (once bool)] (-> void)
+  (nb/module-limits! (.module (get-unit h)) small (if once nb/ONCE-SIZE 0))
+  0)
+
+;; The module keeps what a debugger is told of each function.
+(defn describe-module [(h i64)] (-> void)
+  (let [u (get-unit h)]
+    (set! (.describing u) true)
+    (nb/module-describe! (.module u) (.ta u))
+    0))
+
+;; Compiles the module's functions reached since the last time. Returns how many
+;; there were, to be put in the object by `place-reached`.
+(defn compile-reached [(h i64)] (-> i64)
+  (let [u (get-unit h)]
     (set! (.sealed u) true)
-    (if (= (len (load pending)) 0)
-        false
-        (do (nb/compile-wave! (.module u) (.ta u) (.opt u) 1 (slice (load pending)))
-            (for [sym (load pending)] (nb/place! (.module u) (.ta u) sym))
-            (clear! (mut (field u pending)))
-            true))))
+    (clear! (mut (field u compiled)))
+    (for [sym (field u pending)] (push! (mut (field u compiled)) sym))
+    (clear! (mut (field u pending)))
+    (when (> (len (.compiled u)) 0)
+      (nb/compile-wave! (.module u) (.ta u) (.opt u) 1 (slice (.compiled u))))
+    (len (.compiled u))))
+
+;; Puts function `i` of those just compiled in the object, in the order they were
+;; reached. Its relocations are what may be reached next. Returns its symbol.
+(defn place-reached [(h i64) (i i64)] (-> i64)
+  (let [u (get-unit h)
+        sym (get (.compiled u) i)]
+    (if (.describing u)
+        (let [(mut objects) (ArrayList::new [i64] (malloc-allocator))]
+          (clear! (mut (field u rows)))
+          (nb/place-debug! (.module u) (.ta u) sym (mut (field u rows)) (mut objects))
+          (frame-locations! u (get (.added u) (cast i64 sym)) objects)
+          (free! (mut objects)))
+        (nb/place! (.module u) (.ta u) sym))
+    (cast i64 sym)))
 
 (defn set-location [(h i64) (line i64)] (-> void)
   (cir/set-loc! (.func (get-unit h)) (cast u64 line)))
 
 ;; The backend numbers frame locations by alloca ordinal. Keep them indexed
 ;; by the original CIR value number so the front end can look up locals.
+(defn frame-locations! [(u (ptr Unit)) (f (ptr cir/Func)) (objects (ArrayList i64))] (-> void)
+  (clear! (mut (field u offsets)))
+  (for [_ (range 0 (cast i64 (cir/value-count f)))]
+    (push! (mut (field u offsets)) 0))
+  (for [i (range 0 (len (.allocas f)))]
+    (when (< i (len objects))
+      (set! (mut (field u offsets)) (cast i64 (get (.allocas f) i)) (get objects i)))))
+
 (defn func-debug-compile [(h i64) (sym i64)] (-> void)
   (let [u (get-unit h)
         f (.func u)
@@ -316,15 +362,9 @@
         (mut track) (ArrayList::new [u32] a)]
     (cir/finish! f)
     (clear! (mut (field u rows)))
-    (clear! (mut (field u offsets)))
-    (set! (.optimize-debug (.ta u)) true)
     (nb/compile-debug! f (.ta u) (cast u32 sym) (.opt u)
                        (mut (field u rows)) (mut marks) (mut objects) track (mut locs) (.work u))
-    (for [i (range 0 (cast i64 (cir/value-count f)))]
-      (push! (mut (field u offsets)) 0))
-    (for [i (range 0 (len (.allocas f)))]
-      (when (< i (len objects))
-        (set! (mut (field u offsets)) (cast i64 (get (.allocas f) i)) (get objects i))))
+    (frame-locations! u f objects)
     (free! (mut marks))
     (free! (mut objects))
     (free! (mut locs))
@@ -350,11 +390,13 @@
     (alloc/destroy [nb/Module] (malloc-allocator) (.module u))
     (set! (.module u) (primitive/cast (ptr nb/Module) 0)))
   (for [f (field u added)]
-    (cir/func-free! f)
-    (alloc/destroy [cir/Func] (malloc-allocator) f))
+    (when (!= (primitive/cast u64 f) 0)
+      (cir/func-free! f)
+      (alloc/destroy [cir/Func] (malloc-allocator) f)))
   (free! (mut (field u added)))
   (free! (mut (field u waiting)))
   (free! (mut (field u pending)))
+  (free! (mut (field u compiled)))
   (free! (mut (field u mentions))))
 
 (defn new-block [(h i64)] (-> i64)
@@ -500,6 +542,12 @@
         st (cir/store-mem! f (cast u32 p) (cast u32 v) off bytes)]
     (when vol (cir/mark-volatile! f st))
     (cast i64 st)))
+
+;; The stored value is to be found in the frame by a debugger while the function
+;; runs, though not where the function is put in place of a call.
+(defn show-store [(h i64) (st i64)] (-> void)
+  (cir/mark-shown! (.func (get-unit h)) (cast u32 st))
+  0)
 
 (defn addi [(h i64) (p i64) (off i64)] (-> i64)
   (cast i64 (cir/addi! (.func (get-unit h)) (cast u32 p) off)))
@@ -713,6 +761,11 @@
 
 ;; Another definition of the symbol may be the one the program uses, and it need
 ;; not do the same: nothing may be concluded from this one's body.
+;; Another object's definition may be the one the program goes by: the address
+;; is read from the global offset table, though this object defines it too.
+(defn sym-replaceable [(h i64) (id i64)] (-> void)
+  (set! (.replaceable (asm/sym-at (.ta (get-unit h)) (cast u32 id))) true))
+
 (defn sym-interposable [(h i64) (id i64)] (-> void)
   (set! (.interposable (asm/sym-at (.ta (get-unit h)) (cast u32 id))) true))
 

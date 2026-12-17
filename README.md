@@ -89,8 +89,19 @@ The compiler finds its own headers in `include/` from where its executable
 really is (`out/bin/stogir-cc`, symlinks followed), so it can be run from
 `PATH`; without them it stops with an error.
 
-At `-O2` the C inliner can expand a private single-use function beyond
-the usual size limit. Use `-fno-inline-functions-called-once` to apply
+On 64-bit targets the backend gets the whole translation unit and
+inlines in it once it has simplified each function. `-O1` inlines only
+functions declared `inline`. `-Os`, `-O2` and `-O3` inline
+functions of up to 15, 25 and 60 of its instructions, as counted for the
+call. The front end still expands what the backend cannot:
+`always_inline` calls, argument packs, and functions whose meaning can
+depend on the call, through an asm operand, `__builtin_constant_p`,
+`__builtin_object_size` or a call with the GNU `error` attribute. A
+function with a stack guard keeps its own frame. For i386 the front end
+does all of it, by its own estimates.
+
+A private single-use function can be inlined beyond the usual size
+limit. Use `-fno-inline-functions-called-once` to apply
 the usual limit to those calls too. Linux requests this when checking
 for section mismatches. Both `-fno-inline` and `-fno-inline-functions`
 disable discretionary inlining. Eligible `always_inline` calls still
@@ -112,8 +123,7 @@ unrolling. `-fno-vectorize`, `-fno-tree-vectorize` and
 them individually. Explicit loop flags take precedence in either order.
 Explicit vector operations remain available.
 
-At `-O3` on x86-64 and Arm64, the inliner gives more room to calls that
-resolve a callback or a decision inside a loop. A small loop that still
+At `-O3` on x86-64 and Arm64, a small loop that still
 tests an unchanged integer parameter can move that decision outside
 the loop and optimize each arm separately. Use `-fno-unswitch-loops`
 to disable this transformation or `-funswitch-loops` to request it at

@@ -293,8 +293,8 @@ remaining mismatches were attributable to inlining.
   costs 154. All three configurations enable
   `CONFIG_DEBUG_SECTION_MISMATCH`, so Kbuild passes
   `-fno-inline-functions-called-once`. Replaying the x86-64 compile
-  command from `kernel/time/.timer.o.cmd` with `STOGIR_INLINE_TRACE=1`
-  showed a limit of 80. Appending only `-finline-functions-called-once`
+  command from `kernel/time/.timer.o.cmd` with the front end's inlining
+  trace of that time showed a limit of 80. Appending only `-finline-functions-called-once`
   removed the limit. The trace recorded the expansion and the separate
   `expire_timers` symbol disappeared from the object.
 

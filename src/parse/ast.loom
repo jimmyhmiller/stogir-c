@@ -264,7 +264,10 @@ record CallSite {
 
 record FuncDef {
   inline_tree: bool,  // a frequently called, small decision tree
-  loop_inputs: i64,   // local ids used to choose a branch or call target in a loop
+  // The body asks what is known only where it is called: an asm operand that
+  // must be constant, __builtin_constant_p, the size of an object, or a call
+  // that is an error unless its guard folds away.
+  per_call: bool,
   inline_cost: i64,  // estimated operations in a reusable body, -1 until queried
   has_alloca: bool,
   apply_id: i64,     // saved incoming arguments or -1
@@ -332,21 +335,11 @@ record SymbolAttrs {
   pure: bool, // GNU pure or const, with no observable writes
 }
 
-record InlineTrial {
-  limit: i64,
-  callee: Text,
-  caller: Text,
-  trace: bool,
-}
-
 record TransUnit {
   fn_defs: Map[Text, FuncDef],
   cost_depth: i64,
-  cost_in_loop: bool,
-  cost_inputs: i64,
   expansion_credit: i64,
   omit_expansions: bool,
-  inline_trial: Option[InlineTrial],
   next_label_id: i64,
   filename: Text,
   symbol_attrs: Map[Text, SymbolAttrs],
