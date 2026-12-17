@@ -26,132 +26,8 @@ use c.pp as pp;
 use c.x80 *;
 use c.decimal as dec;
 use stogir_c.backend as be;
-
-// CIR Types (from coil-stogir-declarative/cir/cir.ops)
-const T_VOID: i64 = 0;
-const T_I64: i64 = 1;
-const T_I128: i64 = 2;
-const T_F32: i64 = 3;
-const T_F64: i64 = 4;
-const T_V128: i64 = 5;
-const OP_VSPLAT32: i64 = 120;
-const OP_VFADD32: i64 = 121;
-const OP_VFSUB32: i64 = 122;
-const OP_VFMUL32: i64 = 123;
-const OP_VFDIV32: i64 = 124;
-const OP_VSPLAT64: i64 = 125;
-const OP_VFADD64: i64 = 126;
-const OP_VFSUB64: i64 = 127;
-const OP_VFMUL64: i64 = 128;
-const OP_VFDIV64: i64 = 129;
-const OP_VCEQ8: i64 = 130;
-const OP_VSAD8: i64 = 131;
-const OP_VADD64: i64 = 132;
-const OP_VLOW64: i64 = 133;
-const OP_VHIGH64: i64 = 134;
-const OP_ISCONST: i64 = 135;
-const OP_VADD8: i64 = 138;
-const OP_TLSADDR: i64 = 139;
-const OP_OBSERVE: i64 = 140;
-const OP_FRESH: i64 = 169;
-const OP_FCVTNS32: i64 = 170;
-const OP_XCVTSS32: i64 = 171;
-const OP_XPSHUFD: i64 = 172;
-const OP_XPMULUDQ: i64 = 173;
-const OP_XPSHIFTQ: i64 = 174;
-const OP_GUARDADDR: i64 = 156;
-const OP_FSLOAD: i64 = 157;
-const OP_GSLOAD: i64 = 158;
-const OP_XDIV: i64 = 159;
-const OP_HFEXT: i64 = 160;
-const OP_HFTRUNC: i64 = 161;
-const OP_PREFETCH: i64 = 162;
-const OP_VSHL32: i64 = 163;
-const OP_VLSHR32: i64 = 164;
-const OP_VMUL32: i64 = 165;
-const OP_SEGREAD: i64 = 166;
-const OP_SEGWRITE: i64 = 167;
-const OP_VADD16: i64 = 141;
-const OP_VADD32: i64 = 142;
-const OP_VSUB8: i64 = 143;
-const OP_VSUB16: i64 = 144;
-const OP_VSUB32: i64 = 145;
-const OP_VSUB64: i64 = 146;
-const OP_VMUL16: i64 = 147;
-const OP_VCEQ16: i64 = 148;
-const OP_VCEQ32: i64 = 149;
-const OP_VCGT8: i64 = 150;
-const OP_VCGT16: i64 = 151;
-const OP_VCGT32: i64 = 152;
-const OP_VAND: i64 = 153;
-const OP_VANDNOT: i64 = 168;
-const OP_VOR: i64 = 154;
-const OP_VXOR: i64 = 155;
-
-// CIR Opcodes
-const OP_ADD: i64 = 10;
-const OP_SUB: i64 = 11;
-const OP_MUL: i64 = 12;
-const OP_AND: i64 = 13;
-const OP_OR: i64 = 14;
-const OP_XOR: i64 = 15;
-const OP_SHL: i64 = 16;
-const OP_LSHR: i64 = 17;
-const OP_ASHR: i64 = 18;
-const OP_SDIV: i64 = 19;
-const OP_UDIV: i64 = 20;
-const OP_SREM: i64 = 21;
-const OP_UREM: i64 = 22;
-const OP_ROTL: i64 = 23;
-const OP_ROTR: i64 = 24;
-const OP_NEG: i64 = 25;
-const OP_NOT: i64 = 26;
-const OP_SEXT: i64 = 29;
-const OP_ZEXT: i64 = 30;
-const OP_LO: i64 = 31;
-const OP_HI: i64 = 32;
-const OP_PAIR: i64 = 33;
-const OP_CLZ: i64 = 34;
-const OP_CTZ: i64 = 35;
-const OP_POPCNT: i64 = 36;
-const OP_BSWAP: i64 = 37;
-const OP_ICMP: i64 = 38;
-const OP_SELECT: i64 = 39;
-const OP_ADDO: i64 = 40;
-const OP_SUBO: i64 = 41;
-const OP_MULO: i64 = 42;
-
-const OP_FADD: i64 = 50;
-const OP_FSUB: i64 = 51;
-const OP_FMUL: i64 = 52;
-const OP_FDIV: i64 = 53;
-const OP_FNEG: i64 = 54;
-const OP_FABS: i64 = 55;
-const OP_FSQRT: i64 = 56;
-const OP_FCMP: i64 = 63;
-const OP_FPEXT: i64 = 64;
-const OP_FPTRUNC: i64 = 65;
-const OP_SITOFP: i64 = 66;
-const OP_UITOFP: i64 = 67;
-const OP_FPTOSI: i64 = 68;
-const OP_FPTOUI: i64 = 69;
-const OP_BITCAST: i64 = 70;
-
-const OP_MEMCPY: i64 = 84;
-const OP_MEMZERO: i64 = 85;
-const OP_ATOMIC_RMW: i64 = 87;
-const OP_CMPXCHG: i64 = 88;
-const OP_ATOMIC_LOAD: i64 = 89;
-const OP_ATOMIC_STORE: i64 = 90;
-const OP_FENCE: i64 = 91;
-const OP_ORDER: i64 = 136;
-const OP_FRAMEADDR: i64 = 137;
-const OP_STACKSAVE: i64 = 96;
-const OP_STACKRESTORE: i64 = 97;
-const OP_X87: i64 = 98;
-const OP_MEMCPYV: i64 = 92;
-const OP_MEMMOVEV: i64 = 93;
-const OP_MEMSETV: i64 = 94;
+// The types (T_) and operations (OP_) of CIR, numbered by the backend.
+use native.cir-ops *;
 
 // Predicates
 const P_EQ: i64 = 0;
@@ -281,7 +157,10 @@ fn cir_ty_of(t: CType) -> i64 {
 fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: bool, direct_symbols: bool, kernel_model: bool, no_sse: bool, obj_path: Text) -> bool {
   // At -O1 let the backend promote locals, fold constants and
   // remove dead paths. Reserve automatic inlining and unrolling for -O2.
-  let u = be::unit_new(x64, tu.env.arm_linux, if opt == 1 { 2 } else { opt });
+  // With debug information each function is compiled as it is made, and its
+  // frame described before the next.
+  let whole = opt >= 2 and tu.env.code_bits == 64 and tu.env.debug_level == 0;
+  let u = be::unit_new(x64, tu.env.arm_linux, if opt == 1 { 2 } else { opt }, whole);
   if direct_symbols { be::direct_symbols(u, kernel_model); }
   if tu.env.omit_frame { be::omit_frame_pointer(u); }
   if tu.env.fixed_registers != 0 { be::fixed_registers(u, tu.env.fixed_registers); }
@@ -425,10 +304,18 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
   // Follow references that survive inlining and dead-code elimination.
   // An inline-only helper can require constant arguments (e.g. immediate
   // asm operands), so compiling an unused out-of-line copy is incorrect.
+  //
+  // The backend compiles the unit's functions as one module and can put one in
+  // place of its calls only if it has it by then. So what a function names is
+  // lowered too (`offered`), before anything is compiled, but is in the object
+  // only if a relocation still names it afterwards.
+  let offer = Offer { names: List[Text](), seen: Map[Text, bool](), symbols: Map[i64, bool]() };
+  let made = Map[Text, bool]();
+  var offered = 0;
   var next = 0;
   var seen = 0;
   var ref_idx = 0;
-  while next < len(work) or seen < be::reloc_count(u) or ref_idx < len(lo.assembly.refs) {
+  loop {
     while ref_idx < len(lo.assembly.refs) {
       let name = lo.assembly.refs[ref_idx];
       if not live_fns.has?(name) and (fn_defs.has?(name) or static_data.has?(name)) {
@@ -466,11 +353,34 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
         if lo.env.code_bits < 64 {
           retain_local_statics(lo, f);
           i386::compile(tu, lo.assembly, lo.u, fn_defs, readonly_data, f, not lo.direct_symbols, lo.ranges.program);
-        } else { compile_func(lo, f); }
+        } else {
+          if not made.has?(name) {
+            made.put(name, true);
+            compile_func(lo, f);
+            offer_mentions(lo, offer);
+          }
+          be::reach(u, be::sym_lookup(u, name));
+        }
         lo.env.lowering = false;
       }
       if let Some(g) = static_data.find(name) { emit_global(lo, g); }
+      continue;
     }
+    if seen < be::reloc_count(u) or ref_idx < len(lo.assembly.refs) { continue; }
+    if offered < len(offer.names) {
+      let name = offer.names[offered];
+      offered += 1;
+      if let Some(f) = fn_defs.find(name) {
+        if made.has?(name) or f.pack_start >= 0 { continue; }
+        made.put(name, true);
+        lo.env.lowering = true;
+        compile_func(lo, f);
+        lo.env.lowering = false;
+        offer_mentions(lo, offer);
+      } else if let Some(g) = static_data.find(name) { offer_items(lo, offer, g.items); }
+      continue;
+    }
+    if not be::compile_reached(u) { break; }
   }
 
   // On targets without native TLS support, emit one lookup helper per unit.
@@ -494,6 +404,58 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
   let ok = gas::emit(u, tu, lo.assembly, obj_path, text_only);
   be::unit_free(u);
   ok
+}
+
+// The functions and static data that what is lowered so far names.
+record Offer {
+  names: List[Text],
+  seen: Map[Text, bool],
+  symbols: Map[i64, bool],
+}
+
+fn offer_name(lo: Lowerer, o: Offer, name: Text) {
+  if o.seen.has?(name) { return; }
+  o.seen.put(name, true);
+  let body = match lo.fn_defs.find(name) { Some(f) => f.has_body, None => lo.static_data.has?(name) };
+  if body { o.names.push(name); }
+}
+
+fn offer_mentions(lo: Lowerer, o: Offer) {
+  for i in 0..be::mention_count(lo.u) {
+    let id = be::mention(lo.u, i);
+    if o.symbols.has?(id) { continue; }
+    o.symbols.put(id, true);
+    offer_name(lo, o, be::symbol_name(lo.u, id));
+  }
+}
+
+// What the initializers of static data point at. The data itself is emitted
+// only if the compiled code refers to it.
+fn offer_items(lo: Lowerer, o: Offer, items: List[InitItem]) {
+  for it in items {
+    let cv = kconst::eval_const(lo.env, it.expr);
+    if cv.ok {
+      if cv.is_addr and not kconst::cv_is_str(cv) { offer_name(lo, o, cv.sym); }
+      continue;
+    }
+    match it.expr {
+      ECompoundLit(inner, _, _, _, _) | EAddr(ECompoundLit(inner, _, _, _, _), _, _)
+      | ECast(ECompoundLit(inner, _, _, _, _), _, _) => offer_items(lo, o, inner)
+      _ => {}
+    }
+  }
+}
+
+// Whether the backend may put the function in place of its calls. It must not
+// if the source says so, if another definition could be the one called, or if
+// the body has to stay in one copy or in a frame of its own.
+fn stays_called(lo: Lowerer, f: FuncDef, has_sites: bool) -> bool {
+  if has_sites or f.is_variadic or f.apply_id >= 0 or lo.protected_frame or not binds_locally(lo.tu, f) { return true; }
+  if let Some(a) = lo.tu.symbol_attrs.find(f.name) {
+    if a.noinline or a.weak or a.keep_indirect or a.call_error != "" { return true; }
+    if a.noreturn and not (a.always_inline or f.is_inline or f.is_static) { return true; }
+  }
+  not lo.env.inline_functions and not force_inline(lo.tu, f)
 }
 
 fn intern_bytes_const(lo: Lowerer, bytes: List[i64], align: i64) -> i64 {
@@ -1205,6 +1167,7 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
   let bind = if f.is_static { 0 } else { 1 };
   let fsym = be::sym_intern(u, f.name, bind);
   let weak = match lo.tu.symbol_attrs.find(f.name) { Some(a) => a.weak, None => false };
+  let sites = len(lo.assembly.fragments) + len(lo.assembly.diagnostics);
   be::func_begin(u, f.name);
   if lo.env.debug_level != 0 { be::set_location(u, dwarf::line(f.body)); }
   if f.returns_twice { be::func_mark_returns_twice(u); }
@@ -1486,6 +1449,10 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
     if let Some(b) = lo.label_blocks.find(le.name) { be::close_unused_target(u, b); }
   }
   if weak { be::sym_weak(u, fsym); }
+  if not binds_locally(lo.tu, f) { be::sym_interposable(u, fsym); }
+  // An inline definition (C11 §6.7.4p7) is here only for its calls in this unit.
+  be::func_mark_inline(u, stays_called(lo, f, len(lo.assembly.fragments) + len(lo.assembly.diagnostics) != sites),
+                       force_inline(lo.tu, f), f.is_static or f.inline_only);
   if lo.env.debug_level != 0 {
     be::func_debug_compile(u, fsym);
     dwarf::capture(lo.assembly.debug, lo.env, u, f, fsym, lo.local_slots);

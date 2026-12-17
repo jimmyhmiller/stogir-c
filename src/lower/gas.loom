@@ -173,10 +173,19 @@ fn feature_note(env: TypeEnv) -> Text {
   ".section .note.gnu.property,\"a\",@note\n.balign {align}\n.long 4,{desc},5\n.asciz \"GNU\"\n.long {property},4,{env.cf_protection}\n.balign {align}\n"
 }
 
-fn needs_assembler(tu: TransUnit, a: Assembly) -> bool {
+// Only a call site left in the code needs its fragment assembled.
+fn has_fragment?(u: i64, a: Assembly) -> bool {
+  if len(a.fragments) == 0 { return false; }
+  for i in 0..be::reloc_count(u) {
+    if a.fragments.has?(be::reloc_info(u, i, 2)) { return true; }
+  }
+  false
+}
+
+fn needs_assembler(u: i64, tu: TransUnit, a: Assembly) -> bool {
   if a.tls or ((tu.env.is_x64 or tu.env.arm_linux) and tu.env.function_alignment > 1) { return true; }
   if tu.env.cf_protection != 0 or tu.env.entry_nops > 0 or tu.env.branch_thunk != 0 or tu.env.return_thunk or tu.env.profiling != 0 { return true; }
-  if tu.env.code_bits < 64 or a.count != 0 or len(tu.file_asm) != 0 { return true; }
+  if tu.env.code_bits < 64 or len(tu.file_asm) != 0 or has_fragment?(u, a) { return true; }
   for name in tu.attributed {
     if let Some(attr) = tu.symbol_attrs.find(name) {
       if (tu.env.is_x64 or tu.env.arm_linux) and (attr.function_alignment > 1 or attr.entry_nops > 0) { return true; }
@@ -479,7 +488,7 @@ fn render(u: i64, tu: TransUnit, a: Assembly) -> Text {
 
 fn emit(u: i64, tu: TransUnit, a: Assembly, path: Text, text_only: bool) -> bool {
   if a.failed { return false; }
-  if not text_only and tu.env.debug_level == 0 and not needs_assembler(tu, a) { return be::emit_object(u, path); }
+  if not text_only and tu.env.debug_level == 0 and not needs_assembler(u, tu, a) { return be::emit_object(u, path); }
   if not tu.env.is_x64 and not tu.env.arm_linux {
     be::write_stderr("stogir-cc: GNU assembly output requires x86-64");
     return false;

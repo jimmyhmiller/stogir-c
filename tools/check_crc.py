@@ -93,9 +93,9 @@ def check(cc, clang, env):
             for name in ("slice1", "slice2", "slice4", "slice8", "update1", "update8", "wide"):
                 compile_graph(name, enabled, True)
             for flags in ((*arm, "-O3"), (*arm, "-march=armv8-a+crc+nocrc", "-O3"),
-                          (*arm, "-march=armv8-a+crc", "-O2"),
                           ("--target=x86_64-linux-gnu", "-ffreestanding", "-O3")):
                 compile_graph("slice8", flags, False)
+            compile_graph("slice8", (*arm, "-march=armv8-a+crc", "-O2"), True)
             compile_graph("slice8", ("-O3",), platform.system() == "Darwin" and platform.machine() == "arm64")
             subprocess.run([clang, "-O0", f"-DPOLY={poly}u", driver, obj, "-o", exe],
                            env=env, timeout=30, check=True)

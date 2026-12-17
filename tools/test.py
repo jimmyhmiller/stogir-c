@@ -1163,6 +1163,43 @@ def test_private_addresses():
     return True, "PASS local addresses, interposed definitions and optional weak references"
 
 
+def calls_to(obj, name):
+    """How many times obj's code or relocations name `name`, its own label aside."""
+    out = run_cmd(["objdump", "-dr", obj]).stdout
+    n = 0
+    for line in out.splitlines():
+        words = line.replace("<", " ").replace(">", " ").split()
+        if (name in words or "_" + name in words) and not line.rstrip().endswith(":"):
+            n += 1
+    return n
+
+
+def test_inline_attributes():
+    """At -O2 a noinline or weak function is called even though it is small, and
+    an always_inline one is not called even though it is large."""
+    src = os.path.join(TESTS_DIR, "inline", "attrs.c")
+    with tempfile.TemporaryDirectory() as td:
+        obj = os.path.join(td, "attrs.o")
+        c = run_cmd([STOGIR_CC, "-O2", "-c", src, "-o", obj])
+        if c.returncode != 0:
+            return False, f"inline attributes: stogir-cc failed:\n{c.stderr}"
+        for name, called in (("slow_path", True), ("weak_hook", True), ("forced", False)):
+            n = calls_to(obj, name)
+            if (n > 0) != called:
+                return False, f"inline attributes: {n} calls to {name}, expected {'some' if called else 'none'}"
+        ref_bin = os.path.join(td, "ref")
+        our_bin = os.path.join(td, "ours")
+        for cc, out in ((CLANG, ref_bin), (STOGIR_CC, our_bin)):
+            c = run_cmd([cc, "-O2", src, "-o", out])
+            if c.returncode != 0:
+                return False, f"inline attributes: {cc} failed:\n{c.stderr}"
+        ref = run_cmd([ref_bin]).stdout
+        ours = run_cmd([our_bin]).stdout
+        if ref != ours:
+            return False, f"inline attributes: printed {ours!r}, Clang's {ref!r}"
+    return True, "PASS inline attributes (noinline, weak and always_inline at -O2)"
+
+
 def test_multi_tu():
     """Compile multiple translation units with shared static symbol names, headers, and externs."""
     mdir = os.path.join(TESTS_DIR, "multi")
@@ -2156,7 +2193,7 @@ def test_o3_controls():
                 (("-O3", "-fstack-protector-strong"), True),
                 (("-O3", "-fno-stack-protector"), False))),
             ("144_loop_arguments.c", "direct", x64, "VMUL32", (
-                (("-O2",), False),
+                (("-O2",), True),
                 (("-O3",), True),
                 (("-O3", "-fno-inline"), False),
                 (("-O3", "-fno-vectorize"), False))),
@@ -2165,8 +2202,8 @@ def test_o3_controls():
                 (("-O3", "-fsemantic-interposition"), False),
                 (("-O3", "-fno-semantic-interposition"), True),
                 (("-O3", "-fno-semantic-interposition", "-DREPLACEABLE"), False))),
-            ("144_loop_arguments.c", "changing", x64, "TAILCALL", ((("-O3",), True),)),
-            ("144_loop_arguments.c", "dynamic", x64, "TAILCALL", ((("-O3",), True),)),
+            ("144_loop_arguments.c", "changing", x64, "TAILCALL", ((("-O3", "-fno-inline"), True),)),
+            ("144_loop_arguments.c", "dynamic", x64, "TAILCALL", ((("-O3", "-fno-inline"), True),)),
             ("145_loop_switches.c", "choices", x64, "VMUL32", (
                 (("-O2",), False),
                 (("-O3",), True),
@@ -2182,7 +2219,7 @@ def test_o3_controls():
             ("145_loop_switches.c", "moving", x64, "VMUL32", ((("-O3",), False),)),
             ("145_loop_switches.c", "observed", x64, "VMUL32", ((("-O3",), False),)),
             ("146_word_choices.c", "distance", cross, "VABDU32", (
-                (("-O2",), False),
+                (("-O2",), True),
                 (("-O3",), True),
                 (("-O3", "-fno-vectorize"), False))),
             ("146_word_choices.c", "signed_distance", x64, "VABDI32", ((("-O3",), True),)),
@@ -2195,20 +2232,20 @@ def test_o3_controls():
                 (("-O3",), True),
                 (("-O3", "-fno-vectorize"), False))),
             ("100_bounds.c", "indexed", x64, "ULT bool", (
-                (("-O2",), False),
+                (("-O2",), True),
                 (("-O3",), True))),
             ("100_bounds.c", "retry", cross, "AND bool", (
-                (("-O2",), False),
+                (("-O2",), True),
                 (("-O3",), True))),
             ("100_bounds.c", "either", cross, "OR bool", ((("-O3",), True),)),
             ("100_bounds.c", "guarded", cross, "AND bool", ((("-O3",), False),)),
             ("99_assembled.c", "big", cross, "LOAD u64", (
-                (("-O2",), False),
+                (("-O2",), True),
                 (("-O3",), True))),
             ("99_assembled.c", "changed", cross, "LOAD u64", ((("-O3",), False),)),
             ("99_assembled.c", "overlap", x64, "LOAD u64", ((("-O3",), False),)),
             ("113_shift_bytes.c", "back", cross, "LOAD u32", (
-                (("-O2",), False),
+                (("-O2",), True),
                 (("-O3",), True))),
             ("113_shift_bytes.c", "back", cross, "LE bool", ((("-O3",), True),)),
             ("113_shift_bytes.c", "front", x64, "ULE bool", ((("-O3",), True),)),
@@ -2221,7 +2258,7 @@ def test_o3_controls():
             ("113_shift_bytes.c", "other_index", cross, "LOAD u32", ((("-O3",), False),)),
             ("113_shift_bytes.c", "broken", x64, "LOAD u32", ((("-O3",), False),)),
             ("115_bounded_difference.c", "classify", cross, "ULT bool", (
-                (("-O2",), False),
+                (("-O2",), True),
                 (("-O3",), True))),
             ("115_bounded_difference.c", "bounded", x64, "SUB", ((("-O3",), False),)),
             ("115_bounded_difference.c", "wrapping", cross, "SUB", ((("-O3",), True),)),
@@ -2230,10 +2267,10 @@ def test_o3_controls():
             ("116_word_indices.c", "choose_word", x64, "COND i32", ((("-O3",), True),)),
             ("116_word_indices.c", "mixed", x64, "COND ptr", ((("-O3",), True),)),
             ("131_guarded_ranges.c", "dot", x64, "ULE bool", (
-                (("-O2",), False),
+                (("-O2",), True),
                 (("-O3",), True))),
             ("131_guarded_ranges.c", "product", cross, "VMUL32", (
-                (("-O2",), False),
+                (("-O2",), True),
                 (("-O3",), True),
                 (("-O3", "-fno-vectorize"), False))),
             ("132_parallel_reductions.c", "signed_terms", x64, "VSXHI16", (
@@ -2257,7 +2294,7 @@ def test_o3_controls():
             ("135_reduction_seeds.c", "sum", x64, "VFADD32", ((("-O3",), True),)),
             ("136_reduction_edges.c", "quadratic", (), "VADD32", ((("-O3",), True),)),
             ("137_guarded_sums.c", "sum", cross, "VPAIRSUM32", (
-                (("-O2",), False),
+                (("-O2",), True),
                 (("-O3",), True),
                 (("-O3", "-fno-vectorize"), False),
                 (("-O3", "-fno-unroll-loops"), False))),
@@ -2280,7 +2317,7 @@ def test_o3_controls():
             ("147_sum_intervals.c", "preceding", cross, "VPAIRSUM32", ((("-O3",), True),)),
             ("147_sum_intervals.c", "wide_interval", cross, "VDOTU32", ((("-O3",), True),)),
             ("139_dependent_rows.c", "fresh", x64, "UDIV ptr", (
-                (("-O2",), False),
+                (("-O2",), True),
                 (("-O3",), True),
                 (("-O3", "-fno-vectorize"), False),
                 (("-O3", "-fno-unroll-loops"), False))),
@@ -2289,7 +2326,7 @@ def test_o3_controls():
             ("139_dependent_rows.c", "bytes", cross, "UDIV ptr", ((("-O3",), True),)),
             ("134_ordered_rows.c", "floats", cross, "UDIV ptr", ((("-O3",), False),)),
             ("140_local_products.c", "dot", x64, "VDOT16", (
-                (("-O2",), False),
+                (("-O2",), True),
                 (("-O3",), True),
                 (("-O3", "-fno-vectorize"), False),
                 (("-O3", "-mno-sse"), False))),
@@ -2300,7 +2337,7 @@ def test_o3_controls():
             ("140_local_products.c", "full", cross, "VPAIRSUM32", ((("-O3",), False),)),
             ("140_local_products.c", "dependent", x64, "VPAIRSUM32", ((("-O3",), False),)),
             ("141_byte_products.c", "dot", cross, "VZXHI8", (
-                (("-O2",), False),
+                (("-O2",), True),
                 (("-O3",), True),
                 (("-O3", "-fno-vectorize"), False))),
             ("141_byte_products.c", "negative", x64, "VSXHI8", ((("-O3",), True),)),
@@ -2314,7 +2351,7 @@ def test_o3_controls():
             ("141_byte_products.c", "inverted", cross, "VSAD8", ((("-O3",), False),)),
             ("141_byte_products.c", "accumulate", x64, "VDOT16", ((("-O3",), True),)),
             ("142_wide_products.c", "wide", cross, "VDOTU32", (
-                (("-O2",), False),
+                (("-O2",), True),
                 (("-O3",), True),
                 (("-O3", "-fno-vectorize"), False),
                 (("-O3", "-fno-unroll-loops"), False))),
@@ -2336,7 +2373,7 @@ def test_o3_controls():
                 (("-O3", "-fno-tree-vectorize", "-fvectorize"), True),
                 (("-O3", "-fno-slp-vectorize"), True))),
             ("105_saturation.c", "positions", cross, "VQSUB16", (
-                (("-O2",), False),
+                (("-O2",), True),
                 (("-O3",), True),
                 (("-O3", "-fno-vectorize"), False),
                 (("-O3", "-fno-slp-vectorize"), True))),
@@ -2347,7 +2384,7 @@ def test_o3_controls():
             ("105_saturation.c", "stride", x64, "VQSUB16", ((("-O3",), False),)),
             ("105_saturation.c", "ordered", cross, "VQSUB8", ((("-O3",), False),)),
             ("154_sliding_windows.c", "residual", cross, "VASR32BY", (
-                (("-O2",), False),
+                (("-O2",), True),
                 (("-O3",), True),
                 (("-O3", "-fno-vectorize"), False),
                 (("-O3", "-fno-slp-vectorize"), True))),
@@ -2375,7 +2412,7 @@ def test_o3_controls():
             ("155_lag_sums.c", "observed", x64, "VFEXT2", ((("-O3",), False),)),
             ("155_lag_sums.c", "ordered", cross, "VFEXT2", ((("-O3",), False),)),
             ("156_window_sums.c", "differences", cross, "VABS32", (
-                (("-O2",), False),
+                (("-O2",), True),
                 (("-O3",), True),
                 (("-O3", "-fno-vectorize"), False),
                 (("-O3", "-fno-slp-vectorize"), True))),
@@ -2388,7 +2425,7 @@ def test_o3_controls():
             ("156_window_sums.c", "wrong_sign", x64, "VABS32", ((("-O3",), False),)),
             ("156_window_sums.c", "strided", cross, "VABS32", ((("-O3",), False),)),
             ("157_weighted_samples.c", "weight", cross, "VSITOF32", (
-                (("-O2",), False),
+                (("-O2",), True),
                 (("-O3",), True),
                 (("-O3", "-fno-vectorize"), False),
                 (("-O3", "-fno-slp-vectorize"), True))),
@@ -2397,7 +2434,7 @@ def test_o3_controls():
             ("157_weighted_samples.c", "observed", x64, "VSITOF32", ((("-O3",), False),)),
             ("157_weighted_samples.c", "strided", cross, "VSITOF32", ((("-O3",), False),)),
             ("96_packed_steps.c", "steps", cross, "VFSUB64", (
-                (("-O2",), False),
+                (("-O2",), True),
                 (("-O3",), True),
                 (("-O3", "-fno-slp-vectorize"), False),
                 (("-O3", "-fno-tree-slp-vectorize", "-fslp-vectorize"), True),
@@ -2408,7 +2445,7 @@ def test_o3_controls():
                 (("-O3",), True),
                 (("-O3", "-fno-optimize-sibling-calls"), False))),
             ("98_short_loops.c", "suffix", cross, "LOOP", (
-                (("-O2",), True),
+                (("-O2",), False),
                 (("-O3",), False),
                 (("-O3", "-fno-unroll-loops"), True))),
             ("88_recurrence.c", "two", (), "CALL", (
@@ -2621,7 +2658,7 @@ def main():
             test_macro_dumps, test_header_macros, test_physical_lines,
             test_large_macros, test_translation_limits,
             test_source_locations, test_asm_preprocessor, test_assembly, test_temporary_files,
-            test_link_order, test_visibility, test_private_addresses,
+            test_link_order, test_visibility, test_inline_attributes, test_private_addresses,
             test_x64_elf_cross, test_ifunc, test_elf_tls, test_segments, test_qualified_members, test_inlining, test_loop_flags,
             test_gnu_functions, test_i386, test_i386_hosted,
             test_sse, test_object_limits, test_zero_storage, test_flexible_sizes, test_unsigned_streams,

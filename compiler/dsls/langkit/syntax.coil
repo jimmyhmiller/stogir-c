@@ -1,13 +1,18 @@
 ;;; Optional Coil reader: compile .syntax to immutable-in-use PEG tables at build time.
 (module langkit.syntax)
 (import "coil.primitive" :as primitive)
+(import "coil.readers" :as readers)
 (import "coil.meta" :as meta)
 (import "coil.result" :use [Ok Err])
 (import "langkit.grammar" :as grammar)
 (import "langkit.peg" :as p)
 (import "langkit.source" :as source)
 
-(reader-provider "langkit.syntax" read-syntax)
+(defstruct ReadSyntax [])
+(impl readers/Reader ReadSyntax
+  (read [(self ReadSyntax) (input readers/Input)] (-> readers/Read)
+    (readers/read-all input (read-syntax (.context input)))))
+(const syntax (ReadSyntax))
 
 (defn op-code [(op p/Op)] (-> Code)
   (match op
@@ -28,12 +33,12 @@
 
 (defn generate [(g p/Grammar)] (-> Code)
   (let [(mut forms) (primitive/code-list-new)]
-    (for r (.rules g) (push! (mut forms) `(peg/declare! (mut g) ~(.name r))))
-    (for item (.items g)
+    (for [r (.rules g)] (push! (mut forms) `(peg/declare! (mut g) ~(.name r))))
+    (for [item (.items g)]
       (push! (mut forms) `(push! (mut (.items g)) ~item)))
-    (for e (.exprs g)
+    (for [e (.exprs g)]
       (push! (mut forms) `(peg/add! (mut g) ~(op-code (.op e)))))
-    (for i (range 0 (len (.rules g)))
+    (for [i (range 0 (len (.rules g)))]
       (push! (mut forms) `(peg/define! (mut g) ~i ~(.body (get (.rules g) i))))
       (when (.labeled (get (.rules g) i))
         (push! (mut forms) `(peg/label! (mut g) ~i ~(.label (get (.rules g) i))))))

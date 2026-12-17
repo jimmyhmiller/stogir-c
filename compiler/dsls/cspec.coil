@@ -6,13 +6,18 @@
 ;;; in one readable declarative spec file compiled at build time into Coil.
 (module stogir_c.cspec)
 (import "coil.primitive" :as primitive)
+(import "coil.readers" :as readers)
 (import "coil.meta" :as meta)
 (import "coil.arraylist" :use [ArrayList])
 (import "coil.string" :as str :use [StringBuilder])
 (import "langkit.reader" :as reader)
 (import "langkit.source" :use [Span])
 
-(reader-provider "stogir_c.cspec" read-cspec)
+(defstruct ReadCspec [])
+(impl readers/Reader ReadCspec
+  (read [(self ReadCspec) (input readers/Input)] (-> readers/Read)
+    (readers/read-all input (read-cspec (.context input)))))
+(const cspec (ReadCspec))
 
 (defstruct Tok [(kind i64) (text String) (lo i64) (hi i64)])
 ;; kind: 0=eof, 1=ident, 2=str, 3=int, 4=punct
@@ -147,7 +152,7 @@
 
 (defn push-escaped! [(out (mut StringBuilder)) (s String)] (-> void)
   (push-str! (mut out) "\"")
-  (for i (range 0 (len s))
+  (for [i (range 0 (len s))]
     (let [ch (get s i)]
       (cond (= ch #\\) (push-str! (mut out) "\\\\")
             (= ch #\") (push-str! (mut out) "\\\"")
@@ -248,7 +253,7 @@
         (push-str! (mut out) "(import \"loom.rt\" :as loom)\n")
         ;; keyword-role
         (push-str! (mut out) "(defn keyword-role [(s String)] (-> i64)\n  (cond\n")
-        (for i (range 0 (len kws))
+        (for [i (range 0 (len kws))]
           (let [e (get kws i)]
             (push-str! (mut out) "    (= s ")
             (push-escaped! (mut out) (.word e))
@@ -259,7 +264,7 @@
         (push-str! (mut out) "(defn is-keyword [(s String)] (-> bool) (!= (keyword-role s) 0))\n")
         ;; attribute-role: 1 handled, 2 ignored, 0 unknown; by name or __name__
         (push-str! (mut out) "(defn attribute-role [(s String)] (-> i64)\n  (cond\n")
-        (for i (range 0 (len attrs))
+        (for [i (range 0 (len attrs))]
           (let [e (get attrs i)]
             (push-str! (mut out) "    (= s ")
             (push-escaped! (mut out) (.word e))
@@ -273,7 +278,7 @@
         (push-str! (mut out) "    :else 0))\n")
         ;; binop-prec
         (push-str! (mut out) "(defn binop-prec [(s String)] (-> i64)\n  (cond\n")
-        (for i (range 0 (len ops))
+        (for [i (range 0 (len ops))]
           (let [e (get ops i)]
             (push-str! (mut out) "    (= s ")
             (push-escaped! (mut out) (.tok e))
@@ -283,7 +288,7 @@
         (push-str! (mut out) "    :else 0))\n")
         ;; binop-code
         (push-str! (mut out) "(defn binop-code [(s String)] (-> i64)\n  (cond\n")
-        (for i (range 0 (len ops))
+        (for [i (range 0 (len ops))]
           (let [e (get ops i)]
             (push-str! (mut out) "    (= s ")
             (push-escaped! (mut out) (.tok e))
@@ -293,7 +298,7 @@
         (push-str! (mut out) "    :else 0))\n")
         ;; target queries
         (push-str! (mut out) "(defn target-x64 [(t String)] (-> bool)\n  (cond\n")
-        (for i (range 0 (len targets))
+        (for [i (range 0 (len targets))]
           (let [td (get targets i)]
             (push-str! (mut out) "    (= t ")
             (push-escaped! (mut out) (.name td))
@@ -301,7 +306,7 @@
             (push-str! (mut out) (if (.is-x64 td) "true\n" "false\n"))))
         (push-str! (mut out) "    :else false))\n")
         (push-str! (mut out) "(defn target-macos [(t String)] (-> bool)\n  (cond\n")
-        (for i (range 0 (len targets))
+        (for [i (range 0 (len targets))]
           (let [td (get targets i)]
             (push-str! (mut out) "    (= t ")
             (push-escaped! (mut out) (.name td))
@@ -309,7 +314,7 @@
             (push-str! (mut out) (if (.is-macos td) "true\n" "false\n"))))
         (push-str! (mut out) "    :else true))\n")
         (push-str! (mut out) "(defn target-char-signed [(t String)] (-> bool)\n  (cond\n")
-        (for i (range 0 (len targets))
+        (for [i (range 0 (len targets))]
           (let [td (get targets i)]
             (push-str! (mut out) "    (= t ")
             (push-escaped! (mut out) (.name td))
@@ -317,24 +322,24 @@
             (push-str! (mut out) (if (.char-signed td) "true\n" "false\n"))))
         (push-str! (mut out) "    :else true))\n")
         (push-str! (mut out) "(defn target-predef-names [(t String)] (-> (loom/List String))\n  (let [xs (loom/new-list [String])]\n    (cond\n")
-        (for i (range 0 (len targets))
+        (for [i (range 0 (len targets))]
           (let [td (get targets i)]
             (push-str! (mut out) "      (= t ")
             (push-escaped! (mut out) (.name td))
             (push-str! (mut out) ") (do\n")
-            (for j (range 0 (len (.macros td)))
+            (for [j (range 0 (len (.macros td)))]
               (push-str! (mut out) "        (loom/push xs ")
               (push-escaped! (mut out) (.name (get (.macros td) j)))
               (push-str! (mut out) ")\n"))
             (push-str! (mut out) "        0)\n")))
         (push-str! (mut out) "      :else 0)\n    xs))\n")
         (push-str! (mut out) "(defn target-predef-vals [(t String)] (-> (loom/List String))\n  (let [xs (loom/new-list [String])]\n    (cond\n")
-        (for i (range 0 (len targets))
+        (for [i (range 0 (len targets))]
           (let [td (get targets i)]
             (push-str! (mut out) "      (= t ")
             (push-escaped! (mut out) (.name td))
             (push-str! (mut out) ") (do\n")
-            (for j (range 0 (len (.macros td)))
+            (for [j (range 0 (len (.macros td)))]
               (push-str! (mut out) "        (loom/push xs ")
               (push-escaped! (mut out) (.val (get (.macros td) j)))
               (push-str! (mut out) ")\n"))

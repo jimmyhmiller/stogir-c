@@ -32,6 +32,26 @@
    (work (ptr nb/Work))
    (func (ptr cir/Func))
    (has-func bool)
+   ;; What the function being made asks of the backend's inlining: never to
+   ;; put it in place of a call (noinline), or to wherever it can (always_inline).
+   ;; And whether every call of it is in this unit, or it is here only to be
+   ;; put in place of calls, its definition being another object's.
+   (never bool)
+   (always bool)
+   (private bool)
+   ;; The unit's functions together, if they are to be compiled as one module of
+   ;; the backend's, which puts calls in place and knows what each callee does;
+   ;; else null. Each is added as it is made until the first are compiled
+   ;; (`sealed`); what is made later is compiled on its own.
+   (module (ptr nb/Module))
+   (sealed bool)
+   (added (ArrayList (ptr cir/Func)))
+   ;; By symbol: whether the module has it, and whether it must be in the
+   ;; object. The symbols last reached and not yet compiled.
+   (waiting (ArrayList bool))
+   (pending (ArrayList u32))
+   ;; The symbols the function last added names.
+   (mentions (ArrayList u32))
    (sym-map (HashMap String u32))
    ;; ELF visibility by symbol number (STV: 0 default, 1 internal, 2 hidden,
    ;; 3 protected); a symbol past the end is default.
@@ -44,7 +64,7 @@
   (primitive/cast (ptr Unit) h))
 
 ;; The instruction set and object format are independent for AArch64.
-(defn unit-new [(x64 bool) (arm-linux bool) (opt i64)] (-> i64)
+(defn unit-new [(x64 bool) (arm-linux bool) (opt i64) (whole bool)] (-> i64)
   (let [ta (box! (malloc-allocator) asm/Asm (asm/Asm::new))
         work (nb/work-create x64)
         dummy-f (primitive/cast (ptr cir/Func) 0)
@@ -55,6 +75,17 @@
                       :work work
                       :func dummy-f
                       :has-func false
+                      :never false
+                      :always false
+                      :private false
+                      :sealed false
+                      :module (if whole
+                                  (box! (malloc-allocator) nb/Module (nb/module-create x64))
+                                  (primitive/cast (ptr nb/Module) 0))
+                      :added (ArrayList::new [(ptr cir/Func)] (malloc-allocator))
+                      :waiting (ArrayList::new [bool] (malloc-allocator))
+                      :pending (ArrayList::new [u32] (malloc-allocator))
+                      :mentions (ArrayList::new [u32] (malloc-allocator))
                       :sym-map (HashMap::new [String u32] (malloc-allocator))
                       :rows (ArrayList::new [u64] (malloc-allocator))
                       :offsets (ArrayList::new [i64] (malloc-allocator))
@@ -68,6 +99,7 @@
       (cir/func-free! (.func u))
       (alloc/destroy [cir/Func] (malloc-allocator) (.func u))
       (set! (.has-func u) false))
+    (free-module! u)
     (nb/work-free! (.work u))
     (asm/asm-free! (.ta u))
     (alloc/destroy [asm/Asm] (malloc-allocator) (.ta u))
@@ -132,19 +164,30 @@
           off)
         (let [(mut tmp) (buf/Buf::new)
               tp (primitive/cast (ptr buf/Buf) (mut tmp))]
-          (for i (range 0 n)
+          (for [i (range 0 n)]
             (buf/emit8! tp (cast u8 (get bytes i))))
           (let [off (asm/sect-append! (.ta u) sect (.data tmp) n al)]
             (buf/buf-free! tp)
             (asm/sym-def! (.ta u) (cast u32 sym) sect off n)
             off)))))
 
+;; Whether functions are still being added to a module. What is known of data is
+;; for whichever compiles the functions made now.
+(defn adding? [(u (ptr Unit))] (-> bool)
+  (and (!= (primitive/cast u64 (.module u)) 0) (not (.sealed u))))
+
 (defn unique-object [(h i64) (sym i64) (size i64)] (-> void)
-  (nb/unique-object! (.work (get-unit h)) (cast u32 sym) size))
+  (let [u (get-unit h)]
+    (if (adding? u)
+        (nb/module-unique! (.module u) (cast u32 sym) size)
+        (nb/unique-object! (.work u) (cast u32 sym) size))))
 
 (defn immutable-data [(h i64) (sym i64) (bytes (loom/List i64))] (-> void)
-  (let [data (nb/immutable-data! (.work (get-unit h)) (cast u32 sym) (len bytes))]
-    (for i (range 0 (len bytes)) (push! data (cast u8 (get bytes i))))))
+  (let [u (get-unit h)
+        data (if (adding? u)
+                 (nb/module-immutable! (.module u) (cast u32 sym) (len bytes))
+                 (nb/immutable-data! (.work u) (cast u32 sym) (len bytes)))]
+    (for [i (range 0 (len bytes))] (push! data (cast u8 (get bytes i))))))
 
 (defn define-bss [(h i64) (sym i64) (size i64) (align i64)] (-> i64)
   (let [u (get-unit h)
@@ -159,7 +202,7 @@
         bs (cast (slice u8) text)
         (mut tmp) (buf/Buf::new)
         tp (primitive/cast (ptr buf/Buf) (mut tmp))]
-    (for i (range 0 (len bs)) (buf/emit8! tp (get bs i)))
+    (for [i (range 0 (len bs))] (buf/emit8! tp (get bs i)))
     (buf/emit8! tp (: 0 u8))
     (let [off (asm/sect-append! (.ta u) asm/SEC-CSTRING (.data tmp) (.len tmp) 1)]
       (buf/buf-free! tp)
@@ -184,11 +227,21 @@
       (set! (.name f) name)
       (set! (.func u) f)
       (set! (.has-func u) true)
+      (set! (.never u) false)
+      (set! (.always u) false)
+      (set! (.private u) false)
       0)))
 
 (defn func-mark-returns-twice [(h i64)] (-> void)
   (let [u (get-unit h)]
     (set! (.returns-twice (.func u)) true)
+    0))
+
+(defn func-mark-inline [(h i64) (never bool) (always bool) (private bool)] (-> void)
+  (let [u (get-unit h)]
+    (set! (.private u) private)
+    (set! (.never u) never)
+    (set! (.always u) always)
     0))
 
 (defn func-mark-frame-escapes [(h i64)] (-> void)
@@ -200,11 +253,53 @@
   (let [u (get-unit h)
         f (.func u)]
     (cir/finish! f)
-    (nb/compile! f (.ta u) (cast u32 sym) (.opt u) (.work u))
-    (cir/func-free! f)
-    (alloc/destroy [cir/Func] (malloc-allocator) f)
+    (clear! (mut (field u mentions)))
+    (if (adding? u)
+        (do (note-mentions! u f)
+            (nb/module-add! (.module u) f (cast u32 sym) (.never u) (.always u) (.private u))
+            (push! (mut (field u added)) f)
+            (while (<= (len (field u waiting)) sym) (push! (mut (field u waiting)) false))
+            (set! (mut (field u waiting)) sym true))
+        (do (nb/compile! f (.ta u) (cast u32 sym) (.opt u) (.work u))
+            (cir/func-free! f)
+            (alloc/destroy [cir/Func] (malloc-allocator) f)))
     (set! (.has-func u) false)
     0))
+
+(defn note-mentions! [(u (ptr Unit)) (f (ptr cir/Func))] (-> void)
+  (for [v (range 0 (cast i64 (cir/value-count f)))]
+    (let [x (cir/val f (cast u32 v))
+          op (cast i64 (.op x))]
+      (when (and (or (= op cop/OP-SYM) (= op cop/OP-CALL) (= op cop/OP-TAILCALL)) (>= (.imm x) 0))
+        (push! (mut (field u mentions)) (cast u32 (.imm x)))))))
+
+;; The symbols named by the function last compiled, if the module has it: what it
+;; may come to need, though much of that may be gone once it is optimized.
+(defn mention-count [(h i64)] (-> i64) (len (.mentions (get-unit h))))
+(defn mention [(h i64) (i i64)] (-> i64) (cast i64 (get (.mentions (get-unit h)) i)))
+
+;; The function `sym` names must be in the object. One the module does not have
+;; was compiled when it was made.
+(defn reach [(h i64) (sym i64)] (-> void)
+  (let [u (get-unit h)]
+    (when (and (< sym (len (field u waiting))) (get (field u waiting) sym))
+      (set! (mut (field u waiting)) sym false)
+      (push! (mut (field u pending)) (cast u32 sym)))
+    0))
+
+;; Compiles the module's functions reached since the last time and puts them in
+;; the object, in the order they were reached. Their relocations are what may be
+;; reached next. Whether there were any.
+(defn compile-reached [(h i64)] (-> bool)
+  (let [u (get-unit h)
+        pending (field u pending)]
+    (set! (.sealed u) true)
+    (if (= (len (load pending)) 0)
+        false
+        (do (nb/compile-wave! (.module u) (.ta u) (.opt u) 1 (slice (load pending)))
+            (for [sym (load pending)] (nb/place! (.module u) (.ta u) sym))
+            (clear! (mut (field u pending)))
+            true))))
 
 (defn set-location [(h i64) (line i64)] (-> void)
   (cir/set-loc! (.func (get-unit h)) (cast u64 line)))
@@ -225,9 +320,9 @@
     (set! (.optimize-debug (.ta u)) true)
     (nb/compile-debug! f (.ta u) (cast u32 sym) (.opt u)
                        (mut (field u rows)) (mut marks) (mut objects) track (mut locs) (.work u))
-    (for i (range 0 (cast i64 (cir/value-count f)))
+    (for [i (range 0 (cast i64 (cir/value-count f)))]
       (push! (mut (field u offsets)) 0))
-    (for i (range 0 (len (.allocas f)))
+    (for [i (range 0 (len (.allocas f)))]
       (when (< i (len objects))
         (set! (mut (field u offsets)) (cast i64 (get (.allocas f) i)) (get objects i))))
     (free! (mut marks))
@@ -248,6 +343,19 @@
 (defn debug-offset [(h i64) (id i64)] (-> i64)
   (let [u (get-unit h)]
     (if (or (< id 0) (>= id (len (.offsets u)))) 0 (get (.offsets u) id))))
+
+(defn free-module! [(u (ptr Unit))] (-> void)
+  (when (!= (primitive/cast u64 (.module u)) 0)
+    (nb/module-free! (.module u))
+    (alloc/destroy [nb/Module] (malloc-allocator) (.module u))
+    (set! (.module u) (primitive/cast (ptr nb/Module) 0)))
+  (for [f (field u added)]
+    (cir/func-free! f)
+    (alloc/destroy [cir/Func] (malloc-allocator) f))
+  (free! (mut (field u added)))
+  (free! (mut (field u waiting)))
+  (free! (mut (field u pending)))
+  (free! (mut (field u mentions))))
 
 (defn new-block [(h i64)] (-> i64)
   (cast i64 (cir/new-block! (.func (get-unit h)))))
@@ -402,9 +510,9 @@
         (mut a32) (ArrayList::new [u32] (malloc-allocator))
         (mut f32) (ArrayList::new [u32] (malloc-allocator))
         (mut r8) (ArrayList::new [u8] (malloc-allocator))]
-    (for i (range 0 (len args)) (push! (mut a32) (cast u32 (get args i))))
-    (for i (range 0 (len flags)) (push! (mut f32) (cast u32 (get flags i))))
-    (for i (range 0 (len rtypes)) (push! (mut r8) (cast u8 (get rtypes i))))
+    (for [i (range 0 (len args))] (push! (mut a32) (cast u32 (get args i))))
+    (for [i (range 0 (len flags))] (push! (mut f32) (cast u32 (get flags i))))
+    (for [i (range 0 (len rtypes))] (push! (mut r8) (cast u8 (get rtypes i))))
     (let [tgt (if (< sym 0) (cir/none) (cast u32 sym))
           cal (if (< sym 0) (cast u32 callee) (cir/none))
           res (cir/call! f tgt cal (primitive/cast (ptr (ArrayList u32)) (mut a32))
@@ -431,8 +539,8 @@
 (defn switch-br [(h i64) (v i64) (def-blk i64) (vals (loom/List i64)) (targets (loom/List i64))] (-> void)
   (let [(mut vs) (ArrayList::new [u64] (malloc-allocator))
         (mut ts) (ArrayList::new [u32] (malloc-allocator))]
-    (for i (range 0 (len vals)) (push! (mut vs) (cast u64 (get vals i))))
-    (for i (range 0 (len targets)) (push! (mut ts) (cast u32 (get targets i))))
+    (for [i (range 0 (len vals))] (push! (mut vs) (cast u64 (get vals i))))
+    (for [i (range 0 (len targets))] (push! (mut ts) (cast u32 (get targets i))))
     (cir/switch! (.func (get-unit h)) (cast u32 v) (cast u32 def-blk)
                  (primitive/cast (ptr (ArrayList u64)) (mut vs))
                  (primitive/cast (ptr (ArrayList u32)) (mut ts)))
@@ -450,7 +558,7 @@
 
 (defn ret-many [(h i64) (vals (loom/List i64))] (-> void)
   (let [(mut vs) (ArrayList::new [u32] (malloc-allocator))]
-    (for i (range 0 (len vals)) (push! (mut vs) (cast u32 (get vals i))))
+    (for [i (range 0 (len vals))] (push! (mut vs) (cast u32 (get vals i))))
     (cir/ret! (.func (get-unit h)) (primitive/cast (ptr (ArrayList u32)) (mut vs)))
     (free! (mut vs))
     0))
@@ -586,7 +694,7 @@
 
 (defn argv-list [(argc i32) (argv (ptr (ptr i8)))] (-> (loom/List String))
   (let [out (loom/new-list [String])]
-    (for i (range 0 (cast i64 argc))
+    (for [i (range 0 (cast i64 argc))]
       (let [p (load (index argv i))
             s (loom/copy-text-into (loom/heap) (str/from-cstr p))]
         (loom/push out s)))
@@ -602,6 +710,11 @@
   (match (io/read-to-string (loom/heap) (io/stdin))
     (Ok [s] s)
     (Err [_] (do (eprintln "stogir-cc: cannot read stdin") (exit (: 1 i32))))))
+
+;; Another definition of the symbol may be the one the program uses, and it need
+;; not do the same: nothing may be concluded from this one's body.
+(defn sym-interposable [(h i64) (id i64)] (-> void)
+  (set! (.interposable (asm/sym-at (.ta (get-unit h)) (cast u32 id))) true))
 
 (defn sym-weak [(h i64) (id i64)] (-> void)
   (let [s (asm/sym-at (.ta (get-unit h)) (cast u32 id))]

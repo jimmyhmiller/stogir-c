@@ -20,11 +20,11 @@ exclude = ["./out", "./build", "./tests", "./include"]
 native-backend = { path = "../coil-stogir-declarative" }
 
 [readers]
-".loom" = "loom.reader"
-".logic" = "logic.reader"
-".syntax" = "langkit.syntax"
-".format" = "langkit.format"
-".cspec" = "stogir_c.cspec"
+".loom" = "loom.reader/loom"
+".logic" = "logic.reader/logic"
+".syntax" = "langkit.syntax/syntax"
+".format" = "langkit.format/format"
+".cspec" = "stogir_c.cspec/cspec"
 
 [modules]
 "expr.brackets-format" = "compiler/dsls/expr/brackets.format"

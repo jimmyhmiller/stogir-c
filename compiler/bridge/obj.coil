@@ -43,12 +43,12 @@
 (defn emit-pad-str! [(b (ptr buf/Buf)) (s String) (total i64)] (-> void)
   (let [bs (cast (slice u8) s)
         n (if (< (len bs) total) (len bs) total)]
-    (for i (range 0 n) (buf/emit8! b (get bs i)))
-    (for _ (range n total) (buf/emit8! b (: 0 u8)))))
+    (for [i (range 0 n)] (buf/emit8! b (get bs i)))
+    (for [_ (range n total)] (buf/emit8! b (: 0 u8)))))
 
 (defn emit-cstr! [(b (ptr buf/Buf)) (s String)] (-> void)
   (let [bs (cast (slice u8) s)]
-    (for i (range 0 (len bs)) (buf/emit8! b (get bs i)))
+    (for [i (range 0 (len bs))] (buf/emit8! b (get bs i)))
     (buf/emit8! b (: 0 u8))))
 
 (defn write-bytes! [(path String) (b (ptr buf/Buf))] (-> bool)
@@ -70,8 +70,8 @@
         ;; Decide which sections are active (always include SEC-TEXT as section 1)
         (mut active) (ArrayList::new [i64] (loom/heap))
         (mut sect-ord) (ArrayList::new [i64] (loom/heap))]
-    (for s (range 0 asm/SEC-COUNT) (push! (mut sect-ord) 0))
-    (for s (range 0 asm/SEC-COUNT)
+    (for [s (range 0 asm/SEC-COUNT)] (push! (mut sect-ord) 0))
+    (for [s (range 0 asm/SEC-COUNT)]
       (let [sec (asm/sect-at a s)
             sz (if (= s asm/SEC-BSS) (.zsize sec) (.len (.data sec)))]
         (when (or (= s asm/SEC-TEXT) (> sz 0))
@@ -83,31 +83,41 @@
           (mut nlocal) 0
           (mut nextdef) 0
           (mut nundef) 0]
-      (for _ (range 0 nsyms) (push! (mut sym-map) 0))
-      (for i (range 0 nsyms)
+      (for [_ (range 0 nsyms)] (push! (mut sym-map) 0))
+      (for [i (range 0 nsyms)]
         (let [s (asm/sym-at a (cast u32 i))]
           (when (and (>= (.sect s) 0) (= (.binding s) (: 0 u8)))
             (set! (mut sym-map) i (len order))
             (push! (mut order) i)
             (set! nlocal (+ nlocal 1)))))
-      (for i (range 0 nsyms)
+      (for [i (range 0 nsyms)]
         (let [s (asm/sym-at a (cast u32 i))]
           (when (and (>= (.sect s) 0) (!= (.binding s) (: 0 u8)))
             (set! (mut sym-map) i (len order))
             (push! (mut order) i)
             (set! nextdef (+ nextdef 1)))))
-      (for i (range 0 nsyms)
-        (let [s (asm/sym-at a (cast u32 i))]
-          (when (< (.sect s) 0)
-            (set! (mut sym-map) i (len order))
-            (push! (mut order) i)
-            (set! nundef (+ nundef 1)))))
+      ;; Of the symbols defined nowhere only those a relocation names are kept:
+      ;; a declaration, or a call the optimizer removed, must not leave an import
+      ;; for the linker to resolve.
+      (let [(mut named) (ArrayList::new [bool] (loom/heap))]
+        (for [_ (range 0 nsyms)] (push! (mut named) false))
+        (for [i (range 0 (len (.relocs a)))]
+          (set! (mut named) (cast i64 (.sym (get (.relocs a) i))) true))
+        (for [i (range 0 nsyms)]
+          (let [s (asm/sym-at a (cast u32 i))]
+            (when (< (.sect s) 0)
+              (if (get named i)
+                  (do (set! (mut sym-map) i (len order))
+                      (push! (mut order) i)
+                      (set! nundef (+ nundef 1)))
+                  (set! (mut sym-map) i -1)))))
+        (free! (mut named)))
       ;; Build string table
       (let [(mut strtab) (buf/Buf::new)
             strp (primitive/cast (ptr buf/Buf) (mut strtab))
             (mut str-offs) (ArrayList::new [i64] (loom/heap))]
         (buf/emit8! strp (: 0 u8))
-        (for i (range 0 (len order))
+        (for [i (range 0 (len order))]
           (let [orig (get order i)
                 s (asm/sym-at a (cast u32 orig))
                 pref (if (= (len (.name s)) 0) "" "_")
@@ -120,7 +130,7 @@
               (mut sec-data) (ArrayList::new [buf/Buf] (loom/heap))
               (mut sec-relocs) (ArrayList::new [buf/Buf] (loom/heap))
               (mut sec-nrelocs) (ArrayList::new [i64] (loom/heap))]
-          (for k (range 0 nsects)
+          (for [k (range 0 nsects)]
             (let [s (get active k)
                   sec (asm/sect-at a s)
                   (mut dcopy) (buf/Buf::new)
@@ -131,7 +141,7 @@
               (push! (mut sec-relocs) (buf/Buf::new))
               (push! (mut sec-nrelocs) 0)))
           ;; Populate relocations
-          (for i (range 0 (len (.relocs a)))
+          (for [i (range 0 (len (.relocs a)))]
             (let [r (get (.relocs a) i)
                   ord (get sect-ord (.sect r))]
               (when (> ord 0)
@@ -182,7 +192,7 @@
                 (mut vm) 0
                 (mut foff) data-start]
             ;; Non-BSS sections first for file layout; BSS gets vmaddr at end
-            (for k (range 0 nsects)
+            (for [k (range 0 nsects)]
               (let [s (get active k)
                     sec (asm/sect-at a s)
                     al (<< 1 (.align sec))
@@ -201,7 +211,7 @@
                   vmsize vm
                   (mut rel-cursor) (align-up foff 8)
                   (mut sec-reloff) (ArrayList::new [i64] (loom/heap))]
-              (for k (range 0 nsects)
+              (for [k (range 0 nsects)]
                 (let [nr (get sec-nrelocs k)]
                   (if (> nr 0)
                       (do (push! (mut sec-reloff) rel-cursor)
@@ -232,7 +242,7 @@
                 (buf/emit32! op (: 7 u32))
                 (buf/emit32! op (cast u32 nsects))
                 (buf/emit32! op (: 0 u32))
-                (for k (range 0 nsects)
+                (for [k (range 0 nsects)]
                   (let [s (get active k)
                         sec (asm/sect-at a s)]
                     (emit-pad-str! op (.sectname sec) 16)
@@ -270,9 +280,9 @@
                 (buf/emit32! op (cast u32 nextdef))
                 (buf/emit32! op (cast u32 (+ nlocal nextdef)))
                 (buf/emit32! op (cast u32 nundef))
-                (for _ (range 0 12) (buf/emit32! op (: 0 u32)))
+                (for [_ (range 0 12)] (buf/emit32! op (: 0 u32)))
                 ;; Section contents
-                (for k (range 0 nsects)
+                (for [k (range 0 nsects)]
                   (let [s (get active k)]
                     (when (!= s asm/SEC-BSS)
                       (let [target-off (get sec-fileoff k)]
@@ -280,7 +290,7 @@
                         (let [db (elem (mut sec-data) k)]
                           (when (> (.len db) 0) (buf/emit-bytes! op (.data db) (.len db))))))))
                 ;; Relocations
-                (for k (range 0 nsects)
+                (for [k (range 0 nsects)]
                   (let [nr (get sec-nrelocs k)]
                     (when (> nr 0)
                       (let [target-off (get sec-reloff k)]
@@ -289,7 +299,7 @@
                           (buf/emit-bytes! op (.data rb) (.len rb)))))))
                 ;; Symtab
                 (while (< (.len out) symoff) (buf/emit8! op (: 0 u8)))
-                (for i (range 0 (len order))
+                (for [i (range 0 (len order))]
                   (let [orig (get order i)
                         s (asm/sym-at a (cast u32 orig))
                         is-def (>= (.sect s) 0)
@@ -313,7 +323,7 @@
                 (let [ok (write-bytes! path op)]
                   (buf/buf-free! op)
                   (buf/buf-free! strp)
-                  (for k (range 0 nsects)
+                  (for [k (range 0 nsects)]
                     (buf/buf-free! (elem (mut sec-data) k))
                     (buf/buf-free! (elem (mut sec-relocs) k)))
                   ok)))))))))
@@ -375,15 +385,15 @@
         ;; section and carry the full offset in the addend.
         (mut text-index) 0 (mut ro-index) 0
         (mut first-global) 1] ; 1 because symbol 0 is STN_UNDEF
-    (for _ (range 0 nsyms) (push! (mut sym-map) 0))
+    (for [_ (range 0 nsyms)] (push! (mut sym-map) 0))
     ;; Only relocations that survive optimization require an undefined
     ;; symbol. A declaration or an eliminated call alone must not leave
     ;; an import for the linker or module loader to resolve.
-    (for i (range 0 (len (.relocs a)))
+    (for [i (range 0 (len (.relocs a)))]
       (let [r (get (.relocs a) i)]
         (when (and (>= (.sect r) 0) (< (.sect r) asm/SEC-COUNT))
           (set! (mut sym-map) (cast i64 (.sym r)) -1))))
-    (for i (range 0 nsyms)
+    (for [i (range 0 nsyms)]
       (let [s (asm/sym-at a (cast u32 i))]
         (when (and (>= (.sect s) 0) (= (.binding s) (: 0 u8)))
           (let [anon (and (.absolute-symbols a) (= (len (.name s)) 0))
@@ -398,7 +408,7 @@
                   (set! (mut sym-map) i first-global)
                   (push! (mut order) i)
                   (set! first-global (+ first-global 1))))))))
-    (for i (range 0 nsyms)
+    (for [i (range 0 nsyms)]
       (let [s (asm/sym-at a (cast u32 i))]
         (when (if (< (.sect s) 0) (< (get sym-map i) 0) (!= (.binding s) (: 0 u8)))
           (set! (mut sym-map) i (+ (len order) 1))
@@ -408,7 +418,7 @@
           strp (primitive/cast (ptr buf/Buf) (mut strtab))
           (mut str-offs) (ArrayList::new [i64] (loom/heap))]
       (buf/emit8! strp (: 0 u8))
-      (for i (range 0 (len order))
+      (for [i (range 0 (len order))]
         (let [orig (get order i)
               nm (sym-display-name a orig "")]
           (push! (mut str-offs) (.len strtab))
@@ -416,10 +426,10 @@
       ;; Build per-section .rela buffers
       (let [(mut rela-bufs) (ArrayList::new [buf/Buf] (loom/heap))
             (mut rela-counts) (ArrayList::new [i64] (loom/heap))]
-        (for _ (range 0 asm/SEC-COUNT)
+        (for [_ (range 0 asm/SEC-COUNT)]
           (push! (mut rela-bufs) (buf/Buf::new))
           (push! (mut rela-counts) 0))
-        (for i (range 0 (len (.relocs a)))
+        (for [i (range 0 (len (.relocs a)))]
           (let [r (get (.relocs a) i)
                 s (.sect r)]
             (when (and (>= s 0) (< s asm/SEC-COUNT))
@@ -450,7 +460,7 @@
           (buf/emit64! symp (: 0 u64))
           (buf/emit64! symp (: 0 u64))
           (buf/emit64! symp (: 0 u64))
-          (for i (range 0 (len order))
+          (for [i (range 0 (len order))]
             (let [orig (get order i)
                   s (asm/sym-at a (cast u32 orig))
                   is-def (>= (.sect s) 0)
@@ -471,7 +481,7 @@
               (buf/emit64! symp (if (and is-def (not section)) (cast u64 (.size s)) (: 0 u64)))))
           ;; Count active rela sections
           (let [(mut rela-sects) (ArrayList::new [i64] (loom/heap))]
-            (for s (range 0 asm/SEC-COUNT)
+            (for [s (range 0 asm/SEC-COUNT)]
               (when (> (get rela-counts s) 0) (push! (mut rela-sects) s)))
             ;; Section indices:
             ;; 0: NULL
@@ -488,11 +498,11 @@
                   shsp (primitive/cast (ptr buf/Buf) (mut shstr))
                   (mut sh-names) (ArrayList::new [i64] (loom/heap))]
               (buf/emit8! shsp (: 0 u8))
-              (for s (range 0 asm/SEC-COUNT)
+              (for [s (range 0 asm/SEC-COUNT)]
                 (push! (mut sh-names) (.len shstr))
                 (emit-cstr! shsp (elf-sect-name s)))
               (let [(mut rela-name-offs) (ArrayList::new [i64] (loom/heap))]
-                (for k (range 0 nrela)
+                (for [k (range 0 nrela)]
                   (push! (mut rela-name-offs) (.len shstr))
                   (emit-cstr! shsp (elf-rela-name (get rela-sects k))))
                 (let [symtab-name (.len shstr)]
@@ -509,9 +519,9 @@
                               (mut sec-offs) (ArrayList::new [i64] (loom/heap))
                               (mut rela-offs) (ArrayList::new [i64] (loom/heap))]
                           ;; Reserve 64 bytes for ELF header
-                          (for _ (range 0 64) (buf/emit8! op (: 0 u8)))
+                          (for [_ (range 0 64)] (buf/emit8! op (: 0 u8)))
                           ;; Emit 6 sections
-                          (for s (range 0 asm/SEC-COUNT)
+                          (for [s (range 0 asm/SEC-COUNT)]
                             (let [sec (asm/sect-at a s)
                                   al (<< 1 (.align sec))]
                               (if (= s asm/SEC-BSS)
@@ -522,7 +532,7 @@
                                     (when (> (.len (.data sec)) 0)
                                       (buf/emit-bytes! op (.data (.data sec)) (.len (.data sec))))))))
                           ;; Emit .rela.* sections
-                          (for k (range 0 nrela)
+                          (for [k (range 0 nrela)]
                             (buf/align-to! op 8)
                             (push! (mut rela-offs) (.len out))
                             (let [rb (elem (mut rela-bufs) (get rela-sects k))]
@@ -551,9 +561,9 @@
                                   (buf/patch16! op 60 (cast u16 shnum))
                                   (buf/patch16! op 62 (cast u16 shstrtab-idx))
                                   ;; Section 0: NULL
-                                  (for _ (range 0 8) (buf/emit64! op (: 0 u64)))
+                                  (for [_ (range 0 8)] (buf/emit64! op (: 0 u64)))
                                   ;; Sections 1..6
-                                  (for s (range 0 asm/SEC-COUNT)
+                                  (for [s (range 0 asm/SEC-COUNT)]
                                     (let [sec (asm/sect-at a s)
                                           al (<< 1 (.align sec))
                                           sz (if (= s asm/SEC-BSS) (.zsize sec) (.len (.data sec)))
@@ -573,7 +583,7 @@
                                       (buf/emit64! op (cast u64 (if (< al 1) 1 al)))
                                       (buf/emit64! op entsz)))
                                   ;; .rela.* sections
-                                  (for k (range 0 nrela)
+                                  (for [k (range 0 nrela)]
                                     (let [target-s (get rela-sects k)
                                           rb (elem (mut rela-bufs) target-s)]
                                       (buf/emit32! op (cast u32 (get rela-name-offs k)))
@@ -635,7 +645,7 @@
                                     (buf/buf-free! shsp)
                                     (buf/buf-free! symp)
                                     (buf/buf-free! strp)
-                                    (for s (range 0 asm/SEC-COUNT)
+                                    (for [s (range 0 asm/SEC-COUNT)]
                                       (buf/buf-free! (elem (mut rela-bufs) s)))
                                     ok))))))))))))))))))
 
@@ -646,7 +656,7 @@
 (defn push-shell-quoted! [(sb (mut StringBuilder)) (s String)] (-> void)
   (push-str! (mut sb) "'")
   (let [bs (cast (slice u8) s)]
-    (for i (range 0 (len bs))
+    (for [i (range 0 (len bs))]
       (let [c (get bs i)]
         (if (= c #\')
             (push-str! (mut sb) "'\\''")
@@ -655,7 +665,7 @@
 
 (defn run-cmd [(args (loom/List String))] (-> i64)
   (let [(mut sb) (StringBuilder::new (loom/heap))]
-    (for i (range 0 (len args))
+    (for [i (range 0 (len args))]
       (when (> i 0) (push-str! (mut sb) " "))
       (push-shell-quoted! (mut sb) (get args i)))
     (let [cmd (finish! (mut sb))
