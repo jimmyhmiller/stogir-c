@@ -160,7 +160,8 @@ On ELF targets ordinary public functions remain callable across shared
 library boundaries. For `-fPIC`, the optimizer allows an executable to
 override a default-visible definition. Use `-fno-semantic-interposition`
 to let it inline small calls to strong definitions in the same file.
-`-fPIE` and `-fno-pic` also permit this optimization by default.
+`-fPIE` and `-fno-pic` also permit this optimization by default, and so
+does a macOS target, where a strong definition binds within its image.
 `-fsemantic-interposition` keeps these public calls replaceable. The
 last explicit interposition flag wins. Weak calls remain replaceable
 in every mode. See the [inlining measurements](EXPERIMENTS.md#does-the-c-inliner-duplicate-large-bodies).

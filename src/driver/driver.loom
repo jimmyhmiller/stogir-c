@@ -1399,8 +1399,8 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
       env.shared_object = (is_x64 or arm_linux) and code_bits == 64 and not (no_pic or pie or kernel_model);
       env.semantic_interposition = if interposition >= 0 { interposition == 1 }
         // Strong Mach-O definitions bind within the same image. Keep
-        // the conservative policy at lower levels and for shared ELF.
-        else { not (no_pic or pie or kernel_model or (env.aggressive and spec::target_macos(target))) };
+        // the conservative policy for shared ELF.
+        else { not (no_pic or pie or kernel_model or spec::target_macos(target)) };
       env.unroll_loops = if unroll_loops < 0 { not optimize_size } else { unroll_loops == 1 };
       env.unswitch_loops = if unswitch_loops < 0 { env.aggressive }
         else { unswitch_loops == 1 and opt >= 2 and code_bits == 64 };
