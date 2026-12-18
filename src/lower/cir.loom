@@ -17,6 +17,7 @@ use c.fold as fold;
 // at optimization levels -O0, -O1, -O2, and -O3 via `coil-stogir-declarative`.
 
 use c.types *;
+use c.layout *;
 use c.conv *;
 use c.abi *;
 use c.arguments *;
@@ -4124,7 +4125,9 @@ fn emit_init_into(lo: Lowerer, slot: i64, ty: CType, items: List[InitItem]) {
     let addr = if it.offset == 0 { slot } else { be::addi(u, slot, it.offset) };
     if it.is_bitfield or it.reverse {
       let v = lower_expr(lo, it.expr);
-      store_field(lo, addr, it.ty, it.bit_offset, it.bit_width, it.reverse, v);
+      let unit = if it.is_bitfield { unit_of(lo, ty, it.offset, it.ty, it.bit_offset, it.bit_width, it.reverse) }
+                 else { FieldUnit { at: 0, size: 0 } };
+      store_field(lo, addr, it.ty, it.bit_offset, it.bit_width, it.reverse, v, unit);
     } else if aggregate_storage(it.ty) {
       let src = lower_lval_or_temp(lo, it.expr);
       // The value's size: an atomic record may be larger (its padding was zeroed above).
@@ -4399,10 +4402,36 @@ fn field_result(lo: Lowerer, ty: CType, bits: i64, raw: i64) -> i64 {
   }
 }
 
+// Where the word that holds a whole bit-field of `outer` is, from the
+// field's own address, or size 0: then it goes by the bytes it has.
+fn unit_of(lo: Lowerer, outer: CType, offset: i64, ty: CType, bit: i64, width: i64, rev: bool) -> FieldUnit {
+  if width == 0 or rev or is_volatile_ty(ty) or segment_of(ty) != 0 or cir_ty_of(ty) == T_I128 {
+    return FieldUnit { at: 0, size: 0 };
+  }
+  let unit = field_unit(lo.env, outer, offset, bit, width);
+  FieldUnit { at: unit.at - offset, size: unit.size }
+}
+
+fn member_unit(lo: Lowerer, e: Expr) -> FieldUnit {
+  match e {
+    EMember(base, arrow, offset, true, bit, width, _, rev, ty, _) => {
+      let outer = if arrow { pointee_of(expr_ty(base)) } else { expr_ty(base) };
+      unit_of(lo, outer, offset, ty, bit, width, rev)
+    }
+    _ => FieldUnit { at: 0, size: 0 }
+  }
+}
+
 // Walk from the least significant byte. On a reverse-order record
 // that is the last byte in memory and each chunk needs a byte swap.
-fn load_field_word(lo: Lowerer, addr: i64, ty: CType, bit_off: i64, bit_w: i64, rev: bool) -> i64 {
+fn load_field_word(lo: Lowerer, addr: i64, ty: CType, bit_off: i64, bit_w: i64, rev: bool, unit: FieldUnit) -> i64 {
   let u = lo.u;
+  if unit.size > 0 {
+    let raw = be::load_mem(u, T_I64, addr, unit.at, unit.size, false, false);
+    let shift = bit_off - 8 * unit.at;
+    let value = if shift == 0 { raw } else { be::op2(u, OP_LSHR, T_I64, raw, be::iconst(u, shift), 0, 0) };
+    return field_result(lo, ty, bit_w, value);
+  }
   let end = (bit_off % 8 + bit_w + 7) / 8;
   let start = if rev { end * 8 - bit_off % 8 - bit_w } else { bit_off % 8 };
   var pos = 0;
@@ -4424,8 +4453,21 @@ fn load_field_word(lo: Lowerer, addr: i64, ty: CType, bit_off: i64, bit_w: i64, 
   field_result(lo, ty, bit_w, value)
 }
 
-fn store_field_word(lo: Lowerer, addr: i64, ty: CType, bit_off: i64, bit_w: i64, rev: bool, value: i64) -> i64 {
+fn store_field_word(lo: Lowerer, addr: i64, ty: CType, bit_off: i64, bit_w: i64, rev: bool, value: i64, unit: FieldUnit) -> i64 {
   let u = lo.u;
+  if unit.size > 0 {
+    let shift = bit_off - 8 * unit.at;
+    var part = if shift == 0 { value } else { be::op2(u, OP_SHL, T_I64, value, be::iconst(u, shift), 0, 0) };
+    if bit_w < 8 * unit.size {
+      let mask = if shift == 0 { field_mask(bit_w) } else { be::bit_shl(field_mask(bit_w), shift) };
+      let cur = be::load_mem(u, T_I64, addr, unit.at, unit.size, false, false);
+      let cleared = be::op2(u, OP_AND, T_I64, cur, be::iconst(u, be::bit_not(mask)), 0, 0);
+      let bits = be::op2(u, OP_AND, T_I64, part, be::iconst(u, mask), 0, 0);
+      part = be::op2(u, OP_OR, T_I64, cleared, bits, 0, 0);
+    }
+    be::store_mem(u, addr, part, unit.at, unit.size, false);
+    return field_result(lo, ty, bit_w, value);
+  }
   let vol = is_volatile_ty(ty);
   let end = (bit_off % 8 + bit_w + 7) / 8;
   let start = if rev { end * 8 - bit_off % 8 - bit_w } else { bit_off % 8 };
@@ -4475,25 +4517,25 @@ fn reverse_copy(lo: Lowerer, dst: i64, src: i64, ty: CType, reading: bool) {
   }
 }
 
-fn load_field(lo: Lowerer, addr: i64, ty: CType, bit: i64, width: i64, rev: bool) -> i64 {
+fn load_field(lo: Lowerer, addr: i64, ty: CType, bit: i64, width: i64, rev: bool, unit: FieldUnit) -> i64 {
   let u = lo.u;
   if width == 0 {
     let tmp = be::alloca(u, type_size(lo.env, ty), type_align(lo.env, ty));
     reverse_copy(lo, tmp, addr, ty, true);
     return load_scalar(lo, tmp, unqual(ty));
   }
-  if cir_ty_of(ty) != T_I128 { return load_field_word(lo, addr, ty, bit, width, rev); }
+  if cir_ty_of(ty) != T_I128 { return load_field_word(lo, addr, ty, bit, width, rev, unit); }
   let uns = is_unsigned_int(unqual(ty));
   let word = in_segment(add_quals(if uns { TyULLong } else { TyLLong }, false, is_volatile_ty(ty), false, false), segment_of(ty));
   if width <= 64 {
-    return cast_val(lo, load_field_word(lo, addr, word, bit, width, rev), word, ty);
+    return cast_val(lo, load_field_word(lo, addr, word, bit, width, rev, unit), word, ty);
   }
-  let low = load_field_word(lo, addr, word, if rev { bit + width - 64 } else { bit }, 64, rev);
-  let high = load_field_word(lo, addr, word, if rev { bit } else { bit + 64 }, width - 64, rev);
+  let low = load_field_word(lo, addr, word, if rev { bit + width - 64 } else { bit }, 64, rev, unit);
+  let high = load_field_word(lo, addr, word, if rev { bit } else { bit + 64 }, width - 64, rev, unit);
   be::op2(u, OP_PAIR, T_I128, low, high, 0, 0)
 }
 
-fn store_field(lo: Lowerer, addr: i64, ty: CType, bit: i64, width: i64, rev: bool, value: i64) -> i64 {
+fn store_field(lo: Lowerer, addr: i64, ty: CType, bit: i64, width: i64, rev: bool, value: i64, unit: FieldUnit) -> i64 {
   let u = lo.u;
   if width == 0 {
     let tmp = be::alloca(u, type_size(lo.env, ty), type_align(lo.env, ty));
@@ -4501,16 +4543,16 @@ fn store_field(lo: Lowerer, addr: i64, ty: CType, bit: i64, width: i64, rev: boo
     reverse_copy(lo, addr, tmp, ty, false);
     return v;
   }
-  if cir_ty_of(ty) != T_I128 { return store_field_word(lo, addr, ty, bit, width, rev, value); }
+  if cir_ty_of(ty) != T_I128 { return store_field_word(lo, addr, ty, bit, width, rev, value, unit); }
   let uns = is_unsigned_int(unqual(ty));
   let word = in_segment(add_quals(if uns { TyULLong } else { TyLLong }, false, is_volatile_ty(ty), false, false), segment_of(ty));
   let low = be::op1(u, OP_LO, T_I64, value, 0, 0);
   if width <= 64 {
-    return cast_val(lo, store_field_word(lo, addr, word, bit, width, rev, low), word, ty);
+    return cast_val(lo, store_field_word(lo, addr, word, bit, width, rev, low, unit), word, ty);
   }
   let high = be::op1(u, OP_HI, T_I64, value, 0, 0);
-  store_field_word(lo, addr, word, if rev { bit + width - 64 } else { bit }, 64, rev, low);
-  let top = store_field_word(lo, addr, word, if rev { bit } else { bit + 64 }, width - 64, rev, high);
+  store_field_word(lo, addr, word, if rev { bit + width - 64 } else { bit }, 64, rev, low, unit);
+  let top = store_field_word(lo, addr, word, if rev { bit } else { bit + 64 }, width - 64, rev, high, unit);
   be::op2(u, OP_PAIR, T_I128, low, top, 0, 0)
 }
 
@@ -4648,7 +4690,7 @@ fn lower_lval_or_temp(lo: Lowerer, e: Expr) -> i64 {
       let addr = lower_lval_addr(lo, e);
       if aggregate_storage(ty) and segment_of(ty) != 0 { return segment_temp(lo, addr, ty); }
       if aggregate_storage(ty) and is_atomic_object_ty(ty) { atomic_load_val(lo, addr, ty) }
-      else if is_complex_ty(ty) and reverse_member(e) { load_field(lo, addr, ty, 0, 0, true) }
+      else if is_complex_ty(ty) and reverse_member(e) { load_field(lo, addr, ty, 0, 0, true, member_unit(lo, e)) }
       else { addr }
     }
     ECall(_, _, ty, _) if aggregate_storage(ty) => lower_call_record(lo, e)
@@ -4806,7 +4848,7 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
       }
       let addr = lower_lval_addr(lo, e);
       if is_bf or (rev and not is_array_ty(ty)) {
-        load_field(lo, addr, ty, bit_off, bit_w, rev)
+        load_field(lo, addr, ty, bit_off, bit_w, rev, member_unit(lo, e))
       } else if aggregate_storage(ty) and is_atomic_object_ty(ty) {
         atomic_load_val(lo, addr, ty)
       } else if is_array_ty(ty) or aggregate_storage(ty) {
@@ -4910,7 +4952,7 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
         EMember(_, _, _, bf, bit_off, bit_w, _, rev, mty, _) if bf or rev => {
           let addr = lower_lval_addr(lo, lhs);
           let rv = lower_expr(lo, rhs);
-          return store_field(lo, addr, mty, bit_off, bit_w, rev, rv);
+          return store_field(lo, addr, mty, bit_off, bit_w, rev, rv, member_unit(lo, lhs));
         }
         _ => {}
       }
@@ -4943,12 +4985,12 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
         return lower_atomic_update(lo, addr, expr_ty(lhs), up, false);
       }
       let cur_raw = match lhs {
-        EMember(_, _, _, bf, bo, bw, _, rev, mty, _) if bf or rev => load_field(lo, addr, mty, bo, bw, rev)
+        EMember(_, _, _, bf, bo, bw, _, rev, mty, _) if bf or rev => load_field(lo, addr, mty, bo, bw, rev, member_unit(lo, lhs))
         _ => load_scalar(lo, addr, expr_ty(lhs))
       };
       let final_v = updated_value(lo, up, cur_raw, expr_ty(lhs));
       match lhs {
-        EMember(_, _, _, bf, bo, bw, _, rev, mty, _) if bf or rev => store_field(lo, addr, mty, bo, bw, rev, final_v)
+        EMember(_, _, _, bf, bo, bw, _, rev, mty, _) if bf or rev => store_field(lo, addr, mty, bo, bw, rev, final_v, member_unit(lo, lhs))
         _ => store_scalar(lo, addr, expr_ty(lhs), final_v)
       }
     }
@@ -4968,12 +5010,12 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
         return lower_atomic_update(lo, addr, expr_ty(x), up, is_post);
       }
       let old_v = match x {
-        EMember(_, _, _, bf, bo, bw, _, rev, mty, _) if bf or rev => load_field(lo, addr, mty, bo, bw, rev)
+        EMember(_, _, _, bf, bo, bw, _, rev, mty, _) if bf or rev => load_field(lo, addr, mty, bo, bw, rev, member_unit(lo, x))
         _ => load_scalar(lo, addr, expr_ty(x))
       };
       let new_v = updated_value(lo, up, old_v, expr_ty(x));
       let stored = match x {
-        EMember(_, _, _, bf, bo, bw, _, rev, mty, _) if bf or rev => store_field(lo, addr, mty, bo, bw, rev, new_v)
+        EMember(_, _, _, bf, bo, bw, _, rev, mty, _) if bf or rev => store_field(lo, addr, mty, bo, bw, rev, new_v, member_unit(lo, x))
         _ => store_scalar(lo, addr, expr_ty(x), new_v)
       };
       if is_post { old_v } else { stored }

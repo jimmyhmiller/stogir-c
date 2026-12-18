@@ -38,9 +38,17 @@ fn max_i64(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
 // pragma caps the effective alignment, including that of a union member.
 fn member_align(env: TypeEnv, m: RawMember, packed: bool, pack_max: i64, ms: bool) -> i64 {
   var al = if packed or m.packed { 1 } else if ms { preferred_align(env, m.ty) } else { type_align(env, m.ty) };
+  // Under a packing pragma a packed bit-field still counts for its record's alignment.
+  if m.is_bitfield and pack_max > 0 and not ms { al = type_align(env, m.ty); }
   if m.explicit_align > al { al = m.explicit_align; }
   if pack_max > 0 { al = min_i64(al, pack_max); }
   al
+}
+
+// Whether a member makes its record as aligned as it is itself. An unnamed
+// bit-field, of no bits too, does so in AAPCS64, and not on Darwin or in SysV.
+fn aligns?(env: TypeEnv, m: RawMember) -> bool {
+  not m.is_bitfield or m.name != "" or env.arm_linux
 }
 
 fn layout_record(env: TypeEnv, tag_id: i64, members: List[RawMember], packed: bool, pack_max: i64, explicit_align: i64, ms: bool) {
@@ -54,7 +62,10 @@ fn layout_record(env: TypeEnv, tag_id: i64, members: List[RawMember], packed: bo
     var max_sz = 0;
     var max_al = 1;
     for m in members {
-      let fal = if ms and m.is_bitfield and m.bit_width == 0 { 1 } else { member_align(env, m, packed, pack_max, ms) };
+      let fal = if ms and m.is_bitfield and m.bit_width == 0 { 1 }
+                else if not ms and not aligns?(env, m) { 1 }
+                else if m.is_bitfield and m.bit_width == 0 { type_align(env, m.ty) }   // packed or not
+                else { member_align(env, m, packed, pack_max, ms) };
       if fal > max_al { max_al = fal; }
       let fsz = if m.is_bitfield {
         if m.bit_width == 0 { 0 } else { (m.bit_width + 7) / 8 }
@@ -70,6 +81,7 @@ fn layout_record(env: TypeEnv, tag_id: i64, members: List[RawMember], packed: bo
         is_bitfield: m.is_bitfield,
         bit_offset: 0,
         bit_width: m.bit_width,
+        joined: false,
       });
     }
     if explicit_align > max_al { max_al = explicit_align; }
@@ -86,6 +98,7 @@ fn layout_record(env: TypeEnv, tag_id: i64, members: List[RawMember], packed: bo
   var bits = 0;
   var unit = 0;
   var used = 0;
+  var joined = false;
   var max_al = 1;
   for m in members {
     // Preserve the overflow until the parser diagnoses the record.
@@ -116,7 +129,7 @@ fn layout_record(env: TypeEnv, tag_id: i64, members: List[RawMember], packed: bo
         if not packed and not m.packed { max_al = max_i64(max_al, fal); }
         fields.push(FieldInfo {
           offset_var: -1, align: fal, name: m.name, ty: m.ty, offset: cursor - unit,
-          is_bitfield: true, bit_offset: used, bit_width: m.bit_width,
+          is_bitfield: true, bit_offset: used, bit_width: m.bit_width, joined: false,
         });
         used += m.bit_width;
         continue;
@@ -124,14 +137,21 @@ fn layout_record(env: TypeEnv, tag_id: i64, members: List[RawMember], packed: bo
       if m.bit_width == 0 {
         // C11 §6.7.2.1p12: zero-width bitfield aligns to next storage unit boundary
         cursor = align_to(cursor + (if bits == 0 { 0 } else { 1 }), type_align(env, m.ty));
+        // Packed or not.
+        if aligns?(env, m) { max_al = max_i64(max_al, type_align(env, m.ty)); }
         bits = 0;
+        joined = false;
         continue;
       }
-      // Unnamed bitfields don't affect struct alignment in AAPCS64/SysV unless non-zero named
-      if m.name != "" and fal > max_al { max_al = fal; }
+      if aligns?(env, m) and fal > max_al { max_al = fal; }
       // An allocation unit can start at any naturally aligned byte.
       // In the i386 ABI a 64-bit field has only 32-bit alignment.
       let step = type_align(env, m.ty);
+      if m.explicit_align > 0 and pack_max == 0 {
+        let next = align_to(cursor + (if bits == 0 { 0 } else { 1 }), m.explicit_align);
+        if next != cursor { bits = 0; }
+        cursor = next;
+      }
       let tight = packed or m.packed or pack_max > 0;
       var byte_off = if tight { cursor } else { (cursor / step) * step };
       var bit_off = (cursor - byte_off) * 8 + bits;
@@ -147,9 +167,11 @@ fn layout_record(env: TypeEnv, tag_id: i64, members: List[RawMember], packed: bo
         is_bitfield: true,
         bit_offset: bit_off,
         bit_width: m.bit_width,
+        joined: joined,
       });
       cursor = byte_off + (bit_off + m.bit_width) / 8;
       bits = (bit_off + m.bit_width) % 8;
+      joined = true;
     } else {
       unit = 0;
       if fal > max_al { max_al = fal; }
@@ -162,7 +184,9 @@ fn layout_record(env: TypeEnv, tag_id: i64, members: List[RawMember], packed: bo
         is_bitfield: false,
         bit_offset: 0,
         bit_width: 0,
+        joined: false,
       });
+      joined = false;
       cursor = byte_off + type_size(env, m.ty);
       bits = 0;
     }
@@ -172,6 +196,56 @@ fn layout_record(env: TypeEnv, tag_id: i64, members: List[RawMember], packed: bo
   d.align = max_al;
   d.size = if cursor < 0 { -1 } else { align_to(cursor + (if bits == 0 { 0 } else { 1 }), max_al) };
   d.is_complete = true;
+}
+
+// The bytes by which a bit-field is read and written: `size` of them from `at`.
+record FieldUnit { at: i64, size: i64 }
+
+// Adjacent bit-fields are one memory location, which can be accessed as a
+// whole. When all of them go by the same word, what one write leaves is
+// what the next read takes; a wide read after a narrow write has to wait.
+// The size is 0 when no such word holds the `width` bits from `bit` of byte `offset`.
+fn field_unit(env: TypeEnv, ty: CType, offset: i64, bit: i64, width: i64) -> FieldUnit {
+  let none = FieldUnit { at: 0, size: 0 };
+  match unqual(ty) {
+    TyArray(elem, _, _, _, _) => {
+      let n = type_size(env, elem);
+      if n <= 0 or offset < 0 { return none; }
+      let inner = field_unit(env, elem, offset % n, bit, width);
+      FieldUnit { at: inner.at + offset - offset % n, size: inner.size }
+    }
+    TyStruct(id) => {
+      let d = env.tags[id];
+      if d.size_var >= 0 { return none; }
+      let first = offset + bit / 8;
+      let past = offset + (bit + width + 7) / 8;
+      var start = 0;      // of the location that the field is in
+      var found = false;
+      var end = d.size;
+      for f in d.fields {
+        let from = f.offset + f.bit_offset / 8;
+        if not f.joined {
+          if found { end = from; break; }
+          start = from;
+        }
+        if f.is_bitfield {
+          if f.offset == offset and f.bit_offset == bit and f.bit_width == width { found = true; }
+        } else if offset >= f.offset and past <= f.offset + type_size(env, f.ty) {
+          let inner = field_unit(env, f.ty, offset - f.offset, bit, width);
+          return FieldUnit { at: inner.at + f.offset, size: inner.size };
+        }
+      }
+      if not found { return none; }
+      var n = 8;
+      while n > 0 {
+        let at = first / n * n;
+        if at >= start and at + n <= end and past <= at + n { return FieldUnit { at: at, size: n }; }
+        n = n / 2;
+      }
+      none
+    }
+    _ => none
+  }
 }
 
 // Recursive member lookup (supports C11 anonymous structs/unions)

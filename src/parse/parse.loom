@@ -265,10 +265,10 @@ fn new_parser(toks: List[Token], env: TypeEnv) -> Parser {
     // is passed as the tag's address and a va_list parameter is a pointer.
     let tag = new_tag(p.env, "__va_list_tag", false, false);
     let td = p.env.tags[tag];
-    td.fields.push(FieldInfo { offset_var: -1, align: 4, name: "gp_offset", ty: TyUInt, offset: 0, is_bitfield: false, bit_offset: 0, bit_width: 0 });
-    td.fields.push(FieldInfo { offset_var: -1, align: 4, name: "fp_offset", ty: TyUInt, offset: 4, is_bitfield: false, bit_offset: 0, bit_width: 0 });
-    td.fields.push(FieldInfo { offset_var: -1, align: 8, name: "overflow_arg_area", ty: TyPtr(TyVoid), offset: 8, is_bitfield: false, bit_offset: 0, bit_width: 0 });
-    td.fields.push(FieldInfo { offset_var: -1, align: 8, name: "reg_save_area", ty: TyPtr(TyVoid), offset: 16, is_bitfield: false, bit_offset: 0, bit_width: 0 });
+    td.fields.push(FieldInfo { offset_var: -1, align: 4, name: "gp_offset", ty: TyUInt, offset: 0, is_bitfield: false, bit_offset: 0, bit_width: 0, joined: false });
+    td.fields.push(FieldInfo { offset_var: -1, align: 4, name: "fp_offset", ty: TyUInt, offset: 4, is_bitfield: false, bit_offset: 0, bit_width: 0, joined: false });
+    td.fields.push(FieldInfo { offset_var: -1, align: 8, name: "overflow_arg_area", ty: TyPtr(TyVoid), offset: 8, is_bitfield: false, bit_offset: 0, bit_width: 0, joined: false });
+    td.fields.push(FieldInfo { offset_var: -1, align: 8, name: "reg_save_area", ty: TyPtr(TyVoid), offset: 16, is_bitfield: false, bit_offset: 0, bit_width: 0, joined: false });
     td.size = 24;
     td.align = 8;
     td.is_complete = true;
@@ -282,7 +282,7 @@ fn new_parser(toks: List[Token], env: TypeEnv) -> Parser {
       let bytes = if pos < 24 { 8 } else { 4 };
       td.fields.push(FieldInfo { offset_var: -1, align: bytes, name: name,
           ty: if bytes == 8 { TyPtr(TyVoid) } else { TyInt }, offset: pos,
-          is_bitfield: false, bit_offset: 0, bit_width: 0 });
+          is_bitfield: false, bit_offset: 0, bit_width: 0, joined: false });
       pos += bytes;
     }
     td.size = 32;

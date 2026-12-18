@@ -15,6 +15,7 @@ record FieldInfo {
   is_bitfield: bool,
   bit_offset: i64,    // bit offset within storage unit (0..width*8-1)
   bit_width: i64,     // width in bits (0 for zero-width alignment boundary)
+  joined: bool,       // one memory location with the bit-field before it (C11 §3.14)
 }
 
 record TagDef {
