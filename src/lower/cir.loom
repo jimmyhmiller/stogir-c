@@ -1154,7 +1154,14 @@ fn check_guard(lo: Lowerer) {
 
 // Check after evaluating the return expression and running cleanups.
 fn return_void(lo: Lowerer) { check_guard(lo); be::ret0(lo.u); }
-fn return_one(lo: Lowerer, v: i64) { check_guard(lo); be::ret1(lo.u, v); }
+// Of an int, or anything narrower, a caller looks at 32 bits and no more.
+fn return_one(lo: Lowerer, v: i64) {
+  check_guard(lo);
+  match return_class(lo.env, lo.cur_fn.ret_ty) {
+    AbiInt(bytes, _) if bytes <= 4 => be::ret1_half(lo.u, v)
+    _ => be::ret1(lo.u, v)
+  }
+}
 fn return_many(lo: Lowerer, vs: List[i64]) { check_guard(lo); be::ret_many(lo.u, vs); }
 
 // A parameter on arrival. Keep the store available to a debugger. Other

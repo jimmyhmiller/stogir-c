@@ -610,6 +610,10 @@
   (cir/ret1! (.func (get-unit h)) (cast u32 v))
   0)
 
+(defn ret1-half [(h i64) (v i64)] (-> void)
+  (cir/ret1-half! (.func (get-unit h)) (cast u32 v))
+  0)
+
 (defn ret-many [(h i64) (vals (loom/List i64))] (-> void)
   (let [(mut vs) (ArrayList::new [u32] (malloc-allocator))]
     (for [i (range 0 (len vals))] (push! (mut vs) (cast u32 (get vals i))))
