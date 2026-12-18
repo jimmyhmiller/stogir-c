@@ -1695,6 +1695,9 @@ fn constant_load(lo: Lowerer, e: Expr) -> kconst::ConstVal {
   if segment_of(ty) != 0 { return kconst::cv_fail(); }
   if not (fold::small(lo.env, ty) or is_ptr_ty(ty)) { return kconst::cv_fail(); }
   match e {
+    // The variable's own address still names its storage.
+    EVar(name, _, true, false, false, _, _) if is_const_ty(ty) =>
+      fold::read(lo.env, lo.readonly_data, kconst::cv_addr(name, 0), 0, ty)
     EDeref(p, _, _) => {
       let addr = kconst::eval_const(lo.env, substitute_args(lo, p));
       // Match __builtin_constant_p for integer views of compound literals.
@@ -1715,6 +1718,24 @@ fn constant_load(lo: Lowerer, e: Expr) -> kconst::ConstVal {
     }
     _ => kconst::cv_fail()
   }
+}
+
+// What a read-only integer or pointer is known to hold: a number, or the
+// address of a literal, an object or a function. -1 if it is not known.
+fn constant_word(lo: Lowerer, v: kconst::ConstVal, ty: CType) -> i64 {
+  if not v.ok or v.is_float or kconst::cv_is_ld(v) { return -1; }
+  if not v.is_addr {
+    if is_integer(ty) { return be::iconst(lo.u, kconst::trunc_to_ty(lo.env, v.iv, ty)); }
+    return if is_ptr_ty(ty) { be::iconst(lo.u, v.iv) } else { -1 };
+  }
+  if not is_ptr_ty(ty) { return -1; }
+  if kconst::cv_is_str(v) {
+    return be::sym_addr(lo.u, intern_bytes_const(lo, kconst::cv_bytes(v), kconst::cv_elem_size(v)), v.addend);
+  }
+  if v.sym == "" { return -1; }
+  let object = lo.static_data.has?(v.sym) or lo.shared_data.has?(v.sym);
+  let at = lower_lval_addr(lo, EVar(v.sym, -1, true, not object, false, ty, 0));
+  if v.addend == 0 { at } else { be::addi(lo.u, at, v.addend) }
 }
 
 fn to_bool_cond(lo: Lowerer, e: Expr) -> i64 {
@@ -2724,6 +2745,7 @@ fn row_prefix(lo: Lowerer, r: vec::Rows) -> LoopCoverage {
 fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Option[Expr], body: Stmt,
                  post_exit: i64) -> LoopCoverage {
   let post = post_exit >= 0;
+  if true { return ScalarLoop; } // XXX
   if lo.opt < 2 or lo.no_sse { return ScalarLoop; }
   if not post and lo.env.aggressive and lo.env.unroll_loops and not lo.env.strict_fp and not lo.env.is_x64
       and not lo.cur_fn.returns_twice and lo.unroll_room >= 160 {
@@ -3305,6 +3327,7 @@ fn byte_prefix(lo: Lowerer, cond: Expr, body: Stmt, one: i64, done: i64) -> bool
 
 // Try 4x unrolling for simple counted inner loops at -O2 (both unit-step `i++` and variable-step `j += step`).
 fn try_lower_unrolled_for(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Option[Expr], body: Stmt) -> bool {
+  if true { return false; } // XXX
   if lo.opt < 2 or stmt_cost(body) > 12 or widening_sum(lo, body) { return false; }
   let u = lo.u;
   let ce = match cond { Some(x) => x, None => return false };
@@ -4308,8 +4331,8 @@ fn load_scalar(lo: Lowerer, addr: i64, ty: CType) -> i64 {
   let ut = unqual(ty);
   match ut {
     TyHalf(_) => load_fp_slot(u, T_F32, addr, 0, 2, vol)
-    TyFloat | TyFloat32 | TyDecimal(4) => be::load_mem(u, T_F32, addr, 0, 4, false, vol)
-    TyDouble | TyFloat64 | TyFloat32x | TyLDouble | TyFloat64x | TyDecimal(8) => be::load_mem(u, T_F64, addr, 0, 8, false, vol)
+    TyFloat | TyFloat32 | TyDecimal(4) => be::load_kind(u, T_F32, addr, 0, 4, false, vol, access_kind(lo.env, ty))
+    TyDouble | TyFloat64 | TyFloat32x | TyLDouble | TyFloat64x | TyDecimal(8) => be::load_kind(u, T_F64, addr, 0, 8, false, vol, access_kind(lo.env, ty))
     TyVector(_, n) if n > 16 => {
       let dst = be::alloca(u, n, n);
       be::op2(u, OP_MEMCPY, T_VOID, dst, addr, n, 0);
@@ -4321,7 +4344,7 @@ fn load_scalar(lo: Lowerer, addr: i64, ty: CType) -> i64 {
     _ => {
       let sz = type_size(lo.env, ut);
       let signed = is_integer(ut) and not is_unsigned_int(integer_storage(lo.env, ut));
-      be::load_mem(u, T_I64, addr, 0, sz, signed, vol)
+      be::load_kind(u, T_I64, addr, 0, sz, signed, vol, access_kind(lo.env, ty))
     }
   }
 }
@@ -4367,17 +4390,17 @@ fn store_scalar(lo: Lowerer, addr: i64, ty: CType, value: i64) -> i64 {
   match ut {
     TyBool => {
       let b = be::op2(u, OP_ICMP, T_I64, value, be::iconst(u, 0), P_NE, 0);
-      be::store_mem(u, addr, b, 0, 1, vol);
+      be::store_kind(u, addr, b, 0, 1, vol, access_kind(lo.env, ty));
       b
     }
     TyHalf(_) => { store_fp_slot(u, addr, value, 0, 2, vol); value }
-    TyFloat | TyFloat32 | TyDecimal(4) => { be::store_mem(u, addr, value, 0, 4, vol); value }
-    TyDouble | TyFloat64 | TyFloat32x | TyLDouble | TyFloat64x | TyDecimal(8) => { be::store_mem(u, addr, value, 0, 8, vol); value }
+    TyFloat | TyFloat32 | TyDecimal(4) => { be::store_kind(u, addr, value, 0, 4, vol, access_kind(lo.env, ty)); value }
+    TyDouble | TyFloat64 | TyFloat32x | TyLDouble | TyFloat64x | TyDecimal(8) => { be::store_kind(u, addr, value, 0, 8, vol, access_kind(lo.env, ty)); value }
     TyVector(_, n) if n > 16 => { be::op2(u, OP_MEMCPY, T_VOID, addr, value, n, 0); value }
     TyVector(_, 16) | TyFloat128 | TyI128 | TyU128 => { be::store_mem(u, addr, value, 0, 16, vol); value }
     _ => {
       let sz = type_size(lo.env, ut);
-      be::store_mem(u, addr, value, 0, sz, vol);
+      be::store_kind(u, addr, value, 0, sz, vol, access_kind(lo.env, ty));
       value
     }
   }
@@ -4803,22 +4826,9 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
       be::sym_addr(u, sym, 0)
     }
     EVar(name, vid, is_global, is_func, is_tls, ty, _) => {
-      if is_global and lo.opt > 0 and is_const_ty(ty) and segment_of(ty) == 0 and not is_volatile_ty(ty)
-          and not is_atomic_object_ty(ty) and (is_ptr_ty(ty) or (is_integer(ty) and type_size(lo.env, ty) <= 8)) {
-        if let Some(g) = lo.readonly_data.find(name) {
-          if g.is_static and len(g.items) == 1 {
-            let v = kconst::eval_const(lo.env, g.items[0].expr);
-            if is_integer(ty) {
-              if v.ok and not v.is_addr and not v.is_float { return be::iconst(u, kconst::trunc_to_ty(lo.env, v.iv, ty)); }
-            } else if v.ok and kconst::cv_is_str(v) {
-              // A private constant pointer to a literal can use the
-              // literal's address directly. Taking the address of the
-              // pointer itself still materializes its storage.
-              let sym = intern_bytes_const(lo, kconst::cv_bytes(v), kconst::cv_elem_size(v));
-              return be::sym_addr(u, sym, v.addend);
-            }
-          }
-        }
+      if is_global and lo.opt > 0 {
+        let known = constant_word(lo, constant_load(lo, e), ty);
+        if known != -1 { return known; }
       }
       if is_global and (name == "%rsp" or (lo.env.arm_linux and name == "%sp")) { return be::op0(u, OP_STACKSAVE, T_I64, 0, 0); }
       if not is_global and not is_func and not is_tls and vid >= 0 and vid < len(lo.local_is_wide) and lo.local_is_wide[vid] {
@@ -4836,9 +4846,9 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
     EAddr(x, _, _) => lower_lval_addr(lo, x)
     ELabelAddr(_, entry, _, _) => be::iconst(u, entry.id)
     EDeref(p, ty, _) => {
-      if lo.opt > 0 and fold::small(lo.env, ty) {
-        let v = constant_load(lo, e);
-        if v.ok { return be::iconst(u, v.iv); }
+      if lo.opt > 0 {
+        let known = constant_word(lo, constant_load(lo, e), ty);
+        if known != -1 { return known; }
       }
       let addr = lower_expr(lo, p);
       if aggregate_storage(ty) and is_atomic_object_ty(ty) {
@@ -4850,9 +4860,9 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
       }
     }
     EMember(base, is_arrow, offset, is_bf, bit_off, bit_w, _, rev, ty, _) => {
-      if lo.opt > 0 and not is_bf and not rev and fold::small(lo.env, ty) {
-        let v = constant_load(lo, e);
-        if v.ok { return be::iconst(u, v.iv); }
+      if lo.opt > 0 and not is_bf and not rev {
+        let known = constant_word(lo, constant_load(lo, e), ty);
+        if known != -1 { return known; }
       }
       let addr = lower_lval_addr(lo, e);
       if is_bf or (rev and not is_array_ty(ty)) {
@@ -6306,6 +6316,27 @@ fn scaled_offset(lo: Lowerer, idx: i64, pointee: CType) -> i64 {
   if sc == 1 { idx } else { be::op2(u, OP_MUL, T_I64, idx, be::iconst(u, sc), 0, 0) }
 }
 
+// An index, 64 bits wide. A sum, difference or product of ints that does
+// not overflow (C11 6.5p5) is that of its operands made wider first, which
+// shows how far apart `a[i]` and `a[i + 1]` are, and where in a loop the
+// next round of each is.
+fn lower_index(lo: Lowerer, e: Expr) -> i64 {
+  if lo.opt > 0 and not lo.env.wraps {
+    match e {
+      EBin(op, a, b, ty, _) if (op == BIN_ADD or op == BIN_SUB or op == BIN_MUL) and plain_int(ty)
+          and plain_int(expr_ty(a)) and plain_int(expr_ty(b)) and not kconst::eval_const(lo.env, e).ok => {
+        let x = lower_index(lo, a);
+        let y = lower_index(lo, b);
+        return be::op2(lo.u, if op == BIN_ADD { OP_ADD } else if op == BIN_SUB { OP_SUB } else { OP_MUL }, T_I64, x, y, 0, 0);
+      }
+      _ => {}
+    }
+  }
+  lower_expr(lo, e)
+}
+
+fn plain_int(t: CType) -> bool { match unqual(t) { TyInt => true, _ => false } }
+
 // The address of a function is non-null unless its symbol may be an
 // unresolved weak reference. Pointer conversions preserve that property.
 fn function_address(lo: Lowerer, e: Expr) -> bool {
@@ -6596,7 +6627,7 @@ fn lower_bin(lo: Lowerer, op: i64, lhs: Expr, rhs: Expr, ty: CType) -> i64 {
       }
     }
   }
-  let rv = lower_expr(lo, rhs);
+  let rv = if is_ptr_ty(lt) and (op == BIN_ADD or op == BIN_SUB) { lower_index(lo, rhs) } else { lower_expr(lo, rhs) };
 
   // Pointer arithmetic
   if op == BIN_ADD and is_ptr_ty(lt) {
@@ -6840,7 +6871,12 @@ fn lower_call_common(lo: Lowerer, callee_e: Expr, args_e: List[Expr], ret_ty: CT
       if direct_sym < 0 { direct_sym = be::sym_intern(u, name, -1); }
     }
     _ => {
-      callee_val = lower_expr(lo, callee_e);
+      // A read-only table or variable may say which function it is.
+      let known = if lo.opt > 0 { constant_load(lo, callee_e) } else { kconst::cv_fail() };
+      if known.ok and known.is_addr and known.addend == 0 and known.sym != ""
+          and not lo.static_data.has?(known.sym) and not lo.shared_data.has?(known.sym) {
+        direct_sym = be::sym_intern(u, known.sym, -1);
+      } else { callee_val = lower_expr(lo, callee_e); }
     }
   }
 

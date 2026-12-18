@@ -549,6 +549,18 @@
     (when vol (cir/mark-volatile! f st))
     (cast i64 st)))
 
+;; The same, of memory that holds a kind of thing (see `kind-of` in the backend's
+;; native/cir.pass); of kind 0 it may be anything.
+(defn load-kind [(h i64) (ty i64) (p i64) (off i64) (bytes i64) (signed bool) (vol bool) (kind i64)] (-> i64)
+  (let [v (load-mem h ty p off bytes signed vol)]
+    (cir/keeps! (.func (get-unit h)) (cast u32 v) kind)
+    v))
+
+(defn store-kind [(h i64) (p i64) (v i64) (off i64) (bytes i64) (vol bool) (kind i64)] (-> i64)
+  (let [st (store-mem h p v off bytes vol)]
+    (cir/keeps! (.func (get-unit h)) (cast u32 st) kind)
+    st))
+
 ;; The stored value is to be found in the frame by a debugger while the function
 ;; runs, though not where the function is put in place of a call.
 (defn show-store [(h i64) (st i64)] (-> void)

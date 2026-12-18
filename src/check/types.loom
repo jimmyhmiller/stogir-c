@@ -93,7 +93,8 @@ data CType {
   TyStruct(id: i64),
   TyUnion(id: i64),
   TyEnum(id: i64),
-  TyQual(inner: CType, is_const: bool, is_volatile: bool, is_restrict: bool, is_atomic: bool, alignment: i64, segment: i64),
+  TyQual(inner: CType, is_const: bool, is_volatile: bool, is_restrict: bool, is_atomic: bool, alignment: i64, segment: i64,
+         mixed: bool),   // its bytes may also be read and written as another type
   TyNullptr,
   TyVaList,
 }
@@ -167,6 +168,8 @@ record TypeEnv {
   c23: bool,
   strict_fp: bool,
   fp_contract: bool,
+  strict_aliasing: bool, // memory written as one type is not read as another
+  wraps: bool,           // signed arithmetic that overflows wraps
   signaling_nans: bool,
   protection: StackProtection,
   auto_fill: i64,
@@ -265,6 +268,8 @@ fn new_type_env(is_x64: bool, char_signed: bool) -> TypeEnv {
     c23: false,
     strict_fp: false,
     fp_contract: true,
+    strict_aliasing: false,
+    wraps: true,
     signaling_nans: false,
     protection: stack_protection(),
     auto_fill: -1,
@@ -337,7 +342,7 @@ fn new_tag(env: TypeEnv, name: Text, is_union: bool, is_enum: bool) -> i64 {
 
 fn unqual(t: CType) -> CType {
   match t {
-    TyQual(inner, _, _, _, _, _, _) => unqual(inner)
+    TyQual(inner, _, _, _, _, _, _, _) => unqual(inner)
     _ => t
   }
 }
@@ -349,7 +354,7 @@ const SEG_GS: i64 = 2;
 
 fn segment_of(t: CType) -> i64 {
   match t {
-    TyQual(inner, _, _, _, _, _, seg) => if seg != 0 { seg } else { segment_of(inner) }
+    TyQual(inner, _, _, _, _, _, seg, _) => if seg != 0 { seg } else { segment_of(inner) }
     TyArray(elem, _, _, _, _) => segment_of(elem)
     _ => 0
   }
@@ -358,8 +363,8 @@ fn segment_of(t: CType) -> i64 {
 fn in_segment(t: CType, seg: i64) -> CType {
   if seg == 0 or segment_of(t) == seg { return t; }
   match t {
-    TyQual(inner, c, v, r, a, al, _) => TyQual(inner, c, v, r, a, al, seg)
-    _ => TyQual(t, false, false, false, false, 0, seg)
+    TyQual(inner, c, v, r, a, al, _, mixed) => TyQual(inner, c, v, r, a, al, seg, mixed)
+    _ => TyQual(t, false, false, false, false, 0, seg, false)
   }
 }
 
@@ -369,21 +374,21 @@ fn segment_prefix(seg: i64) -> Text {
 
 fn is_restrict_ty(t: CType) -> bool {
   match t {
-    TyQual(inner, _, _, r, _, _, _) => r or is_restrict_ty(inner)
+    TyQual(inner, _, _, r, _, _, _, _) => r or is_restrict_ty(inner)
     _ => false
   }
 }
 
 fn is_volatile_ty(t: CType) -> bool {
   match t {
-    TyQual(inner, _, v, _, a, _, _) => v or a or is_volatile_ty(inner)
+    TyQual(inner, _, v, _, a, _, _, _) => v or a or is_volatile_ty(inner)
     _ => false
   }
 }
 
 fn is_atomic_ty(t: CType) -> bool {
   match t {
-    TyQual(inner, _, _, _, a, _, _) => a or is_atomic_ty(inner)
+    TyQual(inner, _, _, _, a, _, _, _) => a or is_atomic_ty(inner)
     _ => false
   }
 }
@@ -392,9 +397,9 @@ fn is_atomic_ty(t: CType) -> bool {
 // writes that are not atomic accesses, such as initialization (§7.17.2.2p2).
 fn without_atomic(t: CType) -> CType {
   match t {
-    TyQual(inner, c, v, r, _, al, seg) => {
+    TyQual(inner, c, v, r, _, al, seg, mixed) => {
       let i = without_atomic(inner);
-      if c or v or r or al > 0 or seg != 0 { TyQual(i, c, v, r, false, al, seg) } else { i }
+      if c or v or r or al > 0 or seg != 0 or mixed { TyQual(i, c, v, r, false, al, seg, mixed) } else { i }
     }
     _ => t
   }
@@ -402,7 +407,7 @@ fn without_atomic(t: CType) -> CType {
 
 fn is_const_ty(t: CType) -> bool {
   match t {
-    TyQual(inner, c, _, _, _, _, _) => c or is_const_ty(inner)
+    TyQual(inner, c, _, _, _, _, _, _) => c or is_const_ty(inner)
     _ => false
   }
 }
@@ -410,8 +415,46 @@ fn is_const_ty(t: CType) -> bool {
 fn add_quals(t: CType, c: bool, v: bool, r: bool, a: bool) -> CType {
   if not c and not v and not r and not a { return t; }
   match t {
-    TyQual(inner, ic, iv, ir, ia, al, seg) => TyQual(inner, ic or c, iv or v, ir or r, ia or a, al, seg)
-    _ => TyQual(t, c, v, r, a, 0, 0)
+    TyQual(inner, ic, iv, ir, ia, al, seg, mixed) => TyQual(inner, ic or c, iv or v, ir or r, ia or a, al, seg, mixed)
+    _ => TyQual(t, c, v, r, a, 0, 0, false)
+  }
+}
+
+// Whether an access through this type may touch what is kept as another
+// type: a member of a union, or a type with the GNU may_alias attribute.
+fn is_mixed_ty(t: CType) -> bool {
+  match t {
+    TyQual(inner, _, _, _, _, _, _, mixed) => mixed or is_mixed_ty(inner)
+    _ => false
+  }
+}
+
+fn mixed_ty(t: CType) -> CType {
+  match t {
+    TyArray(el, n, fixed, dyn, id) => TyArray(mixed_ty(el), n, fixed, dyn, id)
+    TyQual(inner, c, v, r, a, al, seg, _) if is_array_ty(inner) => TyQual(mixed_ty(inner), c, v, r, a, al, seg, true)
+    TyQual(inner, c, v, r, a, al, seg, _) => TyQual(inner, c, v, r, a, al, seg, true)
+    _ => TyQual(t, false, false, false, false, 0, 0, true)
+  }
+}
+
+// The number the backend is given for what is kept where an access of
+// this type touches. Memory written as one kind is not read as another
+// (C11 6.5p7), except 0. Types that differ only in sign are one kind,
+// every pointer is, and an enumeration is what it is kept as.
+fn access_kind(env: TypeEnv, t: CType) -> i64 {
+  if not env.strict_aliasing or is_mixed_ty(t) { return 0; }
+  match integer_storage(env, t) {
+    TyBool => 1
+    TyShort | TyUShort => 2
+    TyInt | TyUInt => 3
+    TyLong | TyULong => 4
+    TyLLong | TyULLong => 5
+    TyFloat => 6
+    TyDouble => 7
+    TyLDouble => 8
+    TyPtr(_) => 9
+    _ => 0
   }
 }
 
@@ -421,12 +464,13 @@ fn add_quals(t: CType, c: bool, v: bool, r: bool, a: bool) -> CType {
 fn member_quals(t: CType, parent: CType) -> CType {
   let c = is_const_ty(parent);
   let v = is_volatile_ty(parent);
-  if not c and not v { return t; }
+  let mixed = is_mixed_ty(parent) or (match unqual(parent) { TyUnion(_) => true, _ => false });
+  if not c and not v and not mixed { return t; }
   match t {
     TyArray(el, n, fixed, dyn, id) => TyArray(member_quals(el, parent), n, fixed, dyn, id)
-    TyQual(inner, tc, tv, r, a, al, seg) if is_array_ty(inner) =>
-      TyQual(member_quals(inner, parent), tc, tv, r, a, al, seg)
-    _ => add_quals(t, c, v, false, false)
+    TyQual(inner, tc, tv, r, a, al, seg, mixed) if is_array_ty(inner) =>
+      TyQual(member_quals(inner, parent), tc, tv, r, a, al, seg, mixed)
+    _ => add_quals(if mixed { mixed_ty(t) } else { t }, c, v, false, false)
   }
 }
 
@@ -592,7 +636,7 @@ fn type_size(env: TypeEnv, t: CType) -> i64 {
     TyArray(elem, count, has_len, _, _) => if has_len { type_size(env, elem) * count } else { 0 }
     TyStruct(id) | TyUnion(id) | TyEnum(id) => env.tags[id].size
     TyVaList => if env.code_bits < 64 { 4 } else if env.is_x64 { 24 } else { 8 }
-    TyQual(inner, _, _, _, _, _, _) => type_size(env, inner)
+    TyQual(inner, _, _, _, _, _, _, _) => type_size(env, inner)
   }
 }
 
@@ -604,7 +648,7 @@ fn debug_spelling(ty: CType) -> CType {
     TyStruct(id) => TyStruct(id)
     TyUnion(id) => TyUnion(id)
     TyEnum(id) => TyEnum(id)
-    TyQual(inner, c, v, r, a, al, seg) => TyQual(inner, c, v, r, a, al, seg)
+    TyQual(inner, c, v, r, a, al, seg, mixed) => TyQual(inner, c, v, r, a, al, seg, mixed)
     TyPtr(to) => TyPtr(to)
     TyArray(elem, n, known, vla, lv) => TyArray(elem, n, known, vla, lv)
     TyFunc(ret, params, va, old, ms) => TyFunc(ret, params, va, old, ms)
@@ -617,14 +661,14 @@ fn debug_spelling(ty: CType) -> CType {
 fn typedef_align(t: CType, al: i64) -> CType {
   if al <= 0 { return t; }
   match t {
-    TyQual(inner, c, v, r, a, _, seg) => TyQual(inner, c, v, r, a, al, seg)
-    _ => TyQual(t, false, false, false, false, al, 0)
+    TyQual(inner, c, v, r, a, _, seg, mixed) => TyQual(inner, c, v, r, a, al, seg, mixed)
+    _ => TyQual(t, false, false, false, false, al, 0, false)
   }
 }
 
 fn type_align(env: TypeEnv, t: CType) -> i64 {
   match t {
-    TyQual(_, _, _, _, _, al, _) if al > 0 => return al
+    TyQual(_, _, _, _, _, al, _, _) if al > 0 => return al
     _ => {}
   }
   if is_atomic_object_ty(t) { return atomic_align(env, unqual(t)); }
@@ -647,7 +691,7 @@ fn type_align(env: TypeEnv, t: CType) -> i64 {
     TyArray(elem, _, _, _, _) => type_align(env, elem)
     TyStruct(id) | TyUnion(id) | TyEnum(id) => env.tags[id].align
     TyVaList => if env.code_bits < 64 { 4 } else { 8 }
-    TyQual(inner, _, _, _, _, _, _) => type_align(env, inner)
+    TyQual(inner, _, _, _, _, _, _, _) => type_align(env, inner)
   }
 }
 
@@ -657,7 +701,7 @@ fn type_align(env: TypeEnv, t: CType) -> i64 {
 fn preferred_align(env: TypeEnv, t: CType) -> i64 {
   if env.code_bits < 64 {
     match t {
-      TyQual(_, _, _, _, _, al, _) if al > 0 => return al
+      TyQual(_, _, _, _, _, al, _, _) if al > 0 => return al
       _ => {}
     }
     match unqual(t) {
@@ -756,7 +800,7 @@ fn base_type_text(env: TypeEnv, t: CType) -> Text {
 fn spell_type(env: TypeEnv, t: CType, decl: Text) -> Text {
   match t {
     TyPtr(to) => spell_pointer(env, to, "", decl)
-    TyQual(inner, c, v, r, a, _, seg) => {
+    TyQual(inner, c, v, r, a, _, seg, _) => {
       match inner {
         // Qualifiers of the pointer itself follow its `*`.
         TyPtr(to) => spell_pointer(env, to, quals_text(c, v, r, a, seg), decl)
@@ -841,7 +885,7 @@ fn with_ms_abi(t: CType) -> CType {
   match t {
     TyFunc(r, ps, v, old, _) => TyFunc(r, ps, v, old, true)
     TyPtr(el) => TyPtr(with_ms_abi(el))
-    TyQual(el, c, v, r, a, al, seg) => TyQual(with_ms_abi(el), c, v, r, a, al, seg)
+    TyQual(el, c, v, r, a, al, seg, mixed) => TyQual(with_ms_abi(el), c, v, r, a, al, seg, mixed)
     _ => t
   }
 }

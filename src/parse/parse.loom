@@ -536,6 +536,7 @@ record AttrInfo {
   returns_twice: bool,
   gnu_inline: bool,
   transparent_union: bool,
+  may_alias: bool,
   visibility: i64,
   mode: Text,
   asm_name: Text,
@@ -648,7 +649,7 @@ fn parse_string_text(p: Parser) -> Text {
 }
 
 fn empty_attrs() -> AttrInfo {
-  AttrInfo { ms_layout: 0, uninitialized: false, reverse: false, vector_bytes: 0, ms_abi: false, cleanup: "", symbol: empty_symbol_attrs(), packed: false, align: 0, noreturn: false, returns_twice: false, gnu_inline: false, transparent_union: false, visibility: VIS_NONE, mode: "", asm_name: "" }
+  AttrInfo { ms_layout: 0, uninitialized: false, reverse: false, vector_bytes: 0, ms_abi: false, cleanup: "", symbol: empty_symbol_attrs(), packed: false, align: 0, noreturn: false, returns_twice: false, gnu_inline: false, transparent_union: false, may_alias: false, visibility: VIS_NONE, mode: "", asm_name: "" }
 }
 
 fn visibility_named(v: Text) -> i64 {
@@ -917,6 +918,8 @@ fn parse_attrs(p: Parser, initial: AttrInfo, declaration: bool) -> AttrInfo {
             a.gnu_inline = true;
           } else if nm == "transparent_union" or nm == "__transparent_union__" {
             a.transparent_union = true;
+          } else if nm == "may_alias" or nm == "__may_alias__" {
+            a.may_alias = true;
           } else if nm == "visibility" or nm == "__visibility__" {
             let vt = peek(p);
             expect(p, "(");
@@ -1052,7 +1055,7 @@ fn typedef_target(p: Parser, name: Text, target: CType, align: i64) -> CType {
       if align > 0 {
         let before = type_align(p.env, old);
         if before > align { return typedef_align(target, before); }
-      } else if let TyQual(_, _, _, _, _, previous, _) = old {
+      } else if let TyQual(_, _, _, _, _, previous, _, _) = old {
         if previous > 0 { return typedef_align(target, previous); }
       }
     }
@@ -1109,7 +1112,7 @@ fn is_type_name_start(p: Parser) -> bool {
 fn mode_type(p: Parser, ty: CType, mode: Text) -> CType {
   if mode == "" { return ty; }
   match ty {
-    TyQual(inner, c, v, r, a, al, seg) => { return TyQual(mode_type(p, inner, mode), c, v, r, a, al, seg); }
+    TyQual(inner, c, v, r, a, al, seg, mixed) => { return TyQual(mode_type(p, inner, mode), c, v, r, a, al, seg, mixed); }
     _ => {}
   }
   if is_ptr_ty(ty) {
@@ -1153,7 +1156,7 @@ fn mode_type(p: Parser, ty: CType, mode: Text) -> CType {
 fn vector_type(p: Parser, t: CType, a: AttrInfo) -> CType {
   if a.vector_bytes == 0 { return t; }
   match t {
-    TyQual(inner, c, v, r, at, al, seg) => TyQual(vector_type(p, inner, a), c, v, r, at, al, seg)
+    TyQual(inner, c, v, r, at, al, seg, mixed) => TyQual(vector_type(p, inner, a), c, v, r, at, al, seg, mixed)
     TyArray(el, n, known, vla, id) => TyArray(vector_type(p, el, a), n, known, vla, id)
     TyPtr(el) => TyPtr(vector_type(p, el, a))
     TyFunc(ret, ps, variadic, old, ms) => TyFunc(vector_type(p, ret, a), ps, variadic, old, ms)
@@ -1421,7 +1424,8 @@ fn parse_decl_specs(p: Parser) -> DeclSpecs {
     attrs = writable_attrs(p, attrs);
     attrs.symbol.noreturn = true;
   }
-  let qualified = add_quals(vector_type(p, mode_type(p, ty, attrs.mode), attrs), q_const, q_vol, q_rest, q_atom);
+  let spelled = vector_type(p, mode_type(p, ty, attrs.mode), attrs);
+  let qualified = add_quals(if attrs.may_alias { mixed_ty(spelled) } else { spelled }, q_const, q_vol, q_rest, q_atom);
   if is_constexpr and (storage == SC_TYPEDEF or storage == SC_EXTERN or is_tls or (storage == SC_AUTO and not infer)) {
     p_err(p, peek(p), "invalid storage class with constexpr");
   }
@@ -2128,7 +2132,7 @@ fn subst_placeholder(t: CType, repl: CType) -> CType {
     TyPtr(to) => TyPtr(subst_placeholder(to, repl))
     TyArray(el, cnt, hl, vla, lv) => TyArray(subst_placeholder(el, repl), cnt, hl, vla, lv)
     TyFunc(ret, params, iv, io, ms) => TyFunc(subst_placeholder(ret, repl), params, iv, io, ms)
-    TyQual(inner, c, v, r, a, al, seg) => TyQual(subst_placeholder(inner, repl), c, v, r, a, al, seg)
+    TyQual(inner, c, v, r, a, al, seg, mixed) => TyQual(subst_placeholder(inner, repl), c, v, r, a, al, seg, mixed)
     _ => t
   }
 }
@@ -2973,7 +2977,7 @@ fn remember_integer(env: TypeEnv, name: Text, id: i64, ty: CType, items: List[In
 // For pointers this leaves the pointed-to type unchanged.
 fn constexpr_qualifiers(env: TypeEnv, ty: CType, depth: i64) -> bool {
   match ty {
-    TyQual(inner, _, v, r, a, _, _) => not v and not r and not a and constexpr_qualifiers(env, inner, depth)
+    TyQual(inner, _, v, r, a, _, _, _) => not v and not r and not a and constexpr_qualifiers(env, inner, depth)
     TyArray(el, _, _, _, _) => constexpr_qualifiers(env, el, depth)
     TyStruct(id) | TyUnion(id) => {
       if depth >= len(env.tags) { return false; }
@@ -3006,7 +3010,7 @@ fn declared_initializer(p: Parser, t: Token, ds: DeclSpecs, name: Text, ty: CTyp
     let init = parse_assign_expr(p);
     let inferred = unqual(decay(expr_ty(init)));
     let qt = match ds.ty {
-      TyQual(_, c, v, r, a, _, seg) => in_segment(add_quals(inferred, c, v, r, a), seg)
+      TyQual(_, c, v, r, a, _, seg, _) => in_segment(add_quals(inferred, c, v, r, a), seg)
       _ => inferred
     };
     let obj = if ds.is_constexpr { constexpr_type(p, t, qt) } else { qt };
@@ -3377,7 +3381,7 @@ fn parse_cond_expr(p: Parser) -> Expr {
 // also carry over when the other operand points to void.
 fn conditional_quals(t: CType, source: CType) -> CType {
   match source {
-    TyQual(inner, c, v, r, _, _, _) => add_quals(conditional_quals(t, inner), c, v, r and is_ptr_ty(t), false)
+    TyQual(inner, c, v, r, _, _, _, _) => add_quals(conditional_quals(t, inner), c, v, r and is_ptr_ty(t), false)
     _ => t
   }
 }
@@ -6211,6 +6215,7 @@ fn parse_local_decl(p: Parser, out: List[Stmt]) {
     if ds.ms_abi or attrs.ms_abi { dr.ty = with_ms_abi(dr.ty); }
     if attrs.mode != "" { dr.ty = mode_type(p, dr.ty, attrs.mode); }
     if attrs.vector_bytes != 0 { dr.ty = vector_type(p, dr.ty, attrs); }
+    if attrs.may_alias { dr.ty = mixed_ty(dr.ty); }
     if ds.is_constexpr {
       if dr.name == "" { p_err(p, dt, "constexpr requires a named object"); }
       if cur_scope(p).syms.has?(dr.name) { p_err(p, dt, "constexpr object already declared in this scope"); }
@@ -7221,6 +7226,7 @@ fn parse_external_decl(p: Parser) {
     if ds.ms_abi or attrs.ms_abi { dr.ty = with_ms_abi(dr.ty); }
     if attrs.mode != "" { dr.ty = mode_type(p, dr.ty, attrs.mode); }
     if attrs.vector_bytes != 0 { dr.ty = vector_type(p, dr.ty, attrs); }
+    if attrs.may_alias { dr.ty = mixed_ty(dr.ty); }
     if ds.is_constexpr {
       if dr.name == "" { p_err(p, dt, "constexpr requires a named object"); }
       if cur_scope(p).syms.has?(dr.name) { p_err(p, dt, "constexpr object already declared in this scope"); }

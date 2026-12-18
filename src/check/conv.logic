@@ -193,9 +193,9 @@ relation types_compat(env: TypeEnv, a: CType, b: CType) -> bool otherwise false 
   // §6.7.2.2p4. Distinct enumerations remain distinct even with the same base.
   yield true when TyEnum(i) = a, not is_enum_ty(b), types_compat(env, integer_storage(env, a), b);
   yield true when TyEnum(i) = b, not is_enum_ty(a), types_compat(env, a, integer_storage(env, b));
-  yield true when TyQual(ia, ca, va, ra, aa, _, sa) = a, not ca, not va, not ra, not aa, sa == 0, types_compat(env, ia, b);
-  yield true when TyQual(ib, cb, vb, rb, ab, _, sb) = b, not cb, not vb, not rb, not ab, sb == 0, types_compat(env, a, ib);
-  yield true when TyQual(ia, ca, va, ra, aa, _, sa) = a, TyQual(ib, cb, vb, rb, ab, _, sb) = b,
+  yield true when TyQual(ia, ca, va, ra, aa, _, sa, _) = a, not ca, not va, not ra, not aa, sa == 0, types_compat(env, ia, b);
+  yield true when TyQual(ib, cb, vb, rb, ab, _, sb, _) = b, not cb, not vb, not rb, not ab, sb == 0, types_compat(env, a, ib);
+  yield true when TyQual(ia, ca, va, ra, aa, _, sa, _) = a, TyQual(ib, cb, vb, rb, ab, _, sb, _) = b,
                   ca == cb, va == vb, ra == rb, aa == ab, sa == sb, types_compat(env, ia, ib);
   yield true when TyComplex(ea) = a, TyComplex(eb) = b, types_compat(env, ea, eb);
   yield true when TyVector(ea, na) = a, TyVector(eb, nb) = b, na == nb, types_compat(env, ea, eb);
