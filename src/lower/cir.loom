@@ -85,6 +85,7 @@ record Lowerer {
   opt: i64,
   fn_defs: Map[Text, FuncDef],
   static_data: Map[Text, GlobalVar],
+  shared_data: Map[Text, GlobalVar],   // what other units may name too
   readonly_data: Map[Text, GlobalVar],
   described_data: Map[Text, bool],
   described: Map[i64, Described],   // by symbol; with -g only
@@ -206,12 +207,14 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
   // inline functions from headers.
   let static_data = Map[Text, GlobalVar]();
   let readonly_data = Map[Text, GlobalVar]();
+  let shared_data = Map[Text, GlobalVar]();
   for g in tu.globals {
     if g.has_init and g.is_const_sec and not g.is_tls {
       let weak = match tu.symbol_attrs.find(g.sym_name) { Some(a) => a.weak, None => false };
       if not weak { readonly_data.put(g.sym_name, g); }
     }
     if g.is_static and not (g.is_extern and not g.has_init) { static_data.put(g.sym_name, g); }
+    else if type_size(tu.env, g.ty) > 0 { shared_data.put(g.sym_name, g); }
   }
   let live_fns = Map[Text, bool]();
   let work = List[Text]();
@@ -241,6 +244,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
     opt: opt,
     fn_defs: fn_defs,
     static_data: static_data,
+    shared_data: shared_data,
     readonly_data: readonly_data,
     described_data: Map[Text, bool](),
     described: Map[i64, Described](),
@@ -4570,6 +4574,10 @@ fn describe_table(lo: Lowerer, sym: i64, name: Text) {
     }
     let n = type_size(lo.env, def.ty);
     if n > 0 and not def.is_tls { be::unique_object(lo.u, sym, n); }
+  } else if let Some(def) = lo.shared_data.find(name) {
+    // Wherever it is defined, it is an object apart from those of other names.
+    let plain = match lo.tu.symbol_attrs.find(name) { Some(attr) => not attr.weak and attr.alias == "" and attr.section == "", None => true };
+    if plain and not def.is_tls { be::unique_object(lo.u, sym, 0 - type_size(lo.env, def.ty)); }
   }
   let g = match lo.readonly_data.find(name) { Some(x) => x, None => return };
   if not is_array_ty(g.ty) and not is_floating(g.ty) and not is_integer(g.ty) { return; }
@@ -5192,6 +5200,33 @@ fn complex_product(lo: Lowerer, op: i64, elem: CType, a: i64, b: i64, c: i64, d:
     else if is_quad_ty(elem) { if mul { "__multc3" } else { "__divtc3" } }
     else if type_size(lo.env, elem) == 4 { if mul { "__mulsc3" } else { "__divsc3" } }
     else { if mul { "__muldc3" } else { "__divdc3" } };
+  // Infinities come out of the plain sums as two values that are not numbers,
+  // and only then is the helper asked.
+  let plain = mul and lo.opt > 0 and not lo.env.strict_fp and not is_x87_ty(lo.env, elem) and not is_quad_ty(elem);
+  if plain {
+    let t = cir_ty_of(elem);
+    let re = fp_math(lo, OP_FSUB, t, fp_math(lo, OP_FMUL, t, a, c), fp_math(lo, OP_FMUL, t, b, d));
+    let im = fp_math(lo, OP_FADD, t, fp_math(lo, OP_FMUL, t, a, d), fp_math(lo, OP_FMUL, t, b, c));
+    let z = make_complex(lo, elem, re, im);
+    let second = be::new_block(u);
+    let odd = be::new_block(u);
+    let done = be::new_block(u);
+    be::condbr(u, compare_scalar(lo, BIN_NE, re, re, elem), second, done);
+    be::set_block(u, second);
+    be::condbr(u, compare_scalar(lo, BIN_NE, im, im, elem), odd, done);
+    be::set_block(u, odd);
+    let helped = complex_helper(lo, name, elem, a, b, c, d);
+    store_scalar(lo, z, elem, load_scalar(lo, helped, elem));
+    store_scalar(lo, be::addi(u, z, type_size(lo.env, elem)), elem, imag_part(lo, helped, elem));
+    be::br(u, done);
+    be::set_block(u, done);
+    return z;
+  }
+  complex_helper(lo, name, elem, a, b, c, d)
+}
+
+fn complex_helper(lo: Lowerer, name: Text, elem: CType, a: i64, b: i64, c: i64, d: i64) -> i64 {
+  let u = lo.u;
   let sym = be::sym_intern(u, name, 0);
   if is_x87_ty(lo.env, elem) {
     let f = be::arg_flags_byval(16, 16);
@@ -7331,6 +7366,59 @@ fn half_math(lo: Lowerer, stem: Text, args: List[Expr], ty: CType) -> i64 {
   if is_half(ty) { truncate_half(lo, result, TyDouble, false) } else { extend_int_val(lo, result, ty) }
 }
 
+// A call of the C library for what is an instruction or two. The name alone
+// establishes neither the arguments nor the result, so all are looked at.
+fn library_operation(lo: Lowerer, callee: Expr, args: List[Expr], ret: CType) -> Option[i64] {
+  if lo.opt == 0 { return None; }
+  let u = lo.u;
+  match callee {
+    EVar(name, id, true, true, false, _, _) => {
+      if lo.fn_defs.has?(name) { return None; }
+      if id != -2 and (not lo.env.library_builtins or lo.env.disabled_builtins.has?(name)) { return None; }
+      if name == "strcpy" or name == "__strcpy_chk" { return literal_copy(lo, args); }
+      let wide = types_compat(lo.env, ret, TyDouble);
+      if len(args) == 0 or not (wide or types_compat(lo.env, ret, TyFloat)) { return None; }
+      let elem = if wide { TyDouble } else { TyFloat };
+      let stem = pp::math_stem(name);
+      if stem == "" or name != (if wide { stem } else { "{stem}f" }) { return None; }
+      if len(args) == 1 and (stem == "creal" or stem == "cimag") {
+        if not is_complex_ty(expr_ty(args[0])) or not types_compat(lo.env, real_type(expr_ty(args[0])), elem) { return None; }
+        let z = lower_expr(lo, args[0]);
+        return Some(if stem == "creal" { load_scalar(lo, z, elem) } else { imag_part(lo, z, elem) });
+      }
+      for arg in args { if not types_compat(lo.env, unqual(expr_ty(arg)), elem) { return None; } }
+      let t = cir_ty_of(elem);
+      if len(args) == 1 {
+        let way = if stem == "ceil" { 1 } else if stem == "floor" { 2 } else if stem == "trunc" { 3 } else if stem == "round" { 4 } else { return None };
+        return Some(fp_convert(lo, OP_FRINT, t, t, lower_expr(lo, args[0]), way));
+      }
+      if len(args) == 2 and (stem == "fmin" or stem == "fmax") {
+        let x = lower_expr(lo, args[0]);
+        let y = lower_expr(lo, args[1]);
+        return Some(fp_math(lo, if stem == "fmin" { OP_FMINNM } else { OP_FMAXNM }, t, x, y));
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+// A copy of a string whose length is known is one of so many bytes.
+fn literal_copy(lo: Lowerer, args: List[Expr]) -> Option[i64] {
+  if len(args) != 2 and len(args) != 3 { return None; }
+  let n = fold::string_length(lo.env, lo.readonly_data, kconst::eval_const(lo.env, substitute_args(lo, args[1])));
+  if n < 0 { return None; }
+  if len(args) == 3 {
+    // What the checked one would stop for, it still has to.
+    let room = kconst::eval_const(lo.env, substitute_args(lo, args[2]));
+    if not room.ok or room.is_addr or (room.iv >= 0 and room.iv <= n) { return None; }
+  }
+  let dst = lower_expr(lo, args[0]);
+  let src = lower_expr(lo, args[1]);
+  be::op3(lo.u, OP_MEMCPYV, T_VOID, dst, src, be::iconst(lo.u, n + 1), 0, 0);
+  Some(dst)
+}
+
 fn lower_call_scalar(lo: Lowerer, e: Expr, pass_through: bool) -> i64 {
   match e {
     ECall(callee, actual, ret_ty, _) => {
@@ -7369,6 +7457,7 @@ fn lower_call_scalar(lo: Lowerer, e: Expr, pass_through: bool) -> i64 {
         }
         _ => {}
       }
+      if let Some(v) = library_operation(lo, callee, args, ret_ty) { return v; }
       // A library name alone cannot establish the argument or result
       // representation. Preserve ordinary calls through other declarations.
       if lo.opt > 0 and lo.env.library_builtins and len(args) == 1 {
