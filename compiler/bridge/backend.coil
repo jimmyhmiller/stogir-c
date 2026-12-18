@@ -254,6 +254,12 @@
     (set! (.always u) always)
     0))
 
+;; The function's symbol names a definition that another unit has.
+(defn func-mark-elsewhere [(h i64)] (-> void)
+  (let [u (get-unit h)]
+    (set! (.elsewhere (.func u)) true)
+    0))
+
 (defn func-mark-frame-escapes [(h i64)] (-> void)
   (let [u (get-unit h)]
     (set! (.frame-escapes (.func u)) true)

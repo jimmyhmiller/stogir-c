@@ -1487,6 +1487,8 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
   // An inline definition (C11 §6.7.4p7) is here only for its calls in this unit.
   be::func_mark_inline(u, stays_called(lo, f, lo.assembly.statements != statements),
                        force_inline(lo.tu, f), only_called(f) or f.inline_only);
+  // What it calls by its own name is the definition that another unit has.
+  if f.inline_only { be::func_mark_elsewhere(u); }
   if lo.env.debug_level != 0 and not lo.env.backend_inlines {
     be::func_debug_compile(u, fsym);
     dwarf::capture(lo.assembly.debug, lo.env, u, f, fsym, lo.local_slots);
