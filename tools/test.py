@@ -2183,6 +2183,12 @@ def test_o3_controls():
     """Check the optimized graph as well as the executable tests above."""
     cross = ("--target=aarch64-linux-gnu", "-ffreestanding")
     x64 = ("--target=x86_64-linux-gnu", "-ffreestanding")
+    # Loops of any kind by vectors: on AArch64 alone so far.
+    vectors = [(src, name, (), op, ((("-O2",), True), (("-O2", "-fno-vectorize"), False)))
+               for src, name, op in (("172_told_strides.c", "s1", "VFADD32"), ("172_told_strides.c", "s5", "VADD32"),
+                                     ("173_last_rounds.c", "s1", "SIMD2"), ("173_last_rounds.c", "s3", "SIMD2"),
+                                     ("174_searches.c", "s1", "SIMD2"), ("174_searches.c", "s3", "SIMD2"),
+                                     ("174_searches.c", "s8", "SIMD2"))] if platform.machine() in ("arm64", "aarch64") else []
     with tempfile.TemporaryDirectory() as td:
         obj = os.path.join(td, "check.o")
         for src, name, target, op, settings in (
@@ -2456,6 +2462,9 @@ def test_o3_controls():
                 (("-O2",), True),
                 (("-O3",), False),
                 (("-O3", "-fno-optimize-sibling-calls"), True))),
+            ("171_reading_calls.c", "once", (), "LOOP", ((("-O2",), False),)),
+            ("171_reading_calls.c", "each", (), "LOOP", ((("-O2",), True),)),
+            *vectors,
         ):
             for flags, expected in settings:
                 cmd = [STOGIR_CC, *target, *flags, "-c", os.path.join(TESTS_DIR, src), "-o", obj]
