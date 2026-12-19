@@ -6986,11 +6986,23 @@ fn parameter_type(t: CType) -> CType {
   }
 }
 
+// The parameters of a visible prototype of `name` that takes `count` of them.
+fn earlier_prototype(p: Parser, name: Text, count: i64) -> List[ParamType] {
+  if let Some(SymVar(_, _, _, true, _, ty)) = lookup_sym(p, name) {
+    if let TyFunc(_, ps, false, false, _) = unqual(ty) {
+      if len(ps) == count { return ps; }
+    }
+  }
+  List[ParamType]()
+}
+
 // An identifier list reserves the incoming slots in call order. Parse the
 // following declarations in the function's scope so their VLA bounds can
 // refer to earlier parameters and to captured variables. Each bound runs
-// once on entry, even when its array dimension decays away.
-fn old_style_params(p: Parser, incoming: List[ParamType], entry: List[Stmt]) {
+// once on entry, even when its array dimension decays away. `known` is
+// what an earlier prototype said, if there was one: GNU C lets it override
+// the promotion, so an argument it gives the declared type comes as that.
+fn old_style_params(p: Parser, incoming: List[ParamType], known: List[ParamType], entry: List[Stmt]) {
   let declared = Map[Text, bool]();
   while not at_eof(p) and not is_tok(p, "\{") {
     let start = p.pos;
@@ -7013,7 +7025,8 @@ fn old_style_params(p: Parser, incoming: List[ParamType], entry: List[Stmt]) {
       } else {
         declared.put(name, true);
         let ty = parameter_type(dr.ty);
-        let promoted = default_argument_type(p.env, ty);
+        let promoted = if index < len(known) and types_compat(p.env, unqual(known[index].ty), unqual(ty)) { ty }
+          else { default_argument_type(p.env, ty) };
         let pv = p.cur_params[index];
         incoming[index].ty = promoted;
         pv.ty = promoted;
@@ -7047,7 +7060,8 @@ fn parse_func_def(p: Parser, ds: DeclSpecs, dr: DeclResult, sym_name: Text, retu
   let incoming = match fty { TyFunc(_, ps, _, _, _) => ps, _ => List[ParamType]() };
   let ret_ty = match fty { TyFunc(r, _, _, _, _) => unqual(r), _ => TyInt };
   let is_var = match fty { TyFunc(_, _, iv, _, _) => iv, _ => false };
-  let final_fty = TyFunc(ret_ty, incoming, is_var, dr.is_kr, is_ms_func(fty));
+  let known = if dr.is_kr { earlier_prototype(p, dr.name, len(incoming)) } else { List[ParamType]() };
+  let final_fty = TyFunc(ret_ty, incoming, is_var, dr.is_kr and len(known) == 0, is_ms_func(fty));
   var is_static = ds.storage == SC_STATIC;
   let is_gi = ds.gnu_inline or gnu_inline;
   var had_ext_decl = false;
@@ -7122,7 +7136,7 @@ fn parse_func_def(p: Parser, ds: DeclSpecs, dr: DeclResult, sym_name: Text, retu
 
   var entry = List[Stmt]();
   if dr.is_kr and not is_tok(p, "\{") {
-    old_style_params(p, incoming, entry);
+    old_style_params(p, incoming, known, entry);
   } else if dr.params_have_vla {
     reparse_vla_params(p, dr.params_pos, entry);
   }

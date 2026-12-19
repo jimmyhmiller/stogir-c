@@ -193,7 +193,16 @@
   (let [u (get-unit h)]
     (when (adding? u) (nb/module-gives! (.module u) (cast u32 sym)))))
 
-;; The same, and `both` gives what it gives first, or if `second` is not 0 second, of two.
+;; A call of it gives the address of memory that is nobody else's, and writes none; and
+;; a call of this one takes such memory back.
+(defn allocates [(h i64) (sym i64)] (-> void)
+  (let [u (get-unit h)]
+    (when (adding? u) (nb/module-allocates! (.module u) (cast u32 sym)))))
+(defn releases [(h i64) (sym i64)] (-> void)
+  (let [u (get-unit h)]
+    (when (adding? u) (nb/module-releases! (.module u) (cast u32 sym)))))
+
+;; The same as `gives`, and `both` gives what it gives first, or if `second` is not 0 second, of two.
 (defn gives-half [(h i64) (sym i64) (both i64) (second i64)] (-> void)
   (let [u (get-unit h)]
     (when (adding? u) (nb/module-gives-half! (.module u) (cast u32 sym) (cast u32 both) (!= second 0)))))
