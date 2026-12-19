@@ -36,9 +36,12 @@ fn intern_literal(a: Assembly, u: i64, bytes: List[i64], align: i64) -> i64 {
   let sym = be::sym_fresh_local(u, "L.str.{a.literal_count}");
   a.literal_count += 1;
   be::define_data(u, sym, 1, bytes, align);
-  // Vector masks are read-only even across a store through an unknown
-  // pointer. Publish the bytes once per distinct mask.
-  if align == 16 and len(bytes) == 16 { be::immutable_data(u, sym, bytes); }
+  // A literal is read-only, even across a store through an unknown pointer, so what
+  // is read of it is known. Publish the bytes once per distinct literal.
+  if len(bytes) > 0 and len(bytes) <= 16384 {
+    be::immutable_data(u, sym, bytes);
+    be::aligned_object(u, sym, if align < 1 { 1 } else { align });
+  }
   a.literals.put(k, sym);
   sym
 }
