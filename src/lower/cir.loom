@@ -2813,8 +2813,9 @@ fn row_prefix(lo: Lowerer, r: vec::Rows) -> LoopCoverage {
 fn vector_prefix(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Option[Expr], body: Stmt,
                  post_exit: i64) -> LoopCoverage {
   let post = post_exit >= 0;
-  if true { return ScalarLoop; } // XXX
-  if lo.opt < 2 or lo.no_sse { return ScalarLoop; }
+  // On AArch64 the backend does this for any loop (its vectors.pass); it has no table of
+  // x86-64's vector instructions yet.
+  if lo.opt < 2 or not lo.env.is_x64 or lo.no_sse { return ScalarLoop; }
   if not post and lo.env.aggressive and lo.env.unroll_loops and not lo.env.strict_fp and not lo.env.is_x64
       and not lo.cur_fn.returns_twice and lo.unroll_room >= 160 {
     if let Some(r) = vec::rows(lo.env, init, cond, step, body, lo.taken, lo.local_is_wide) {
@@ -3395,8 +3396,8 @@ fn byte_prefix(lo: Lowerer, cond: Expr, body: Stmt, one: i64, done: i64) -> bool
 
 // Try 4x unrolling for simple counted inner loops at -O2 (both unit-step `i++` and variable-step `j += step`).
 fn try_lower_unrolled_for(lo: Lowerer, init: Option[Stmt], cond: Option[Expr], step: Option[Expr], body: Stmt) -> bool {
-  if true { return false; } // XXX
-  if lo.opt < 2 or stmt_cost(body) > 12 or widening_sum(lo, body) { return false; }
+  // (The backend does this too, on AArch64: its rounds.pass.)
+  if lo.opt < 2 or not lo.env.is_x64 or stmt_cost(body) > 12 or widening_sum(lo, body) { return false; }
   let u = lo.u;
   let ce = match cond { Some(x) => x, None => return false };
   let se = match step { Some(x) => x, None => return false };

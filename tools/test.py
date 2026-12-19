@@ -2229,7 +2229,7 @@ def test_o3_controls():
             ("146_word_choices.c", "signed_distance", x64, "VABDI32", ((("-O3",), True),)),
             ("146_word_choices.c", "reversed", x64, "VABDU32", ((("-O3",), False),)),
             ("146_word_choices.c", "largest", x64, "VCGT32", ((("-O3",), True),)),
-            ("146_word_choices.c", "least", cross, "VCGT32", ((("-O3",), True),)),
+            ("146_word_choices.c", "least", cross, "SIMD2", ((("-O3",), True),)),
             ("146_word_choices.c", "different", x64, "VCEQ32", ((("-O3",), True),)),
             ("146_word_choices.c", "mixed", cross, "VCGT32", ((("-O3",), False),)),
             ("93_reductions.c", "indexed", x64, "VZIPLO32", (
