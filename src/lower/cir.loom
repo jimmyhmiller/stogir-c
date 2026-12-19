@@ -1756,6 +1756,13 @@ fn extend_int_val(lo: Lowerer, v: i64, t: CType) -> i64 {
   }
 }
 
+// Whether a sum, difference or product of type `t` that does not fit it has no meaning
+// (C11 6.5p5): that of two ints is then kept as it is, 64 bits wide, and the backend told
+// that it fits 32.
+fn no_overflow(lo: Lowerer, op: i64, t: CType) -> bool {
+  lo.opt > 0 and not lo.env.wraps and (op == BIN_ADD or op == BIN_SUB or op == BIN_MUL) and plain_int(t)
+}
+
 // A load from a known element of a read-only object, including a
 // member inside an array. Only immediate addresses can be folded here.
 fn constant_load(lo: Lowerer, e: Expr) -> kconst::ConstVal {
@@ -5090,8 +5097,9 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
       if wvid >= 0 {
         let slot = lo.local_slots[wvid];
         let old_v = be::load_mem(u, T_I64, slot, 0, 8, false, false);
-        let res = be::op2(u, if is_inc { OP_ADD } else { OP_SUB }, T_I64, old_v, be::iconst(u, 1), 0, 0);
-        let new_v = extend_int_val(lo, res, ty);
+        let fits = no_overflow(lo, BIN_ADD, ty);
+        let res = be::op2(u, if is_inc { OP_ADD } else { OP_SUB }, T_I64, old_v, be::iconst(u, 1), if fits { 32 } else { 0 }, 0);
+        let new_v = if fits { res } else { extend_int_val(lo, res, ty) };
         be::store_mem(u, slot, new_v, 0, 8, false);
         return if is_post { old_v } else { new_v };
       }
@@ -6400,7 +6408,7 @@ fn lower_index(lo: Lowerer, e: Expr) -> i64 {
           and plain_int(expr_ty(a)) and plain_int(expr_ty(b)) and not kconst::eval_const(lo.env, e).ok => {
         let x = lower_index(lo, a);
         let y = lower_index(lo, b);
-        return be::op2(lo.u, if op == BIN_ADD { OP_ADD } else if op == BIN_SUB { OP_SUB } else { OP_MUL }, T_I64, x, y, 0, 0);
+        return be::op2(lo.u, if op == BIN_ADD { OP_ADD } else if op == BIN_SUB { OP_SUB } else { OP_MUL }, T_I64, x, y, 32, 0);
       }
       _ => {}
     }
@@ -6912,6 +6920,7 @@ fn apply_bin_val(lo: Lowerer, op: i64, lv: i64, rv: i64, ty: CType) -> i64 {
       and not be::nonzero_constant?(u, rhs_v) {
     let mode = (if is_u { 1 } else { 0 }) | (if op == BIN_MOD { 2 } else { 0 }) | (if bits == 32 { 4 } else { 0 });
     be::op2(u, OP_XDIV, cty, lv, rhs_v, mode, 0)
+  } else if no_overflow(lo, op, ty) { return be::op2(u, cop, cty, lv, rhs_v, 32, 0);
   } else { be::op2(u, cop, cty, lv, rhs_v, 0, 0) };
   // Bitwise ops, right shifts, and unsigned div/rem preserve upper extension bits of 32-bit values
   if op == BIN_BOR or op == BIN_BXOR or op == BIN_BAND or op == BIN_SHR
@@ -7768,6 +7777,7 @@ fn updated_value(lo: Lowerer, up: Update, cur: i64, lhs_ty: CType) -> i64 {
     }
     let cty = cir_ty_of(ty);
     let one = if cty == T_I128 { be::i128const(u, 1, 0) } else { be::iconst(u, 1) };
+    if no_overflow(lo, BIN_ADD, ty) { return be::op2(u, if is_inc { OP_ADD } else { OP_SUB }, cty, cur, one, 32, 0); }
     let res = be::op2(u, if is_inc { OP_ADD } else { OP_SUB }, cty, cur, one, 0, 0);
     return extend_int_val(lo, res, ty);
   }
