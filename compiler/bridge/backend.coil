@@ -321,6 +321,12 @@
   (nb/module-limits! (.module (get-unit h)) small (if once nb/ONCE-SIZE 0))
   0)
 
+;; The same of what is called from few places, where the call is in a loop: up to
+;; `round` instructions, and `spread` in all the copies there may be.
+(defn inline-round-limits [(h i64) (round i64) (spread i64)] (-> void)
+  (nb/module-round-limits! (.module (get-unit h)) round spread)
+  0)
+
 ;; The module keeps what a debugger is told of each function.
 (defn describe-module [(h i64)] (-> void)
   (let [u (get-unit h)]

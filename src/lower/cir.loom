@@ -165,6 +165,10 @@ fn cir_ty_of(t: CType) -> i64 {
 const INLINE_SMALL_SIZE: i64 = 15;
 const INLINE_SMALL: i64 = 25;
 const INLINE_SMALL_O3: i64 = 60;
+// The same of a call in a loop, of a function called from few places: as many
+// as keep its copies to INLINE_ROUND_SPREAD together.
+const INLINE_ROUND: i64 = 60;
+const INLINE_ROUND_SPREAD: i64 = 300;
 
 fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: bool, direct_symbols: bool, kernel_model: bool, no_sse: bool, obj_path: Text) -> bool {
   // At -O1 let the backend promote locals, fold constants and
@@ -175,6 +179,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
     // More of it buys speed for size, which is what -O3 is for.
     let small = if tu.env.optimize_size { INLINE_SMALL_SIZE } else if opt >= 3 { INLINE_SMALL_O3 } else { INLINE_SMALL };
     be::inline_limits(u, small, tu.env.inline_once);
+    if not tu.env.optimize_size { be::inline_round_limits(u, INLINE_ROUND, INLINE_ROUND_SPREAD); }
     if tu.env.debug_level != 0 { be::describe_module(u); }
   }
   if direct_symbols { be::direct_symbols(u, kernel_model); }
