@@ -1162,6 +1162,7 @@ fn expand_into(st: PpState, input: List[Token], start: i64, end: i64, out: List[
               let maybe_pack = check_pragma_pack(ptoks, t.file, t.line);
               if let Some(pt) = maybe_pack { out.push(pt); }
               if let Some(vt) = check_pragma_visibility(ptoks, t.file, t.line) { out.push(vt); }
+              if let Some(ft) = pragma_contract(st, ptoks, 0, len(ptoks), t.file, t.line) { out.push(ft); }
               continue;
             }
             pp_error(st, t.file, t.line, "_Pragma requires a parenthesized string literal");
@@ -1316,6 +1317,7 @@ fn keep_token(keep: Keep, t: Token, hide: List[i64]) -> Token {
     TkEof => TkEof
     TkPragmaPack(x) => TkPragmaPack(keep_text(keep, x))
     TkPragmaVis(x) => TkPragmaVis(keep_text(keep, x))
+    TkPragmaFuse(x) => TkPragmaFuse(x)
     TkPragmaName(x, y) => TkPragmaName(keep_text(keep, x), keep_text(keep, y))
   };
   mk_tok_h(kind, keep_text(keep, t.text), keep_text(keep, t.file), t.line, t.bol, t.has_space, hide)
@@ -1453,6 +1455,17 @@ fn pragma_extname(st: PpState, toks: List[Token], start: i64, end: i64,
   let b = exp[1].text;
   st.renamed = true;
   out.push(mk_tok(TkPragmaName(a, b), "#pragma redefine_extname {a} {b}", file, line, false, false));
+}
+
+// `STDC FP_CONTRACT ON|OFF|DEFAULT` (C11 6.10.6, 7.12.2), whose words are not macros.
+fn pragma_contract(st: PpState, toks: List[Token], start: i64, end: i64, file: Text, line: i64) -> Option[Token] {
+  if end - start < 2 or toks[start].text != "STDC" or toks[start + 1].text != "FP_CONTRACT" { return None; }
+  let word = if end - start > 2 { toks[start + 2].text } else { "" };
+  if word != "ON" and word != "OFF" and word != "DEFAULT" {
+    pp_error(st, file, line, "#pragma STDC FP_CONTRACT must be ON, OFF or DEFAULT");
+    return None;
+  }
+  Some(mk_tok(TkPragmaFuse(word == "OFF"), "#pragma STDC FP_CONTRACT {word}", file, line, false, false))
 }
 
 fn check_pragma_visibility(toks: List[Token], file: Text, line: i64) -> Option[Token] {
@@ -2540,6 +2553,8 @@ fn preprocess_tokens(st: PpState, toks: List[Token], file: Text, dir_idx: i64, s
           }
         } else if dlen >= 2 and toks[dstart + 1].text == "redefine_extname" {
           pragma_extname(st, toks, dstart + 2, dend, file, line_num, out, 0);
+        } else if dlen >= 2 and toks[dstart + 1].text == "STDC" {
+          if let Some(ft) = pragma_contract(st, toks, dstart + 1, dend, file, line_num) { out.push(ft); }
         } else if dlen >= 2 and toks[dstart + 1].text == "GCC" {
           if dlen >= 3 and toks[dstart + 2].text == "system_header" and st.include_depth > 0 {
             system = true;
@@ -2867,7 +2882,7 @@ fn format_pp_output(pp: PpResult) -> Text {
       TkEof => break
       TkPragmaPack(_) => {}
       TkPragmaVis(_) => {}
-      TkDirective | TkPragmaName(_, _) => {
+      TkDirective | TkPragmaName(_, _) | TkPragmaFuse(_) => {
         if not line_start { loom::add_byte(b, '\n'); }
         loom::add_text(b, spelling(t));
         loom::add_byte(b, '\n');

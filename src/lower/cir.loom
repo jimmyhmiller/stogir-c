@@ -1219,6 +1219,7 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
   if lo.env.debug_level != 0 { be::set_location(u, dwarf::line(f.body)); }
   if f.returns_twice { be::func_mark_returns_twice(u); }
   if not fills_with_memset(lo) { be::func_no_routines(u); }
+  if lo.env.unfused.has?(f.name) { be::func_no_contract(u); }
 
   let entry = be::new_block(u);
   be::set_block(u, entry);
@@ -7105,8 +7106,14 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType, p
     None => return -1
   };
   let trivial = trivial_call(lo, f, args);
-  if trivial != -1 { retain_local_statics(lo, f); return trivial; }
+  let unfused = lo.env.unfused.has?(f.name);
+  if trivial != -1 {
+    if unfused { be::func_no_contract(lo.u); }
+    retain_local_statics(lo, f);
+    return trivial;
+  }
   if not can_inline_func(lo.tu, lo.fn_defs, lo.inline_stack, f, len(args)) { return -1; }
+  if unfused { be::func_no_contract(lo.u); }
   retain_local_statics(lo, f);
 
   let u = lo.u;

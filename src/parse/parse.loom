@@ -162,6 +162,9 @@ record Parser {
   cur_pack: i64,
   // #pragma GCC visibility stack; empty when no push is in force.
   vis_stack: List[i64],
+  // #pragma STDC FP_CONTRACT OFF is in force, and was anywhere in this function.
+  fuse_off: bool,
+  fuse_was_off: bool,
   // Explicit visibility by symbol name, from any declaration (the first wins).
   visibility: Map[Text, i64],
   visibility_names: List[Text],
@@ -241,6 +244,8 @@ fn new_parser(toks: List[Token], env: TypeEnv) -> Parser {
     pack_stack: List[i64](),
     cur_pack: 0,
     vis_stack: List[i64](),
+    fuse_off: false,
+    fuse_was_off: false,
     visibility: Map[Text, i64](),
     visibility_names: List[Text](),
     pending_tentative: List[PendingObj](),
@@ -319,6 +324,11 @@ fn refresh(p: Parser) -> Token {
         apply_pragma_pack(p, arg);
         p.pos += 1;
       }
+      TkPragmaFuse(off) => {
+        p.fuse_off = off;
+        if off { p.fuse_was_off = true; }
+        p.pos += 1;
+      }
       TkPragmaVis(arg) => {
         if arg == "" {
           if len(p.vis_stack) == 0 {
@@ -380,6 +390,7 @@ fn peek_at(p: Parser, delta: i64) -> Token {
     match p.toks[i].kind {
       TkPragmaPack(_) => { i += 1; }
       TkPragmaVis(_) => { i += 1; }
+      TkPragmaFuse(_) => { i += 1; }
       _ => {
         if rem == 0 { return p.toks[i]; }
         rem -= 1;
@@ -4454,6 +4465,7 @@ fn parse_stmt_expr(p: Parser, line: i64) -> Expr {
   open_block(p, p.env.code_bits != 32);
   let vm_mark = len(p.vm_path);
   let stmts = List[Stmt]();
+  let fuse_off = p.fuse_off; // (no pragma after the brace was come to yet)
   while not at_eof(p) and not is_tok(p, "}") {
     let before = p.pos;
     parse_block_item(p, stmts);
@@ -4463,6 +4475,7 @@ fn parse_stmt_expr(p: Parser, line: i64) -> Expr {
   let inner = cur_block(p);
   close_block(p);
   pop_scope(p);
+  p.fuse_off = fuse_off;
   expect(p, "}");
   expect(p, ")");
   // A label on the last expression does not discard its value. Keep
@@ -5965,6 +5978,7 @@ fn parse_compound_stmt(p: Parser) -> Stmt {
   open_block(p, false);
   let vm_mark = len(p.vm_path);
   let stmts = List[Stmt]();
+  let fuse_off = p.fuse_off; // (no pragma after the brace was come to yet)
   while not at_eof(p) and not is_tok(p, "}") {
     let before = p.pos;
     parse_block_item(p, stmts);
@@ -5973,6 +5987,7 @@ fn parse_compound_stmt(p: Parser) -> Stmt {
   close_vm_scopes(p, vm_mark);
   close_block(p);
   pop_scope(p);
+  p.fuse_off = fuse_off;
   expect(p, "}");
   SBlock(wrap_vla_scopes(p, stmts, 0), ln)
 }
@@ -7110,7 +7125,11 @@ fn parse_func_def(p: Parser, ds: DeclSpecs, dr: DeclResult, sym_name: Text, retu
   // Count the exit hook as the outermost cleanup while recording
   // label depths. A goto inside the function must not trigger it.
   if instrument { open_vm_scope(p, true); }
+  let outer_was_off = p.fuse_was_off;
+  p.fuse_was_off = p.fuse_off;
   let parsed_body = parse_compound_stmt(p);
+  if p.fuse_was_off { p.env.unfused.put(sym_name, true); }
+  p.fuse_was_off = p.fuse_was_off or outer_was_off;
   if p.env.is_x64 and p.env.code_bits == 64 {
     for lv in p.cur_locals {
       if lv.align == 0 { lv.align = array_storage_align(p.env, lv.ty); }

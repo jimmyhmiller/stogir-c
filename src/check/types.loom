@@ -168,6 +168,8 @@ record TypeEnv {
   c23: bool,
   strict_fp: bool,
   fp_contract: bool,
+  // The functions in which `#pragma STDC FP_CONTRACT OFF` holds somewhere.
+  unfused: Map[Text, bool],
   strict_aliasing: bool, // memory written as one type is not read as another
   wraps: bool,           // signed arithmetic that overflows wraps
   signaling_nans: bool,
@@ -268,6 +270,7 @@ fn new_type_env(is_x64: bool, char_signed: bool) -> TypeEnv {
     c23: false,
     strict_fp: false,
     fp_contract: true,
+    unfused: Map[Text, bool](),
     strict_aliasing: false,
     wraps: true,
     signaling_nans: false,

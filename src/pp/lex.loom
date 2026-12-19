@@ -19,6 +19,7 @@ data TokKind {
   TkReplacement, // unexpanded source of a plain #define replacement list
   TkPragmaPack(arg: Text), // internal synthetic token emitted for `#pragma pack(...)`
   TkPragmaName(symbol: Text, replacement: Text), // #pragma redefine_extname
+  TkPragmaFuse(off: bool), // #pragma STDC FP_CONTRACT
   TkPragmaVis(arg: Text),  // internal synthetic token for `#pragma GCC visibility push(V)` ("V") or `pop` ("")
 }
 

@@ -247,6 +247,10 @@
 (defn func-no-routines [(h i64)] (-> void)
   (set! (.no-routines (.func (get-unit h))) true))
 
+;; No product and sum of the function being built may be made one.
+(defn func-no-contract [(h i64)] (-> void)
+  (set! (.no-contract (.func (get-unit h))) true))
+
 (defn func-mark-inline [(h i64) (never bool) (always bool) (private bool)] (-> void)
   (let [u (get-unit h)]
     (set! (.private u) private)
