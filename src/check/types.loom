@@ -190,6 +190,7 @@ record TypeEnv {
   vectorize_loops: bool,
   vectorize_slp: bool,
   zero_in_bss: bool,
+  common: bool,         // a tentative definition is joined with those of other units
   library_builtins: bool,
   sincos_pair: bool,    // there is a __sincos_stret, which returns both
   math_errno: bool,     // what the library's mathematics leave in errno is looked at
@@ -292,6 +293,7 @@ fn new_type_env(is_x64: bool, char_signed: bool) -> TypeEnv {
     vectorize_loops: true,
     vectorize_slp: true,
     zero_in_bss: true,
+    common: false,
     library_builtins: true,
     sincos_pair: false,
     math_errno: true,

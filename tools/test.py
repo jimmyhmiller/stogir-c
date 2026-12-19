@@ -2477,6 +2477,37 @@ def test_o3_controls():
     return True, "PASS O3 loop, SLP, load combining and recursive call controls"
 
 
+def test_common():
+    """Tentative definitions of several units are one object with -fcommon, as Clang's are."""
+    units = ("""#include <stdio.h>
+extern int tent; double big[100]; int unused; struct { char c; long l; } s;
+void g(void); int tent; static int priv; int zero = 0; __attribute__((weak)) int w;
+int main(void) { tent = 5; big[99] = 2.5; g(); printf("%d %g %d %ld\\n", tent, big[99], priv + zero + w, s.l); return 0; }
+""", """int tent; double big[100]; struct { char c; long l; } s;
+void g(void) { tent += big[99] * 4; s.l = tent * 3L; big[99]++; }
+""")
+    with tempfile.TemporaryDirectory() as tmp:
+        src = [os.path.join(tmp, f"{i}.c") for i in range(2)]
+        for path, text in zip(src, units):
+            with open(path, "w") as f:
+                f.write(text)
+        for level in ("-O0", "-O2"):
+            for first, second in ((STOGIR_CC, STOGIR_CC), (STOGIR_CC, CLANG), (CLANG, STOGIR_CC)):
+                objs = [path + ".o" for path in src]
+                for cc, path, obj in zip((first, second), src, objs):
+                    r = run_cmd([cc, level, "-fcommon", "-c", path, "-o", obj])
+                    if r.returncode:
+                        return False, f"FAIL -fcommon does not compile\n{r.stderr}"
+                exe = os.path.join(tmp, "x")
+                r = run_cmd([CLANG, *objs, "-o", exe])
+                if r.returncode or run_cmd([exe]).stdout != "15 3.5 0 45\n":
+                    return False, f"FAIL tentative definitions with {level} -fcommon\n{r.stderr}"
+            r = run_cmd([STOGIR_CC, level, *src, "-o", os.path.join(tmp, "y")])
+            if r.returncode == 0:
+                return False, "FAIL tentative definitions joined without -fcommon"
+    return True, "PASS -fcommon"
+
+
 def test_table_crc():
     try:
         check_crc.check(STOGIR_CC, CLANG, ENV)
@@ -2678,7 +2709,7 @@ def main():
             test_unsigned_division, test_narrow_arithmetic, test_rotates, test_membership,
             test_x86_kernel_flags, test_kernel_masks, test_kernel_index, test_kernel_branches,
             test_trace_pc, test_fortify, test_stdin_deps, test_make_deps, test_debug_info, test_fenv, test_fp_contract, test_immediates, test_o3_controls,
-            test_table_crc, test_external_names, test_constexpr, test_errors,
+            test_table_crc, test_common, test_external_names, test_constexpr, test_errors,
         ):
             ok, msg = extra()
             print(msg)

@@ -58,6 +58,8 @@
    ;; ELF visibility by symbol number (STV: 0 default, 1 internal, 2 hidden,
    ;; 3 protected); a symbol past the end is default.
    (vis (ArrayList u8))
+   ;; Size and alignment of each symbol the linker is to join with its like (obj/common-size).
+   (commons (ArrayList i64))
    ;; Source rows and frame locations of the function last put in the object.
    ;; Empty without -g.
    (describing bool)
@@ -95,7 +97,8 @@
                       :describing false
                       :rows (ArrayList::new [u64] (malloc-allocator))
                       :offsets (ArrayList::new [i64] (malloc-allocator))
-                      :vis (ArrayList::new [u8] (malloc-allocator))))]
+                      :vis (ArrayList::new [u8] (malloc-allocator))
+                      :commons (ArrayList::new [i64] (malloc-allocator))))]
     (set! (.aapcs64 ta) arm-linux)
     (primitive/cast i64 u)))
 
@@ -111,6 +114,7 @@
     (alloc/destroy [asm/Asm] (malloc-allocator) (.ta u))
     (free! (field u sym-map))
     (free! (field u vis))
+    (free! (field u commons))
     (free! (field u rows))
     (free! (field u offsets))
     (alloc/destroy [Unit] (malloc-allocator) u)
@@ -233,6 +237,15 @@
         off (asm/bss-reserve! (.ta u) sz al)]
     (asm/sym-def! (.ta u) (cast u32 sym) asm/SEC-BSS off sz)
     off))
+
+;; A tentative definition the linker is to join with those of other units: see obj/common-size.
+(defn define-common [(h i64) (sym i64) (size i64) (align i64)] (-> void)
+  (let [u (get-unit h)]
+    (while (<= (len (field u commons)) (* sym 2))
+      (push! (mut (field u commons)) 0)
+      (push! (mut (field u commons)) 1))
+    (set! (mut (field u commons)) (* sym 2) (if (< size 1) 1 size))
+    (set! (mut (field u commons)) (+ (* sym 2) 1) (if (< align 1) 1 align))))
 
 (defn define-cstring [(h i64) (sym i64) (text String)] (-> i64)
   (let [u (get-unit h)
@@ -682,8 +695,8 @@
 (defn emit-object [(h i64) (path String)] (-> bool)
   (let [u (get-unit h)]
     (if (or (.x64 u) (.arm-linux u))
-        (obj/emit-elf! (.ta u) (field u vis) path (.arm-linux u))
-        (obj/emit-macho! (.ta u) (field u vis) path))))
+        (obj/emit-elf! (.ta u) (field u vis) (field u commons) path (.arm-linux u))
+        (obj/emit-macho! (.ta u) (field u vis) (field u commons) path))))
 
 (defn run-linker [(args (loom/List String))] (-> i64)
   (obj/run-cmd args))
@@ -975,6 +988,10 @@
 
 (defn symbol-binding [(h i64) (id i64)] (-> i64)
   (cast i64 (.binding (asm/sym-at (.ta (get-unit h)) (cast u32 id)))))
+
+;; The size of one the linker joins with its like, 0 if it is none; and its alignment.
+(defn symbol-common [(h i64) (id i64)] (-> i64) (obj/common-size (.commons (get-unit h)) id))
+(defn symbol-common-align [(h i64) (id i64)] (-> i64) (obj/common-align (.commons (get-unit h)) id))
 
 (defn symbol-visibility [(h i64) (id i64)] (-> i64)
   (let [u (get-unit h)]

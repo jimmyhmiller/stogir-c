@@ -367,7 +367,8 @@ fn render(u: i64, tu: TransUnit, a: Assembly) -> Text {
     if sec == 0 and be::code_anchor?(u, id) { continue; }
     // A standalone .hidden directive materializes an undefined symbol.
     // Interned calls discarded by optimization must stay discarded.
-    if sec < 0 and not referenced.has?(id) { continue; }
+    let common = be::symbol_common(u, id);
+    if sec < 0 and not referenced.has?(id) and common == 0 { continue; }
     let name = be::symbol_name(u, id);
     let bind = be::symbol_binding(u, id);
     let vis = be::symbol_visibility(u, id);
@@ -375,6 +376,7 @@ fn render(u: i64, tu: TransUnit, a: Assembly) -> Text {
     if vis == 1 { loom::add_text(b, ".internal {name}\n"); }
     if vis == 2 { loom::add_text(b, ".hidden {name}\n"); }
     if vis == 3 { loom::add_text(b, ".protected {name}\n"); }
+    if common > 0 { loom::add_text(b, ".comm {name},{common},{be::symbol_common_align(u, id)}\n"); }
     if sec < 0 { continue; }
     if bind == 1 { loom::add_text(b, ".globl {name}\n"); }
     let start = be::symbol_offset(u, id);

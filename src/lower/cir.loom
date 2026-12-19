@@ -763,6 +763,17 @@ fn use_bss(lo: Lowerer, g: GlobalVar) -> bool {
   true
 }
 
+// Whether -fcommon makes `g` one the linker joins with others of its name.
+fn use_common(lo: Lowerer, g: GlobalVar) -> bool {
+  if not lo.env.common or not g.is_tentative or g.has_init or g.is_static or g.is_tls { return false; }
+  // What has an attribute is placed or bound as that says, and an alias needs a definition.
+  if lo.tu.symbol_attrs.has?(g.sym_name) { return false; }
+  for nm in lo.tu.attributed {
+    if let Some(a) = lo.tu.symbol_attrs.find(nm) { if a.alias == g.sym_name { return false; } }
+  }
+  true
+}
+
 fn emit_global(lo: Lowerer, g: GlobalVar) {
   // An alias names the target's storage, including a tentative
   // declaration written without an explicit extern.
@@ -797,6 +808,10 @@ fn emit_global(lo: Lowerer, g: GlobalVar) {
     return;
   }
 
+  if use_common(lo, g) {
+    be::define_common(lo.u, sym, sz, al);
+    return;
+  }
   if use_bss(lo, g) {
     be::define_bss(lo.u, sym, sz, al);
     return;
