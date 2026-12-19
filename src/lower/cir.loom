@@ -7518,13 +7518,44 @@ fn library_operation(lo: Lowerer, callee: Expr, args: List[Expr], ret: CType) ->
       for arg in args { if not types_compat(lo.env, unqual(expr_ty(arg)), elem) { return None; } }
       let t = cir_ty_of(elem);
       if len(args) == 1 {
-        let way = if stem == "ceil" { 1 } else if stem == "floor" { 2 } else if stem == "trunc" { 3 } else if stem == "round" { 4 } else { return None };
-        return Some(fp_convert(lo, OP_FRINT, t, t, lower_expr(lo, args[0]), way));
+        let way = if stem == "ceil" { 1 } else if stem == "floor" { 2 } else if stem == "trunc" { 3 } else if stem == "round" { 4 } else { 0 };
+        if way > 0 { return Some(fp_convert(lo, OP_FRINT, t, t, lower_expr(lo, args[0]), way)); }
       }
       if len(args) == 2 and (stem == "fmin" or stem == "fmax") {
         let x = lower_expr(lo, args[0]);
         let y = lower_expr(lo, args[1]);
         return Some(fp_math(lo, if stem == "fmin" { OP_FMINNM } else { OP_FMAXNM }, t, x, y));
+      }
+      if lo.env.strict_fp { return None; }
+      if stem == "pow" {
+        let v = kconst::eval_const(lo.env, substitute_args(lo, args[1]));
+        if v.ok and v.is_float {
+          if v.fv == 1.0 { return Some(lower_expr(lo, args[0])); }
+          if v.fv == 2.0 {
+            let x = lower_expr(lo, args[0]);
+            return Some(fp_math(lo, OP_FMUL, t, x, x));
+          }
+          if v.fv == 0.5 {
+            // The root of less than no zero is none, and of what is less than all numbers is not one.
+            let x = lower_expr(lo, args[0]);
+            let root = be::op1(lo.u, OP_FABS, t, fp_convert(lo, OP_FSQRT, t, t, x, 0), 0, 0);
+            let endless = lower_expr(lo, EFloat(1.0 / 0.0, "", elem, 0));
+            let least = be::op1(lo.u, OP_FNEG, t, endless, 0, 0);
+            return Some(be::op3(lo.u, OP_SELECT, t, fp_compare(lo, t, x, least, F_OEQ), endless, root, 0, 0));
+          }
+          if v.fv + 1.0 == 0.0 {
+            let x = lower_expr(lo, args[0]);
+            return Some(fp_math(lo, OP_FDIV, t, lower_expr(lo, EFloat(1.0, "", elem, 0)), x));
+          }
+        }
+      }
+      // What these give is a value and nothing else, for the backend too. (lgamma leaves a sign.)
+      if not lo.env.math_errno and stem != "lgamma" and (pp::unary_math(stem) or pp::binary_math(stem)) {
+        let sym = be::sym_intern(u, name, -1);
+        if lo.env.sincos_pair and (stem == "sin" or stem == "cos") {
+          let both = be::sym_intern(u, if wide { "__sincos_stret" } else { "__sincosf_stret" }, -1);
+          be::gives_half(u, sym, both, if stem == "cos" { 1 } else { 0 });
+        } else { be::gives(u, sym); }
       }
       None
     }

@@ -191,6 +191,8 @@ record TypeEnv {
   vectorize_slp: bool,
   zero_in_bss: bool,
   library_builtins: bool,
+  sincos_pair: bool,    // there is a __sincos_stret, which returns both
+  math_errno: bool,     // what the library's mathematics leave in errno is looked at
   disabled_builtins: Map[Text, bool],
   dynamic_tls: bool,
   bound_copies: Map[Text, i64],
@@ -291,6 +293,8 @@ fn new_type_env(is_x64: bool, char_signed: bool) -> TypeEnv {
     vectorize_slp: true,
     zero_in_bss: true,
     library_builtins: true,
+    sincos_pair: false,
+    math_errno: true,
     disabled_builtins: Map[Text, bool](),
     dynamic_tls: false,
     bound_copies: Map[Text, i64](),
