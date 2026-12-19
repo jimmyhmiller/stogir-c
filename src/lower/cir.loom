@@ -141,10 +141,6 @@ record Lowerer {
   in_inline: bool,
   inline_ret_slot: i64,
   inline_ret_blk: i64, // -1 when returning directly to the original caller
-  // Associative recursive tail-call accumulation state
-  tail_acc_op: i64,
-  tail_acc_slot: i64,
-  tail_top_blk: i64,
 }
 
 fn cir_ty_of(t: CType) -> i64 {
@@ -304,9 +300,6 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
     in_inline: false,
     inline_ret_slot: -1,
     inline_ret_blk: -1,
-    tail_acc_op: 0,
-    tail_acc_slot: -1,
-    tail_top_blk: -1,
   };
 
   // Pre-intern only defined globals and live defined functions (externs intern lazily on actual use)
@@ -1047,13 +1040,6 @@ fn wide_local_id(lo: Lowerer, e: Expr) -> i64 {
   }
 }
 
-fn is_self_call(e: Expr, fname: Text, nparams: i64) -> bool {
-  match e {
-    ECall(EVar(nm, _, true, true, false, _, _), args, _, _) => nm == fname and len(args) == nparams
-    _ => false
-  }
-}
-
 fn plan_recurrence(lo: Lowerer, f: FuncDef) -> Option[Recurrence] {
   if not lo.env.aggressive or lo.env.no_sibling_calls or lo.env.debug_level != 0
       or len(f.params) != 1 or len(f.locals) != 1 or not binds_locally(lo.tu, f) { return None; }
@@ -1119,45 +1105,6 @@ fn lower_recurrence(lo: Lowerer, p: Recurrence) {
   be::condbr(u, be::op2(u, OP_ICMP, T_I64, i, n, P_EQ, 0), done, loop_body);
   be::set_block(u, done);
   recurrence_return(lo, result);
-}
-
-fn scan_tail_acc_stmt(s: Stmt, fname: Text, nparams: i64, found_op: List[i64]) -> bool {
-  match s {
-    SBlock(ss, _) | SVlaScope(ss, _) => {
-      for x in ss { if not scan_tail_acc_stmt(x, fname, nparams, found_op) { return false; } }
-      true
-    }
-    SIf(_, y, n, _) => {
-      if not scan_tail_acc_stmt(y, fname, nparams, found_op) { return false; }
-      match n { Some(ns) => scan_tail_acc_stmt(ns, fname, nparams, found_op), None => true }
-    }
-    SWhile(_, b, _) | SDoWhile(b, _, _) | SFor(_, _, _, b, _) | SSwitch(_, b, _, _, _, _)
-    | SCase(_, b, _) | SDefault(_, b, _) | SLabel(_, b, _) => scan_tail_acc_stmt(b, fname, nparams, found_op)
-    SReturn(opt_e, _) => {
-      match opt_e {
-        None => false
-        Some(e) => match e {
-          EBin(op, l, r, _, _) if (op == BIN_ADD or op == BIN_MUL) and (is_self_call(l, fname, nparams) or is_self_call(r, fname, nparams)) => {
-            if found_op[0] == 0 { found_op[0] = op; true }
-            else { found_op[0] == op }
-          }
-          _ => true
-        }
-      }
-    }
-    _ => true
-  }
-}
-
-fn detect_tail_acc_op(lo: Lowerer, f: FuncDef, taken: List[bool]) -> i64 {
-  if lo.opt < 2 or lo.env.no_sibling_calls or f.is_variadic or f.returns_twice or len(f.addr_labels) > 0 { return 0; }
-  if not is_integer(f.ret_ty) or cir_ty_of(f.ret_ty) != T_I64 { return 0; }
-  for lv in f.locals {
-    if lv.is_vla or taken[lv.id] or aggregate_storage(lv.ty) { return 0; }
-  }
-  let found = [0];
-  if not scan_tail_acc_stmt(f.body, f.name, len(f.params), found) { return 0; }
-  found[0]
 }
 
 // Whether a loop that fills memory may become a call to memset: not when the
@@ -1268,9 +1215,6 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
   lo.in_inline = false;
   lo.inline_ret_slot = -1;
   lo.inline_ret_blk = -1;
-  lo.tail_acc_op = 0;
-  lo.tail_acc_slot = -1;
-  lo.tail_top_blk = -1;
 
   let bind = if f.is_static { 0 } else { 1 };
   let fsym = be::sym_intern(u, f.name, bind);
@@ -1517,28 +1461,10 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
     }
   }
 
-  // 4b. Associative recursive tail-call accumulation loop header
-  // An alias can enter this body even if the linker replaces its
-  // public name. Recursive calls must still go to that definition.
   let history = plan_recurrence(lo, f);
-  let ta_op = match history {
-    Some(_) => 0
-    None => if weak or (lo.env.aggressive and not binds_locally(lo.tu, f)) { 0 }
-            else { detect_tail_acc_op(lo, f, taken) }
-  };
-  if ta_op != 0 {
-    let acc_slot = be::alloca(u, 8, 8);
-    be::store_mem(u, acc_slot, be::iconst(u, if ta_op == BIN_MUL { 1 } else { 0 }), 0, 8, false);
-    let b_top = be::new_block(u);
-    be::br(u, b_top);
-    be::set_block(u, b_top);
-    lo.tail_acc_op = ta_op;
-    lo.tail_acc_slot = acc_slot;
-    lo.tail_top_blk = b_top;
-  }
 
   // 5. Lower function body
-  let direct = lo.opt >= 2 and ta_op == 0 and not lo.env.no_sibling_calls;
+  let direct = lo.opt >= 2 and not lo.env.no_sibling_calls;
   match history {
     Some(p) => lower_recurrence(lo, p)
     None => lower_stmt(lo, if direct { forward_result(lo.env, f, taken) } else { f.body })
@@ -4076,57 +4002,6 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
         vla_unwind(lo, lo.vla_base);
         be::br(u, lo.inline_ret_blk);
         return;
-      }
-      if lo.tail_acc_op != 0 and not lo.in_inline {
-        match value {
-          Some(e) => {
-            var is_rec = false;
-            var other_e = e;
-            var rec_args = List[Expr]();
-            match e {
-              EBin(op, l, r, _, _) if op == lo.tail_acc_op => {
-                if is_self_call(r, lo.cur_fn.name, len(lo.cur_fn.params)) {
-                  is_rec = true;
-                  other_e = l;
-                  match r { ECall(_, a, _, _) => { rec_args = a; } _ => {} }
-                } else if is_self_call(l, lo.cur_fn.name, len(lo.cur_fn.params)) {
-                  is_rec = true;
-                  other_e = r;
-                  match l { ECall(_, a, _, _) => { rec_args = a; } _ => {} }
-                }
-              }
-              _ => {}
-            }
-            if is_rec {
-              let ov = lower_expr(lo, other_e);
-              let next_args = List[i64]();
-              for i in 0..len(rec_args) {
-                let av = lower_expr(lo, rec_args[i]);
-                next_args.push(cast_val(lo, av, decay(expr_ty(rec_args[i])), lo.cur_fn.params[i].ty));
-              }
-              let cur_acc = be::load_mem(u, T_I64, lo.tail_acc_slot, 0, 8, false, false);
-              let new_acc = apply_bin_val(lo, lo.tail_acc_op, cur_acc, ov, lo.cur_fn.ret_ty);
-              be::store_mem(u, lo.tail_acc_slot, new_acc, 0, 8, false);
-              for i in 0..len(lo.cur_fn.params) {
-                let p = lo.cur_fn.params[i];
-                if lo.local_is_wide[p.id] {
-                  be::store_mem(u, lo.local_slots[p.id], next_args[i], 0, 8, false);
-                } else {
-                  store_scalar(lo, lo.local_slots[p.id], p.ty, next_args[i]);
-                }
-              }
-              vla_unwind(lo, lo.vla_base);
-              be::br(u, lo.tail_top_blk);
-              return;
-            }
-            let bv = lower_expr(lo, e);
-            let cur_acc = be::load_mem(u, T_I64, lo.tail_acc_slot, 0, 8, false, false);
-            let final_v = apply_bin_val(lo, lo.tail_acc_op, cur_acc, bv, lo.cur_fn.ret_ty);
-            return_one(lo, final_v);
-            return;
-          }
-          None => {}
-        }
       }
       match value {
         Some(e) => emit_return_val(lo, e)
@@ -7330,7 +7205,7 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType, p
   // end the containing function directly. This exposes sibling calls
   // through wrappers. Do not bypass the caller's scope exits or guard.
   let forward = pass_through and lo.env.aggressive and not lo.env.no_sibling_calls
-    and not lo.protected_frame and len(lo.vla_saves) == 0 and lo.tail_acc_op == 0
+    and not lo.protected_frame and len(lo.vla_saves) == 0
     and types_compat(lo.env, ret_ty, f.ret_ty);
   let ret_slot = if forward or rsz <= 0 { -1 } else { be::alloca(u, if rsz < 8 { 8 } else { rsz }, if ral < 8 { 8 } else { ral }) };
   let ret_blk = if forward { -1 } else { be::new_block(u) };
@@ -7504,7 +7379,11 @@ fn library_operation(lo: Lowerer, callee: Expr, args: List[Expr], ret: CType) ->
     EVar(name, id, true, true, false, _, _) => {
       if lo.fn_defs.has?(name) { return None; }
       if id != -2 and (not lo.env.library_builtins or lo.env.disabled_builtins.has?(name)) { return None; }
-      if name == "strcpy" or name == "__strcpy_chk" { return literal_copy(lo, args); }
+      if name == "strcpy" or name == "__strcpy_chk" or name == "strcat" or name == "__strcat_chk" {
+        if let Some(v) = literal_copy(lo, args, name == "strcat" or name == "__strcat_chk") { return Some(v); }
+      }
+      let plain = unchecked_name(name);
+      if plain != "" { return unchecked(lo, plain, args); }
       let wide = types_compat(lo.env, ret, TyDouble);
       if len(args) == 0 or not (wide or types_compat(lo.env, ret, TyFloat)) { return None; }
       let elem = if wide { TyDouble } else { TyFloat };
@@ -7564,19 +7443,58 @@ fn library_operation(lo: Lowerer, callee: Expr, args: List[Expr], ret: CType) ->
 }
 
 // A copy of a string whose length is known is one of so many bytes.
-fn literal_copy(lo: Lowerer, args: List[Expr]) -> Option[i64] {
+fn literal_copy(lo: Lowerer, args: List[Expr], after: bool) -> Option[i64] {
   if len(args) != 2 and len(args) != 3 { return None; }
   let n = fold::string_length(lo.env, lo.readonly_data, kconst::eval_const(lo.env, substitute_args(lo, args[1])));
   if n < 0 { return None; }
   if len(args) == 3 {
     // What the checked one would stop for, it still has to.
     let room = kconst::eval_const(lo.env, substitute_args(lo, args[2]));
-    if not room.ok or room.is_addr or (room.iv >= 0 and room.iv <= n) { return None; }
+    if not room.ok or room.is_addr or (room.iv >= 0 and (after or room.iv <= n)) { return None; }
   }
   let dst = lower_expr(lo, args[0]);
   let src = lower_expr(lo, args[1]);
-  be::op3(lo.u, OP_MEMCPYV, T_VOID, dst, src, be::iconst(lo.u, n + 1), 0, 0);
+  // What is put after a string goes where that ends.
+  let at = if after {
+    let end = be::call(lo.u, be::sym_intern(lo.u, "strlen", -1), -1, [dst], [0], [T_I64], false);
+    be::op2(lo.u, OP_ADD, T_I64, dst, end, 0, 0)
+  } else { dst };
+  be::op3(lo.u, OP_MEMCPYV, T_VOID, at, src, be::iconst(lo.u, n + 1), 0, 0);
   Some(dst)
+}
+
+// The checked form of a library call, its last argument how much room there is, where that is
+// not known: there is nothing to check, and the plain one does the same.
+fn unchecked_name(name: Text) -> Text {
+  match name {
+    "__memcpy_chk" => "memcpy"
+    "__memmove_chk" => "memmove"
+    "__memset_chk" => "memset"
+    "__strcpy_chk" => "strcpy"
+    "__stpcpy_chk" => "stpcpy"
+    "__strcat_chk" => "strcat"
+    "__strncpy_chk" => "strncpy"
+    "__stpncpy_chk" => "stpncpy"
+    "__strncat_chk" => "strncat"
+    "__strlcpy_chk" => "strlcpy"
+    "__strlcat_chk" => "strlcat"
+    _ => ""
+  }
+}
+
+fn unchecked(lo: Lowerer, plain: Text, args: List[Expr]) -> Option[i64] {
+  let takes = if plain == "strcpy" or plain == "strcat" or plain == "stpcpy" { 2 } else { 3 };
+  if len(args) != takes + 1 or lo.fn_defs.has?(plain) { return None; }
+  let room = kconst::eval_const(lo.env, substitute_args(lo, args[takes]));
+  if not room.ok or room.is_addr or room.iv != -1 { return None; }
+  let given = List[i64]();
+  let flags = List[i64]();
+  for i in 0..takes {
+    if is_floating(expr_ty(args[i])) or is_aggregate_ty(expr_ty(args[i])) { return None; }
+    given.push(lower_expr(lo, args[i]));
+    flags.push(0);
+  }
+  Some(be::call(lo.u, be::sym_intern(lo.u, plain, -1), -1, given, flags, [T_I64], false))
 }
 
 fn lower_call_scalar(lo: Lowerer, e: Expr, pass_through: bool) -> i64 {
