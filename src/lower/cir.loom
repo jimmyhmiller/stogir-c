@@ -90,6 +90,10 @@ record Lowerer {
   described_data: Map[Text, bool],
   described: Map[i64, Described],   // by symbol; with -g only
   inline_args: Map[i64, Expr],
+  // The static objects made of local arrays, by function and local; and the addresses of those
+  // of the function being lowered, which are not to be initialized.
+  tables: Map[Text, GlobalVar],
+  table_slots: Map[i64, GlobalVar],
   nonnull: Map[i64, bool],
   ranges: limits::Scope,
   float_facts: Option[bounds::LocalBits],
@@ -249,6 +253,8 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
     described_data: Map[Text, bool](),
     described: Map[i64, Described](),
     inline_args: Map[i64, Expr](),
+    tables: Map[Text, GlobalVar](),
+    table_slots: Map[i64, GlobalVar](),
     nonnull: Map[i64, bool](),
     ranges: limits::scope(limits::program(tu, fn_defs)),
     float_facts: None,
@@ -905,6 +911,28 @@ fn large_local(lo: Lowerer, size: i64, align: i64) -> i64 {
 // live to the backend because of reads from a different object. Recognize
 // unused arrays before that distinction is lost. Volatile elements and
 // records (which may contain volatile members) retain their initialization.
+// The address of the static object local `lv` of `f` may be, or -1 if it must have its own.
+fn table_slot(lo: Lowerer, f: FuncDef, lv: LocalVar, found: Map[i64, List[InitItem]]) -> i64 {
+  let items = match found.find(lv.id) { Some(x) => x, None => return -1 };
+  let key = "{f.name}.{lv.id}";
+  if not lo.tables.has?(key) {
+    let name = "__stogir_table_{f.name}_{lv.name}_{lv.id}";
+    let g = GlobalVar {
+      name: name, sym_name: name, ty: lv.ty, align: lv.align, is_static: true, is_extern: false, is_tls: false,
+      is_const_sec: true, has_init: true, is_tentative: false, items: items,
+    };
+    lo.tables.put(key, g);
+    lo.static_data.put(name, g);
+    lo.readonly_data.put(name, g);
+  }
+  if let Some(g) = lo.tables.find(key) {
+    let slot = lower_lval_addr(lo, EVar(g.sym_name, -1, true, false, false, lv.ty, 0));
+    lo.table_slots.put(slot, g);
+    return slot;
+  }
+  -1
+}
+
 fn unused_array(lv: LocalVar) -> bool {
   if lv.referenced or lv.is_vla or not is_array_ty(lv.ty) { return false; }
   var t = lv.ty;
@@ -1252,6 +1280,8 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
   let group_slot = Map[i64, i64]();
   // Leave room for spills, temporaries and the incoming arguments. x86-64
   // has signed 32-bit displacements and AArch64 uses 12-bit page counts.
+  let found = if lo.opt >= 2 { local_tables(lo.env, f) } else { Map[i64, List[InitItem]]() };
+  lo.table_slots = Map[i64, GlobalVar]();
   let fixed_limit = if lo.env.is_x64 { 1073741824 } else { 8388608 };
   var fixed_bytes = 0;
   let large = List[i64]();
@@ -1262,6 +1292,10 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
       lo.local_is_wide.push(false);
     } else if lo.opt >= 2 and unused_array(lv) {
       lo.local_slots.push(-1);
+      lo.local_is_vla.push(false);
+      lo.local_is_wide.push(false);
+    } else if found.has?(lv.id) {
+      lo.local_slots.push(table_slot(lo, f, lv, found));
       lo.local_is_vla.push(false);
       lo.local_is_wide.push(false);
     } else if lv.is_vla {
@@ -3687,6 +3721,10 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
     SLocalInit(vid, ty, items, has_init, _) => {
       if be::terminated?(u) { return; }
       let slot = lo.local_slots[vid];
+      if let Some(g) = lo.table_slots.find(slot) {
+        lo.inline_args.put(vid, EVar(g.sym_name, -1, true, false, false, ty, 0));
+        return;
+      }
       if slot < 0 {
         // Keep every initializer evaluation in program order.
         for item in items { lower_expr(lo, item.expr); }
@@ -7195,6 +7233,7 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType, p
   lo.local_slots = List[i64]();
   lo.local_is_vla = List[bool]();
   lo.local_is_wide = List[bool]();
+  let found = if lo.opt >= 2 { local_tables(lo.env, f) } else { Map[i64, List[InitItem]]() };
   for lv in f.locals {
     if lv.is_param and aggregate_storage(lv.ty) {
       lo.local_slots.push(arg_vals[lv.param_idx]);
@@ -7202,6 +7241,10 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType, p
       lo.local_is_wide.push(false);
     } else if unused_array(lv) {
       lo.local_slots.push(-1);
+      lo.local_is_vla.push(false);
+      lo.local_is_wide.push(false);
+    } else if found.has?(lv.id) {
+      lo.local_slots.push(table_slot(lo, f, lv, found));
       lo.local_is_vla.push(false);
       lo.local_is_wide.push(false);
     } else if can_widen_local(lo.env, lv, taken[lv.id]) {

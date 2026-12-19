@@ -185,6 +185,168 @@ fn mark_addr_stmt(s: Stmt, taken: List[bool], written: List[bool]) {
   }
 }
 
+// ---------------------------------------------------------------- local tables
+//
+// A local array that starts out constant and is then only read need not be made anew at each
+// call: it may be static. Its address must not be seen either, for each call has its own.
+// `seen` is told of every local that may be written, or whose address may go elsewhere.
+
+// `e` names an object that is read: where it is may be worked out, and goes no further.
+fn read_object(e: Expr, seen: List[bool]) {
+  match e {
+    EVar(_, _, _, _, _, _, _) => {}
+    EMember(b, false, _, _, _, _, _, _, _, _) => read_object(b, seen)
+    EMember(p, true, _, _, _, _, _, _, _, _) | EDeref(p, _, _) => read_pointer(p, seen)
+    _ => read_value(e, seen)
+  }
+}
+
+// `e` is an address that is only read from.
+fn read_pointer(e: Expr, seen: List[bool]) {
+  match e {
+    EVar(_, _, _, _, _, ty, _) if is_array_ty(ty) => {}
+    EMember(_, _, _, _, _, _, _, _, ty, _) if is_array_ty(ty) => read_object(e, seen)
+    EDeref(_, ty, _) if is_array_ty(ty) => read_object(e, seen)
+    EAddr(x, _, _) => read_object(x, seen)
+    ECast(x, ty, _) if is_ptr_ty(ty) => read_pointer(x, seen)
+    EBin(op, x, y, _, _) if op == BIN_ADD or op == BIN_SUB => { read_pointer(x, seen); read_pointer(y, seen); }
+    _ => read_value(e, seen)
+  }
+}
+
+// The value of `e` is used: that of an array is its address.
+fn read_value(e: Expr, seen: List[bool]) {
+  match e {
+    EVar(_, id, global, _, _, ty, _) => {
+      if not global and is_array_ty(ty) and id >= 0 and id < len(seen) { seen[id] = true; }
+    }
+    EMember(b, arrow, _, _, _, _, _, _, ty, _) => {
+      if is_array_ty(ty) { show_object(e, seen); }
+      else if arrow { read_pointer(b, seen); } else { read_object(b, seen); }
+    }
+    EDeref(p, ty, _) => { if is_array_ty(ty) { show_object(e, seen); } else { read_pointer(p, seen); } }
+    EAddr(x, _, _) => show_object(x, seen)
+    EUnary(_, x, _, _) | ECast(x, _, _) => read_value(x, seen)
+    EBin(_, l, r, _, _) | EComma(l, r, _, _) => { read_value(l, seen); read_value(r, seen); }
+    EAssign(l, r, _, _) | ECompoundAssign(_, l, r, _, _, _) => { show_object(l, seen); read_value(r, seen); }
+    EIncDec(x, _, _, _, _) => show_object(x, seen)
+    ECond(c, y, n, _, _) => { read_value(c, seen); read_value(y, seen); read_value(n, seen); }
+    ECall(c, args, _, _) => {
+      let reads = match c { EVar(name, -2, _, true, _, _, _) => kconst::string_query(name), _ => false };
+      read_value(c, seen);
+      for a in args { if reads { read_pointer(a, seen); } else { read_value(a, seen); } }
+    }
+    EBuiltin(op, args, _, _) => {
+      for i in 0..len(args) {
+        if i == 1 and (op == BI_MEMCPY or op == BI_MEMMOVE) { read_pointer(args[i], seen); }
+        else { read_value(args[i], seen); }
+      }
+    }
+    ECompoundLit(its, _, _, _, _) => { for it in its { read_value(it.expr, seen); } }
+    EStmtExpr(ss, res, _, _) => {
+      for s in ss { read_stmt(s, seen); }
+      if let Some(x) = res { read_value(x, seen); }
+    }
+    EVaStart(ap, _, _, _) | EVaEnd(ap, _, _) | EVaArg(ap, _, _, _) => show_object(ap, seen)
+    EVaCopy(d, s, _, _) => { show_object(d, seen); show_object(s, seen); }
+    EAtomic(_, args, _, _, _) => { for a in args { read_value(a, seen); } }
+    EInt(_, _, _) | EFloat(_, _, _, _) | EStr(_, _, _, _) | ELabelAddr(_, _, _, _) | EZero(_, _) => {}
+  }
+}
+
+// The object `e` names is written, or its address goes elsewhere.
+fn show_object(e: Expr, seen: List[bool]) {
+  match e {
+    EVar(_, id, false, false, _, _, _) => { if id >= 0 and id < len(seen) { seen[id] = true; } }
+    EVar(_, _, _, _, _, _, _) => {}
+    EMember(b, false, _, _, _, _, _, _, _, _) => show_object(b, seen)
+    EMember(p, true, _, _, _, _, _, _, _, _) | EDeref(p, _, _) => read_value(p, seen)
+    ECond(c, y, n, _, _) => { read_value(c, seen); show_object(y, seen); show_object(n, seen); }
+    EComma(l, r, _, _) => { read_value(l, seen); show_object(r, seen); }
+    ECast(x, _, _) => show_object(x, seen)
+    _ => read_value(e, seen)
+  }
+}
+
+fn read_stmt(s: Stmt, seen: List[bool]) {
+  match s {
+    SBlock(ss, _) | SVlaScope(ss, _) => { for x in ss { read_stmt(x, seen); } }
+    SCleanup(call, body, _) => { read_value(call, seen); for x in body { read_stmt(x, seen); } }
+    SAsm(a) => { for x in a.args { show_object(x, seen); } }
+    SExpr(e, _) | SGotoExpr(e, _) => read_value(e, seen)
+    SIf(c, y, n, _) => {
+      read_value(c, seen);
+      read_stmt(y, seen);
+      if let Some(x) = n { read_stmt(x, seen); }
+    }
+    SWhile(c, b, _) | SDoWhile(b, c, _) => { read_value(c, seen); read_stmt(b, seen); }
+    SFor(init, cond, step, b, _) => {
+      if let Some(x) = init { read_stmt(x, seen); }
+      if let Some(x) = cond { read_value(x, seen); }
+      if let Some(x) = step { read_value(x, seen); }
+      read_stmt(b, seen);
+    }
+    SSwitch(e, b, _, _, _, _) => { read_value(e, seen); read_stmt(b, seen); }
+    SCase(_, b, _) | SDefault(_, b, _) | SLabel(_, b, _) => read_stmt(b, seen)
+    SReturn(v, _) => { if let Some(x) = v { read_value(x, seen); } }
+    SLocalInit(_, _, items, _, _) => { for it in items { read_value(it.expr, seen); } }
+    SEmpty(_) | SBreak(_) | SContinue(_) | SGoto(_, _) => {}
+  }
+}
+
+// What each local array of `f` that may be static starts out as, by local.
+fn local_tables(env: TypeEnv, f: FuncDef) -> Map[i64, List[InitItem]] {
+  let found = Map[i64, List[InitItem]]();
+  var any = false;
+  for lv in f.locals { if is_array_ty(lv.ty) and not lv.is_vla and not lv.is_param { any = true; } }
+  if not any or len(f.addr_labels) > 0 { return found; }
+  let starts = Map[i64, List[InitItem]]();
+  find_starts(env, f, f.body, starts);
+  if len(starts) == 0 { return found; }
+  let seen = List[bool]();
+  for _ in f.locals { seen.push(false); }
+  read_stmt(f.body, seen);
+  for lv in f.locals {
+    if seen[lv.id] { continue; }
+    if let Some(items) = starts.find(lv.id) { found.put(lv.id, items); }
+  }
+  found
+}
+
+fn find_starts(env: TypeEnv, f: FuncDef, s: Stmt, starts: Map[i64, List[InitItem]]) {
+  match s {
+    SBlock(ss, _) | SVlaScope(ss, _) | SCleanup(_, ss, _) => { for x in ss { find_starts(env, f, x, starts); } }
+    SIf(_, y, n, _) => {
+      find_starts(env, f, y, starts);
+      if let Some(x) = n { find_starts(env, f, x, starts); }
+    }
+    SWhile(_, b, _) | SDoWhile(b, _, _) | SSwitch(_, b, _, _, _, _) | SCase(_, b, _) | SDefault(_, b, _)
+      | SLabel(_, b, _) => find_starts(env, f, b, starts)
+    SFor(init, _, _, b, _) => {
+      if let Some(x) = init { find_starts(env, f, x, starts); }
+      find_starts(env, f, b, starts);
+    }
+    SLocalInit(id, ty, items, true, _) if is_array_ty(ty) and not f.locals[id].is_vla and plain_storage(env, ty, 0) => {
+      for it in items { if not kconst::eval_const(env, it.expr).ok { return; } }
+      starts.put(id, items);
+    }
+    _ => {}
+  }
+}
+
+// Whether nothing in it is volatile or atomic, whose accesses are what they are.
+fn plain_storage(env: TypeEnv, t: CType, depth: i64) -> bool {
+  if is_volatile_ty(t) or is_atomic_object_ty(t) or depth > 8 { return false; }
+  match unqual(t) {
+    TyArray(el, _, _, _, _) => plain_storage(env, el, depth + 1)
+    TyStruct(id) | TyUnion(id) => {
+      for m in env.tags[id].fields { if not plain_storage(env, m.ty, depth + 1) { return false; } }
+      true
+    }
+    _ => true
+  }
+}
+
 fn stmt_cost(s: Stmt) -> i64 {
   match s {
     SEmpty(_) | SBreak(_) | SContinue(_) | SGoto(_, _) => 1

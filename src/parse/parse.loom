@@ -3935,6 +3935,17 @@ fn direct_intrinsic(p: Parser, e: Expr, args: List[Expr], ret: CType, ln: i64) -
     }
     _ => {}
   }
+  // The comparisons of the C library, which only read what they are given, and are known where
+  // that is.
+  if p.env.optimized and p.in_func and (len(args) == 2 or len(args) == 3) and p.env.library_builtins and types_compat(p.env, ret, TyInt) {
+    if let EVar(name, id, true, true, false, fn_ty, line) = e {
+      if id != -2 and (if len(args) == 2 { name == "strcmp" } else { name == "strncmp" or name == "memcmp" })
+          and not p.env.disabled_builtins.has?(name) and is_ptr_ty(decay(expr_ty(args[0]))) and is_ptr_ty(decay(expr_ty(args[1]))) {
+        let own = match p.func_idx.find(name) { Some(idx) => p.funcs[idx].is_static, None => false };
+        if not own { return ECall(EVar(name, -2, true, true, false, fn_ty, line), args, ret, ln); }
+      }
+    }
+  }
   if len(args) == 1 {
     match e {
       EVar("strlen", id, true, true, false, fn_ty, line)
