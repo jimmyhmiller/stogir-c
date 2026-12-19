@@ -331,9 +331,10 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
   // place of its calls only if it has it by then. So what a function names is
   // lowered too (`offered`), before anything is compiled, but is in the object
   // only if a relocation still names it afterwards.
-  let offer = Offer { names: List[Text](), seen: Map[Text, bool](), symbols: Map[i64, bool]() };
+  let offer = Offer { names: List[Text](), seen: Map[Text, bool](), symbols: Map[i64, bool](), in_data: Map[Text, bool](), asm: gas::new_assembly() };
   let made = Map[Text, bool]();
   var offered = 0;
+  var told_own = false;
   var next = 0;
   var seen = 0;
   var ref_idx = 0;
@@ -402,6 +403,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
       } else if let Some(g) = static_data.find(name) { offer_items(lo, offer, g.items); }
       continue;
     }
+    if not told_own { told_own = true; tell_own_objects(lo, offer); }
     let count = be::compile_reached(u);
     if count == 0 { break; }
     for i in 0..count {
@@ -444,6 +446,8 @@ record Offer {
   names: List[Text],
   seen: Map[Text, bool],
   symbols: Map[i64, bool],
+  in_data: Map[Text, bool],   // those whose address is in data
+  asm: gas::Assembly,         // and those assembly refers to
 }
 
 fn offer_name(lo: Lowerer, o: Offer, name: Text) {
@@ -458,6 +462,7 @@ fn offer_mentions(lo: Lowerer, o: Offer) {
     let id = be::mention(lo.u, i);
     if o.symbols.has?(id) { continue; }
     o.symbols.put(id, true);
+    if let Some(fragment) = lo.assembly.fragments.find(id) { gas::record_refs(o.asm, fragment); }
     offer_name(lo, o, be::symbol_name(lo.u, id));
   }
 }
@@ -468,7 +473,7 @@ fn offer_items(lo: Lowerer, o: Offer, items: List[InitItem]) {
   for it in items {
     let cv = kconst::eval_const(lo.env, it.expr);
     if cv.ok {
-      if cv.is_addr and not kconst::cv_is_str(cv) { offer_name(lo, o, cv.sym); }
+      if cv.is_addr and not kconst::cv_is_str(cv) { o.in_data.put(cv.sym, true); offer_name(lo, o, cv.sym); }
       continue;
     }
     match it.expr {
@@ -476,6 +481,29 @@ fn offer_items(lo: Lowerer, o: Offer, items: List[InitItem]) {
       | ECast(ECompoundLit(inner, _, _, _, _), _, _) => offer_items(lo, o, inner)
       _ => {}
     }
+  }
+}
+
+// The static objects that only the functions of the unit name, once all of these are
+// lowered and what data there may be is known: not those whose address data holds, nor
+// those assembly or the linker may refer to by name.
+fn tell_own_objects(lo: Lowerer, o: Offer) {
+  let u = lo.u;
+  let named = Map[Text, bool]();
+  for i in 0..be::reloc_count(u) { named.put(be::symbol_name(u, be::reloc_info(u, i, 2)), true); }
+  for asm in lo.tu.file_asm { gas::record_refs(o.asm, asm); }
+  for name in o.asm.refs { named.put(name, true); }
+  for name in lo.tu.attributed {
+    if let Some(a) = lo.tu.symbol_attrs.find(name) {
+      if a.alias != "" { named.put(a.alias, true); }
+      if a.used or a.weak or a.alias != "" or a.section != "" { named.put(name, true); }
+    }
+  }
+  for g in lo.tu.globals {
+    let name = g.sym_name;
+    if not lo.static_data.has?(name) or g.is_tls or named.has?(name) or o.in_data.has?(name) { continue; }
+    let sym = be::sym_lookup(u, name);
+    if sym >= 0 and plain_storage(lo.env, g.ty, 0) { be::own_object(u, sym); }
   }
 }
 

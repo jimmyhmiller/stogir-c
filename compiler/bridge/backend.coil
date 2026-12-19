@@ -188,6 +188,11 @@
         (nb/module-unique! (.module u) (cast u32 sym) size)
         (nb/unique-object! (.work u) (cast u32 sym) size))))
 
+;; An object of the unit's own that no data holds the address of and no assembly names.
+(defn own-object [(h i64) (sym i64)] (-> void)
+  (let [u (get-unit h)]
+    (when (adding? u) (nb/module-own-object! (.module u) (cast u32 sym)))))
+
 (defn immutable-data [(h i64) (sym i64) (bytes (loom/List i64))] (-> void)
   (let [u (get-unit h)
         data (if (adding? u)
