@@ -182,6 +182,13 @@
 (defn adding? [(u (ptr Unit))] (-> bool)
   (and (!= (primitive/cast u64 (.module u)) 0) (not (.sealed u))))
 
+;; The address of `sym` is a multiple of `bytes`.
+(defn aligned-object [(h i64) (sym i64) (bytes i64)] (-> void)
+  (let [u (get-unit h)]
+    (if (adding? u)
+        (nb/module-aligned! (.module u) (cast u32 sym) bytes)
+        (nb/aligned! (.work u) (cast u32 sym) bytes))))
+
 (defn unique-object [(h i64) (sym i64) (size i64)] (-> void)
   (let [u (get-unit h)]
     (if (adding? u)

@@ -363,13 +363,28 @@
         (= s asm/SEC-BSS) (: 3 u64)           ; WRITE | ALLOC
         :else (: 3 u64)))
 
+;;; The instruction at `off`.
+(defn arm-word [(a (ptr asm/Asm)) (section i64) (off i64)] (-> u32)
+  (primitive/load (primitive/cast (ptr u32) (primitive/index (.data (asm/sect-buf a section)) off))))
+
+;;; The relocation for the low twelve bits of an address in instruction `word`: one that
+;;; adds holds them as they are, a load or store divided by its size.
+(defn low-bits-reloc [(word u32)] (-> u64)
+  (if (!= (& word (: 0x3B000000 u32)) (: 0x39000000 u32)) (: 277 u64)
+      (let [size (>> word 30)]
+        (cond (= (& word (: 0x04800000 u32)) (: 0x04800000 u32)) (: 299 u64)
+              (= size (: 0 u32)) (: 278 u64)
+              (= size (: 1 u32)) (: 284 u64)
+              (= size (: 2 u32)) (: 285 u64)
+              :else (: 286 u64)))))
+
 ;;; Native AArch64 has one relocation for direct branches. ELF specifies
 ;;; separate CALL26 and JUMP26 relocations. Bit 31 distinguishes BL from B.
 (defn arm-reloc [(a (ptr asm/Asm)) (section i64) (off i64) (kind i64)] (-> u64)
   (cond (= kind asm/R-ABS64) (: 257 u64)
         (= kind asm/R-ABS32) (: 258 u64)
         (= kind asm/R-PAGE21) (: 275 u64)
-        (= kind asm/R-PAGEOFF12) (: 277 u64)
+        (= kind asm/R-PAGEOFF12) (low-bits-reloc (arm-word a section off))
         (= kind asm/R-BRANCH26)
           (let [p (.data (asm/sect-buf a section))
                 top (primitive/load (primitive/index p (+ off 3)))]

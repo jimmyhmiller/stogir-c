@@ -4551,11 +4551,17 @@ fn describe_table(lo: Lowerer, sym: i64, name: Text) {
       if attr.weak or attr.alias != "" or attr.section != "" { return; }
     }
     let n = type_size(lo.env, def.ty);
-    if n > 0 and not def.is_tls { be::unique_object(lo.u, sym, n); }
+    if n > 0 and not def.is_tls {
+      be::unique_object(lo.u, sym, n);
+      be::aligned_object(lo.u, sym, if def.align < 1 { 1 } else { def.align });
+    }
   } else if let Some(def) = lo.shared_data.find(name) {
     // Wherever it is defined, it is an object apart from those of other names.
     let plain = match lo.tu.symbol_attrs.find(name) { Some(attr) => not attr.weak and attr.alias == "" and attr.section == "", None => true };
-    if plain and not def.is_tls { be::unique_object(lo.u, sym, 0 - type_size(lo.env, def.ty)); }
+    if plain and not def.is_tls {
+      be::unique_object(lo.u, sym, 0 - type_size(lo.env, def.ty));
+      be::aligned_object(lo.u, sym, if def.align < 1 { 1 } else { def.align });
+    }
   }
   let g = match lo.readonly_data.find(name) { Some(x) => x, None => return };
   if not is_array_ty(g.ty) and not is_floating(g.ty) and not is_integer(g.ty) { return; }
