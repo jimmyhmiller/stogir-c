@@ -1,4 +1,5 @@
 use c.analysis *;
+use c.access as access;
 use c.recurrence *;
 use c.extents as extents;
 use c.limits as limits;
@@ -140,6 +141,7 @@ record Lowerer {
   in_inline: bool,
   inline_ret_slot: i64,
   inline_ret_blk: i64, // -1 when returning directly to the original caller
+  members: Map[i64, access::Member],
   member_in: Map[i64, i64], // for the address of a member, how far into its object that is
 }
 
@@ -310,6 +312,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
     in_inline: false,
     inline_ret_slot: -1,
     inline_ret_blk: -1,
+    members: access::index(tu.env),
     member_in: Map[i64, i64](),
   };
 
@@ -2953,7 +2956,15 @@ fn segment_temp(lo: Lowerer, addr: i64, ty: CType) -> i64 {
   tmp
 }
 
+fn member_access(lo: Lowerer, e: Expr) -> Option[access::Member] {
+  if lo.cur_fn.returns_twice { None } else { access::member(lo.env, lo.members, e) }
+}
+
 fn load_scalar(lo: Lowerer, addr: i64, ty: CType) -> i64 {
+  load_at(lo, addr, ty, None)
+}
+
+fn load_at(lo: Lowerer, addr: i64, ty: CType, member: Option[access::Member]) -> i64 {
   let u = lo.u;
   if addr <= -16 { return extend_int_val(lo, register_move(lo, addr, -1), ty); }
   let seg = segment_of(ty);
@@ -2978,8 +2989,8 @@ fn load_scalar(lo: Lowerer, addr: i64, ty: CType) -> i64 {
   let ut = unqual(ty);
   match ut {
     TyHalf(_) => load_fp_slot(u, T_F32, addr, 0, 2, vol)
-    TyFloat | TyFloat32 | TyDecimal(4) => be::load_kind(u, T_F32, addr, 0, 4, false, vol, kept_at(lo, addr, ty))
-    TyDouble | TyFloat64 | TyFloat32x | TyLDouble | TyFloat64x | TyDecimal(8) => be::load_kind(u, T_F64, addr, 0, 8, false, vol, kept_at(lo, addr, ty))
+    TyFloat | TyFloat32 | TyDecimal(4) => access::note(u, be::load_kind(u, T_F32, addr, 0, 4, false, vol, kept_at(lo, addr, ty)), member)
+    TyDouble | TyFloat64 | TyFloat32x | TyLDouble | TyFloat64x | TyDecimal(8) => access::note(u, be::load_kind(u, T_F64, addr, 0, 8, false, vol, kept_at(lo, addr, ty)), member)
     TyVector(_, n) if n > 16 => {
       let dst = be::alloca(u, n, n);
       be::op2(u, OP_MEMCPY, T_VOID, dst, addr, n, 0);
@@ -2991,7 +3002,7 @@ fn load_scalar(lo: Lowerer, addr: i64, ty: CType) -> i64 {
     _ => {
       let sz = type_size(lo.env, ut);
       let signed = is_integer(ut) and not is_unsigned_int(integer_storage(lo.env, ut));
-      be::load_kind(u, T_I64, addr, 0, sz, signed, vol, kept_at(lo, addr, ty))
+      access::note(u, be::load_kind(u, T_I64, addr, 0, sz, signed, vol, kept_at(lo, addr, ty)), member)
     }
   }
 }
@@ -3009,6 +3020,10 @@ fn kept_at(lo: Lowerer, addr: i64, ty: CType) -> i64 {
 }
 
 fn store_scalar(lo: Lowerer, addr: i64, ty: CType, value: i64) -> i64 {
+  store_at(lo, addr, ty, value, None)
+}
+
+fn store_at(lo: Lowerer, addr: i64, ty: CType, value: i64, member: Option[access::Member]) -> i64 {
   let u = lo.u;
   if addr <= -16 { return register_move(lo, addr, extend_int_val(lo, value, ty)); }
   let seg = segment_of(ty);
@@ -3049,17 +3064,17 @@ fn store_scalar(lo: Lowerer, addr: i64, ty: CType, value: i64) -> i64 {
   match ut {
     TyBool => {
       let b = be::op2(u, OP_ICMP, T_I64, value, be::iconst(u, 0), P_NE, 0);
-      be::store_kind(u, addr, b, 0, 1, vol, kept_at(lo, addr, ty));
+      access::note(u, be::store_kind(u, addr, b, 0, 1, vol, kept_at(lo, addr, ty)), member);
       b
     }
     TyHalf(_) => { store_fp_slot(u, addr, value, 0, 2, vol); value }
-    TyFloat | TyFloat32 | TyDecimal(4) => { be::store_kind(u, addr, value, 0, 4, vol, kept_at(lo, addr, ty)); value }
-    TyDouble | TyFloat64 | TyFloat32x | TyLDouble | TyFloat64x | TyDecimal(8) => { be::store_kind(u, addr, value, 0, 8, vol, kept_at(lo, addr, ty)); value }
+    TyFloat | TyFloat32 | TyDecimal(4) => { access::note(u, be::store_kind(u, addr, value, 0, 4, vol, kept_at(lo, addr, ty)), member); value }
+    TyDouble | TyFloat64 | TyFloat32x | TyLDouble | TyFloat64x | TyDecimal(8) => { access::note(u, be::store_kind(u, addr, value, 0, 8, vol, kept_at(lo, addr, ty)), member); value }
     TyVector(_, n) if n > 16 => { be::op2(u, OP_MEMCPY, T_VOID, addr, value, n, 0); value }
     TyVector(_, 16) | TyFloat128 | TyI128 | TyU128 => { be::store_mem(u, addr, value, 0, 16, vol); value }
     _ => {
       let sz = type_size(lo.env, ut);
-      be::store_kind(u, addr, value, 0, sz, vol, kept_at(lo, addr, ty));
+      access::note(u, be::store_kind(u, addr, value, 0, sz, vol, kept_at(lo, addr, ty)), member);
       value
     }
   }
@@ -3548,7 +3563,7 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
       } else if is_array_ty(ty) or aggregate_storage(ty) {
         addr
       } else {
-        load_scalar(lo, addr, ty)
+        load_at(lo, addr, ty, member_access(lo, e))
       }
     }
     ECompoundLit(items, sz, ty, _, _) => {
@@ -3658,7 +3673,7 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
       }
       let addr = lower_lval_addr(lo, lhs);
       let rv = lower_expr(lo, rhs);
-      store_scalar(lo, addr, expr_ty(lhs), rv)
+      store_at(lo, addr, expr_ty(lhs), rv, member_access(lo, lhs))
     }
     ECompoundAssign(op, lhs, rhs, op_ty, ty, _) => {
       let rv = lower_expr(lo, rhs);
@@ -3684,12 +3699,12 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
       }
       let cur_raw = match lhs {
         EMember(_, _, _, bf, bo, bw, _, rev, mty, _) if bf or rev => load_field(lo, addr, mty, bo, bw, rev, member_unit(lo, lhs))
-        _ => load_scalar(lo, addr, expr_ty(lhs))
+        _ => load_at(lo, addr, expr_ty(lhs), member_access(lo, lhs))
       };
       let final_v = updated_value(lo, up, cur_raw, expr_ty(lhs));
       match lhs {
         EMember(_, _, _, bf, bo, bw, _, rev, mty, _) if bf or rev => store_field(lo, addr, mty, bo, bw, rev, final_v, member_unit(lo, lhs))
-        _ => store_scalar(lo, addr, expr_ty(lhs), final_v)
+        _ => store_at(lo, addr, expr_ty(lhs), final_v, member_access(lo, lhs))
       }
     }
     EIncDec(x, is_inc, is_post, ty, _) => {
@@ -3715,12 +3730,12 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
       }
       let old_v = match x {
         EMember(_, _, _, bf, bo, bw, _, rev, mty, _) if bf or rev => load_field(lo, addr, mty, bo, bw, rev, member_unit(lo, x))
-        _ => load_scalar(lo, addr, expr_ty(x))
+        _ => load_at(lo, addr, expr_ty(x), member_access(lo, x))
       };
       let new_v = updated_value(lo, up, old_v, expr_ty(x));
       let stored = match x {
         EMember(_, _, _, bf, bo, bw, _, rev, mty, _) if bf or rev => store_field(lo, addr, mty, bo, bw, rev, new_v, member_unit(lo, x))
-        _ => store_scalar(lo, addr, expr_ty(x), new_v)
+        _ => store_at(lo, addr, expr_ty(x), new_v, member_access(lo, x))
       };
       if is_post { old_v } else { stored }
     }

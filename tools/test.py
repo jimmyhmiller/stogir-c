@@ -2227,6 +2227,32 @@ def test_stdin_deps():
     return True, "PASS stdin dependency generation"
 
 
+def test_member_access():
+    """Count the loads left by directional access proofs on both native targets."""
+    src = os.path.join(TESTS_DIR, "189_member_access.c")
+    with tempfile.TemporaryDirectory() as td:
+        obj = os.path.join(td, "members.o")
+        for target in ("aarch64-linux-gnu", "x86_64-linux-gnu"):
+            for name, count in (("distinct", 0), ("repeated", 0), ("inlined", 0),
+                                ("extend", 2), ("dirty", 2), ("shared", 1), ("embedded", 1),
+                                ("byte_read", 1), ("raw_read", 1), ("later", 1),
+                                ("alias_type", 1), ("cast", 1), ("overlap", 1),
+                                ("variant", 1), ("array_overlap", 1), ("changed", 1)):
+                for strict in (True, False):
+                    if not strict and count == 1:
+                        continue
+                    flag = "-fstrict-aliasing" if strict else "-fno-strict-aliasing"
+                    cmd = [STOGIR_CC, "--target=" + target, "-O2", flag, "-c", src, "-o", obj]
+                    result = subprocess.run(cmd, env=dict(ENV, DECLARATIVE_SHOW=name),
+                                            capture_output=True, text=True, timeout=30)
+                    graph = (result.stdout + result.stderr).partition(f"; {name} as compiled")[2]
+                    expect = count if strict else count + 1
+                    if result.returncode or not graph or graph.count(" LOAD ") != expect:
+                        return False, (f"FAIL {target} {name} {flag} expected {expect} loads\n"
+                                       + (graph or result.stderr)[:2400])
+    return True, "PASS exact member loads, overlapping records, loop reloads and alias controls"
+
+
 def test_o3_controls():
     """Check the optimized graph as well as the executable tests above."""
     cross = ("--target=aarch64-linux-gnu", "-ffreestanding")
@@ -2768,7 +2794,7 @@ def main():
             test_x64_elf_cross, test_ifunc, test_elf_tls, test_segments, test_qualified_members, test_inlining, test_loop_flags,
             test_gnu_functions, test_i386, test_i386_hosted,
             test_sse, test_object_limits, test_zero_storage, test_flexible_sizes, test_unsigned_streams,
-            test_unsigned_division, test_integer_widths, test_narrow_arithmetic, test_rotates, test_membership,
+            test_unsigned_division, test_integer_widths, test_member_access, test_narrow_arithmetic, test_rotates, test_membership,
             test_x86_kernel_flags, test_kernel_masks, test_kernel_index, test_kernel_branches,
             test_trace_pc, test_fortify, test_stdin_deps, test_make_deps, test_debug_info, test_fenv, test_fp_contract, test_immediates, test_o3_controls,
             test_table_crc, test_common, test_external_names, test_constexpr, test_errors,

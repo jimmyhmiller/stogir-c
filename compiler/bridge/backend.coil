@@ -632,6 +632,11 @@
     (cir/keeps! (.func (get-unit h)) (cast u32 st) kind)
     st))
 
+;; Domain one belongs to this C translation unit. Qualify both the
+;; load and store directions of a certified ordinary member.
+(defn member-access [(h i64) (v i64) (group i64) (path i64) (bytes i64)] (-> void)
+  (cir/access! (.func (get-unit h)) (cast u32 v) 1 (cast u32 group) (cast u32 path) (cast u32 bytes) 3))
+
 ;; The stored value is to be found in the frame by a debugger while the function
 ;; runs, though not where the function is put in place of a call.
 (defn show-store [(h i64) (st i64)] (-> void)

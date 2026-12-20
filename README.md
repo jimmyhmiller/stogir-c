@@ -109,6 +109,16 @@ expand. `-O0` and `-fno-inline` also define `__NO_INLINE__`. See the
 [inlining experiments](EXPERIMENTS.md#does-the-c-inliner-duplicate-large-bodies)
 for the cost model, exclusions and measurements.
 
+With strict aliasing enabled, ordinary scalar member accesses can carry
+an exact [record and field certificate](src/lower/access.loom) into CIR.
+The forwarding pass uses this only to decide which writes can supply a
+particular load. It retains the conservative behavior for byte access,
+uncertain casts, unions with overlapping fields, `may_alias`, atomics
+and volatile accesses. Use `-fno-strict-aliasing` to disable typed
+access assumptions. The separate `restrict` guarantee applies to eligible
+parameters of a definition for the duration of that invocation. The
+optimizer checks whether a derived pointer could have escaped.
+
 Use `-fno-optimize-sibling-calls` to keep calls in return position and
 disable conversion of tail recursion to loops. This is useful for stack
 traces. To override an earlier setting use `-foptimize-sibling-calls`.

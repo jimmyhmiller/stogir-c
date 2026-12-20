@@ -1,0 +1,119 @@
+// Exact ordinary C member accesses. The group and path numbers have
+// the lifetime of this translation unit. Accesses through aliases of
+// an enclosing union must remain compatible, including after inlining.
+use c.ast *;
+use c.types *;
+use c.conv *;
+use stogir_c.backend as be;
+
+record Member {
+  group: i64,
+  path: i64,
+  bytes: i64,
+  kind: i64,
+}
+
+// A position relative to a union, -1 for no union, -2 for more than
+// one position. Propagate through by-value containment only. Each tag
+// enters the queue at most twice, even with large arrays or nested
+// anonymous records. Distinct unions can share a conservative group.
+fn union_positions(env: TypeEnv) -> List[i64] {
+  let pos = List[i64]();
+  let pending = List[i64]();
+  for tag in env.tags {
+    pos.push(if tag.is_union { 0 } else { -1 });
+    if tag.is_union { pending.push(tag.id); }
+  }
+  var next = 0;
+  while next < len(pending) {
+    let id = pending[next];
+    next += 1;
+    for f in env.tags[id].fields {
+      var t = unqual(f.ty);
+      var at = if pos[id] < 0 or f.offset_var >= 0 or f.offset < 0 or f.offset > 4294967295
+                  or pos[id] > 4294967295 { -2 } else { pos[id] + f.offset };
+      while is_array_ty(t) {
+        t = unqual(pointee_of(t));
+        at = -2;
+      }
+      let child = match t { TyStruct(k) | TyUnion(k) => k, _ => -1 };
+      if child >= 0 and pos[child] != -2 and pos[child] != at {
+        pos[child] = if pos[child] == -1 { at } else { -2 };
+        pending.push(child);
+      }
+    }
+  }
+  pos
+}
+
+// Index only declared scalar members. A nested field uses its immediate
+// owner, so a subobject and a pointer to it agree. A member flattened
+// through an anonymous record is not a direct scalar and gets no entry.
+fn index(env: TypeEnv) -> Map[i64, Member] {
+  let fields = Map[i64, Member]();
+  if not env.strict_aliasing or not env.optimized or len(env.tags) > 2147483647 { return fields; }
+  let pos = union_positions(env);
+  var path = 0;
+  for tag in env.tags {
+    if tag.is_union or tag.is_enum or not tag.is_complete or tag.reverse
+        or tag.size_var >= 0 or pos[tag.id] == -2 { continue; }
+    for f in tag.fields {
+      let kind = access_kind(env, f.ty);
+      if f.is_bitfield or f.name == "" or kind == 0 or f.offset_var >= 0 or f.offset < 0
+          or f.offset > 4294967295 or is_volatile_ty(f.ty) or is_atomic_object_ty(f.ty)
+          or is_x87_ty(env, f.ty) or segment_of(f.ty) != 0 { continue; }
+      let bytes = type_size(env, f.ty);
+      if bytes < 1 or bytes > 8 or f.offset + bytes > tag.size { continue; }
+      var group = tag.id + 1;
+      if pos[tag.id] >= 0 {
+        // Two fields in the same bytes of any union land in the same
+        // aligned word. Drop a crossing field instead of splitting it.
+        let start = pos[tag.id] + f.offset;
+        if start / 8 != (start + bytes - 1) / 8 { continue; }
+        group = len(env.tags) + 1 + start / 8;
+      }
+      if path == 4294967295 or group > 4294967295 { continue; }
+      path += 1;
+      fields.put(tag.id * 4294967296 + f.offset, Member { group: group, path: path, bytes: bytes, kind: kind });
+    }
+  }
+  fields
+}
+
+// Do not recover an access from an integerized address, a cast from
+// another record, an overlapping member, or a raw untyped access.
+fn ordinary(env: TypeEnv, e: Expr) -> bool {
+  if is_mixed_ty(expr_ty(e)) { return false; }
+  match e {
+    EVar(_, _, _, _, _, _, _) | ECall(_, _, _, _) | ECompoundLit(_, _, _, _, _) => true
+    EAddr(x, _, _) | EDeref(x, _, _) | EMember(x, _, _, false, _, _, _, false, _, _) => ordinary(env, x)
+    ECast(x, t, _) => types_compat(env, unqual(decay(expr_ty(x))), unqual(t)) and ordinary(env, x)
+    EBin(op, x, y, _, _) if op == BIN_ADD or op == BIN_SUB =>
+      if is_ptr_ty(decay(expr_ty(x))) { ordinary(env, x) } else { ordinary(env, y) }
+    ECond(_, a, b, _, _) => ordinary(env, a) and ordinary(env, b)
+    _ => false
+  }
+}
+
+fn member(env: TypeEnv, fields: Map[i64, Member], e: Expr) -> Option[Member] {
+  if not env.strict_aliasing or not env.optimized { return None; }
+  match e {
+    EMember(base, arrow, off, false, _, _, _, false, t, _) => {
+      let owner = if arrow { pointee_of(expr_ty(base)) } else { expr_ty(base) };
+      let id = match unqual(owner) { TyStruct(i) => i, _ => return None };
+      if off < 0 or off > 4294967295 or is_mixed_ty(owner) or is_atomic_object_ty(owner)
+          or is_volatile_ty(owner) or is_volatile_ty(t) or is_atomic_object_ty(t)
+          or segment_of(t) != 0 or not ordinary(env, base) { return None; }
+      if let Some(m) = fields.find(id * 4294967296 + off) {
+        if m.kind == access_kind(env, t) and m.bytes == type_size(env, t) { return Some(m); }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+fn note(u: i64, v: i64, a: Option[Member]) -> i64 {
+  if let Some(m) = a { be::member_access(u, v, m.group, m.path, m.bytes); }
+  v
+}
