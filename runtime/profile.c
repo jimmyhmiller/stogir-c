@@ -36,6 +36,7 @@ static Thread *active;
 static Table merged;
 static atomic_int closed;
 static char *destination;
+static char *launch_directory;
 static int fork_child;
 #ifdef STOGIR_PROFILE_PATH
 static const unsigned char link_path[] = {STOGIR_PROFILE_PATH};
@@ -162,6 +163,17 @@ static void save(void) {
         if (merged.data[i].count) merged.data[n++] = merged.data[i];
     }
     if (n) qsort(merged.data, n, sizeof(Entry), compare);
+    /* A program (including SQLite's Tcl test harness) may chdir several
+     * times. Resolve a relative training path from its startup directory. */
+    if (launch_directory) {
+        size_t size = strlen(launch_directory) + strlen(destination) + 2;
+        char *full = malloc(size);
+        if (!full) fail("cannot allocate absolute output path");
+        snprintf(full, size, "%s/%s", launch_directory, destination);
+        free(launch_directory);
+        free(destination);
+        destination = full;
+    }
     size_t length = strlen(destination) + sizeof(".tmp.XXXXXX");
     char *path = malloc(length);
     if (!path) fail("cannot allocate output path");
@@ -198,7 +210,12 @@ static Thread *register_thread(const Descriptor *d) {
     }
     if (!destination) {
         destination = strdup(profile_path(d));
-        if (!destination || pthread_key_create(&key, retire) ||
+        if (!destination) fail("cannot allocate output path");
+        if (destination[0] != '/') {
+            launch_directory = getcwd(NULL, 0);
+            if (!launch_directory) fail("cannot resolve working directory for relative profile path");
+        }
+        if (pthread_key_create(&key, retire) ||
             pthread_atfork(NULL, NULL, after_fork) || atexit(save))
             fail("cannot initialize profile");
     }
@@ -257,8 +274,10 @@ static const Descriptor *anchor = NULL;
 __attribute__((constructor))
 static void register_units(void) {
     int found = 0;
-    for (const Descriptor **it = units_begin; it != units_end; ++it) {
-        const Descriptor *d = *it;
+    /* The linker provides two distinct boundary symbols, not pointers
+     * into a C array whose end can be reached with pointer arithmetic. */
+    for (uintptr_t it = (uintptr_t)units_begin; it < (uintptr_t)units_end; it += sizeof(*units_begin)) {
+        const Descriptor *d = *(const Descriptor *const *)it;
         if (!d) continue;
         if (destination && strcmp(destination, profile_path(d)) != 0)
             fail("different output paths, set one at link time or with STOGIR_PROFILE_FILE");
