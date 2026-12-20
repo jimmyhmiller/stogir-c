@@ -93,12 +93,26 @@ def train(folder):
     assert command([exe]).stdout == expected
 
 
+def tail_calls(folder):
+    source = TESTS / "tail.c"
+    path = folder / "tail.prof"
+    exe = folder / "tail"
+    command([CC, "-O2", f"-fprofile-generate={path}", source, "-o", exe])
+    command([exe])
+    rows = [list(map(int, line.split())) for line in path.read_text().splitlines()[1:-1]]
+    assert [r[-1] for r in rows if r[3] == 2] == [117], rows
+    assert any(r[3] == 1 and r[-1] == 233 for r in rows), rows
+    command([CC, "-O2", f"-fprofile-use={path}", source, "-o", exe])
+    command([exe])
+
+
 def check():
     if not __debug__:
         raise RuntimeError("tests require Python assertions")
     with tempfile.TemporaryDirectory(prefix="stogir-rules-") as tmp:
         inline(Path(tmp))
         train(Path(tmp))
+        tail_calls(Path(tmp))
 
 
 if __name__ == "__main__":
