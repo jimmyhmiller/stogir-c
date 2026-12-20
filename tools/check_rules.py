@@ -287,30 +287,42 @@ def installed_rules(folder):
     command([CC, "-fsyntax-only", f"-frules={path}", src])
 
 
-def policy_equivalence(folder):
+def policy_equivalence(folder, compiler=(CC,), reference=("cc",), runner=()):
     # A profile supplies observations. Only policy actions should affect
     # this object's code, whether loaded from disk or from the compiler.
+    if not __debug__:
+        raise RuntimeError("policy tests require Python assertions")
     source = TESTS / "callback.c"
     path = folder / "standard.rules"
-    path.write_text(command([CC, "-fprint-rules"]).stdout)
+    path.write_text(command([*compiler, "-fprint-rules"]).stdout)
     rules = f"-frules={path}"
     obj = folder / "callback.o"
     exe = folder / "record"
-    profile = folder / "callback.prof"
-    use = f"-fprofile-use={profile}"
+    command([*reference, "-O2", "-pthread", source, "-o", exe])
+    expected = command([*runner, exe]).stdout
+    unseen = command([*runner, exe, "unseen"]).stdout
+    assert expected != unseen
     for opt in ("-O2", "-O3", "-Os", "-Oz"):
+        profile = folder / f"callback{opt}.prof"
+        use = f"-fprofile-use={profile}"
+
         def emit(*flags):
-            command([CC, opt, "-pthread", *flags, "-c", source, "-o", obj])
+            command([*compiler, opt, "-pthread", *flags, "-c", source, "-o", obj])
             return obj.read_bytes()
 
-        command([CC, opt, "-pthread", f"-fprofile-generate={profile}", source, "-o", exe])
-        command([exe])
+        command([*compiler, opt, "-pthread", f"-fprofile-generate={profile}", source, "-o", exe])
+        assert command([*runner, exe]).stdout == expected, opt
+        rows = [line.split() for line in profile.read_text().splitlines()[1:-1]]
+        assert sorted(int(row[-1]) for row in rows if row[3] == "2") == [30000, 90000], opt
         ordinary = emit()
         assert ordinary == emit(rules), opt
         assert ordinary == emit(use, "-fno-standard-pgo"), opt
         trained = emit(use)
         assert trained != ordinary, opt
         assert trained == emit(use, "-fno-standard-pgo", rules), opt
+        command([*compiler, "-pthread", obj, "-o", exe])
+        assert command([*runner, exe]).stdout == expected, opt
+        assert command([*runner, exe, "unseen"]).stdout == unseen, opt
 
 
 def separate_link(folder):

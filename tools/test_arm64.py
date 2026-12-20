@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 
 import check_interposition
+import check_rules
 import check_sibling_calls
 
 
@@ -186,6 +187,8 @@ def main():
             test_calls(cc, ref, runner, ARM / "calls.c")
             test_calls(cc, ref, runner, TESTS / "abi_cross/half.c")
             test_tls(cc, ref, runner)
+            check_rules.policy_equivalence(Path(work), cc, ref, runner)
+            print("PASS AArch64 profile training, policy reload and rollback at O2, O3, Os and Oz")
             check_interposition.check_literal(cc, ref, "R_AARCH64_ABS64", runner)
             check_interposition.check(cc, ref, runner, "aarch64-linux-gnu-objdump")
             check_sibling_calls.check(cc, ref, runner, "aarch64-linux-gnu-objdump")
