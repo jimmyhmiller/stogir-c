@@ -90,7 +90,7 @@ def test_abi_crosslink():
     a_c = os.path.join(TESTS_DIR, "abi_cross", "callee.c")
     b_c = os.path.join(TESTS_DIR, "abi_cross", "caller.c")
     if not (os.path.exists(a_c) and os.path.exists(b_c)):
-        return True, "SKIP abi_cross"
+        return None, "SKIP abi_cross"
     with tempfile.TemporaryDirectory() as td:
         ref_bin = os.path.join(td, "ref")
         r = run_cmd([CLANG, "-std=c11", a_c, b_c, "-o", ref_bin])
@@ -133,7 +133,7 @@ def test_abi_crosslink():
 
 def test_array_abi():
     if sys.platform != "linux" or platform.machine() != "x86_64":
-        return True, "SKIP SysV x86-64 array placement"
+        return None, "SKIP SysV x86-64 array placement"
     src = os.path.join(TESTS_DIR, "abi_cross", "arrays.c")
     with tempfile.TemporaryDirectory() as td:
         provider, consumer, exe = (os.path.join(td, name) for name in ("arrays.o", "use.o", "test"))
@@ -157,7 +157,7 @@ def test_array_abi():
 
 def test_half_abi(target=()):
     if sys.platform != "linux" or platform.machine() != "x86_64":
-        return True, "SKIP binary16 SysV ABI"
+        return None, "SKIP binary16 SysV ABI"
     src = os.path.join(TESTS_DIR, "abi_cross", "half.c")
     variants = {"clang": (CLANG, "-O2"), "O0": (STOGIR_CC, "-O0"), "O2": (STOGIR_CC, "-O2")}
     with tempfile.TemporaryDirectory() as td:
@@ -182,7 +182,7 @@ def test_half_abi(target=()):
 def test_ifunc(flags=()):
     """The global IFUNC is exported. Its resolver and hidden sibling stay local."""
     if sys.platform != "linux" or platform.machine() != "x86_64":
-        return True, "SKIP indirect functions (requires Linux x86)"
+        return None, "SKIP indirect functions (requires Linux x86)"
     src = os.path.join(TESTS_DIR, "gnu", "ifunc.c")
     with tempfile.TemporaryDirectory() as td:
         lib = os.path.join(td, "indirect.so")
@@ -213,7 +213,7 @@ def test_ifunc(flags=()):
 
 def test_elf_tls(flags=()):
     if sys.platform != "linux" or platform.machine() != "x86_64":
-        return True, "SKIP ELF TLS (requires Linux x86-64)"
+        return None, "SKIP ELF TLS (requires Linux x86-64)"
     src = os.path.join(TESTS_DIR, "abi_cross", "tls.c")
     with tempfile.TemporaryDirectory() as td:
         binary = os.path.join(td, "tls")
@@ -234,7 +234,7 @@ def test_elf_tls(flags=()):
 def test_segments(flags=()):
     """Exercise real thread-relative reads and writes, including asm operands."""
     if sys.platform != "linux" or platform.machine() != "x86_64":
-        return True, "SKIP named address spaces (requires Linux x86-64)"
+        return None, "SKIP named address spaces (requires Linux x86-64)"
     src = os.path.join(TESTS_DIR, "gnu", "segments.c")
     invalid = (
         "int __seg_gs __seg_fs *p;",
@@ -267,7 +267,7 @@ def test_segments(flags=()):
 def test_qualified_members():
     """Check member pointer types and the volatile operations surviving optimization."""
     if sys.platform != "linux" or platform.machine() != "x86_64":
-        return True, "SKIP cross-target member qualifiers (requires Linux x86-64)"
+        return None, "SKIP cross-target member qualifiers (requires Linux x86-64)"
     src = os.path.join(TESTS_DIR, "gnu", "qualified-members.c")
     with tempfile.TemporaryDirectory() as td:
         for flags in ([], ["-m32"], ["--target=aarch64-linux-gnu"]):
@@ -290,7 +290,7 @@ def test_qualified_members():
 def test_inlining(flags=()):
     """Check both interposition at link time and the actual calls emitted."""
     if sys.platform != "linux" or platform.machine() != "x86_64":
-        return True, "SKIP inline policy (requires Linux x86-64)"
+        return None, "SKIP inline policy (requires Linux x86-64)"
     try:
         check_interposition.check([STOGIR_CC, *flags], [CLANG, *flags])
         if "-m32" in flags:
@@ -361,7 +361,7 @@ def test_inlining(flags=()):
 def test_loop_flags():
     """Check the two independent controls and last-option wins."""
     if sys.platform != "linux" or platform.machine() != "x86_64":
-        return True, "SKIP loop flags (requires Linux x86-64)"
+        return None, "SKIP loop flags (requires Linux x86-64)"
     with tempfile.TemporaryDirectory() as td:
         obj = os.path.join(td, "loop.o")
         # The scalar recurrence shifts once per iteration. Unrolling copies it.
@@ -398,7 +398,7 @@ def test_x64_elf_cross():
     """Verify cross-emitting valid x86-64 Linux ELF64 relocatable objects at -O0 and -O2."""
     src = os.path.join(TESTS_DIR, "01_arith_conv.c")
     if not os.path.exists(src):
-        return True, "SKIP x64_elf"
+        return None, "SKIP x64_elf"
     with tempfile.TemporaryDirectory() as td:
         for opt in ("-O0", "-O2"):
             obj = os.path.join(td, f"x64_{opt.lstrip('-')}.o")
@@ -1163,7 +1163,7 @@ def test_visibility():
 def test_private_addresses():
     """A deferred static body still has a local address in a shared object."""
     if sys.platform != "linux" or platform.machine() != "x86_64":
-        return True, "SKIP private address relocations (requires Linux x86-64)"
+        return None, "SKIP private address relocations (requires Linux x86-64)"
     try:
         check_interposition.check_literal([STOGIR_CC], [CLANG], "R_X86_64_64")
     except (subprocess.SubprocessError, RuntimeError) as exc:
@@ -1234,7 +1234,7 @@ def test_multi_tu():
     mdir = os.path.join(TESTS_DIR, "multi")
     srcs = [os.path.join(mdir, f) for f in ("unit_a.c", "unit_b.c", "main.c")]
     if not all(os.path.exists(s) for s in srcs):
-        return True, "SKIP multi_tu"
+        return None, "SKIP multi_tu"
     with tempfile.TemporaryDirectory() as td:
         ref_bin = os.path.join(td, "ref")
         r = run_cmd([CLANG, "-std=c11", *srcs, "-o", ref_bin])
@@ -1342,7 +1342,7 @@ def test_i386():
     """No multilib libc is needed. The entry point uses int 0x80."""
     import shutil
     if sys.platform != "linux" or platform.machine() != "x86_64":
-        return True, "SKIP i386 ABI (requires Linux x86-64)"
+        return None, "SKIP i386 ABI (requires Linux x86-64)"
     src = os.path.join(TESTS_DIR, "i386", "abi.c")
     gcc = shutil.which("gcc")
     with tempfile.TemporaryDirectory() as td:
@@ -1385,7 +1385,7 @@ def test_i386():
                         r = run_cmd([binary])
                     except OSError as exc:
                         if exc.errno == 8:  # ENOEXEC, host kernel has no IA32_EMULATION
-                            return True, "SKIP i386 execution (host cannot run i386 ELF)"
+                            return None, "SKIP i386 execution (host cannot run i386 ELF)"
                         raise
                     if r.returncode:
                         return False, (f"FAIL i386 {mode} {os.path.basename(caller)} + "
@@ -1516,7 +1516,7 @@ def test_gnu_functions(flags=()):
 def test_sse(flags=()):
     """Compare the 128-bit intrinsic headers on the host's supported ISA."""
     if sys.platform != "linux" or platform.machine() != "x86_64":
-        return True, "SKIP x86 intrinsics (requires Linux x86-64)"
+        return None, "SKIP x86 intrinsics (requires Linux x86-64)"
     src = os.path.join(TESTS_DIR, "64_x86_intrinsics.c")
     levels = ["-msse2"]
     try:
@@ -1536,7 +1536,7 @@ def test_sse(flags=()):
 def test_i386_hosted():
     """Exercise ILP32 libc, TLS and libatomic if the host has multilib."""
     if sys.platform != "linux" or platform.machine() != "x86_64":
-        return True, "SKIP i386 hosted (requires Linux x86-64)"
+        return None, "SKIP i386 hosted (requires Linux x86-64)"
     with tempfile.TemporaryDirectory() as td:
         probe = os.path.join(td, "probe")
         src = probe + ".c"
@@ -1545,13 +1545,13 @@ def test_i386_hosted():
         flags = ["-m32"]
         r = run_cmd([CLANG, *flags, src, "-o", probe, "-pthread", "-latomic"])
         if r.returncode:
-            return True, "SKIP i386 hosted (requires multilib with libatomic)"
+            return None, "SKIP i386 hosted (requires multilib with libatomic)"
         try:
             r = run_cmd([probe])
         except OSError:
-            return True, "SKIP i386 hosted (cannot run 32-bit binaries)"
+            return None, "SKIP i386 hosted (cannot run 32-bit binaries)"
         if r.returncode:
-            return True, "SKIP i386 hosted (cannot run 32-bit binaries)"
+            return None, "SKIP i386 hosted (cannot run 32-bit binaries)"
         for name in ("05_atomics_variadics_builtins.c", "11_realworld_regressions.c",
                      "13_vla.c", "14_vla_scopes.c", "18_atomic_conversions.c", "19_stdint.c", "20_transparent_union.c",
                      "29_gnu_vectors.c", "40_overflow.c", "42_byte_series.c",
@@ -1636,7 +1636,7 @@ def test_object_limits():
 
 def test_zero_storage():
     if sys.platform != "linux" or platform.machine() != "x86_64":
-        return True, "SKIP ELF zero storage (requires Linux x86-64)"
+        return None, "SKIP ELF zero storage (requires Linux x86-64)"
     src = os.path.join(TESTS_DIR, "cmdline", "zero_storage.c")
     off, on = "-fno-zero-initialized-in-bss", "-fzero-initialized-in-bss"
     with tempfile.TemporaryDirectory() as td:
@@ -1667,7 +1667,7 @@ def test_zero_storage():
 def test_flexible_sizes():
     """Reading a missing zero sentinel can appear to work because of linker padding."""
     if sys.platform != "linux" or platform.machine() != "x86_64":
-        return True, "SKIP ELF flexible member sizes (requires Linux x86-64)"
+        return None, "SKIP ELF flexible member sizes (requires Linux x86-64)"
     with tempfile.TemporaryDirectory() as td:
         for bits in (32, 64):
             obj = os.path.join(td, "flex.o")
@@ -1693,7 +1693,7 @@ def test_flexible_sizes():
 
 def test_unsigned_streams():
     if sys.platform != "linux" or platform.machine() != "x86_64":
-        return True, "SKIP packed streams (requires Linux x86-64)"
+        return None, "SKIP packed streams (requires Linux x86-64)"
     src = os.path.join(TESTS_DIR, "68_unsigned_streams.c")
     with tempfile.TemporaryDirectory() as td:
         obj = os.path.join(td, "streams.o")
@@ -1788,7 +1788,7 @@ def test_unsigned_streams():
 
 def test_unsigned_division():
     if sys.platform != "linux" or platform.machine() != "x86_64":
-        return True, "SKIP unsigned constant division (requires Linux x86-64)"
+        return None, "SKIP unsigned constant division (requires Linux x86-64)"
     with tempfile.TemporaryDirectory() as td:
         obj = os.path.join(td, "division.o")
         r = run_cmd([STOGIR_CC, "-O2", "-c", os.path.join(TESTS_DIR, "70_unsigned_division.c"), "-o", obj])
@@ -1829,7 +1829,7 @@ def test_integer_widths():
 
 def test_narrow_arithmetic():
     if sys.platform != "linux" or platform.machine() != "x86_64":
-        return True, "SKIP narrow arithmetic (requires Linux x86-64)"
+        return None, "SKIP narrow arithmetic (requires Linux x86-64)"
     with tempfile.TemporaryDirectory() as td:
         obj = os.path.join(td, "narrow.o")
         src = os.path.join(TESTS_DIR, "71_narrow_arithmetic.c")
@@ -1845,7 +1845,7 @@ def test_narrow_arithmetic():
 
 def test_rotates():
     if sys.platform != "linux" or platform.machine() != "x86_64":
-        return True, "SKIP rotates (requires Linux x86-64)"
+        return None, "SKIP rotates (requires Linux x86-64)"
     with tempfile.TemporaryDirectory() as td:
         obj = os.path.join(td, "rotates.o")
         src = os.path.join(TESTS_DIR, "75_rotates.c")
@@ -1864,7 +1864,7 @@ def test_rotates():
 
 def test_membership():
     if sys.platform != "linux" or platform.machine() != "x86_64":
-        return True, "SKIP membership code generation (requires Linux x86-64)"
+        return None, "SKIP membership code generation (requires Linux x86-64)"
     with tempfile.TemporaryDirectory() as td:
         obj = os.path.join(td, "sets.o")
         src = os.path.join(TESTS_DIR, "72_membership.c")
@@ -1880,7 +1880,7 @@ def test_membership():
 
 def test_kernel_branches():
     if sys.platform != "linux" or platform.machine() != "x86_64":
-        return True, "SKIP kernel jumps (requires Linux x86-64)"
+        return None, "SKIP kernel jumps (requires Linux x86-64)"
     src = os.path.join(TESTS_DIR, "coverage", "kernel_branches.c")
     with tempfile.TemporaryDirectory() as td:
         obj, exe = os.path.join(td, "branches.o"), os.path.join(td, "branches")
@@ -1913,7 +1913,7 @@ def test_kernel_branches():
 
 def test_kernel_masks():
     if sys.platform != "linux" or platform.machine() != "x86_64":
-        return True, "SKIP cross-target kernel masks (requires Linux x86-64)"
+        return None, "SKIP cross-target kernel masks (requires Linux x86-64)"
     src = os.path.join(TESTS_DIR, "coverage", "kernel_masks.c")
     required = {"restore", "enabled", "either_used", "right_used", "masked_used",
                 "mutated_used", "jumped_used", "toggled_used", "vol_used", "atomic_used"}
@@ -1933,7 +1933,7 @@ def test_kernel_masks():
 
 def test_kernel_index():
     if sys.platform != "linux" or platform.machine() != "x86_64":
-        return True, "SKIP cross-target kernel bounds (requires Linux x86-64)"
+        return None, "SKIP cross-target kernel bounds (requires Linux x86-64)"
     src = os.path.join(TESTS_DIR, "coverage", "kernel_index.c")
     with tempfile.TemporaryDirectory() as td:
         for target in ("-m64", "-m32", "--target=aarch64-linux-gnu"):
@@ -1952,7 +1952,7 @@ def test_kernel_index():
 
 def test_x86_kernel_flags():
     if sys.platform != "linux" or platform.machine() != "x86_64":
-        return True, "SKIP x86 kernel flags (requires Linux x86-64)"
+        return None, "SKIP x86 kernel flags (requires Linux x86-64)"
     with tempfile.TemporaryDirectory() as td:
         # Positive cc-option results select code paths that require
         # the corresponding builtins and instrumentation.
@@ -2688,7 +2688,7 @@ def test_debug_info(flags=()):
     """Resolve optimized code labels and recover a caller with a large frame."""
     import shutil
     if not sys.platform.startswith("linux") or platform.machine() not in ("x86_64", "aarch64"):
-        return True, "SKIP DWARF (requires Linux x86-64 or AArch64)"
+        return None, "SKIP DWARF (requires Linux x86-64 or AArch64)"
     src = os.path.join(TESTS_DIR, "debug", "frames.c")
     with open(src) as source:
         line = next(i for i, text in enumerate(source, 1) if "/* inspect */" in text)
@@ -2757,7 +2757,7 @@ def test_debug_info(flags=()):
 
 def test_fenv():
     if not (sys.platform.startswith("linux") and platform.machine() == "x86_64"):
-        return True, "SKIP x86-64 floating point environment"
+        return None, "SKIP x86-64 floating point environment"
     src = os.path.join(TESTS_DIR, "fp", "rounding.c")
     with tempfile.TemporaryDirectory() as td:
         exe = os.path.join(td, "rounding")
@@ -2787,15 +2787,24 @@ def main():
     if len(sys.argv) > 1:
         filt = sys.argv[1:]
         files = [f for f in files if any(x in os.path.basename(f) for x in filt)]
-    passed = 0
-    failed = 0
-    for f in files:
-        ok, msg = test_single(f, opts=("-O0", "-O2", "-O3"))
+    if not files:
+        sys.exit("no matching C tests")
+    passed = skipped = failed = 0
+
+    def report(result):
+        nonlocal passed, skipped, failed
+        ok, msg = result
         print(msg)
-        if ok:
+        # A platform or toolchain prerequisite was absent.
+        if ok is None:
+            skipped += 1
+        elif ok:
             passed += 1
         else:
             failed += 1
+
+    for f in files:
+        report(test_single(f, opts=("-O0", "-O2", "-O3")))
     if len(sys.argv) <= 1:
         for extra in (
             test_abi_crosslink, test_array_abi, test_half_abi, test_multi_tu, test_cmdline_macros, test_dialects,
@@ -2813,13 +2822,8 @@ def main():
             test_trace_pc, test_fortify, test_stdin_deps, test_make_deps, test_debug_info, test_fenv, test_fp_contract, test_immediates, test_o3_controls,
             test_table_crc, test_common, test_external_names, test_constexpr, test_errors,
         ):
-            ok, msg = extra()
-            print(msg)
-            if ok:
-                passed += 1
-            else:
-                failed += 1
-    print(f"\nSummary: {passed} passed, {failed} failed")
+            report(extra())
+    print(f"\nSummary: {passed} passed, {skipped} skipped, {failed} failed")
     sys.exit(1 if failed else 0)
 
 
