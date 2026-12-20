@@ -176,7 +176,7 @@ def main():
             fold = ["-DFOLD"] if ctypes.util.find_library("mpfr") == "libmpfr.so.6" else []
             for opt in ("-O0", "-O2"):
                 test_inlining(cc, ref, runner, opt)
-                for src in (ARM / "simd.c", TESTS / "gnu/apply.c", TESTS / "gnu/literal.c",
+                for src in (ARM / "simd.c", ARM / "bit-branches.c", TESTS / "gnu/apply.c", TESTS / "gnu/literal.c",
                             TESTS / "gnu/vla-bounds.c", TESTS / "gnu/powi.c", TESTS / "gnu/dead-branches.c",
                             TESTS / "gnu/prefetch.c", TESTS / "fortify/dynamic.c",
                             TESTS / "68_unsigned_streams.c", TESTS / "69_word_vectors.c",

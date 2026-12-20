@@ -1051,6 +1051,25 @@ asm_answer:
     return True, "PASS assembly (.S through the system assembler, with -D)"
 
 
+def test_arm_bit_branches():
+    """Check the symbolic branch operands before GNU as is involved."""
+    src = os.path.join(TESTS_DIR, "arm64", "bit-branches.c")
+    with tempfile.TemporaryDirectory() as td:
+        path = os.path.join(td, "bit-branches.s")
+        cmd = [STOGIR_CC, "--target=aarch64-linux-gnu", "-O2", "-S", src, "-o", path]
+        result = run_cmd(cmd)
+        if result.returncode:
+            return False, f"FAIL AArch64 bit tests\n{result.stderr}"
+        with open(path) as f:
+            text = f.read()
+        branches = re.findall(r"^(tbn?z) ([wx])\d+, #(\d+), \.Lstogir_b\d+$", text, re.M)
+        bits = {(reg, int(bit)) for _, reg, bit in branches}
+        if (".error" in text or {op for op, _, _ in branches} != {"tbz", "tbnz"}
+                or not {("w", 0), ("w", 31), ("x", 32), ("x", 63)} <= bits):
+            return False, f"FAIL AArch64 bit-test branch labels or operands\n{text}"
+    return True, "PASS AArch64 test-bit branches across inline assembly"
+
+
 def test_temporary_files():
     """Assembly and link intermediates respect TMPDIR and are removed on errors too."""
     adir = os.path.join(TESTS_DIR, "asm")
@@ -2812,7 +2831,7 @@ def main():
             test_conditional_directives, test_preprocessor_diagnostics, test_builtin_flags,
             test_macro_dumps, test_header_macros, test_physical_lines,
             test_large_macros, test_translation_limits,
-            test_source_locations, test_asm_preprocessor, test_assembly, test_temporary_files,
+            test_source_locations, test_asm_preprocessor, test_assembly, test_arm_bit_branches, test_temporary_files,
             test_link_order, test_visibility, test_inline_attributes, test_private_addresses,
             test_x64_elf_cross, test_ifunc, test_elf_tls, test_segments, test_qualified_members, test_inlining, test_loop_flags, test_rules,
             test_gnu_functions, test_i386, test_i386_hosted,

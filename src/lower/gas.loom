@@ -272,6 +272,14 @@ fn arm_instruction(u: i64, at: i64, kind: i64, target: Text) -> Text {
     let width = if (op >> 31) == 0 { "w" } else { "x" };
     return "{cb} {width}{rd}, {target}";
   }
+  if ((op >> 25) & 63) == 27 {
+    // In a test-bit branch bit 31 is the high bit of the bit number.
+    // Leave the displacement to the assembler, just as for CBZ/CBNZ.
+    let tb = if (op & 0x1000000) == 0 { "tbz" } else { "tbnz" };
+    let bit = ((op >> 31) << 5) | ((op >> 19) & 31);
+    let width = if bit < 32 { "w" } else { "x" };
+    return "{tb} {width}{rd}, #{bit}, {target}";
+  }
   ".error \"unknown AArch64 local branch\""
 }
 
