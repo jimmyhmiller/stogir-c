@@ -685,6 +685,49 @@
 (defn op2 [(h i64) (op i64) (ty i64) (a i64) (b i64) (imm i64) (imm2 i64)] (-> i64)
   (cast i64 (cir/op2! (.func (get-unit h)) op ty (cast u32 a) (cast u32 b) imm imm2)))
 
+(defn bit-mask? [(x (ptr cir/Value))] (-> bool)
+  (and (= (cast i64 (.op x)) cop/OP-CONST) (= (.imm2 x) 0)
+       (or (= (.imm x) 0) (= (.imm x) 1))))
+
+(defn bit-result? [(x (ptr cir/Value))] (-> bool)
+  (let [op (cast i64 (.op x))]
+    (or (= op cop/OP-ICMP) (= op cop/OP-FCMP)
+        (and (= op cop/OP-ZEXT) (= (.imm x) 1)))))
+
+(defn preserves-bit? [(x (ptr cir/Value))] (-> bool)
+  (let [op (cast i64 (.op x))]
+    (or (and (= op cop/OP-TRUNC) (!= (cast i64 (.ty x)) cop/T-I1))
+        (and (or (= op cop/OP-ZEXT) (= op cop/OP-SEXT)) (> (.imm x) 1)))))
+
+;; A sufficient proof that a value is 0 or 1, through the producer's
+;; conversions. Sign extension from a single bit can instead yield -1.
+(defn bit-valued? [(h i64) (v i64)] (-> bool)
+  (let [f (.func (get-unit h)) (mut x) (cir/val f (cast u32 v))]
+    (while (preserves-bit? (load x))
+      (set! x (cir/val f (cir/operand f (load x) (: 0 u32)))))
+    (let [a (load x) op (cast i64 (.op a))]
+      (or (= (cast i64 (.ty a)) cop/T-I1) (bit-result? a) (bit-mask? a)
+          (and (= op cop/OP-AND)
+               (or (bit-mask? (cir/val f (cir/operand f a (: 0 u32))))
+                   (bit-mask? (cir/val f (cir/operand f a (: 1 u32))))))))))
+
+;; Return a word containing 0 or 1. A comparison is already canonical.
+;; For a wide integer, testing the low word alone would lose its high bits.
+(defn integer-nonzero [(h i64) (v i64)] (-> i64)
+  (let [f (.func (get-unit h))
+        a (cast u32 v)
+        x (cir/val f a)
+        op (cast i64 (.op x))
+        ty (cast i64 (.ty x))]
+    (cond
+      (and (= ty cop/T-I64) (bit-result? x)) v
+      (= op cop/OP-CONST)
+      (cast i64 (cir/iconst! f (if (and (= (.imm x) 0) (= (.imm2 x) 0)) 0 1)))
+      (= ty cop/T-I1) (cast i64 (cir/op1! f cop/OP-ZEXT cop/T-I64 a 1 0))
+      :else
+      (let [zero (if (= ty cop/T-I64) (cir/iconst! f 0) (cir/const! f ty (: 0 u64) (: 0 u64)))]
+        (cast i64 (cir/op2! f cop/OP-ICMP cop/T-I64 a zero cir/P-NE 0))))))
+
 (defn op3 [(h i64) (op i64) (ty i64) (a i64) (b i64) (c i64) (imm i64) (imm2 i64)] (-> i64)
   (cast i64 (cir/op3! (.func (get-unit h)) op ty (cast u32 a) (cast u32 b) (cast u32 c) imm imm2)))
 

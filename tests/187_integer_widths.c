@@ -14,6 +14,41 @@ ACCUMULATE(8)
 ACCUMULATE(16)
 ACCUMULATE(32)
 
+/* Boolean conversion observes the full promoted expression. Neither a
+   low-bit mask on an even value nor a wrapping increment is equivalent. */
+__attribute__((noinline)) _Bool parity(_Bool flag, unsigned word, unsigned n) {
+    for (unsigned i = 0; i < n; ++i)
+        flag ^= (word >> (i & 31)) & 1;
+    return flag;
+}
+
+__attribute__((noinline)) static unsigned bits(_Bool a, _Bool b, unsigned n) {
+    unsigned v = (a += b);
+    v = v * 2 + (a -= n & 1);
+    v = v * 2 + (a *= n != 0);
+    v = v * 2 + (a |= n == 0);
+    v = v * 2 + (a ^= 1 & (n >> 1));
+    return v * 2 + (a &= n);
+}
+
+__attribute__((noinline)) static unsigned updates(_Bool initial, unsigned n) {
+    _Bool b = initial;
+    unsigned v = b++;
+    v = v * 2 + b;
+    v = v * 2 + ++b;
+    v = v * 2 + b--;
+    v = v * 2 + --b;
+    v = v * 2 + (b = n);
+    v = v * 2 + (b += n);
+    v = v * 2 + (b *= n);
+    v = v * 2 + (b -= n);
+    v = v * 2 + (b ^= n);
+    v = v * 2 + (b <<= (n & 7));
+    v = v * 2 + (b |= n);
+    v = v * 2 + (b &= n);
+    return v * 2 + b;
+}
+
 __attribute__((noinline)) unsigned promoted(uint8_t x, uint16_t y, unsigned n) {
     unsigned full = (x + 1) >> 1;
     uint8_t byte = x + 1;
@@ -58,6 +93,16 @@ __attribute__((noinline)) static unsigned edges(uint8_t x, uint16_t y, unsigned 
 }
 
 #ifdef __SIZEOF_INT128__
+__attribute__((noinline)) static unsigned truth(unsigned __int128 x, __int128 y) {
+    _Bool flag = x;
+    unsigned v = flag;
+    v = v * 2 + (_Bool)y;
+    v = v * 2 + (flag = x - y);
+    v = v * 2 + (flag += x);
+    v = v * 2 + (flag ^= y);
+    return v * 2 + flag;
+}
+
 __attribute__((noinline)) static unsigned shifts(unsigned x, unsigned __int128 n) {
     volatile unsigned stored = x;
     unsigned left = x << n;
@@ -76,11 +121,16 @@ int main(void) {
         result += accumulate8(n, i, step);
         result += accumulate16(n, i, step);
         result += accumulate32(n, i, step);
+        result += parity(i & 1, step, n);
+        result += bits(i & 1, (i >> 1) & 1, n);
+        result += updates(i & 1, i);
+        result += updates(i & 1, UINT32_MAX - i);
         result += promoted(i, i, n);
         result += mixed(n, seed, step);
         result += edges(i, i, n);
 #ifdef __SIZEOF_INT128__
         result += shifts(step, n);
+        result += truth((unsigned __int128)i << 91, -((__int128)n << 68));
 #endif
     }
     printf("%llu\n", (unsigned long long)result);
