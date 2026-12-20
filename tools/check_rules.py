@@ -40,8 +40,12 @@ def inline(folder):
     result = command(options)
     assert "worker: inline budget 25 -> 512, inlined" in result.stderr, result.stderr
     assert "opaque: inline budget 25 -> 512, skipped, noinline" in result.stderr
+    assert "calls=unknown, size=" in result.stderr and "cost=unused" in result.stderr
     assert command([exe]).stdout == "784336\n"
     assert old_code != exe.read_bytes()
+    result = command([*options, "-fno-inline"])
+    assert "worker: inline budget 25 -> 512, skipped, noinline" in result.stderr
+    assert command([exe]).stdout == "784336\n"
     # A later invocation cannot inherit a preceding invocation's policy.
     assert "rule change" not in command([CC, "-O2", source, "-o", exe]).stderr
     policy.write_text('import "app.rules"\n')
@@ -76,10 +80,21 @@ def train(folder):
     assert "edge counts 90000 30000" in result.stderr, result.stderr
     assert "rule very-hot-inline" in result.stderr
     assert "guarded plus (90000) and times (30000) of 120000, indirect fallback" in result.stderr
-    assert "rule hot-inline in apply" in result.stderr
+    for target, count in (("plus", 90000), ("times", 30000)):
+        assert any("rule hot-inline in apply" in line and f" {target}: inline budget" in line
+                   and f"calls={count}, size=" in line and "cost=" in line
+                   for line in result.stderr.splitlines()), result.stderr
     assert "__stogir_record_v1" not in command(["nm", exe]).stdout
     assert command([exe]).stdout == expected
     assert command([exe, "unseen"]).stdout == unseen
+    # Reload the entire policy from disk instead of using the embedded copy.
+    custom = folder / "custom.rules"
+    custom.write_text(command([CC, "-fprint-rules"]).stdout)
+    dep = folder / "profile.d"
+    result = command([*flags, "-MD", "-MF", dep, "-fno-standard-pgo", f"-frules={custom}"])
+    assert first.name in dep.read_text() and custom.name in dep.read_text()
+    assert "guarded plus (90000) and times (30000)" in result.stderr
+    assert command([exe]).stdout == expected and command([exe, "unseen"]).stdout == unseen
     result = command([*flags, f"-fprofile-use={second}"])
     assert "edge counts 180000 60000" in result.stderr
     assert "guarded plus (180000) and times (60000) of 240000" in result.stderr
@@ -90,7 +105,6 @@ def train(folder):
     command([*flags, f"-fprofile-use={second}"], error="missing footer")
     second.write_text("stogir-profile 2\n")
     command([*flags, f"-fprofile-use={second}"], error="expected 'stogir-profile 1'")
-    custom = folder / "custom.rules"
     custom.write_text("disable very-hot-inline\ndisable measured-branches\n")
     result = command([*flags, f"-frules={custom}"])
     assert "rule very-hot-inline" not in result.stderr and "edge counts" not in result.stderr
