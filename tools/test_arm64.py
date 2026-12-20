@@ -50,6 +50,22 @@ def test_tls(cc, ref, runner):
     print("PASS mixed ELF TLS in objects and shared libraries")
 
 
+def test_page_offsets(cc, ref, runner, opt):
+    src = ARM / "page-offsets.c"
+    run(*cc, opt, "-c", src, "-o", "direct.o")
+    run(*cc, opt, "-S", src, "-o", "rendered.s")
+    run(*ref, "-c", "rendered.s", "-o", "rendered.o")
+    for obj in ("direct.o", "rendered.o"):
+        run(*ref, obj, "-o", "page-offsets")
+        run(*runner, "./page-offsets")
+        if opt == "-O2":
+            relocs = run("aarch64-linux-gnu-readelf", "-Wr", obj)
+            for size in (8, 16, 32, 64):
+                if f"R_AARCH64_LDST{size}_ABS_LO12_NC" not in relocs:
+                    raise RuntimeError(f"{obj} missing scaled {size}-bit page relocation\n{relocs}")
+    print(f"PASS {opt} AArch64 page offsets in direct and assembled objects")
+
+
 def test_inlining(cc, ref, runner, opt):
     src = TESTS / "gnu/inline-policy.c"
     modes = [((), opt == "-O0")]
@@ -176,6 +192,7 @@ def main():
             fold = ["-DFOLD"] if ctypes.util.find_library("mpfr") == "libmpfr.so.6" else []
             for opt in ("-O0", "-O2"):
                 test_inlining(cc, ref, runner, opt)
+                test_page_offsets(cc, ref, runner, opt)
                 for src in (ARM / "simd.c", ARM / "bit-branches.c", TESTS / "gnu/apply.c", TESTS / "gnu/literal.c",
                             TESTS / "gnu/vla-bounds.c", TESTS / "gnu/powi.c", TESTS / "gnu/dead-branches.c",
                             TESTS / "gnu/prefetch.c", TESTS / "fortify/dynamic.c",

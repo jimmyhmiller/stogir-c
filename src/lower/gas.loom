@@ -247,6 +247,41 @@ fn arm_word(u: i64, at: i64) -> i64 {
   word
 }
 
+// PAGEOFF12 can be folded into a memory operation. Keep its register
+// class, access size and extension so GAS selects the same scaled ELF
+// relocation as the binary writer in bridge/obj.coil.
+fn arm_page_offset(op: i64, rd: i64, rn: i64, target: Text) -> Text {
+  let base = if rn == 31 { "sp" } else { "x{rn}" };
+  if (op & 0xffc00000) == 0x91000000 {
+    let dst = if rd == 31 { "sp" } else { "x{rd}" };
+    return "add {dst}, {base}, :lo12:{target}";
+  }
+  if (op & 0x3b000000) != 0x39000000 {
+    return ".error \"unknown AArch64 page offset instruction\"";
+  }
+  let addr = "[{base}, :lo12:{target}]";
+  let size = op >> 30;
+  let action = (op >> 22) & 3;
+  let insn = if (action & 1) == 0 { "str" } else { "ldr" };
+  if (op & 0x04000000) != 0 {
+    let regs = ["b", "h", "s", "d", "q"];
+    let width = if action >= 2 { 4 } else { size };
+    return "{insn} {regs[width]}{rd}, {addr}";
+  }
+  let reg = if rd == 31 { "zr" } else { "{rd}" };
+  if action >= 2 {
+    if size > 2 or (size == 2 and action != 2) {
+      return ".error \"unknown AArch64 signed page load\"";
+    }
+    let signed = ["ldrsb", "ldrsh", "ldrsw"];
+    let width = if action == 2 { "x" } else { "w" };
+    return "{signed[size]} {width}{reg}, {addr}";
+  }
+  let suffix = ["b", "h", "", ""];
+  let width = if size == 3 { "x" } else { "w" };
+  "{insn}{suffix[size]} {width}{reg}, {addr}"
+}
+
 // GNU as recomputes branch distances after inserting inline assembly.
 // Native relocation numbers 0..4 describe a branch, page address,
 // low twelve bits, GOT page address and GOT load respectively.
@@ -259,7 +294,7 @@ fn arm_instruction(u: i64, at: i64, kind: i64, target: Text) -> Text {
     return "b {target}";
   }
   if kind == 1 { return "adrp x{rd}, {target}"; }
-  if kind == 2 { return "add x{rd}, x{rn}, :lo12:{target}"; }
+  if kind == 2 { return arm_page_offset(op, rd, rn, target); }
   if kind == 3 { return "adrp x{rd}, :got:{target}"; }
   if kind == 4 { return "ldr x{rd}, [x{rn}, :got_lo12:{target}]"; }
   if (op >> 26) == 5 { return "b {target}"; }
