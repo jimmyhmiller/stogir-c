@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 
+import check_rules
 import check_crc
 import check_interposition
 import check_sibling_calls
@@ -2768,6 +2769,14 @@ def test_fenv():
     return True, "PASS rounding modes, quiet and signaling comparisons and exception flags"
 
 
+def test_rules():
+    try:
+        check_rules.check()
+    except (AssertionError, OSError, subprocess.TimeoutExpired) as error:
+        return False, f"FAIL application rules\n{error}"
+    return True, "PASS application rules"
+
+
 def main():
     files = sorted(glob.glob(os.path.join(TESTS_DIR, "*.c")))
     if len(sys.argv) > 1:
@@ -2791,7 +2800,7 @@ def main():
             test_large_macros, test_translation_limits,
             test_source_locations, test_asm_preprocessor, test_assembly, test_temporary_files,
             test_link_order, test_visibility, test_inline_attributes, test_private_addresses,
-            test_x64_elf_cross, test_ifunc, test_elf_tls, test_segments, test_qualified_members, test_inlining, test_loop_flags,
+            test_x64_elf_cross, test_ifunc, test_elf_tls, test_segments, test_qualified_members, test_inlining, test_loop_flags, test_rules,
             test_gnu_functions, test_i386, test_i386_hosted,
             test_sse, test_object_limits, test_zero_storage, test_flexible_sizes, test_unsigned_streams,
             test_unsigned_division, test_integer_widths, test_member_access, test_narrow_arithmetic, test_rotates, test_membership,

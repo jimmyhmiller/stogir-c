@@ -22,6 +22,9 @@
 (import "native.cir-ops" :as cop)
 (import "native.asm" :as asm)
 (import "native-backend.cir" :as nb)
+(import "native-backend.rt.policy" :as policy)
+(import "native-backend.policy-read" :as rules)
+(import "native-backend.policy-apply" :as app)
 (import "stogir_c.obj" :as obj)
 
 (defstruct Unit
@@ -359,6 +362,29 @@
       (set! (mut (field u waiting)) sym false)
       (push! (mut (field u pending)) (cast u32 sym)))
     0))
+
+;;; Parse once in the invocation arena. Only an immutable program and
+;;; source strings cross into the shorter-lived translation unit arenas.
+(defn read-rules [(files (loom/List String)) (explain bool)] (-> i64)
+  (let [a (loom/heap) program (box! a policy/Program (policy/create a explain))
+        (mut r) (rules/reader a program)]
+    (for [i (range 0 (len files))]
+      (rules/file! (mut r) (get files i))
+      (when (!= (.error r) "") (break)))
+    (if (= (.error r) "") (primitive/cast i64 program)
+        (do (eprintln "stogir-cc: {}" (.error r)) 0))))
+
+(defn rule-dependencies [(handle i64) (deps (loom/List String))] (-> void)
+  (let [s (primitive/cast (ptr policy/Program) handle)]
+    (for [name (.files s)]
+      (when (starts-with? name "/") (loom/push deps name))))
+  0)
+
+(defn attach-rules [(h i64) (handle i64)] (-> void)
+  (let [u (get-unit h)
+        plan (app/create (loom/heap) (primitive/cast (ptr policy/Program) handle) (.x64 u))]
+    (nb/module-policy! (.module u) plan))
+  0)
 
 ;; How much the module puts in place of calls for its size alone: functions of
 ;; up to `small` instructions; and, if `once`, as large as the backend allows
