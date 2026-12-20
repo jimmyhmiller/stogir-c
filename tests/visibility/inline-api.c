@@ -23,9 +23,11 @@ EXPORT unsigned check_stop(unsigned x) {
     return x;
 }
 // One caller in this file still leaves a public definition for other files.
+// Keep the body over the -O2 small-function limit even when each unsigned
+// step needs just a multiply and xor and the saved call is discounted.
 #define STEP(x) ((x) * 37u ^ 12345u)
 #define FOUR(x) STEP(STEP(STEP(STEP(x))))
-EXPORT unsigned large_api(unsigned x) { return FOUR(FOUR(FOUR(x))); }
+EXPORT unsigned large_api(unsigned x) { return FOUR(FOUR(FOUR(FOUR(FOUR(x))))); }
 EXPORT unsigned check_large(unsigned x) { return large_api(x) + 1; }
 EXPORT unsigned total(unsigned x) {
     return api(x) + ordinary(x) + internal(x) + replacement(x) + separate(x);
