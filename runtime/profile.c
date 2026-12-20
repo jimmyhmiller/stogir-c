@@ -36,6 +36,25 @@ static Thread *active;
 static Table merged;
 static atomic_int closed;
 static char *destination;
+static int fork_child;
+#ifdef STOGIR_PROFILE_PATH
+static const unsigned char link_path[] = {STOGIR_PROFILE_PATH};
+#endif
+
+/* A forked process inherits counters, possibly with a writer in flight.
+ * Only their owner can safely merge them. An exec starts a fresh image. */
+static void after_fork(void) { fork_child = 1; }
+
+static const char *profile_path(const Descriptor *d) {
+    const char *path = getenv("STOGIR_PROFILE_FILE");
+    if (path && *path) return path;
+#ifdef STOGIR_PROFILE_PATH
+    (void)d;
+    return (const char *)link_path;
+#else
+    return (const char *)(d->targets + d->length);
+#endif
+}
 
 static void fail(const char *why) {
     fprintf(stderr, "stogir profile: %s\n", why);
@@ -103,6 +122,7 @@ static void merge(Table *t) {
 }
 
 static void retire(void *ptr) {
+    if (fork_child) return;
     Thread *t = ptr;
     busy = 1;
     pthread_mutex_lock(&registry);
@@ -128,6 +148,7 @@ static int compare(const void *a, const void *b) {
 /* Close registration and let in-flight writers finish. Keep their TLS valid
  * until pthreads destroys it. No output file becomes visible half written. */
 static void save(void) {
+    if (fork_child) return;
     busy = 1;
     pthread_mutex_lock(&registry);
     atomic_store(&closed, 1);
@@ -176,10 +197,9 @@ static Thread *register_thread(const Descriptor *d) {
         return NULL;
     }
     if (!destination) {
-        const char *path = getenv("STOGIR_PROFILE_FILE");
-        if (!path || !*path) path = (const char *)(d->targets + d->length);
-        destination = strdup(path);
-        if (!destination || pthread_key_create(&key, retire) || atexit(save))
+        destination = strdup(profile_path(d));
+        if (!destination || pthread_key_create(&key, retire) ||
+            pthread_atfork(NULL, NULL, after_fork) || atexit(save))
             fail("cannot initialize profile");
     }
     Thread *t = calloc(1, sizeof(Thread));
@@ -195,7 +215,7 @@ static Thread *register_thread(const Descriptor *d) {
  * table keeps the common path independent of the number of other threads. */
 __attribute__((visibility("hidden")))
 void __stogir_record_v1(const Descriptor *d, uint64_t site, uint64_t kind, uintptr_t value) {
-    if (busy || atomic_load(&closed)) return;
+    if (fork_child || busy || atomic_load(&closed)) return;
     int saved_errno = errno;
     busy = 1;
     if (!local) local = register_thread(d);
@@ -240,6 +260,8 @@ static void register_units(void) {
     for (const Descriptor **it = units_begin; it != units_end; ++it) {
         const Descriptor *d = *it;
         if (!d) continue;
+        if (destination && strcmp(destination, profile_path(d)) != 0)
+            fail("different output paths, set one at link time or with STOGIR_PROFILE_FILE");
         __stogir_record_v1(d, 0, 0, 0);
         found = 1;
     }

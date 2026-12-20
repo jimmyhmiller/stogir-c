@@ -8,6 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TESTS = ROOT / "tests" / "policy"
 CC = Path(os.environ.get("STOGIR_CC", ROOT / "out" / "bin" / "stogir-cc")).resolve()
 ENV = dict(os.environ, DECLARATIVE_CHECK="1")
+ENV.pop("STOGIR_PROFILE_FILE", None)
 ENV.setdefault("DEVELOPER_DIR", "/Library/Developer/CommandLineTools")
 
 
@@ -258,6 +259,40 @@ def identity(folder):
     command([*args, f"-fprofile-use={corrupt}"], error="count overflow")
 
 
+def installed_rules(folder):
+    src = TESTS / "callback.c"
+    path = folder / "printed.rules"
+    default = command([CC, "-fprint-rules"]).stdout
+    assert default == command([CC, "-fprint-rules=standard-pgo"]).stdout
+    assert "match indirect-call" in default and "promote(2)" in default
+    for name in ("O2", "O3", "Os"):
+        assert "inline-limits" in command([CC, f"-fprint-rules={name}"]).stdout
+    command([CC, "-fprint-rules=missing"], error="unknown bundled policy")
+    path.write_text(default)
+    # A policy file can be checked without compiling or executing the C input.
+    command([CC, "-fsyntax-only", f"-frules={path}", src])
+
+
+def separate_link(folder):
+    # An exec gets a fresh profile. A fork alone must not publish a copy
+    # of its parent's partial counters or re-enter the inherited registry.
+    src = folder / "fork.c"
+    src.write_text('#include <unistd.h>\n#include <sys/wait.h>\n#include <stdlib.h>\n'
+                   'int main(void) { int p = fork(); if (p < 0) return 1;'
+                   ' if (!p) exit(0); int status; if (waitpid(p, &status, 0) != p || status) return 2;'
+                   ' return access(getenv("PROFILE_TEST"), F_OK) == 0; }\n')
+    obj = folder / "fork.o"
+    exe = folder / "fork"
+    first = folder / "object.prof"
+    last = folder / "link 'output'.prof"
+    command([CC, "-O2", "-c", src, "-o", obj, f"-fprofile-generate={first}"])
+    command([CC, obj, "-o", exe, f"-fprofile-generate={last}"])
+    command([exe], env=dict(ENV, PROFILE_TEST=str(last)))
+    assert last.is_file() and not first.exists()
+    command([CC, "-O2", "-c", src, "-o", obj, f"-fprofile-use={last}"])
+    assert "__stogir_" not in command(["nm", obj]).stdout
+
+
 def check():
     if not __debug__:
         raise RuntimeError("tests require Python assertions")
@@ -269,6 +304,8 @@ def check():
         memory(Path(tmp))
         multi_unit(Path(tmp))
         identity(Path(tmp))
+        installed_rules(Path(tmp))
+        separate_link(Path(tmp))
 
 
 if __name__ == "__main__":

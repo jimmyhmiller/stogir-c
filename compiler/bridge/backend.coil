@@ -366,6 +366,13 @@
       (push! (mut (field u pending)) (cast u32 sym)))
     0))
 
+;;; Print the exact source embedded in this compiler.
+(defn print-rules [(name String)] (-> i64)
+  (let [src (rules/bundled name)]
+    (if (= src "")
+        (do (eprintln "stogir-cc: unknown bundled policy '{}'" name) 1)
+        (do (print "{}" src) 0))))
+
 ;;; Parse once in the invocation arena. Only an immutable program and
 ;;; source strings cross into the shorter-lived translation unit arenas.
 (defn read-rules [(files (loom/List String)) (profiles (loom/List String)) (output String)
