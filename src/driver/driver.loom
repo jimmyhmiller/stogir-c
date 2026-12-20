@@ -302,6 +302,7 @@ fn compile_input(cfg: PpConfig, inp: Text, env: TypeEnv, obj_file: Text, deps: D
   if len(tu.errors) > 0 { return false; }
   let t2 = if do_time { be::now_us() } else { 0 };
 
+  if env.rules != 0 and deps.file != "" { be::rule_dependencies(env.rules, pr.deps); }
   if not write_deps(deps, inp, pr.deps) { return false; }
   if syntax_only { return true; }
 
@@ -434,6 +435,8 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
   var sysroot = "";
   var opt = 0;
   var optimize_size = false;
+  let rule_files = List[Text]();
+  var explain_rules = false;
   var compile_only = false;
   var text_only = false;
   var no_stdinc = false;
@@ -640,6 +643,11 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
     }
     else if a == "-fcommon" or a == "-fno-common" { common = a == "-fcommon"; i += 1; }
     else if a == "-fmath-errno" or a == "-fno-math-errno" { math_errno = if a == "-fmath-errno" { 1 } else { 0 }; i += 1; }
+    else if starts_with(a, "-frules=") {
+      if len(a) == len("-frules=") { be::write_stderr("stogir-cc: -frules requires a path"); return 1; }
+      rule_files.push(loom::slice_text(a, len("-frules="), len(a))); i += 1;
+    }
+    else if a == "-fexplain-rules" { explain_rules = true; i += 1; }
     else if a == "-fno-builtin" or a == "-fbuiltin" { library_builtins = a == "-fbuiltin"; i += 1; }
     else if starts_with(a, "-fno-builtin-") {
       disabled_builtins.put(loom::slice_text(a, len("-fno-builtin-"), len(a)), true);
@@ -1292,6 +1300,16 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
   };
 
   let is_x64 = spec::target_x64(target);
+  var rules = 0;
+  if len(rule_files) > 0 or explain_rules {
+    if len(rule_files) == 0 { be::write_stderr("stogir-cc: -fexplain-rules needs a policy"); return 1; }
+    if code_bits != 64 or (opt < 2 and len(inputs) > 0 and not pp_only and not dep.only and not syntax_only) {
+      be::write_stderr("stogir-cc: rules require a 64-bit target and -O2, -O3, -Os or -Oz");
+      return 1;
+    }
+    rules = be::read_rules(rule_files, explain_rules);
+    if rules == 0 { return 1; }
+  }
 
 
   // Preprocess-only mode (-E)
@@ -1307,6 +1325,7 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
       let pr = preprocess_file(cfg, inp);
       for err in pr.errors { be::write_stderr(err); }
       let deps = dependency_output(dep, inp, out_path, true, false);
+      if rules != 0 { be::rule_dependencies(rules, pr.deps); }
       let ok = len(pr.errors) == 0 and write_deps(deps, inp, pr.deps);
       let text = if not ok { "" } else if not dep.only { format_pp_output(pr) }
                  else if deps.file != "" { "" } else { "{dependency_rule(deps, inp, pr.deps)}\n" };
@@ -1407,6 +1426,7 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
       env.optimized = opt > 0;
       env.aggressive = opt >= 3 and code_bits == 64;
       env.inline_functions = opt > 0 and inline_functions and not no_inline;
+      env.rules = rules;
       env.inline_once = inline_once;
       env.backend_inlines = opt > 0 and code_bits == 64;
       env.optimize_size = optimize_size;

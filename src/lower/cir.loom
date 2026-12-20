@@ -187,6 +187,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
     be::inline_limits(u, small, tu.env.inline_once);
     if x64 and not tu.env.optimize_size { be::align_loops(u, 16); }
     if not tu.env.optimize_size { be::inline_round_limits(u, INLINE_ROUND, INLINE_ROUND_SPREAD); }
+    if tu.env.rules != 0 { be::attach_rules(u, tu.env.rules); }
     if tu.env.debug_level != 0 { be::describe_module(u); }
   }
   if direct_symbols { be::direct_symbols(u, kernel_model); }
