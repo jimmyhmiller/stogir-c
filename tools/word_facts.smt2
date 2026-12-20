@@ -1,4 +1,4 @@
-; Look for 32-bit counterexamples to the bit facts in src/lower/vector.loom.
+; Look for 32-bit counterexamples to the bit facts that the front end had for its loops.
 ; Every query should return unsat. No signed or no-overflow assumptions.
 (set-logic QF_BV)
 (define-sort W () (_ BitVec 32))

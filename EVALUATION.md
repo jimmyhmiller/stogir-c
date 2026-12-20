@@ -67,8 +67,8 @@ SLP vectorization in Clang 20.1.8 while leaving unrolling enabled.
   regression. For shift and XOR the ranges were 215–248 million cycles
   for Stogir and 45–63 million for Clang. Placement cannot close that gap.
 
-The implementation is in [loop analysis](src/lower/vector.loom) and
-[CIR lowering](src/lower/cir.loom). The [regression test](tests/68_unsigned_streams.c)
+The implementation was in the front end (`src/lower/vector.loom`) and has since
+given way to the backend's `vectors.pass`. The [regression test](tests/68_unsigned_streams.c)
 covers partial overlaps in both directions, unaligned inputs, tails,
 zero-trip loops near the unsigned maximum, accumulator wraparound and
 thresholds across the sign bit. It ran on x86-64, i386 and emulated arm64.

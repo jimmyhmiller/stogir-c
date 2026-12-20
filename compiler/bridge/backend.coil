@@ -366,6 +366,11 @@
   (nb/module-round-limits! (.module (get-unit h)) round spread)
   0)
 
+;; Each loop starts at a multiple of `bytes` bytes.
+(defn align-loops [(h i64) (bytes i64)] (-> void)
+  (nb/module-align-loops! (.module (get-unit h)) bytes)
+  0)
+
 ;; The module keeps what a debugger is told of each function.
 (defn describe-module [(h i64)] (-> void)
   (let [u (get-unit h)]
@@ -933,6 +938,10 @@
 
 (defn arm-crc [(h i64)] (-> void)
   (set! (.arm-crc (.ta (get-unit h))) true)
+  0)
+
+(defn arm-dot [(h i64)] (-> void)
+  (set! (.arm-dot (.ta (get-unit h))) true)
   0)
 
 (defn no-loop-simd [(h i64)] (-> void)
