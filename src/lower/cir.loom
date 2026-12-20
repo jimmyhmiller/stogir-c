@@ -6055,6 +6055,9 @@ fn library_operation(lo: Lowerer, callee: Expr, args: List[Expr], ret: CType) ->
         be::releases(u, be::sym_intern(u, name, -1));
         return None;
       }
+      if is_void_ty(ret) and (name == "bzero" or name == "bcopy") {
+        return older_memory_call(lo, name == "bzero", args);
+      }
       let wide = types_compat(lo.env, ret, TyDouble);
       if len(args) == 0 or not (wide or types_compat(lo.env, ret, TyFloat)) { return None; }
       let elem = if wide { TyDouble } else { TyFloat };
@@ -6111,6 +6114,21 @@ fn library_operation(lo: Lowerer, callee: Expr, args: List[Expr], ret: CType) ->
     }
     _ => None
   }
+}
+
+// bzero and bcopy are memset of 0 and memmove, by their older names.
+fn older_memory_call(lo: Lowerer, fills: bool, args: List[Expr]) -> Option[i64] {
+  let last = if fills { 1 } else { 2 };
+  if len(args) != last + 1 or lo.fn_defs.has?(if fills { "memset" } else { "memmove" }) { return None; }
+  for i in 0..last { if not is_ptr_ty(decay(expr_ty(args[i]))) { return None; } }
+  let size = expr_ty(args[last]);
+  if not is_integer(size) or type_size(lo.env, size) != 8 { return None; }
+  let first = lower_expr(lo, args[0]);
+  let second = if fills { be::iconst(lo.u, 0) } else { lower_expr(lo, args[1]) };
+  let n = lower_expr(lo, args[last]);
+  if fills { be::op3(lo.u, OP_MEMSETV, T_VOID, first, second, n, 0, 0); }
+  else { be::op3(lo.u, OP_MEMMOVEV, T_VOID, second, first, n, 0, 0); }
+  Some(first)
 }
 
 // A copy of a string whose length is known is one of so many bytes.
