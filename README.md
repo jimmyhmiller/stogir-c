@@ -212,6 +212,75 @@ to check the compiler for invalid memory accesses and definite leaks during
 preprocessing, code generation and multi-file builds. Set `STOGIR_CC` to
 check a different build.
 
+## Application optimization rules and PGO
+
+The installed compiler reads `-frules=FILE` on each invocation. Use `-O2`, `-O3`, `-Os` or `-Oz` with the native 64-bit backend. The [language guide](../coil-stogir-declarative/APPLICATION_RULES.md) covers facts, precedence, limits, branch weights, safety and the training format.
+
+Try this from the repository root after building the compiler. The example works without a profile.
+
+```sh
+cc=out/bin/stogir-cc
+tmp=$(mktemp -d)
+cat > "$tmp/app.rules" <<'RULES'
+rule common-callback match indirect-call
+  when caller.name == "apply" => promote("plus", "times")
+
+rule consider-helpers match call
+  when caller.name == "apply" and callee.size <= 100
+  => inline-budget(default + 64)
+RULES
+"$cc" -O2 -pthread -frules="$tmp/app.rules" -fexplain-rules tests/policy/callback.c -o "$tmp/app"
+"$tmp/app" unseen
+```
+
+The program deliberately picks a third callback on `unseen`. Generated guards keep that indirect fallback. Change the file and invoke the same compiler again. For changes that need observations, collect a training run and inspect the policy that consumes it.
+
+```sh
+"$cc" -O2 -pthread -fprofile-generate="$tmp/train.prof" tests/policy/callback.c -o "$tmp/train"
+"$tmp/train"
+"$cc" -fprint-rules > "$tmp/standard.rules"
+"$cc" -O2 -pthread -fprofile-use="$tmp/train.prof" -fexplain-rules tests/policy/callback.c -o "$tmp/pgo"
+"$tmp/pgo" unseen
+```
+
+`-fprofile-use` automatically loads the standard policy. Add `-frules=project.rules` to extend, override or disable specific rules. To use an edited copy instead, pass `-fno-standard-pgo -frules="$tmp/standard.rules"` with `-fprofile-use`. A separate training link needs `-fprofile-generate` as well. Keep the shipped `include/` directory and `runtime/profile.c` together when relocating the compiler. Only the training link compiles that runtime.
+
+For multiple training processes, use separate `STOGIR_PROFILE_FILE` paths and repeat `-fprofile-use=FILE` when compiling. Each recording replaces its destination at normal exit. The loader checks unit identities. Keep the sources, macros, target and optimization level the same between stages. See [the end-to-end tests](tools/check_rules.py) for separate links, dependency files, multithreaded recording, stale inputs, guarded calls and page-boundary checks.
+
+### Reproduce the SQLite comparison
+
+Use matching SQLite amalgamation and source distributions. The example uses 3.47.2. Start with a release build and a new output directory.
+
+```sh
+./tools/build.sh --release
+python3 tools/compare_rules.py \
+  --sqlite /path/to/sqlite-amalgamation-3470200/sqlite3.c \
+  --speedtest /path/to/sqlite-src-3470200/test/speedtest1.c \
+  --out out/sqlite-rules --rounds 24
+```
+
+This measures the same application with Stogir's standard rules enabled and disabled, Clang and Clang PGO. Only the SQLite engine varies. All four executables link the same Clang-built speedtest1 object. Both training runs use in-memory `main` at size 12. The measured `main` is larger. The ORM, CTE, floating-point and R-tree workloads are outside training. The driver verifies every hash, checks for leftover instrumentation, and records the actual policy and decision log. Its JSON contains raw output, accounting, compile and link costs, executable and text sizes, and paired ratios of rules-on to each of the other builds. Ratios below one mean that rules-on used less of that resource.
+
+On macOS, use the matching Xcode command-line tools for Clang and `llvm-profdata`. On Linux, use GNU time and enable user-mode `perf stat` for cycles, instructions and branches. Override tool paths with `--cc`, `--clang` and `--profdata`.
+
+### Test the optimized engine with SQLite's Tcl suite
+
+Use a fresh build directory and SQLite 3.47.2's full source distribution. The example assumes Tcl 8.6 with its headers and `tclConfig.sh` installed under the same prefix. On this Mac, Tcl 8.5 prints infinity differently and fails some fixture expectations even when Clang compiles the engine.
+
+```sh
+stogir=$PWD
+src=/path/to/sqlite-src-3470200
+tcl=/opt/homebrew/opt/tcl-tk@8
+mkdir out/sqlite-check
+cd out/sqlite-check
+PATH="$tcl/bin:$PATH" "$src/configure" CC=clang --enable-rtree --with-tcl="$tcl/lib"
+make -f Makefile -f "$stogir/tools/sqlite_rules.mk" check-stogir-rules
+```
+
+The extra makefile first tests the [SQLite index rules](../coil-stogir-declarative/policies/sqlite-index.rules) with an application-defined reverse ordering. The `check-stogir-index` target runs that check alone. It requires no profile.
+
+The second check uses SQLite's test defines. It compiles the engine with Stogir and the Tcl support with the host compiler. It trains on five test scripts, merges the files at compilation and runs SQLite's `quick` permutation with its isolated test runner. The console summary, `testrunner.log` and `stogir-decisions.log` cover correctness and policy use. These test-only profiles and executables are separate from the speedtest1 experiment.
+
 ## Verification
 
 On x86-64 Linux the current release build passed **120/120** checks in
