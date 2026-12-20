@@ -288,6 +288,23 @@ fn default_sys_includes(shipped: Text, target: Text, sysroot: Text) -> List[Text
 
 // Only the result code leaves a compilation. Tokens, macro expansions,
 // types and the AST all share the lifetime of this translation unit.
+// Fold post-expansion token spellings, including pragmas which can change
+// the ABI. Ignore source coordinates and formatting. Some data and assembly
+// are emitted only after the backend has prepared its call graph.
+fn profile_input(tokens: List[Token]) -> i64 {
+  var key = be::input_key(0, "stogir-c-1");
+  for token in tokens {
+    key = be::input_key(key, token.text);
+    match token.kind {
+      TkPragmaPack(a) | TkPragmaVis(a) => { key = be::input_key(key, a); }
+      TkPragmaName(a, b) => { key = be::input_key(be::input_key(key, a), b); }
+      TkPragmaFuse(off) => { key = be::input_key(key, if off { "off" } else { "on" }); }
+      _ => {}
+    }
+  }
+  key
+}
+
 fn compile_input(cfg: PpConfig, inp: Text, env: TypeEnv, obj_file: Text, deps: DepOutput,
                  is_x64: bool, opt: i64, default_vis: i64, syntax_only: bool,
                  text_only: bool, no_pic: bool, kernel_model: bool, no_sse: bool, do_time: bool) -> bool {
@@ -297,6 +314,7 @@ fn compile_input(cfg: PpConfig, inp: Text, env: TypeEnv, obj_file: Text, deps: D
   if len(pr.errors) > 0 { return false; }
   let t1 = if do_time { be::now_us() } else { 0 };
 
+  if env.rules != 0 and be::uses_profile?(env.rules) { env.profile_input = profile_input(pr.tokens); }
   let tu = parse_unit(pr.tokens, env, base_name(inp), pr.renamed);
   for err in tu.errors { be::write_stderr(err); }
   if len(tu.errors) > 0 { return false; }
