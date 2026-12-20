@@ -400,6 +400,12 @@
     (set! (.plan u) (app/create (loom/heap) (primitive/cast (ptr app/Session) handle) (.x64 u))))
   0)
 
+(defn certify-builtin [(h i64) (v i64) (name String)] (-> void)
+  (let [u (get-unit h) sym (sym-lookup h (.name (.func u)))]
+    (when (and (app/enabled? (.plan u)) (>= sym 0))
+      (app/certify! (.plan u) sym v name)))
+  0)
+
 (defn finish-profile [(h i64)] (-> void)
   (let [u (get-unit h)]
     (when (app/recording? (.plan u))

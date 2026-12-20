@@ -5581,6 +5581,50 @@ fn apply_bin_val(lo: Lowerer, op: i64, lv: i64, rv: i64, ty: CType) -> i64 {
 // C ABI Call Lowering (Direct & Indirect, Scalars, Structs, HFAs, Variadics)
 // ============================================================================
 
+// Only an ordinary external declaration of the C library contract can
+// license a policy expansion. A symbol spelling cannot do that on its own.
+fn library_pointer(t: CType, chars: bool, read_only: bool) -> bool {
+  match unqual(t) {
+    TyPtr(elem) => is_const_ty(elem) == read_only and not is_volatile_ty(elem)
+      and segment_of(elem) == 0 and match unqual(elem) {
+        TyChar => chars
+        TyVoid => not chars
+        _ => false
+      }
+    _ => false
+  }
+}
+
+fn certify_library_call(lo: Lowerer, callee: Expr, name: Text, count: i64, cv: i64, checked: bool) {
+  if not lo.env.library_builtins or lo.env.code_bits != 64 or lo.env.disabled_builtins.has?(name)
+      or lo.env.renamed_symbols.has?(name)
+      or lo.fn_defs.has?(name) or lo.static_data.has?(name) or lo.shared_data.has?(name) { return; }
+  if let Some(a) = lo.tu.symbol_attrs.find(name) {
+    if a.alias != "" or a.weak or a.ifunc or a.noreturn or a.noinline or a.call_error != "" { return; }
+  }
+  let span = name == "strcspn";
+  let cmp = name == "memcmp";
+  if not span and not cmp and name != "memcpy" and name != "memmove" and name != "memset" { return; }
+  let n = if span { 2 } else { 3 };
+  if count != n + (if checked { 1 } else { 0 }) { return; }
+  match callee {
+    EVar(_, id, true, true, false, TyFunc(ret, ps, false, false, false), _) => {
+      if len(ps) != count or (checked and id != -2) { return; }
+      if not library_pointer(ps[0].ty, span, span or cmp) { return; }
+      if name == "memset" {
+        if not types_compat(lo.env, unqual(ps[1].ty), TyInt) { return; }
+      } else if not library_pointer(ps[1].ty, span, true) { return; }
+      let size = size_type(lo.env);
+      for i in 2..count { if not types_compat(lo.env, unqual(ps[i].ty), size) { return; } }
+      if span or cmp {
+        if not types_compat(lo.env, ret, if span { size } else { TyInt }) { return; }
+      } else if not library_pointer(ret, false, false) { return; }
+      be::certify_builtin(lo.u, cv, name);
+    }
+    _ => {}
+  }
+}
+
 fn lower_call_common(lo: Lowerer, callee_e: Expr, args_e: List[Expr], ret_ty: CType, sret_slot: i64) -> i64 {
   let u = lo.u;
   // Determine direct symbol vs indirect function pointer
@@ -5756,6 +5800,12 @@ fn lower_call_common(lo: Lowerer, callee_e: Expr, args_e: List[Expr], ret_ty: CT
   }
 
   let cv = be::call(u, direct_sym, callee_val, c_args, c_flags, rtypes, false);
+  if lo.env.rules != 0 and direct_sym >= 0 {
+    match callee_e {
+      EVar(name, _, true, true, false, _, _) => certify_library_call(lo, callee_e, name, len(args_e), cv, false)
+      _ => {}
+    }
+  }
   match rcls {
     // The result is on the x87 stack, which the next call must find empty:
     // take it off at once, used or not.
@@ -6153,7 +6203,7 @@ fn library_operation(lo: Lowerer, callee: Expr, args: List[Expr], ret: CType) ->
         if let Some(v) = literal_copy(lo, args, name == "strcat" or name == "__strcat_chk") { return Some(v); }
       }
       let plain = unchecked_name(name);
-      if plain != "" { return unchecked(lo, plain, args); }
+      if plain != "" { return unchecked(lo, callee, plain, args); }
       // Memory the library gives is nobody else's.
       if is_ptr_ty(ret) and ((name == "malloc" and len(args) == 1) or ((name == "calloc" or name == "aligned_alloc") and len(args) == 2)) {
         be::allocates(u, be::sym_intern(u, name, -1));
@@ -6279,7 +6329,7 @@ fn unchecked_name(name: Text) -> Text {
   }
 }
 
-fn unchecked(lo: Lowerer, plain: Text, args: List[Expr]) -> Option[i64] {
+fn unchecked(lo: Lowerer, callee: Expr, plain: Text, args: List[Expr]) -> Option[i64] {
   let takes = if plain == "strcpy" or plain == "strcat" or plain == "stpcpy" { 2 } else { 3 };
   if len(args) != takes + 1 or lo.fn_defs.has?(plain) { return None; }
   let room = kconst::eval_const(lo.env, substitute_args(lo, args[takes]));
@@ -6291,7 +6341,11 @@ fn unchecked(lo: Lowerer, plain: Text, args: List[Expr]) -> Option[i64] {
     given.push(lower_expr(lo, args[i]));
     flags.push(0);
   }
-  Some(be::call(lo.u, be::sym_intern(lo.u, plain, -1), -1, given, flags, [T_I64], false))
+  let cv = be::call(lo.u, be::sym_intern(lo.u, plain, -1), -1, given, flags, [T_I64], false);
+  // Only the compiler builtin with a proven unlimited object size
+  // reached this point with the plain routine's contract.
+  if lo.env.rules != 0 { certify_library_call(lo, callee, plain, len(args), cv, true); }
+  Some(cv)
 }
 
 fn lower_call_scalar(lo: Lowerer, e: Expr, pass_through: bool) -> i64 {
