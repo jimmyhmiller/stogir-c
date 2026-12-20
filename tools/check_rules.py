@@ -287,6 +287,32 @@ def installed_rules(folder):
     command([CC, "-fsyntax-only", f"-frules={path}", src])
 
 
+def policy_equivalence(folder):
+    # A profile supplies observations. Only policy actions should affect
+    # this object's code, whether loaded from disk or from the compiler.
+    source = TESTS / "callback.c"
+    path = folder / "standard.rules"
+    path.write_text(command([CC, "-fprint-rules"]).stdout)
+    rules = f"-frules={path}"
+    obj = folder / "callback.o"
+    exe = folder / "record"
+    profile = folder / "callback.prof"
+    use = f"-fprofile-use={profile}"
+    for opt in ("-O2", "-O3", "-Os", "-Oz"):
+        def emit(*flags):
+            command([CC, opt, "-pthread", *flags, "-c", source, "-o", obj])
+            return obj.read_bytes()
+
+        command([CC, opt, "-pthread", f"-fprofile-generate={profile}", source, "-o", exe])
+        command([exe])
+        ordinary = emit()
+        assert ordinary == emit(rules), opt
+        assert ordinary == emit(use, "-fno-standard-pgo"), opt
+        trained = emit(use)
+        assert trained != ordinary, opt
+        assert trained == emit(use, "-fno-standard-pgo", rules), opt
+
+
 def separate_link(folder):
     # An exec gets a fresh profile. A fork alone must not publish a copy
     # of its parent's partial counters or re-enter the inherited registry.
@@ -328,6 +354,7 @@ def check():
         multi_unit(Path(tmp))
         identity(Path(tmp))
         installed_rules(Path(tmp))
+        policy_equivalence(Path(tmp))
         separate_link(Path(tmp))
 
 
