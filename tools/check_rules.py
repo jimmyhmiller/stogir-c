@@ -51,11 +51,54 @@ def inline(folder):
     command([CC, "-O2", "-frules=", source, "-o", exe], error="requires a path")
 
 
+def train(folder):
+    source = TESTS / "callback.c"
+    first = folder / "first.prof"
+    second = folder / "second.prof"
+    exe = folder / "trained"
+    ref = folder / "ref"
+    command(["cc", "-O2", "-pthread", source, "-o", ref])
+    expected = command([ref]).stdout
+    unseen = command([ref, "unseen"]).stdout
+    assert expected != unseen
+    command([CC, "-O2", "-pthread", f"-fprofile-generate={first}", source, "-o", exe])
+    assert command([exe]).stdout == expected
+    assert command([exe], env=dict(ENV, STOGIR_PROFILE_FILE=str(second))).stdout == expected
+    assert first.read_bytes() == second.read_bytes()
+    lines = first.read_text().splitlines()
+    assert lines[0] == "stogir-profile 1" and lines[-1] == f"end {len(lines) - 2}"
+    rows = [list(map(int, line.split())) for line in lines[1:-1]]
+    assert sorted(r[-1] for r in rows if r[3] == 2) == [30000, 90000], rows
+    flags = [CC, "-O2", "-pthread", f"-fprofile-use={first}", "-fexplain-rules", source, "-o", exe]
+    result = command(flags)
+    assert "edge counts 90000 30000" in result.stderr, result.stderr
+    assert "rule very-hot-inline" in result.stderr
+    assert "__stogir_record_v1" not in command(["nm", exe]).stdout
+    assert command([exe]).stdout == expected
+    assert command([exe, "unseen"]).stdout == unseen
+    result = command([*flags, f"-fprofile-use={second}"])
+    assert "edge counts 180000 60000" in result.stderr
+    assert command([exe]).stdout == expected
+    command([*flags, "-fprofile-generate"], error="train an executable")
+    command([CC, "-O2", f"-fprofile-use={first}", TESTS / "inline.c", "-o", exe], error="stale or missing")
+    second.write_text("stogir-profile 1\n2 3 4 3 1 5\n")
+    command([*flags, f"-fprofile-use={second}"], error="missing footer")
+    second.write_text("stogir-profile 2\n")
+    command([*flags, f"-fprofile-use={second}"], error="expected 'stogir-profile 1'")
+    custom = folder / "custom.rules"
+    custom.write_text("disable very-hot-inline\ndisable measured-branches\n")
+    result = command([*flags, f"-frules={custom}"])
+    assert "rule very-hot-inline" not in result.stderr and "edge counts" not in result.stderr
+    assert "rule hot-inline" in result.stderr
+    assert command([exe]).stdout == expected
+
+
 def check():
     if not __debug__:
         raise RuntimeError("tests require Python assertions")
     with tempfile.TemporaryDirectory(prefix="stogir-rules-") as tmp:
         inline(Path(tmp))
+        train(Path(tmp))
 
 
 if __name__ == "__main__":

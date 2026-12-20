@@ -25,6 +25,7 @@
 (import "native-backend.rt.policy" :as policy)
 (import "native-backend.policy-read" :as rules)
 (import "native-backend.policy-apply" :as app)
+(import "native-backend.policy-profile" :as profile)
 (import "stogir_c.obj" :as obj)
 
 (defstruct Unit
@@ -47,6 +48,7 @@
    ;; else null. Each is added as it is made until the first are compiled
    ;; (`sealed`); what is made later is compiled on its own.
    (module (ptr nb/Module))
+   (plan (ptr app/Plan))
    (sealed bool)
    ;; By symbol: the function, null if the module has none; and whether it has
    ;; one not yet reached. Then the symbols reached and not yet compiled, and
@@ -87,6 +89,7 @@
                       :never false
                       :always false
                       :private false
+                      :plan (primitive/cast (ptr app/Plan) 0)
                       :sealed false
                       :module (if whole
                                   (box! (malloc-allocator) nb/Module (nb/module-create x64))
@@ -365,25 +368,42 @@
 
 ;;; Parse once in the invocation arena. Only an immutable program and
 ;;; source strings cross into the shorter-lived translation unit arenas.
-(defn read-rules [(files (loom/List String)) (explain bool)] (-> i64)
-  (let [a (loom/heap) program (box! a policy/Program (policy/create a explain))
-        (mut r) (rules/reader a program)]
-    (for [i (range 0 (len files))]
-      (rules/file! (mut r) (get files i))
-      (when (!= (.error r) "") (break)))
-    (if (= (.error r) "") (primitive/cast i64 program)
-        (do (eprintln "stogir-cc: {}" (.error r)) 0))))
+(defn read-rules [(files (loom/List String)) (profiles (loom/List String)) (output String)
+                  (standard bool) (explain bool)] (-> i64)
+  (block :done
+    (let [a (loom/heap) program (box! a policy/Program (policy/create a explain))
+          db (box! a profile/Database (profile/database a))
+          (mut r) (rules/reader a program)]
+      (when standard (rules/compile! (mut r) "standard-pgo" (rules/bundled "standard-pgo")))
+      (for [i (range 0 (len files))]
+        (rules/file! (mut r) (get files i))
+        (when (!= (.error r) "") (break)))
+      (when (!= (.error r) "")
+        (eprintln "stogir-cc: {}" (.error r))
+        (return-from :done 0))
+      (for [i (range 0 (len profiles))]
+        (let [err (profile/read! db (get profiles i))]
+          (when (!= err "")
+            (eprintln "stogir-cc: {}" err)
+            (return-from :done 0))))
+      (primitive/cast i64 (box! a app/Session (app/Session :program program :database db :output output))))))
 
 (defn rule-dependencies [(handle i64) (deps (loom/List String))] (-> void)
-  (let [s (primitive/cast (ptr policy/Program) handle)]
-    (for [name (.files s)]
-      (when (starts-with? name "/") (loom/push deps name))))
+  (let [session (primitive/cast (ptr app/Session) handle)]
+    (for [name (.files (.program session))]
+      (when (starts-with? name "/") (loom/push deps name)))
+    (for [name (.paths (.database session))] (loom/push deps name)))
   0)
 
 (defn attach-rules [(h i64) (handle i64)] (-> void)
-  (let [u (get-unit h)
-        plan (app/create (loom/heap) (primitive/cast (ptr policy/Program) handle) (.x64 u))]
-    (nb/module-policy! (.module u) plan))
+  (let [u (get-unit h)]
+    (set! (.plan u) (app/create (loom/heap) (primitive/cast (ptr app/Session) handle) (.x64 u))))
+  0)
+
+(defn finish-profile [(h i64)] (-> void)
+  (let [u (get-unit h)]
+    (when (app/recording? (.plan u))
+      (profile/descriptor! (.ta u) (.training (.plan u)) (.added u) (loom/heap))))
   0)
 
 ;; How much the module puts in place of calls for its size alone: functions of
@@ -414,14 +434,20 @@
 ;; Compiles the module's functions reached since the last time. Returns how many
 ;; there were, to be put in the object by `place-reached`.
 (defn compile-reached [(h i64)] (-> i64)
-  (let [u (get-unit h)]
-    (set! (.sealed u) true)
-    (clear! (mut (field u compiled)))
-    (for [sym (field u pending)] (push! (mut (field u compiled)) sym))
-    (clear! (mut (field u pending)))
-    (when (> (len (.compiled u)) 0)
-      (nb/compile-wave! (.module u) (.ta u) (.opt u) 1 (slice (.compiled u))))
-    (len (.compiled u))))
+  (block :compile
+    (let [u (get-unit h)]
+      (when (and (not (.sealed u)) (app/enabled? (.plan u)))
+        (let [problem (nb/module-policy! (.module u) (.ta u) (.opt u) (.plan u))]
+          (when (!= problem "")
+            (eprintln "stogir-cc: {}" problem)
+            (return-from :compile -1))))
+      (set! (.sealed u) true)
+      (clear! (mut (field u compiled)))
+      (for [sym (field u pending)] (push! (mut (field u compiled)) sym))
+      (clear! (mut (field u pending)))
+      (when (> (len (.compiled u)) 0)
+        (nb/compile-wave! (.module u) (.ta u) (.opt u) 1 (slice (.compiled u))))
+      (len (.compiled u)))))
 
 ;; Puts function `i` of those just compiled in the object, in the order they were
 ;; reached. Its relocations are what may be reached next. Returns its symbol.

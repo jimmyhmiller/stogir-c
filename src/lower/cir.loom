@@ -418,6 +418,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
     }
     if not told_own { told_own = true; tell_own_objects(lo, offer); }
     let count = be::compile_reached(u);
+    if count < 0 { be::unit_free(u); return false; }
     if count == 0 { break; }
     for i in 0..count {
       let id = be::place_reached(u, i);
@@ -443,6 +444,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
     }
   }
   set_visibility(u, tu, live_fns, default_vis);
+  if tu.env.rules != 0 { be::finish_profile(u); }
   let ok = gas::emit(u, tu, lo.assembly, obj_path, text_only);
   be::unit_free(u);
   ok

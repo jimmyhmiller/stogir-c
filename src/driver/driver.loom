@@ -437,6 +437,9 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
   var optimize_size = false;
   let rule_files = List[Text]();
   var explain_rules = false;
+  let profiles = List[Text]();
+  var training = "";
+  var standard_pgo = true;
   var compile_only = false;
   var text_only = false;
   var no_stdinc = false;
@@ -643,6 +646,21 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
     }
     else if a == "-fcommon" or a == "-fno-common" { common = a == "-fcommon"; i += 1; }
     else if a == "-fmath-errno" or a == "-fno-math-errno" { math_errno = if a == "-fmath-errno" { 1 } else { 0 }; i += 1; }
+    else if a == "-fprofile-generate" or starts_with(a, "-fprofile-generate=") {
+      training = if a == "-fprofile-generate" { "default.stogirprof" }
+                 else { loom::slice_text(a, len("-fprofile-generate="), len(a)) };
+      if training == "" { be::write_stderr("stogir-cc: missing training output path"); return 1; }
+      i += 1;
+    }
+    else if a == "-fprofile-use" or starts_with(a, "-fprofile-use=") {
+      let file = if a == "-fprofile-use" { "default.stogirprof" }
+                 else { loom::slice_text(a, len("-fprofile-use="), len(a)) };
+      if file == "" { be::write_stderr("stogir-cc: missing profile path"); return 1; }
+      profiles.push(file); i += 1;
+    }
+    else if a == "-fno-standard-pgo" or a == "-fstandard-pgo" {
+      standard_pgo = a == "-fstandard-pgo"; i += 1;
+    }
     else if starts_with(a, "-frules=") {
       if len(a) == len("-frules=") { be::write_stderr("stogir-cc: -frules requires a path"); return 1; }
       rule_files.push(loom::slice_text(a, len("-frules="), len(a))); i += 1;
@@ -1301,13 +1319,19 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
 
   let is_x64 = spec::target_x64(target);
   var rules = 0;
-  if len(rule_files) > 0 or explain_rules {
-    if len(rule_files) == 0 { be::write_stderr("stogir-cc: -fexplain-rules needs a policy"); return 1; }
+  if training != "" and (len(profiles) > 0 or len(rule_files) > 0 or links_shared) {
+    be::write_stderr("stogir-cc: train an executable without -frules, -fprofile-use or -shared");
+    return 1;
+  }
+  if len(rule_files) > 0 or explain_rules or len(profiles) > 0 or training != "" {
+    if explain_rules and len(rule_files) == 0 and len(profiles) == 0 {
+      be::write_stderr("stogir-cc: -fexplain-rules needs a policy"); return 1;
+    }
     if code_bits != 64 or (opt < 2 and len(inputs) > 0 and not pp_only and not dep.only and not syntax_only) {
       be::write_stderr("stogir-cc: rules require a 64-bit target and -O2, -O3, -Os or -Oz");
       return 1;
     }
-    rules = be::read_rules(rule_files, explain_rules);
+    rules = be::read_rules(rule_files, profiles, training, standard_pgo and len(profiles) > 0, explain_rules);
     if rules == 0 { return 1; }
   }
 
@@ -1484,6 +1508,16 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
   for j in 0..len(link_flags) {
     let k = link_input[j];
     lcmd.push(if k < 0 { link_flags[j] } else { objs[k] });
+  }
+  if training != "" {
+    let runtime = join_dir(dir_of_path(shipped), "runtime/profile.c");
+    if not be::file_exists(runtime) {
+      be::write_stderr("stogir-cc: missing training runtime {runtime}");
+      return finish_link(temp_objs, 1);
+    }
+    lcmd.push("-O2");
+    lcmd.push("-pthread");
+    lcmd.push(runtime);
   }
   lcmd.push("-o");
   lcmd.push(final_out);
