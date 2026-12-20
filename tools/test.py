@@ -1806,12 +1806,12 @@ def test_unsigned_division():
 
 
 def test_integer_widths():
-    """Keep unsigned accumulators narrow across edges and eliminate their loops."""
+    """Keep Boolean and unsigned accumulators narrow across loop edges."""
     src = os.path.join(TESTS_DIR, "187_integer_widths.c")
     with tempfile.TemporaryDirectory() as td:
         cmd = [STOGIR_CC, "-O2", "-c", src, "-o", os.path.join(td, "widths.o")]
-        for bits in (8, 16, 32):
-            name = f"accumulate{bits}"
+        for bits in (1, 8, 16, 32):
+            name = "parity" if bits == 1 else f"accumulate{bits}"
             result = subprocess.run(cmd, env=dict(ENV, DECLARATIVE_SHOW="cir:" + name),
                                     capture_output=True, text=True, timeout=30)
             body = result.stdout
@@ -1819,7 +1819,12 @@ def test_integer_widths():
                     or not re.search(rf"^b[0-9]+\(.*: i{bits}\):", body, re.MULTILINE)
                     or f"[bits={bits}]" not in body):
                 return False, f"FAIL expected i{bits} loop parameter in {name}\n{body}{result.stderr}"
-    return True, "PASS typed CIR loop parameters for unsigned accumulators"
+            if bits == 1:
+                loop = re.search(r"^b[0-9]+\(.*(%v[0-9]+): i1\):", body, re.MULTILINE)
+                xors = re.findall(r"= xor (%v[0-9]+), (%v[0-9]+)", body)
+                if not loop or not any(loop[1] in pair for pair in xors):
+                    return False, f"FAIL expected XOR on the Boolean loop parameter\n{body}"
+    return True, "PASS typed CIR loop parameters for Boolean and unsigned accumulators"
 
 
 def test_narrow_arithmetic():

@@ -1020,7 +1020,7 @@ fn share_local_slots(lo: Lowerer, f: FuncDef, taken: List[bool]) -> SlotGroups {
     if lv.is_param or lv.is_vla or lv.block < 0 { continue; }
     if lo.opt >= 2 and unused_array(lv) { continue; }
     if lo.opt >= 2 and not taken[lv.id] and not is_aggregate_ty(lv.ty) { continue; }
-    if lo.opt >= 2 and has_integer_home(lv, taken[lv.id]) { continue; }
+    if lo.opt >= 2 and has_integer_home(lo, lv, taken[lv.id]) { continue; }
     let sz0 = type_size(lo.env, lv.ty);
     // An unescaped record that fits in an integer register can become a
     // value. Sharing its address with unrelated locals would prevent the
@@ -1059,9 +1059,14 @@ fn share_local_slots(lo: Lowerer, f: FuncDef, taken: List[bool]) -> SlotGroups {
   sg
 }
 
-fn has_integer_home(lv: LocalVar, is_taken: bool) -> bool {
+fn narrow_home(lo: Lowerer, lv: LocalVar) -> bool {
+  lo.opt >= 2 and lo.env.debug_level == 0 and not (lv.is_param and lo.cur_fn.apply_id >= 0)
+}
+
+fn has_integer_home(lo: Lowerer, lv: LocalVar, is_taken: bool) -> bool {
   if is_taken or lv.is_vla or is_volatile_ty(lv.ty) or is_atomic_object_ty(lv.ty) { return false; }
   match unqual(lv.ty) {
+    TyBool => narrow_home(lo, lv)
     TyChar | TySChar | TyUChar | TyShort | TyUShort | TyInt | TyUInt | TyEnum(_) => true
     _ => false
   }
@@ -1071,8 +1076,9 @@ fn has_integer_home(lv: LocalVar, is_taken: bool) -> bool {
 // old homes for debug info, parameter snapshots and signed arithmetic
 // whose full-word values may carry a C no-overflow promise.
 fn allocate_integer(lo: Lowerer, lv: LocalVar) {
-  let ty = if lo.opt < 2 or lo.env.debug_level != 0 or (lv.is_param and lo.cur_fn.apply_id >= 0) { T_I64 }
+  let ty = if not narrow_home(lo, lv) { T_I64 }
            else { match integer_storage(lo.env, lv.ty) {
+             TyBool => T_I1
              TyUChar => T_I8
              TyUShort => T_I16
              TyUInt => T_I32
@@ -1093,11 +1099,21 @@ fn integer_read(lo: Lowerer, id: i64) -> i64 {
   be::op1(lo.u, OP_ZEXT, T_I64, be::use_var(lo.u, home), type_bits(ty), 0)
 }
 
-fn integer_write(lo: Lowerer, id: i64, value: i64) {
+// ABI arguments and results already converted to the object's type can
+// use their low bits directly, including the single bit of a _Bool.
+fn define_integer(lo: Lowerer, id: i64, v: i64) {
   let ty = lo.local_integer[id];
   let home = lo.local_slots[id];
-  if ty == T_I64 { be::store_mem(lo.u, home, value, 0, 8, false); }
-  else { be::def_var(lo.u, home, be::op1(lo.u, OP_TRUNC, ty, value, 0, 0)); }
+  if ty == T_I64 { be::store_mem(lo.u, home, v, 0, 8, false); }
+  else { be::def_var(lo.u, home, be::op1(lo.u, OP_TRUNC, ty, v, 0, 0)); }
+}
+
+fn integer_write(lo: Lowerer, id: i64, value: i64) -> i64 {
+  // Conversion to _Bool tests the entire value before storing one bit.
+  // The assignment expression observes the same converted result.
+  let v = if lo.local_integer[id] == T_I1 { be::integer_nonzero(lo.u, value) } else { value };
+  define_integer(lo, id, v);
+  v
 }
 
 fn integer_local_id(lo: Lowerer, e: Expr) -> i64 {
@@ -1350,7 +1366,7 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
       lo.local_slots.push(be::alloca(u, 8, 8));
       lo.local_is_vla.push(true);
       lo.local_integer.push(T_VOID);
-    } else if lo.opt >= 2 and has_integer_home(lv, taken[lv.id]) {
+    } else if lo.opt >= 2 and has_integer_home(lo, lv, taken[lv.id]) {
       allocate_integer(lo, lv);
     } else if groups.group[lv.id] >= 0 {
       let gi = groups.group[lv.id];
@@ -1412,7 +1428,7 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
         if lo.local_integer[pv.id] == T_I64 {
           store_home(lo, slot, extend_int_val(lo, v, pv.ty), 0, 8);
         } else if lo.local_integer[pv.id] != T_VOID {
-          integer_write(lo, pv.id, v);
+          define_integer(lo, pv.id, v);
         } else {
           store_home(lo, slot, v, 0, bytes);
         }
@@ -1749,7 +1765,7 @@ fn emit_return_val(lo: Lowerer, e: Expr) {
 fn extend_int_val(lo: Lowerer, v: i64, t: CType) -> i64 {
   let u = lo.u;
   match integer_storage(lo.env, t) {
-    TyBool => be::op2(u, OP_ICMP, T_I64, v, be::iconst(u, 0), P_NE, 0)
+    TyBool => be::integer_nonzero(u, v)
     TyChar | TySChar => be::op1(u, OP_SEXT, T_I64, v, 8, 0)
     TyUChar => be::op1(u, OP_ZEXT, T_I64, v, 8, 0)
     TyShort => be::op1(u, OP_SEXT, T_I64, v, 16, 0)
@@ -1848,13 +1864,7 @@ fn to_bool_cond(lo: Lowerer, e: Expr) -> i64 {
     TyHalf(_) => half_truth(lo, v)
     TyFloat | TyFloat32 => fp_compare(lo, T_F32, v, be::f32const(u, 0.0), F_UNE)
     TyDouble | TyFloat64 | TyFloat32x | TyLDouble | TyFloat64x => fp_compare(lo, T_F64, v, be::f64const(u, 0.0), F_UNE)
-    TyI128 | TyU128 => {
-      let lo_w = be::op1(u, OP_LO, T_I64, v, 0, 0);
-      let hi_w = be::op1(u, OP_HI, T_I64, v, 0, 0);
-      let comb = be::op2(u, OP_OR, T_I64, lo_w, hi_w, 0, 0);
-      be::op2(u, OP_ICMP, T_I64, comb, be::iconst(u, 0), P_NE, 0)
-    }
-    _ => be::op2(u, OP_ICMP, T_I64, v, be::iconst(u, 0), P_NE, 0)
+    _ => be::integer_nonzero(u, v)
   }
 }
 
@@ -3046,7 +3056,7 @@ fn store_at(lo: Lowerer, addr: i64, ty: CType, value: i64, member: Option[access
   }
   if is_atomic_object_ty(ty) {
     let v = match unqual(ty) {
-      TyBool => be::op2(u, OP_ICMP, T_I64, value, be::iconst(u, 0), P_NE, 0)
+      TyBool => be::integer_nonzero(u, value)
       _ => value
     };
     atomic_store_val(lo, addr, ty, v);
@@ -3066,7 +3076,7 @@ fn store_at(lo: Lowerer, addr: i64, ty: CType, value: i64, member: Option[access
   let ut = unqual(ty);
   match ut {
     TyBool => {
-      let b = be::op2(u, OP_ICMP, T_I64, value, be::iconst(u, 0), P_NE, 0);
+      let b = be::integer_nonzero(u, value);
       access::note(u, be::store_kind(u, addr, b, 0, 1, vol, kept_at(lo, addr, ty)), member);
       b
     }
@@ -3671,8 +3681,7 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
       let id = integer_local_id(lo, lhs);
       if id >= 0 {
         let rv = lower_expr(lo, rhs);
-        integer_write(lo, id, rv);
-        return rv;
+        return integer_write(lo, id, rv);
       }
       let addr = lower_lval_addr(lo, lhs);
       let rv = lower_expr(lo, rhs);
@@ -3686,14 +3695,14 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
         let cur_cast = cast_val(lo, cur_raw, expr_ty(lhs), op_ty);
         let r_cast = update_rhs(lo, op, rv, expr_ty(rhs), op_ty);
         let narrow = lo.local_integer[id];
-        let cop = low_operation(op);
-        let final_v = if narrow != T_I64 and cop >= 0 and is_integer(op_ty) and type_size(lo.env, op_ty) <= 8 {
+        let low = if narrow != T_I64 and is_integer(op_ty) and type_size(lo.env, op_ty) <= 8 { low_operation(op) } else { -1 };
+        let cop = if narrow == T_I1 and low >= 0 { boolean_operation(u, low, r_cast) } else { low };
+        let final_v = if cop >= 0 {
           unsigned_binary(u, cop, narrow, cur_cast, r_cast)
         } else {
           cast_val(lo, apply_bin_val(lo, op, cur_cast, r_cast, op_ty), op_ty, ty)
         };
-        integer_write(lo, id, final_v);
-        return final_v;
+        return integer_write(lo, id, final_v);
       }
       let addr = lower_lval_addr(lo, lhs);
       let up = Update { op: op, rhs: rv, rhs_ty: expr_ty(rhs), op_ty: op_ty, res_ty: ty, incdec: false };
@@ -3718,12 +3727,15 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
         let cop = if is_inc { OP_ADD } else { OP_SUB };
         let narrow = lo.local_integer[id];
         let one = be::iconst(u, 1);
-        let new_v = if narrow != T_I64 { unsigned_binary(u, cop, narrow, old_v, one) }
+        // On a Boolean, ++ always gives true and -- toggles the value.
+        let new_v = if narrow == T_I1 {
+                      if is_inc { one } else { be::op2(u, OP_XOR, T_I64, old_v, one, 0, 0) }
+                    } else if narrow != T_I64 { unsigned_binary(u, cop, narrow, old_v, one) }
                     else {
                       let res = be::op2(u, cop, T_I64, old_v, one, if fits { 32 } else { 0 }, 0);
                       if fits { res } else { extend_int_val(lo, res, ty) }
                     };
-        integer_write(lo, id, new_v);
+        define_integer(lo, id, new_v);
         return if is_post { old_v } else { new_v };
       }
       let addr = lower_lval_addr(lo, x);
@@ -4059,7 +4071,7 @@ fn cast_val(lo: Lowerer, v: i64, from_raw: CType, to_raw: CType) -> i64 {
         let z = if cty == T_F32 { be::f32const(u, 0.0) } else { be::f64const(u, 0.0) };
         return fp_compare(lo, cty, v, z, F_UNE);
       }
-      return be::op2(u, OP_ICMP, T_I64, v, be::iconst(u, 0), P_NE, 0);
+      return be::integer_nonzero(u, v);
     }
     _ => {}
   }
@@ -5505,6 +5517,19 @@ fn low_operation(op: i64) -> i64 {
   }
 }
 
+// A Boolean left operand masks every bit except bit zero in AND. For
+// the other operations require both inputs to be 0 or 1. Conversion
+// after a sum is OR, after a difference it is XOR, and after a product
+// it is AND. A wider right operand needs the promoted computation.
+fn boolean_operation(u: i64, cop: i64, rhs: i64) -> i64 {
+  if cop == OP_AND { return cop; }
+  if not be::bit_valued?(u, rhs) { return -1; }
+  if cop == OP_ADD { OP_OR }
+  else if cop == OP_SUB { OP_XOR }
+  else if cop == OP_MUL { OP_AND }
+  else { cop }
+}
+
 fn unsigned_binary(u: i64, cop: i64, ty: i64, lv: i64, rv: i64) -> i64 {
   let left = be::op1(u, OP_TRUNC, ty, lv, 0, 0);
   let right = if cop == OP_SHL or cop == OP_LSHR { rv } else { be::op1(u, OP_TRUNC, ty, rv, 0, 0) };
@@ -5987,7 +6012,7 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType, p
       lo.local_slots.push(table_slot(lo, f, lv, found));
       lo.local_is_vla.push(false);
       lo.local_integer.push(T_VOID);
-    } else if has_integer_home(lv, taken[lv.id]) {
+    } else if has_integer_home(lo, lv, taken[lv.id]) {
       allocate_integer(lo, lv);
     } else {
       let sz = type_size(lo.env, lv.ty);
@@ -6680,7 +6705,7 @@ fn atomic_to_bits(lo: Lowerer, v: i64, vty: CType, n: i64) -> i64 {
   }
   match unqual(vty) {
     TyHalf(_) | TyFloat | TyFloat32 | TyDouble | TyFloat64 | TyFloat32x | TyLDouble | TyFloat64x | TyDecimal(_) => be::op1(u, OP_BITCAST, T_I64, v, 0, 0)
-    TyBool => be::op2(u, OP_ICMP, T_I64, v, be::iconst(u, 0), P_NE, 0)
+    TyBool => be::integer_nonzero(u, v)
     _ => v
   }
 }
