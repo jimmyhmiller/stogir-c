@@ -395,9 +395,17 @@
     (for [name (.paths (.database session))] (loom/push deps name)))
   0)
 
-(defn attach-rules [(h i64) (handle i64)] (-> void)
+(defn uses-profile? [(handle i64)] (-> bool)
+  (let [s (primitive/cast (ptr app/Session) handle)]
+    (or (!= (.output s) "") (> (len (.paths (.database s))) 0))))
+
+(defn input-key [(before i64) (token String)] (-> i64)
+  (primitive/cast i64 (profile/string-hash (primitive/cast u64 before) token)))
+
+(defn attach-rules [(h i64) (handle i64) (source i64)] (-> void)
   (let [u (get-unit h)]
-    (set! (.plan u) (app/create (loom/heap) (primitive/cast (ptr app/Session) handle) (.x64 u))))
+    (set! (.plan u) (app/create (loom/heap) (primitive/cast (ptr app/Session) handle) (.x64 u)))
+    (set! (.source (.plan u)) source))
   0)
 
 (defn certify-builtin [(h i64) (v i64) (name String)] (-> void)

@@ -231,6 +231,33 @@ def multi_unit(folder):
     command([exe])
 
 
+def identity(folder):
+    source = folder / "static.c"
+    header = folder / "value.h"
+    exe = folder / "static-init"
+    profile = folder / "static.prof"
+    header.write_text("#define INIT 12\n")
+    source.write_text('#include "value.h"\nstatic volatile int n = INIT;\nint main(void) { return n != 12; }\n')
+    args = [CC, "-O2", source, "-o", exe]
+    command([*args, f"-fprofile-generate={profile}"])
+    command([exe])
+    args.append(f"-fprofile-use={profile}")
+    header.write_text("#define INIT    12  /* unchanged */\n")
+    command(args)
+    command([exe])
+    command([*args, "-O3"], error="stale or missing")
+    command([*args, "-fno-optimize-sibling-calls"], error="stale or missing")
+    header.write_text("#define INIT 27\n")
+    command(args, error="stale or missing")
+    header.write_text("#define INIT 12\n")
+    corrupt = folder / "corrupt.prof"
+    unit = profile.read_text().splitlines()[1].split()[0]
+    corrupt.write_text(f"stogir-profile 1\n{unit} 0 4294967295 2 0 1\nend 1\n")
+    command([*args, f"-fprofile-use={corrupt}"], error="profile site does not match")
+    corrupt.write_text(f"stogir-profile 1\n{unit} 0 0 1 0 92233720368547759\nend 1\n")
+    command([*args, f"-fprofile-use={corrupt}"], error="count overflow")
+
+
 def check():
     if not __debug__:
         raise RuntimeError("tests require Python assertions")
@@ -241,6 +268,7 @@ def check():
         guards(Path(tmp))
         memory(Path(tmp))
         multi_unit(Path(tmp))
+        identity(Path(tmp))
 
 
 if __name__ == "__main__":

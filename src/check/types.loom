@@ -179,6 +179,7 @@ record TypeEnv {
   optimized: bool,
   aggressive: bool,
   inline_functions: bool,
+  profile_input: i64, // Preprocessed input for this unit, including deferred data.
   rules: i64, // Immutable optimization policy for this driver invocation, or zero.
   inline_once: bool,
   // The backend has the whole unit and inlines in it (64-bit targets, from -O1).
@@ -286,7 +287,7 @@ fn new_type_env(is_x64: bool, char_signed: bool) -> TypeEnv {
     optimized: false,
     aggressive: false,
     inline_functions: true,
-    rules: 0,
+    rules: 0, profile_input: 0,
     inline_once: true,
     backend_inlines: false,
     optimize_size: false,
