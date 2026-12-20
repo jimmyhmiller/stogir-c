@@ -14,6 +14,7 @@ import re
 import shutil
 from statistics import median
 import sys
+import time
 
 from bench import STOGIR_CC
 from compare_sqlite import run
@@ -24,6 +25,19 @@ TRAIN = ("main", 12)
 TESTS = {"main": 100, "orm": 64, "cte": 70, "fp": 12, "rtree": 6}
 FLAGS = ["-O2", "-DSQLITE_THREADSAFE=0", "-DSQLITE_OMIT_LOAD_EXTENSION", "-DSQLITE_ENABLE_RTREE"]
 MAC = sys.platform == "darwin"
+
+
+def clock_offset():
+    # speedtest1 uses the wall clock. The runner's monotonic clock pauses
+    # during system sleep on macOS and Linux. A jump invalidates the pair.
+    return time.time() - time.monotonic()
+
+
+def check_clock(initial):
+    shift = clock_offset() - initial
+    if abs(shift) > 0.1:
+        raise SystemExit(f"Clock changed by {shift:+.3f}s during comparison "
+                         "(system sleep or clock adjustment). Repeat the full run in a fresh directory.")
 
 
 def digest(path):
@@ -185,6 +199,7 @@ def summarize(samples):
 
 
 def compare(args):
+    initial = clock_offset()
     files = dict(sqlite=args.sqlite, header=args.sqlite.with_suffix(".h"), speedtest=args.speedtest,
                  clang_compiler=args.clang, compiler=args.cc, profdata=args.profdata)
     before = {k: digest(v) for k, v in files.items()}
@@ -195,6 +210,7 @@ def compare(args):
     if MAC:
         meta["cpu"] = run(["sysctl", "-n", "machdep.cpu.brand_string"])[1].strip()
     build(args, meta, files)
+    check_clock(initial)
     meta["sha256"] = {**{k: digest(v) for k, v in files.items()}, **before}
     rng = random.Random(args.seed)
     schedule = {w: orders(args.rounds, rng) for w in TESTS}
@@ -204,6 +220,7 @@ def compare(args):
         warmups[w] = {}
         for name in VARIANTS:
             row = speedtest(files[name], (w, size), check)
+            check_clock(initial)
             check = row["verification"]
             warmups[w][name] = row
         print(f"{w} {size}: verified {check}", flush=True)
@@ -212,6 +229,7 @@ def compare(args):
             group = {}
             for pos, name in enumerate(schedule[w][i], 1):
                 row = speedtest(files[name], (w, TESTS[w]), warmups[w][name]["verification"], measure=True)
+                check_clock(initial)
                 group[name] = dict(row, position=pos)
             samples[w].append(group)
         print(f"Round {i + 1}/{args.rounds} verified", flush=True)

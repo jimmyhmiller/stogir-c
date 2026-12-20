@@ -261,7 +261,7 @@ python3 tools/compare_rules.py \
 
 This measures the same application with Stogir's standard rules enabled and disabled, Clang and Clang PGO. Only the SQLite engine varies. All four executables link the same Clang-built speedtest1 object. Both training runs use in-memory `main` at size 12. The measured `main` is larger. The ORM, CTE, floating-point and R-tree workloads are outside training. The driver verifies every hash, checks for leftover instrumentation, and records the actual policy and decision log. Its JSON contains raw output, accounting, compile and link costs, executable and text sizes, and paired ratios of rules-on to each of the other builds. Ratios below one mean that rules-on used less of that resource.
 
-On macOS, use the matching Xcode command-line tools for Clang and `llvm-profdata`. On Linux, use GNU time and enable user-mode `perf stat` for cycles, instructions and branches. Override tool paths with `--cc`, `--clang` and `--profdata`.
+On macOS, use the matching Xcode command-line tools for Clang and `llvm-profdata`. Prefix the Python command with `caffeinate -i` to prevent idle sleep during the run. On Linux, use GNU time and enable user-mode `perf stat` for cycles, instructions and branches. Override tool paths with `--cc`, `--clang` and `--profdata`. If the wall and monotonic clocks drift apart by more than 100 ms, the driver rejects the comparison. Start a fresh run after a sleep or clock adjustment.
 
 ### Test the optimized engine with SQLite's Tcl suite
 
