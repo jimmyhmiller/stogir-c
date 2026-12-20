@@ -102,9 +102,9 @@ record Lowerer {
   tls_helper_sym: i64,
   // Per-function state
   cur_fn: FuncDef,
-  local_slots: List[i64],    // CIR alloca value for each local var
+  local_slots: List[i64],    // address of the home, or a CIR variable for a narrow local
   local_is_vla: List[bool],  // true if slot holds a pointer to dyn_alloca buffer
-  local_is_wide: List[bool], // true if non-addr-taken narrow int local stored as 8-byte extended slot
+  local_integer: List[i64],  // T_VOID for ordinary storage, T_I64 for an extended slot, else the variable type
   sret_val: i64,             // hidden sret pointer if ret is AbiIndirect, else -1
   protected_frame: bool,
   va_area_val: i64,          // pointer to unnamed variadic args if variadic, else -1
@@ -286,7 +286,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
     },
     local_slots: List[i64](),
     local_is_vla: List[bool](),
-    local_is_wide: List[bool](),
+    local_integer: List[i64](),
     sret_val: -1,
     protected_frame: false,
     va_area_val: -1,
@@ -1014,7 +1014,7 @@ fn share_local_slots(lo: Lowerer, f: FuncDef, taken: List[bool]) -> SlotGroups {
     if lv.is_param or lv.is_vla or lv.block < 0 { continue; }
     if lo.opt >= 2 and unused_array(lv) { continue; }
     if lo.opt >= 2 and not taken[lv.id] and not is_aggregate_ty(lv.ty) { continue; }
-    if lo.opt >= 2 and can_widen_local(lo.env, lv, taken[lv.id]) { continue; }
+    if lo.opt >= 2 and has_integer_home(lv, taken[lv.id]) { continue; }
     let sz0 = type_size(lo.env, lv.ty);
     // An unescaped record that fits in an integer register can become a
     // value. Sharing its address with unrelated locals would prevent the
@@ -1053,18 +1053,51 @@ fn share_local_slots(lo: Lowerer, f: FuncDef, taken: List[bool]) -> SlotGroups {
   sg
 }
 
-fn can_widen_local(env: TypeEnv, lv: LocalVar, is_taken: bool) -> bool {
-  if is_taken or lv.is_vla or is_volatile_ty(lv.ty) { return false; }
+fn has_integer_home(lv: LocalVar, is_taken: bool) -> bool {
+  if is_taken or lv.is_vla or is_volatile_ty(lv.ty) or is_atomic_object_ty(lv.ty) { return false; }
   match unqual(lv.ty) {
     TyChar | TySChar | TyUChar | TyShort | TyUShort | TyInt | TyUInt | TyEnum(_) => true
     _ => false
   }
 }
 
-fn wide_local_id(lo: Lowerer, e: Expr) -> i64 {
+// A wrapping local can stay in its own width around a loop. Keep the
+// old homes for debug info, parameter snapshots and signed arithmetic
+// whose full-word values may carry a C no-overflow promise.
+fn allocate_integer(lo: Lowerer, lv: LocalVar) {
+  let ty = if lo.opt < 2 or lo.env.debug_level != 0 or (lv.is_param and lo.cur_fn.apply_id >= 0) { T_I64 }
+           else { match integer_storage(lo.env, lv.ty) {
+             TyUChar => T_I8
+             TyUShort => T_I16
+             TyUInt => T_I32
+             _ => T_I64
+           } };
+  let home = if ty == T_I64 { be::alloca(lo.u, 8, 8) } else { be::new_var(lo.u, ty) };
+  lo.local_slots.push(home);
+  lo.local_is_vla.push(false);
+  lo.local_integer.push(ty);
+}
+
+// Expressions still pass words to consumers such as addresses and
+// calls. A matching truncation recovers the typed value directly.
+fn integer_read(lo: Lowerer, id: i64) -> i64 {
+  let ty = lo.local_integer[id];
+  let home = lo.local_slots[id];
+  if ty == T_I64 { return be::load_mem(lo.u, T_I64, home, 0, 8, false, false); }
+  be::op1(lo.u, OP_ZEXT, T_I64, be::use_var(lo.u, home), type_bits(ty), 0)
+}
+
+fn integer_write(lo: Lowerer, id: i64, value: i64) {
+  let ty = lo.local_integer[id];
+  let home = lo.local_slots[id];
+  if ty == T_I64 { be::store_mem(lo.u, home, value, 0, 8, false); }
+  else { be::def_var(lo.u, home, be::op1(lo.u, OP_TRUNC, ty, value, 0, 0)); }
+}
+
+fn integer_local_id(lo: Lowerer, e: Expr) -> i64 {
   match e {
     EVar(_, vid, false, false, false, _, _) => {
-      if vid >= 0 and vid < len(lo.local_is_wide) and lo.local_is_wide[vid] { vid } else { -1 }
+      if vid >= 0 and vid < len(lo.local_integer) and lo.local_integer[vid] != T_VOID { vid } else { -1 }
     }
     _ => -1
   }
@@ -1220,7 +1253,7 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
   lo.cur_fn = f;
   lo.local_slots = List[i64]();
   lo.local_is_vla = List[bool]();
-  lo.local_is_wide = List[bool]();
+  lo.local_integer = List[i64]();
   lo.sret_val = -1;
   lo.va_area_val = -1;
   lo.va_save_val = -1;
@@ -1297,24 +1330,22 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
     if lv.id == f.apply_id {
       lo.local_slots.push(be::alloca(u, if lo.env.arm_linux { 208 } else { 192 }, 16));
       lo.local_is_vla.push(false);
-      lo.local_is_wide.push(false);
+      lo.local_integer.push(T_VOID);
     } else if lo.opt >= 2 and unused_array(lv) {
       lo.local_slots.push(-1);
       lo.local_is_vla.push(false);
-      lo.local_is_wide.push(false);
+      lo.local_integer.push(T_VOID);
     } else if found.has?(lv.id) {
       lo.local_slots.push(table_slot(lo, f, lv, found));
       lo.local_is_vla.push(false);
-      lo.local_is_wide.push(false);
+      lo.local_integer.push(T_VOID);
     } else if lv.is_vla {
       // Slot holds the 8-byte pointer returned by dyn_alloca
       lo.local_slots.push(be::alloca(u, 8, 8));
       lo.local_is_vla.push(true);
-      lo.local_is_wide.push(false);
-    } else if lo.opt >= 2 and can_widen_local(lo.env, lv, taken[lv.id]) {
-      lo.local_slots.push(be::alloca(u, 8, 8));
-      lo.local_is_vla.push(false);
-      lo.local_is_wide.push(true);
+      lo.local_integer.push(T_VOID);
+    } else if lo.opt >= 2 and has_integer_home(lv, taken[lv.id]) {
+      allocate_integer(lo, lv);
     } else if groups.group[lv.id] >= 0 {
       let gi = groups.group[lv.id];
       if not group_slot.has?(gi) {
@@ -1330,7 +1361,7 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
       }
       if let Some(sl) = group_slot.find(gi) { lo.local_slots.push(sl); }
       lo.local_is_vla.push(false);
-      lo.local_is_wide.push(false);
+      lo.local_integer.push(T_VOID);
     } else {
       let sz = type_size(lo.env, lv.ty);
       let al = if lv.align < 1 { 1 } else { lv.align };
@@ -1342,7 +1373,7 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
         lo.local_slots.push(be::alloca(u, if sz < 1 { 1 } else { sz }, al));
       }
       lo.local_is_vla.push(false);
-      lo.local_is_wide.push(false);
+      lo.local_integer.push(T_VOID);
     }
   }
 
@@ -1364,8 +1395,10 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
       AbiInt(bytes, signed) => {
         let fl = if bytes < 8 { be::arg_flags_size(bytes, signed) } else { 0 };
         let v = be::arg(u, T_I64, false, fl);
-        if lo.local_is_wide[pv.id] {
+        if lo.local_integer[pv.id] == T_I64 {
           store_home(lo, slot, extend_int_val(lo, v, pv.ty), 0, 8);
+        } else if lo.local_integer[pv.id] != T_VOID {
+          integer_write(lo, pv.id, v);
         } else {
           store_home(lo, slot, v, 0, bytes);
         }
@@ -1935,7 +1968,7 @@ fn safe_for_inc_vid(lo: Lowerer, cond: Option[Expr], step: Option[Expr], body: S
     }
     _ => -1
   };
-  if vid < 0 or vid >= len(lo.local_is_wide) or not lo.local_is_wide[vid] { return -1; }
+  if vid < 0 or vid >= len(lo.local_integer) or lo.local_integer[vid] != T_I64 { return -1; }
   let cond_ok = match ce {
     EBin(8, EVar(_, cvid, false, false, false, _, _), rhs, _, _) if cvid == vid => {
       let rt = unqual(expr_ty(rhs));
@@ -2344,9 +2377,11 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
     SLocalInit(vid, ty, items, has_init, _) => {
       if be::terminated?(u) { return; }
       let slot = lo.local_slots[vid];
-      if let Some(g) = lo.table_slots.find(slot) {
-        lo.inline_args.put(vid, EVar(g.sym_name, -1, true, false, false, ty, 0));
-        return;
+      if lo.local_integer[vid] == T_VOID {
+        if let Some(g) = lo.table_slots.find(slot) {
+          lo.inline_args.put(vid, EVar(g.sym_name, -1, true, false, false, ty, 0));
+          return;
+        }
       }
       if slot < 0 {
         // Keep every initializer evaluation in program order.
@@ -2374,9 +2409,9 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
       }
       if fill >= 0 {
         let bytes = type_size(lo.env, ty);
-        if lo.local_is_wide[vid] {
+        if lo.local_integer[vid] != T_VOID {
           let value = be::iconst(u, if fill == 0 { 0 } else { 0xfefefefefefefefe });
-          be::store_mem(u, slot, extend_int_val(lo, value, ty), 0, 8, false);
+          integer_write(lo, vid, extend_int_val(lo, value, ty));
         } else if bytes > 0 {
           if fill == 0 { be::op1(u, OP_MEMZERO, T_VOID, slot, bytes, 0); }
           else if bytes <= 32 {
@@ -2393,11 +2428,17 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
         return;
       }
       if has_init {
-        if lo.local_is_wide[vid] and len(items) <= 1 {
-          let v = if len(items) == 0 { be::iconst(u, 0) } else { lower_expr(lo, items[0].expr) };
-          be::store_mem(u, slot, v, 0, 8, false);
-        } else {
+        if lo.local_integer[vid] == T_VOID {
           emit_init_into(lo, slot, ty, items);
+        } else if len(items) <= 1 {
+          let v = if len(items) == 0 { be::iconst(u, 0) } else { lower_expr(lo, items[0].expr) };
+          integer_write(lo, vid, v);
+        } else {
+          // Materialize a compound initializer in memory before reading
+          // the scalar. A CIR variable number cannot serve as an address.
+          let tmp = be::alloca(u, type_size(lo.env, ty), type_align(lo.env, ty));
+          emit_init_into(lo, tmp, ty, items);
+          integer_write(lo, vid, load_scalar(lo, tmp, ty));
         }
       }
     }
@@ -3458,8 +3499,8 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
         if known != -1 { return known; }
       }
       if is_global and (name == "%rsp" or (lo.env.arm_linux and name == "%sp")) { return be::op0(u, OP_STACKSAVE, T_I64, 0, 0); }
-      if not is_global and not is_func and not is_tls and vid >= 0 and vid < len(lo.local_is_wide) and lo.local_is_wide[vid] {
-        return be::load_mem(u, T_I64, lo.local_slots[vid], 0, 8, false, false);
+      if not is_global and not is_func and not is_tls and vid >= 0 and vid < len(lo.local_integer) and lo.local_integer[vid] != T_VOID {
+        return integer_read(lo, vid);
       }
       let addr = lower_lval_addr(lo, e);
       if aggregate_storage(ty) and is_atomic_object_ty(ty) {
@@ -3601,10 +3642,10 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
         }
         _ => {}
       }
-      let wvid = wide_local_id(lo, lhs);
-      if wvid >= 0 {
+      let id = integer_local_id(lo, lhs);
+      if id >= 0 {
         let rv = lower_expr(lo, rhs);
-        be::store_mem(u, lo.local_slots[wvid], rv, 0, 8, false);
+        integer_write(lo, id, rv);
         return rv;
       }
       let addr = lower_lval_addr(lo, lhs);
@@ -3613,15 +3654,19 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
     }
     ECompoundAssign(op, lhs, rhs, op_ty, ty, _) => {
       let rv = lower_expr(lo, rhs);
-      let wvid = wide_local_id(lo, lhs);
-      if wvid >= 0 {
-        let slot = lo.local_slots[wvid];
-        let cur_raw = be::load_mem(u, T_I64, slot, 0, 8, false, false);
+      let id = integer_local_id(lo, lhs);
+      if id >= 0 {
+        let cur_raw = integer_read(lo, id);
         let cur_cast = cast_val(lo, cur_raw, expr_ty(lhs), op_ty);
-        let r_cast = if op == BIN_SHL or op == BIN_SHR { rv } else { cast_val(lo, rv, expr_ty(rhs), op_ty) };
-        let res_op = apply_bin_val(lo, op, cur_cast, r_cast, op_ty);
-        let final_v = cast_val(lo, res_op, op_ty, ty);
-        be::store_mem(u, slot, final_v, 0, 8, false);
+        let r_cast = update_rhs(lo, op, rv, expr_ty(rhs), op_ty);
+        let narrow = lo.local_integer[id];
+        let cop = low_operation(op);
+        let final_v = if narrow != T_I64 and cop >= 0 and is_integer(op_ty) and type_size(lo.env, op_ty) <= 8 {
+          unsigned_binary(u, cop, narrow, cur_cast, r_cast)
+        } else {
+          cast_val(lo, apply_bin_val(lo, op, cur_cast, r_cast, op_ty), op_ty, ty)
+        };
+        integer_write(lo, id, final_v);
         return final_v;
       }
       let addr = lower_lval_addr(lo, lhs);
@@ -3640,14 +3685,19 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
       }
     }
     EIncDec(x, is_inc, is_post, ty, _) => {
-      let wvid = wide_local_id(lo, x);
-      if wvid >= 0 {
-        let slot = lo.local_slots[wvid];
-        let old_v = be::load_mem(u, T_I64, slot, 0, 8, false, false);
+      let id = integer_local_id(lo, x);
+      if id >= 0 {
+        let old_v = integer_read(lo, id);
         let fits = no_overflow(lo, BIN_ADD, ty);
-        let res = be::op2(u, if is_inc { OP_ADD } else { OP_SUB }, T_I64, old_v, be::iconst(u, 1), if fits { 32 } else { 0 }, 0);
-        let new_v = if fits { res } else { extend_int_val(lo, res, ty) };
-        be::store_mem(u, slot, new_v, 0, 8, false);
+        let cop = if is_inc { OP_ADD } else { OP_SUB };
+        let narrow = lo.local_integer[id];
+        let one = be::iconst(u, 1);
+        let new_v = if narrow != T_I64 { unsigned_binary(u, cop, narrow, old_v, one) }
+                    else {
+                      let res = be::op2(u, cop, T_I64, old_v, one, if fits { 32 } else { 0 }, 0);
+                      if fits { res } else { extend_int_val(lo, res, ty) }
+                    };
+        integer_write(lo, id, new_v);
         return if is_post { old_v } else { new_v };
       }
       let addr = lower_lval_addr(lo, x);
@@ -5414,6 +5464,28 @@ fn vector_binary(lo: Lowerer, op: i64, lhs: i64, rhs: i64, t: CType) -> i64 {
   if n > 16 { out } else { load_scalar(lo, out, t) }
 }
 
+// Only the low bits of these operations can affect an assignment
+// back to a narrow unsigned object. Right shifts, comparisons and
+// division instead need the full promoted operands.
+fn low_operation(op: i64) -> i64 {
+  match op {
+    3 => OP_OR
+    4 => OP_XOR
+    5 => OP_AND
+    14 => OP_ADD
+    15 => OP_SUB
+    16 => OP_MUL
+    _ => -1
+  }
+}
+
+fn unsigned_binary(u: i64, cop: i64, ty: i64, lv: i64, rv: i64) -> i64 {
+  let left = be::op1(u, OP_TRUNC, ty, lv, 0, 0);
+  let right = if cop == OP_SHL or cop == OP_LSHR { rv } else { be::op1(u, OP_TRUNC, ty, rv, 0, 0) };
+  let result = be::op2(u, cop, ty, left, right, 0, 0);
+  be::op1(u, OP_ZEXT, T_I64, result, type_bits(ty), 0)
+}
+
 fn apply_bin_val(lo: Lowerer, op: i64, lv: i64, rv: i64, ty: CType) -> i64 {
   let u = lo.u;
   if op == BIN_COMPLEX { return make_complex(lo, real_type(ty), lv, rv); }
@@ -5446,17 +5518,19 @@ fn apply_bin_val(lo: Lowerer, op: i64, lv: i64, rv: i64, ty: CType) -> i64 {
   let is_u = is_unsigned_int(integer_storage(lo.env, ty));
   let bits = type_size(lo.env, ty) * 8;
   let cop = match op {
-    3 => OP_OR
-    4 => OP_XOR
-    5 => OP_AND
     12 => OP_SHL
     13 => if is_u { OP_LSHR } else { OP_ASHR }
-    14 => OP_ADD
-    15 => OP_SUB
-    16 => OP_MUL
     17 => if is_u { OP_UDIV } else { OP_SDIV }
-    _ => if is_u { OP_UREM } else { OP_SREM }
+    18 => if is_u { OP_UREM } else { OP_SREM }
+    _ => low_operation(op)
   };
+  // C has already promoted byte and halfword operands. Use the actual
+  // expression type here, and retain the ordered x86 division below.
+  let ordered = lo.env.is_x64 and (op == BIN_DIV or op == BIN_MOD) and (bits == 32 or bits == 64)
+      and not be::nonzero_constant?(u, rv);
+  if lo.opt >= 2 and bits == 32 and is_u and not ordered {
+    return unsigned_binary(u, cop, T_I32, lv, rv);
+  }
   let rhs_v = if (op == BIN_SHL or op == BIN_SHR) and bits == 32 {
     be::op2(u, OP_AND, T_I64, rv, be::iconst(u, 31), 0, 0)
   } else { rv };
@@ -5464,8 +5538,7 @@ fn apply_bin_val(lo: Lowerer, op: i64, lv: i64, rv: i64, ty: CType) -> i64 {
   // zero divisors. Use the x86 instruction for dynamic C divisions and
   // keep it ordered so it cannot execute on a skipped branch. Retain
   // the normal constant divisor optimizations for known nonzero divisors.
-  let res = if lo.env.is_x64 and (op == BIN_DIV or op == BIN_MOD) and (bits == 32 or bits == 64)
-      and not be::nonzero_constant?(u, rhs_v) {
+  let res = if ordered {
     let mode = (if is_u { 1 } else { 0 }) | (if op == BIN_MOD { 2 } else { 0 }) | (if bits == 32 { 4 } else { 0 });
     be::op2(u, OP_XDIV, cty, lv, rhs_v, mode, 0)
   } else if no_overflow(lo, op, ty) { return be::op2(u, cop, cty, lv, rhs_v, 32, 0);
@@ -5806,7 +5879,7 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType, p
   let old_fn = lo.cur_fn;
   let old_slots = lo.local_slots;
   let old_vla = lo.local_is_vla;
-  let old_wide = lo.local_is_wide;
+  let old_integer = lo.local_integer;
   let old_brk = lo.break_stack;
   let old_cnt = lo.cont_stack;
   let old_brk_vla = lo.break_vla;
@@ -5823,25 +5896,23 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType, p
   lo.cur_fn = f;
   lo.local_slots = List[i64]();
   lo.local_is_vla = List[bool]();
-  lo.local_is_wide = List[bool]();
+  lo.local_integer = List[i64]();
   let found = if lo.opt >= 2 { local_tables(lo.env, f) } else { Map[i64, List[InitItem]]() };
   for lv in f.locals {
     if lv.is_param and aggregate_storage(lv.ty) {
       lo.local_slots.push(arg_vals[lv.param_idx]);
       lo.local_is_vla.push(false);
-      lo.local_is_wide.push(false);
+      lo.local_integer.push(T_VOID);
     } else if unused_array(lv) {
       lo.local_slots.push(-1);
       lo.local_is_vla.push(false);
-      lo.local_is_wide.push(false);
+      lo.local_integer.push(T_VOID);
     } else if found.has?(lv.id) {
       lo.local_slots.push(table_slot(lo, f, lv, found));
       lo.local_is_vla.push(false);
-      lo.local_is_wide.push(false);
-    } else if can_widen_local(lo.env, lv, taken[lv.id]) {
-      lo.local_slots.push(be::alloca(u, 8, 8));
-      lo.local_is_vla.push(false);
-      lo.local_is_wide.push(true);
+      lo.local_integer.push(T_VOID);
+    } else if has_integer_home(lv, taken[lv.id]) {
+      allocate_integer(lo, lv);
     } else {
       let sz = type_size(lo.env, lv.ty);
       let al = if lv.align < 1 { 1 } else { lv.align };
@@ -5860,14 +5931,14 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType, p
         lo.local_slots.push(be::alloca(u, if sz < 1 { 1 } else { sz }, al));
       }
       lo.local_is_vla.push(false);
-      lo.local_is_wide.push(false);
+      lo.local_integer.push(T_VOID);
     }
   }
   for i in 0..len(f.params) {
     let p = f.params[i];
     if aggregate_storage(p.ty) { continue; }
-    if lo.local_is_wide[p.id] {
-      be::store_mem(u, lo.local_slots[p.id], arg_vals[i], 0, 8, false);
+    if lo.local_integer[p.id] != T_VOID {
+      integer_write(lo, p.id, arg_vals[i]);
     } else {
       store_scalar(lo, lo.local_slots[p.id], p.ty, arg_vals[i]);
     }
@@ -5935,7 +6006,7 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType, p
   lo.float_facts = old_facts;
   lo.local_slots = old_slots;
   lo.local_is_vla = old_vla;
-  lo.local_is_wide = old_wide;
+  lo.local_integer = old_integer;
   lo.break_stack = old_brk;
   lo.cont_stack = old_cnt;
   lo.break_vla = old_brk_vla;
@@ -6390,6 +6461,14 @@ record Update {
 // Only the atomic builtins have a NAND update.
 const UPDATE_NAND: i64 = -2;
 
+// The two operands of a shift are promoted independently. A legal C
+// count fits in a CIR word even if the source is 128 bits wide.
+fn update_rhs(lo: Lowerer, op: i64, value: i64, from: CType, to: CType) -> i64 {
+  if op != BIN_SHL and op != BIN_SHR { return cast_val(lo, value, from, to); }
+  if cir_ty_of(from) == T_I128 { return be::op1(lo.u, OP_LO, T_I64, value, 0, 0); }
+  value
+}
+
 // The value stored by the update `up` to an object of type `lhs_ty` holding `cur`.
 fn updated_value(lo: Lowerer, up: Update, cur: i64, lhs_ty: CType) -> i64 {
   let u = lo.u;
@@ -6453,7 +6532,7 @@ fn updated_value(lo: Lowerer, up: Update, cur: i64, lhs_ty: CType) -> i64 {
     let off = scaled_offset(lo, up.rhs, pointee_of(op_ty));
     be::op2(u, if op == BIN_ADD { OP_ADD } else { OP_SUB }, T_I64, cur_cast, off, 0, 0)
   } else {
-    let r_cast = if op == BIN_SHL or op == BIN_SHR { up.rhs } else { cast_val(lo, up.rhs, up.rhs_ty, op_ty) };
+    let r_cast = update_rhs(lo, op, up.rhs, up.rhs_ty, op_ty);
     apply_bin_val(lo, op, cur_cast, r_cast, op_ty)
   };
   cast_val(lo, res_op, op_ty, ty)

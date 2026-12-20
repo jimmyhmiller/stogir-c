@@ -1777,6 +1777,23 @@ def test_unsigned_division():
     return True, "PASS constant unsigned quotient and remainder share one multiply"
 
 
+def test_integer_widths():
+    """Keep unsigned accumulators narrow across edges and eliminate their loops."""
+    src = os.path.join(TESTS_DIR, "187_integer_widths.c")
+    with tempfile.TemporaryDirectory() as td:
+        cmd = [STOGIR_CC, "-O2", "-c", src, "-o", os.path.join(td, "widths.o")]
+        for bits in (8, 16, 32):
+            name = f"accumulate{bits}"
+            result = subprocess.run(cmd, env=dict(ENV, DECLARATIVE_SHOW="cir:" + name),
+                                    capture_output=True, text=True, timeout=30)
+            body = result.stdout
+            if (result.returncode or f"fn @{name}(" not in body
+                    or not re.search(rf"^b[0-9]+\(.*: i{bits}\):", body, re.MULTILINE)
+                    or f"[bits={bits}]" not in body):
+                return False, f"FAIL expected i{bits} loop parameter in {name}\n{body}{result.stderr}"
+    return True, "PASS typed CIR loop parameters for unsigned accumulators"
+
+
 def test_narrow_arithmetic():
     if sys.platform != "linux" or platform.machine() != "x86_64":
         return True, "SKIP narrow arithmetic (requires Linux x86-64)"
@@ -2467,6 +2484,9 @@ def test_o3_controls():
                 (("-O2",), True),
                 (("-O3",), False),
                 (("-O3", "-fno-optimize-sibling-calls"), True))),
+            ("187_integer_widths.c", "accumulate8", (), "LOOP", ((("-O2",), False),)),
+            ("187_integer_widths.c", "accumulate16", (), "LOOP", ((("-O2",), False),)),
+            ("187_integer_widths.c", "accumulate32", (), "LOOP", ((("-O2",), False),)),
             ("171_reading_calls.c", "once", (), "LOOP", ((("-O2",), False),)),
             ("171_reading_calls.c", "each", (), "LOOP", ((("-O2",), True),)),
             *vectors,
@@ -2714,7 +2734,7 @@ def main():
             test_x64_elf_cross, test_ifunc, test_elf_tls, test_segments, test_qualified_members, test_inlining, test_loop_flags,
             test_gnu_functions, test_i386, test_i386_hosted,
             test_sse, test_object_limits, test_zero_storage, test_flexible_sizes, test_unsigned_streams,
-            test_unsigned_division, test_narrow_arithmetic, test_rotates, test_membership,
+            test_unsigned_division, test_integer_widths, test_narrow_arithmetic, test_rotates, test_membership,
             test_x86_kernel_flags, test_kernel_masks, test_kernel_index, test_kernel_branches,
             test_trace_pc, test_fortify, test_stdin_deps, test_make_deps, test_debug_info, test_fenv, test_fp_contract, test_immediates, test_o3_controls,
             test_table_crc, test_common, test_external_names, test_constexpr, test_errors,
