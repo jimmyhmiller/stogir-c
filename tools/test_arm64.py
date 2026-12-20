@@ -209,8 +209,14 @@ def main():
                     for flags in ([], ["-mgeneral-regs-only"], ["-fno-vectorize"]):
                         run(*cc, opt, *flags, "-c", TESTS / "78_byte_loads.c", "-o", "bytes.o")
                         code = run("aarch64-linux-gnu-objdump", "--disassemble=sum", "bytes.o")
-                        if ("zip1" in code) != (not flags):
-                            raise RuntimeError(f"wrong SIMD selection for word sum with {flags}\n{code}")
+                        # Widen adjacent unsigned words while accumulating,
+                        # then reduce the two 64-bit lanes to a scalar.
+                        if flags:
+                            if re.search(r"\b(?:v\d+\.|q\d+\b)", code):
+                                raise RuntimeError(f"vectorized word sum with {flags}\n{code}")
+                        elif (not re.search(r"\buadalp\s+v\d+\.2d,\s*v\d+\.4s", code)
+                              or not re.search(r"\baddp\s+d\d+,\s*v\d+\.2d", code)):
+                            raise RuntimeError(f"missing unsigned widening reduction\n{code}")
                     run(*cc, opt, TESTS / "gnu/disabled.c", "-o", "disabled")
                     run(*runner, "./disabled")
                     for name in ("add32", "sub32", "mul32"):
