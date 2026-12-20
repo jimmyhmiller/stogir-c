@@ -2484,6 +2484,13 @@ def test_o3_controls():
                 (("-O2",), True),
                 (("-O3",), False),
                 (("-O3", "-fno-optimize-sibling-calls"), True))),
+            # A restrict promise allows forwarding through a write based on
+            # another pointer. Check both argument orders and ABI mappings.
+            *(("188_restrict_parameters.c", name, target, "LOAD", ((("-O2",), retained),))
+              for target in (cross, x64)
+              for name, retained in (("first", False), ("second", False), ("hidden", False),
+                                     ("plain", True), ("unrelated", True), ("qualified", True),
+                                     ("escaped", True))),
             ("187_integer_widths.c", "accumulate8", (), "LOOP", ((("-O2",), False),)),
             ("187_integer_widths.c", "accumulate16", (), "LOOP", ((("-O2",), False),)),
             ("187_integer_widths.c", "accumulate32", (), "LOOP", ((("-O2",), False),)),

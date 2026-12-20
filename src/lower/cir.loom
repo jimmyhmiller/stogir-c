@@ -1395,6 +1395,14 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
       AbiInt(bytes, signed) => {
         let fl = if bytes < 8 { be::arg_flags_size(bytes, signed) } else { 0 };
         let v = be::arg(u, T_I64, false, fl);
+        // Only the pointer object declared by this definition has the
+        // function's invocation as its restrict scope. The backend maps
+        // the actual ABI argument and checks escapes after promotion.
+        if is_ptr_ty(pv.ty) and is_restrict_ty(pv.ty) and not is_volatile_ty(pv.ty)
+            and not is_atomic_object_ty(pv.ty) and not taken[pv.id] and not lo.written[pv.id]
+            and f.apply_id < 0 {
+          be::sole_argument(u, fsym, v);
+        }
         if lo.local_integer[pv.id] == T_I64 {
           store_home(lo, slot, extend_int_val(lo, v, pv.ty), 0, 8);
         } else if lo.local_integer[pv.id] != T_VOID {

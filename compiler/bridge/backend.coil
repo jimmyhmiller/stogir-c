@@ -511,6 +511,11 @@
 (defn arg [(h i64) (ty i64) (sret bool) (flags i64)] (-> i64)
   (cast i64 (cir/arg-flagged! (.func (get-unit h)) ty sret (cast u32 flags))))
 
+(defn sole-argument [(h i64) (sym i64) (v i64)] (-> void)
+  (let [u (get-unit h)]
+    (when (adding? u)
+      (nb/module-sole-argument! (.module u) (cast u32 sym) (.func u) (cast u32 v)))))
+
 (defn arg-flags-byval [(size i64) (align i64)] (-> i64)
   (cast i64 (cir/af-byval size align)))
 
