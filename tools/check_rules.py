@@ -73,11 +73,14 @@ def train(folder):
     result = command(flags)
     assert "edge counts 90000 30000" in result.stderr, result.stderr
     assert "rule very-hot-inline" in result.stderr
+    assert "guarded plus (90000) and times (30000) of 120000, indirect fallback" in result.stderr
+    assert "rule hot-inline in apply" in result.stderr
     assert "__stogir_record_v1" not in command(["nm", exe]).stdout
     assert command([exe]).stdout == expected
     assert command([exe, "unseen"]).stdout == unseen
     result = command([*flags, f"-fprofile-use={second}"])
     assert "edge counts 180000 60000" in result.stderr
+    assert "guarded plus (180000) and times (60000) of 240000" in result.stderr
     assert command([exe]).stdout == expected
     command([*flags, "-fprofile-generate"], error="train an executable")
     command([CC, "-O2", f"-fprofile-use={first}", TESTS / "inline.c", "-o", exe], error="stale or missing")
@@ -92,6 +95,50 @@ def train(folder):
     assert "rule hot-inline" in result.stderr
     assert command([exe]).stdout == expected
 
+    custom.write_text('rule a match indirect-call when profile.first == "plus" => promote(1)\n')
+    result = command([*flags, "-fno-standard-pgo", f"-frules={custom}"])
+    assert "standard-pgo" not in result.stderr and "guarded plus (90000) of 120000" in result.stderr
+    assert command([exe]).stdout == expected
+    assert command([exe, "unseen"]).stdout == unseen
+
+    # Increase the denominator with a target from another unit.
+    entry = next(r for r in rows if r[3] == 2)
+    missing = " ".join(map(str, [*entry[:4], 0, 150000]))
+    second.write_text(f"stogir-profile 1\n{missing}\nend 1\n")
+    result = command([*flags, f"-fprofile-use={second}"])
+    assert "indirect fallback" not in result.stderr
+    assert command([exe]).stdout == expected
+
+
+def guards(folder):
+    source = TESTS / "guards.c"
+    rule = folder / "guards.rules"
+    exe = folder / "guards"
+    command(["cc", "-O2", source, "-o", exe])
+    expected = command([exe]).stdout
+    options = [CC, "-O2", f"-frules={rule}", "-fexplain-rules", source, "-o", exe]
+    base = ('rule normal match call when callee.name == "adjust" => specialize(1, 0)\n'
+            'rule fast match indirect-call when caller.name == "fold" => promote("advance")\n'
+            'rule inline match call when callee.name == "adjust" or callee.name == "advance"'
+            ' => inline-budget(200)\n')
+    rule.write_text(base)
+    result = command(options)
+    assert "guarded argument 1 == 0, original fallback" in result.stderr, result.stderr
+    assert "guarded advance, indirect fallback" in result.stderr, result.stderr
+    assert command([exe]).stdout == expected  # Includes side-effect and multi-result checks.
+    rule.write_text(base + 'rule fit match module => growth-limit(1)\n')
+    result = command(options)
+    assert "caller growth limit" in result.stderr and "fallback" not in result.stderr
+    assert command([exe]).stdout == expected
+    rule.write_text(base.replace("advance", "adjust").replace("specialize(1", "specialize(5"))
+    result = command(options)
+    assert "incompatible target" in result.stderr and "argument out of range" in result.stderr
+    assert command([exe]).stdout == expected
+    rule.write_text('rule absent match indirect-call => promote(1)\n')
+    result = command(options)
+    assert "insufficient measured local targets" in result.stderr
+    assert command([exe]).stdout == expected
+
 
 def tail_calls(folder):
     source = TESTS / "tail.c"
@@ -102,7 +149,10 @@ def tail_calls(folder):
     rows = [list(map(int, line.split())) for line in path.read_text().splitlines()[1:-1]]
     assert [r[-1] for r in rows if r[3] == 2] == [117], rows
     assert any(r[3] == 1 and r[-1] == 233 for r in rows), rows
-    command([CC, "-O2", f"-fprofile-use={path}", source, "-o", exe])
+    rule = folder / "tail.rules"
+    rule.write_text('rule fast match indirect-call => promote("inc")\n')
+    result = command([CC, "-O2", f"-fprofile-use={path}", f"-frules={rule}", "-fexplain-rules", source, "-o", exe])
+    assert "guarded inc (117) of 117" in result.stderr, result.stderr
     command([exe])
 
 
@@ -113,6 +163,7 @@ def check():
         inline(Path(tmp))
         train(Path(tmp))
         tail_calls(Path(tmp))
+        guards(Path(tmp))
 
 
 if __name__ == "__main__":
