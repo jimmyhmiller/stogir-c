@@ -189,6 +189,24 @@ test Clang gets wrong carries a `// clang-wrong:` line saying why, and is
 compared with the `.expected` file beside it instead; `// link-linux:` names the
 libraries a test needs on Linux.
 
+To check the C producer against Stogir's other output targets, build the
+release compiler and the sibling CIR command, then run
+
+```sh
+./tools/build.sh --release
+(cd ../coil-stogir-declarative && mkdir -p out && coil build adapter/cir-cli.coil --release -O1 -o out/cir)
+python3 tools/check_outputs.py
+```
+
+The test trains a C program, round-trips its measured branch counts
+through both CIR syntaxes and checks return values and memory writes at
+O0 through O3. It runs native and LLVM objects on the host, then runs
+standalone and linked Wasm32 and Wasm64 modules in Node. The example
+uses fixed-width words for addresses and requires no target C library in
+Wasm. Use Clang, matching LLVM 21 or newer `opt` and `llc`, `wasm-ld`,
+`wasm-tools` and Node 24 or newer. Set `STOGIR_CC` and `CIR` to test
+specific compiler and CIR command paths.
+
 On x86-64 Linux, run `python3 tools/check_memory.py` with Valgrind installed
 to check the compiler for invalid memory accesses and definite leaks during
 preprocessing, code generation and multi-file builds. Set `STOGIR_CC` to
