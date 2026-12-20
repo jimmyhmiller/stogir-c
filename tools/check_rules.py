@@ -70,7 +70,8 @@ def train(folder):
     rows = [list(map(int, line.split())) for line in lines[1:-1]]
     assert sorted(r[-1] for r in rows if r[3] == 2) == [30000, 90000], rows
     flags = [CC, "-O2", "-pthread", f"-fprofile-use={first}", "-fexplain-rules", source, "-o", exe]
-    result = command(flags)
+    result = command(flags, env=dict(ENV, DECLARATIVE_SHOW="choose"))
+    assert "taken=768 misses=-1" in result.stdout, result.stdout
     assert "edge counts 90000 30000" in result.stderr, result.stderr
     assert "rule very-hot-inline" in result.stderr
     assert "guarded plus (90000) and times (30000) of 120000, indirect fallback" in result.stderr
@@ -156,6 +157,40 @@ def tail_calls(folder):
     command([exe])
 
 
+def memory(folder):
+    rules = folder / "memory.rules"
+    rules.write_text("rule shortcuts match builtin => expand()\n")
+    driver = folder / "driver.o"
+    source = TESTS / "memory.c"
+    obj = folder / "memory.o"
+    exe = folder / "memory"
+    profile = folder / "memory.prof"
+    command(["cc", "-O2", "-fno-builtin", "-c", TESTS / "memory_check.c", "-o", driver])
+    flags = [CC, "-O2", "-fexplain-rules", "-c", source, "-o", obj]
+
+    def verify(trace):
+        for caller in ["run_copy", "run_move", "run_set", "run_cmp", "run_span", "discard_copy"]:
+            assert any(f"in {caller} " in line and "expanded with original fallback" in line
+                       for line in trace.splitlines()), trace
+        command(["cc", driver, obj, "-o", exe])
+        assert command([exe]).stdout == "ok\n"
+
+    verify(command([*flags, f"-frules={rules}"]).stderr)
+    command([CC, "-O2", f"-fprofile-generate={profile}", source, driver, "-o", exe])
+    command([exe, "train"])
+    verify(command([*flags, f"-fprofile-use={profile}"]).stderr)
+    for opt in ["-fno-builtin", "-ffreestanding"]:
+        result = command([*flags, opt, f"-frules={rules}"])
+        assert "expanded" not in result.stderr, result.stderr
+    result = command([*flags, "-fno-builtin-memcpy", f"-frules={rules}"])
+    assert "memcpy: expanded" not in result.stderr and "memmove: expanded" in result.stderr
+    result = command([CC, "-O2", "-fexplain-rules", f"-frules={rules}",
+                      "-c", TESTS / "contracts.c", "-o", obj])
+    assert "expanded" not in result.stderr, result.stderr
+    assert "no certified library contract" in result.stderr
+    assert "__memcpy_chk" in command(["nm", obj]).stdout
+
+
 def check():
     if not __debug__:
         raise RuntimeError("tests require Python assertions")
@@ -164,6 +199,7 @@ def check():
         train(Path(tmp))
         tail_calls(Path(tmp))
         guards(Path(tmp))
+        memory(Path(tmp))
 
 
 if __name__ == "__main__":

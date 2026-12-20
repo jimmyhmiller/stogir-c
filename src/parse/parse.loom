@@ -6247,6 +6247,7 @@ fn external_spelling(p: Parser, name: Text, label: Text, storage: i64) -> Text {
   // An explicit assembler label takes precedence and remains in effect
   // when a later declaration or definition does not repeat it.
   if label != "" {
+    if p.env.rules != 0 and label != name { p.env.renamed_symbols.put(label, true); }
     if let None = p.external_names { p.external_names = Some(Map[Text, Text]()); }
     if let Some(names) = p.external_names { names.put(name, label); }
     return label;
@@ -6256,7 +6257,10 @@ fn external_spelling(p: Parser, name: Text, label: Text, storage: i64) -> Text {
       if let Some(SymVar(_, prior, true, _, _, _)) = p.scopes[0].syms.find(name) {
         return prior;
       }
-      if storage != SC_STATIC { return renamed; }
+      if storage != SC_STATIC {
+        if p.env.rules != 0 and renamed != name { p.env.renamed_symbols.put(renamed, true); }
+        return renamed;
+      }
     }
   }
   name
