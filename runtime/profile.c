@@ -217,3 +217,31 @@ void __stogir_record_v1(const Descriptor *d, uint64_t site, uint64_t kind, uintp
     busy = 0;
     errno = saved_errno;
 }
+
+/* The linker concatenates an aligned pointer per instrumented object.
+ * Mark even an entirely idle unit. Address lookup is still unit-local.
+ * A null anchor keeps the boundary symbols defined for a link in which
+ * all training objects were discarded. */
+#ifdef __APPLE__
+#define UNIT_SECTION "__DATA,__stogir_prf"
+extern const Descriptor *units_begin[] __asm("section$start$__DATA$__stogir_prf");
+extern const Descriptor *units_end[] __asm("section$end$__DATA$__stogir_prf");
+#else
+#define UNIT_SECTION "stogir_prf"
+extern const Descriptor *units_begin[] __asm("__start_stogir_prf");
+extern const Descriptor *units_end[] __asm("__stop_stogir_prf");
+#endif
+__attribute__((used, section(UNIT_SECTION), aligned(8)))
+static const Descriptor *anchor = NULL;
+
+__attribute__((constructor))
+static void register_units(void) {
+    int found = 0;
+    for (const Descriptor **it = units_begin; it != units_end; ++it) {
+        const Descriptor *d = *it;
+        if (!d) continue;
+        __stogir_record_v1(d, 0, 0, 0);
+        found = 1;
+    }
+    if (!found) fail("no instrumented translation units were linked");
+}

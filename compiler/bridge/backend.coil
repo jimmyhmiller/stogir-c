@@ -409,7 +409,14 @@
 (defn finish-profile [(h i64)] (-> void)
   (let [u (get-unit h)]
     (when (app/recording? (.plan u))
-      (profile/descriptor! (.ta u) (.training (.plan u)) (.added u) (loom/heap))))
+      (let [a (.ta u) training (.training (.plan u))]
+        (profile/descriptor! a training (.added u) (loom/heap))
+        ; Keep one aligned pointer per linked unit. Even a file with no
+        ; executed sites must be distinguishable from stale profile data.
+        (push! (mut (.sects a)) (asm/mk-section "__DATA" "__stogir_prf" 3 (: 0x10000000 u32)))
+        (buf/emit64! (asm/sect-buf a asm/SEC-COUNT) 0)
+        (asm/sym-add-def! a profile/REGISTRY asm/SEC-COUNT 0 8 0)
+        (asm/reloc! a asm/SEC-COUNT 0 (.descriptor training) asm/R-ABS64 0))))
   0)
 
 ;; How much the module puts in place of calls for its size alone: functions of

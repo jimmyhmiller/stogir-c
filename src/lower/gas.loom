@@ -388,13 +388,14 @@ fn render(u: i64, tu: TransUnit, a: Assembly) -> Text {
     let section = if custom != "" { custom }
       else if local { if sec == 5 { ".tbss" } else { ".tdata" } }
       else if sec == 0 { ".text" } else if sec == 5 { ".bss" }
-      else if sec == 4 { ".data.rel.ro" } else if ro { ".rodata" } else { ".data" };
+      else if sec == 6 { "stogir_prf" } else if sec == 4 { ".data.rel.ro" } else if ro { ".rodata" } else { ".data" };
     let flags = if local { "awT" } else if sec == 0 { "ax" } else if section == ".bss" or sec == 4 { "aw" } else if ro { "a" } else { "aw" };
     let bss = section == ".tbss" or section == ".bss" or (len(section) >= 5 and loom::slice_text(section, 0, 5) == ".bss.");
     let note = len(section) >= 6 and loom::slice_text(section, 0, 6) == ".note.";
     let kind = if bss { "nobits" } else if note { "note" } else { "progbits" };
     var align = match aligns.find(name) { Some(n) => if n > 0 { n } else { 1 }, None => 16 };
     if sec == 0 { align = function_alignment(tu, name, align); }
+    if sec == 6 { align = 8; }
     loom::add_text(b, ".section {section},\"{flags}\",@{kind}\n.balign {align}\n");
     if sec == 0 { loom::add_text(b, patch_entry(tu, name, true)); }
     loom::add_text(b, ".type {name}, @{ty}\n{name}:\n");

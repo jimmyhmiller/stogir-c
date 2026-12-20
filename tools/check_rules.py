@@ -191,6 +191,46 @@ def memory(folder):
     assert "__memcpy_chk" in command(["nm", obj]).stdout
 
 
+def multi_unit(folder):
+    # Register the identities of linked objects even when they have no
+    # sites, only unexecuted sites, or only data.
+    source = folder / "entry.c"
+    idle = folder / "idle.c"
+    data = folder / "data.c"
+    source.write_text("int main(void) { return 0; }\n")
+    idle.write_text("int idle(int x) { if (x) return 37; return 0; }\n")
+    data.write_text("int numbers[64];\n")
+    exe = folder / "idle"
+    profile = folder / "multi.prof"
+    flags = [CC, "-O2", source, idle, data, "-o", exe]
+    command([*flags, f"-fprofile-generate={profile}"])
+    command([exe])
+    lines = profile.read_text().splitlines()
+    assert lines[-1] == "end 3" and len({row.split()[0] for row in lines[1:-1]}) == 3, lines
+    assert all(row.endswith(" 0 0 0 0 1") for row in lines[1:-1])
+    command([*flags, f"-fprofile-use={profile}"])
+    command([exe])
+    assert "__stogir_unit_v1" not in command(["nm", exe]).stdout
+    idle.write_text("int idle(int x) { if (x) return 39; return 0; }\n")
+    command([*flags, f"-fprofile-use={profile}"], error="stale or missing")
+
+    # A callback outside the calling unit contributes to the denominator
+    # without becoming a guessed local target. Both objects use one file.
+    source.write_text("extern int dispatch(int), inc(int);\n"
+                      "int main(void) { int n = 0; for (int i = 0; i < 12000; ++i) n += dispatch(i);"
+                      "return n != 72006000; }\nint inc(int i) { return i + 1; }\n")
+    idle.write_text("extern int inc(int);\nstatic int (*volatile op)(int) = inc;\n"
+                    "int dispatch(int n) { return op(n); }\n")
+    flags = [CC, "-O2", source, idle, "-o", exe]
+    command([*flags, f"-fprofile-generate={profile}"])
+    command([exe])
+    records = [list(map(int, row.split())) for row in profile.read_text().splitlines()[1:-1]]
+    assert [row[4:] for row in records if row[3] == 2] == [[0, 12000]], records
+    result = command([*flags, f"-fprofile-use={profile}", "-fexplain-rules"])
+    assert "indirect fallback" not in result.stderr
+    command([exe])
+
+
 def check():
     if not __debug__:
         raise RuntimeError("tests require Python assertions")
@@ -200,6 +240,7 @@ def check():
         tail_calls(Path(tmp))
         guards(Path(tmp))
         memory(Path(tmp))
+        multi_unit(Path(tmp))
 
 
 if __name__ == "__main__":
