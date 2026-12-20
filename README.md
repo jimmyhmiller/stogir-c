@@ -1,6 +1,6 @@
 # stogir-c
 
-A standalone C11/C17 compiler with GNU extensions, targeting [`coil-stogir-declarative`](../coil-stogir-declarative) (`-O0/-O1` direct CIR lowering and `-O2/-O3` optimizing Sea-of-Nodes codegen on arm64 macOS, arm64 Linux and x86-64 Linux). Linux x86 also has an ILP32 emitter for `-m32` and `-m16`.
+A standalone C11/C17 compiler with GNU extensions, targeting [`coil-stogir-declarative`](https://github.com/jimmyhmiller/coil-stogir-declarative) (`-O0/-O1` direct CIR lowering and `-O2/-O3` optimizing Sea-of-Nodes codegen on arm64 macOS, arm64 Linux and x86-64 Linux). Linux x86 also has an ILP32 emitter for `-m32` and `-m16`.
 
 See [Building and testing Linux](LINUX.md) for kernel configurations, QEMU smoke tests, limitations, and reproducible comparisons with Clang.
 
@@ -214,7 +214,7 @@ check a different build.
 
 ## Application optimization rules and PGO
 
-The installed compiler reads `-frules=FILE` on each invocation. Use `-O2`, `-O3`, `-Os` or `-Oz` with the native 64-bit backend. The [language guide](../coil-stogir-declarative/APPLICATION_RULES.md) covers facts, precedence, limits, branch weights, safety and the training format.
+The installed compiler reads `-frules=FILE` on each invocation. Use `-O2`, `-O3`, `-Os` or `-Oz` with the native 64-bit backend. The [language guide](https://github.com/jimmyhmiller/coil-stogir-declarative/blob/main/APPLICATION_RULES.md) covers facts, precedence, limits, branch weights, safety and the training format.
 
 Try this from the repository root after building the compiler. The example works without a profile.
 
@@ -277,20 +277,25 @@ PATH="$tcl/bin:$PATH" "$src/configure" CC=clang --enable-rtree --with-tcl="$tcl/
 make -f Makefile -f "$stogir/tools/sqlite_rules.mk" check-stogir-rules
 ```
 
-The extra makefile first tests the [SQLite index rules](../coil-stogir-declarative/policies/sqlite-index.rules) with an application-defined reverse ordering. The `check-stogir-index` target runs that check alone. It requires no profile.
+The extra makefile first tests the [SQLite index rules](https://github.com/jimmyhmiller/coil-stogir-declarative/blob/main/policies/sqlite-index.rules) with an application-defined reverse ordering. The `check-stogir-index` target runs that check alone. It requires no profile.
 
 The second check uses SQLite's test defines. It compiles the engine with Stogir and the Tcl support with the host compiler. It trains on five test scripts, merges the files at compilation and runs SQLite's `quick` permutation with its isolated test runner. The console summary, `testrunner.log` and `stogir-decisions.log` cover correctness and policy use. These test-only profiles and executables are separate from the speedtest1 experiment.
 
 ## Verification
 
-On x86-64 Linux the current release build passed **120/120** checks in
-`tools/test.py`, including hosted i386 tests, packed loop code generation,
-kernel relocations and the DWARF/GDB checks. `tools/test_arm64.py` also
-passed under QEMU. The [Linux guide](LINUX.md) lists builds completed at
-different points in development. The older results below are specific to
-their stated systems and revisions.
+Run `python3 tools/test.py` after building. It compares the C programs
+against Clang at O0, O2 and O3 and checks two-way Clang interoperability,
+multi-file linking, real system headers and generated code. The summary
+counts passed, skipped and failed checks separately. For example, run on
+x86-64 Linux to exercise hosted i386 programs, kernel relocations and
+the DWARF/GDB checks that a Mac skips.
 
-- **Differential C11/C17 test suite** (`python3 tools/test.py`, diffed against Clang at `-O0` and `-O2`): **29/29 passing** on macOS and on x86-64 Linux, including bidirectional Clang↔`stogir-cc` C ABI cross-linking, multi-TU linking, real macOS SDK headers, and x86-64 ELF64 object verification.
+Run `python3 tools/test_arm64.py` on Linux with the AArch64 GNU toolchain
+and QEMU to check cross-compiled programs. The [Linux guide](LINUX.md)
+covers system requirements and kernel builds.
+
+The following results are specific to the systems and revisions tested.
+
 - **UB-free differential C11 fuzzer** (`python3 tools/fuzz.py`, diffed against Apple Clang 21 + UBSan at `-O0` and `-O2`): **3,000/3,000 seeds passing** (9,000 compiles + executions, 0 compiler failures, 0 UBSan issues), covering register spills, 6 KB stack frames, odd-sized/HFA structs, 64-bit word-crossing bitfields, `_Bool`/FP casts, 64-bit switches, VLAs, `__int128`, atomics, `setjmp`/`longjmp`, computed gotos, statement expressions, and `-O2` loop/inlining edge cases.
 - **Native C suite** (`../coil-c/tests/c/native/*.c`): **17/17 passing** at `-O0` and `-O2`.
 - **Real-world C projects**:
