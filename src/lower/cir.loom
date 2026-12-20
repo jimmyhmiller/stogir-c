@@ -140,6 +140,7 @@ record Lowerer {
   in_inline: bool,
   inline_ret_slot: i64,
   inline_ret_blk: i64, // -1 when returning directly to the original caller
+  member_in: Map[i64, i64], // for the address of a member, how far into its object that is
 }
 
 // The number of a local whose address nobody takes, or -1.
@@ -309,6 +310,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
     in_inline: false,
     inline_ret_slot: -1,
     inline_ret_blk: -1,
+    member_in: Map[i64, i64](),
   };
 
   // Pre-intern only defined globals and live defined functions (externs intern lazily on actual use)
@@ -1239,6 +1241,7 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
   lo.in_inline = false;
   lo.inline_ret_slot = -1;
   lo.inline_ret_blk = -1;
+  lo.member_in = Map[i64, i64]();
 
   let bind = if f.is_static { 0 } else { 1 };
   let fsym = be::sym_intern(u, f.name, bind);
@@ -2922,8 +2925,8 @@ fn load_scalar(lo: Lowerer, addr: i64, ty: CType) -> i64 {
   let ut = unqual(ty);
   match ut {
     TyHalf(_) => load_fp_slot(u, T_F32, addr, 0, 2, vol)
-    TyFloat | TyFloat32 | TyDecimal(4) => be::load_kind(u, T_F32, addr, 0, 4, false, vol, access_kind(lo.env, ty))
-    TyDouble | TyFloat64 | TyFloat32x | TyLDouble | TyFloat64x | TyDecimal(8) => be::load_kind(u, T_F64, addr, 0, 8, false, vol, access_kind(lo.env, ty))
+    TyFloat | TyFloat32 | TyDecimal(4) => be::load_kind(u, T_F32, addr, 0, 4, false, vol, kept_at(lo, addr, ty))
+    TyDouble | TyFloat64 | TyFloat32x | TyLDouble | TyFloat64x | TyDecimal(8) => be::load_kind(u, T_F64, addr, 0, 8, false, vol, kept_at(lo, addr, ty))
     TyVector(_, n) if n > 16 => {
       let dst = be::alloca(u, n, n);
       be::op2(u, OP_MEMCPY, T_VOID, dst, addr, n, 0);
@@ -2935,8 +2938,20 @@ fn load_scalar(lo: Lowerer, addr: i64, ty: CType) -> i64 {
     _ => {
       let sz = type_size(lo.env, ut);
       let signed = is_integer(ut) and not is_unsigned_int(integer_storage(lo.env, ut));
-      be::load_kind(u, T_I64, addr, 0, sz, signed, vol, access_kind(lo.env, ty))
+      be::load_kind(u, T_I64, addr, 0, sz, signed, vol, kept_at(lo, addr, ty))
     }
+  }
+}
+
+// What the backend is told of what is kept at `addr`: its kind, and above its four bits how many
+// bytes of the same object lie before it, in fours, as far as that is known (a member, reached
+// through its record).
+fn kept_at(lo: Lowerer, addr: i64, ty: CType) -> i64 {
+  let kind = access_kind(lo.env, ty);
+  if not lo.env.strict_aliasing { return kind; }
+  match lo.member_in.find(addr) {
+    Some(before) => kind + (if before >= 60 { 15 } else if before < 0 { 0 } else { before / 4 }) * 16
+    None => kind
   }
 }
 
@@ -2981,17 +2996,17 @@ fn store_scalar(lo: Lowerer, addr: i64, ty: CType, value: i64) -> i64 {
   match ut {
     TyBool => {
       let b = be::op2(u, OP_ICMP, T_I64, value, be::iconst(u, 0), P_NE, 0);
-      be::store_kind(u, addr, b, 0, 1, vol, access_kind(lo.env, ty));
+      be::store_kind(u, addr, b, 0, 1, vol, kept_at(lo, addr, ty));
       b
     }
     TyHalf(_) => { store_fp_slot(u, addr, value, 0, 2, vol); value }
-    TyFloat | TyFloat32 | TyDecimal(4) => { be::store_kind(u, addr, value, 0, 4, vol, access_kind(lo.env, ty)); value }
-    TyDouble | TyFloat64 | TyFloat32x | TyLDouble | TyFloat64x | TyDecimal(8) => { be::store_kind(u, addr, value, 0, 8, vol, access_kind(lo.env, ty)); value }
+    TyFloat | TyFloat32 | TyDecimal(4) => { be::store_kind(u, addr, value, 0, 4, vol, kept_at(lo, addr, ty)); value }
+    TyDouble | TyFloat64 | TyFloat32x | TyLDouble | TyFloat64x | TyDecimal(8) => { be::store_kind(u, addr, value, 0, 8, vol, kept_at(lo, addr, ty)); value }
     TyVector(_, n) if n > 16 => { be::op2(u, OP_MEMCPY, T_VOID, addr, value, n, 0); value }
     TyVector(_, 16) | TyFloat128 | TyI128 | TyU128 => { be::store_mem(u, addr, value, 0, 16, vol); value }
     _ => {
       let sz = type_size(lo.env, ut);
-      be::store_kind(u, addr, value, 0, sz, vol, access_kind(lo.env, ty));
+      be::store_kind(u, addr, value, 0, sz, vol, kept_at(lo, addr, ty));
       value
     }
   }
@@ -3286,7 +3301,11 @@ fn lower_lval_addr(lo: Lowerer, e: Expr) -> i64 {
           _ => lower_lval_or_temp(lo, base)
         }
       };
-      if offset == 0 { baddr } else { be::addi(u, baddr, offset) }
+      if offset == 0 { return baddr; }
+      let addr = be::addi(u, baddr, offset);
+      let before = if is_arrow { 0 } else { match lo.member_in.find(baddr) { Some(b) => b, None => 0 } };
+      lo.member_in.put(addr, before + offset);
+      addr
     }
     EStr(bytes, esz, _, _) => {
       let sym = intern_bytes_const(lo, bytes, esz);
@@ -3896,7 +3915,8 @@ fn observe(lo: Lowerer, ty: i64, v: i64) -> i64 {
 }
 
 fn fp_convert(lo: Lowerer, op: i64, from: i64, to: i64, v: i64, bits: i64) -> i64 {
-  observe(lo, to, be::op1(lo.u, op, to, observe(lo, from, v), bits, 0))
+  // What an integer type has no value for has no meaning (C11 §6.3.1.4): the last says so.
+  observe(lo, to, be::op1(lo.u, op, to, observe(lo, from, v), bits, if bits != 0 { 1 } else { 0 }))
 }
 
 fn fp_math(lo: Lowerer, op: i64, ty: i64, x: i64, y: i64) -> i64 {

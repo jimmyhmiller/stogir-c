@@ -446,6 +446,7 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
   var no_pic = false;
   var pic_level = 0;
   var pie = false;
+  var links_shared = false;
   var dynamic_tls = false;
   var kernel_model = false;
   var no_sse = false;
@@ -968,6 +969,7 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
             or a == "-shared" or a == "-static" or a == "-pthread" or a == "-bundle"
             or a == "-dynamiclib" or a == "-rdynamic" or a == "-nostdlib" or a == "-nodefaultlibs" {
       link_flags.push(a);
+      if a == "-shared" { links_shared = true; }
       link_input.push(-1);
       i += 1;
     }
@@ -1409,7 +1411,10 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
       env.backend_inlines = opt > 0 and code_bits == 64;
       env.optimize_size = optimize_size;
       env.default_visibility = default_vis;
-      env.shared_object = (is_x64 or arm_linux) and code_bits == 64 and not (no_pic or pie or kernel_model);
+      // As GCC and Clang do on Linux: unless told otherwise, code is for an executable, whose own
+      // names nothing takes over.
+      env.shared_object = (is_x64 or arm_linux) and code_bits == 64 and (pic_level != 0 or links_shared)
+        and not (no_pic or pie or kernel_model);
       env.semantic_interposition = if interposition >= 0 { interposition == 1 }
         // As GCC does: only a shared ELF object, which has to be asked for,
         // may have a definition of its own replaced. Strong Mach-O
