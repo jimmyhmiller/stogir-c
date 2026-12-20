@@ -872,6 +872,33 @@ void medium(void) { char a[3200000]; take(a); }
                     return False, f"FAIL limits {target} {opt} ({r.returncode})\n{r.stderr[:500]}"
                 if not 0 < os.stat(obj).st_size < 1024 * 1024:
                     return False, f"FAIL limits {target} {opt} object size {os.stat(obj).st_size}"
+        # Each closing group can be followed by a different operator. Preserve
+        # its precedence and the innermost cast, compound or statement expression.
+        def grouped(inner, *tails):
+            return "(" * (depth + len(tails)) + inner + ")" * depth + "".join(t + ")" for t in tails)
+
+        call = grouped("inc", "(3)", " + 2 * 3", " == 10 ? 27 : 0")
+        assign = grouped("x", " = 5", ", x += 6", " * 2")
+        array = grouped("(int[]){3, 7}", "[1]", " - 3")
+        cast = grouped("(unsigned char)258", " << 1")
+        stmt = grouped("({ int y = 3; y + 1; })", " * 2")
+        with open(src, "w") as f:
+            f.write("int inc(int n) { return n + 1; }\nint main(void) { int x = 0;\n")
+            f.write(f"if ({call} != 27 || {assign} != 22 || x != 11) return 1;\n")
+            f.write(f"return {array} != 4 || {cast} != 4 || {stmt} != 8; }}\n")
+        exe = os.path.join(td, "groups")
+        for opt in ("-O0", "-O2"):
+            r = run_cmd([STOGIR_CC, opt, src, "-o", exe])
+            if r.returncode:
+                return False, f"FAIL nested operators {opt} ({r.returncode})\n{r.stderr[:500]}"
+            r = run_cmd([exe])
+            if r.returncode:
+                return False, f"FAIL nested operator results {opt} ({r.returncode})"
+        with open(src, "w") as f:
+            f.write("int get(void) { return " + "(" * depth + "1" + ")" * (depth - 1) + "; }\n")
+        r = run_cmd([STOGIR_CC, "-c", src, "-o", obj])
+        if r.returncode <= 0 or "expected ')'" not in r.stderr:
+            return False, f"FAIL unmatched group diagnostic ({r.returncode})\n{r.stderr[:500]}"
     return True, "PASS deep declarators, expressions, switch labels and large stack frames"
 
 

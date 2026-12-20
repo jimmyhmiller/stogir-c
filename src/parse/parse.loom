@@ -3283,7 +3283,11 @@ fn check_modifiable_lvalue(p: Parser, t: Token, e: Expr, what: Text) {
 // ============================================================================
 
 fn parse_expr(p: Parser) -> Expr {
-  var e = parse_assign_expr(p);
+  parse_comma_tail(p, parse_assign_expr(p))
+}
+
+fn parse_comma_tail(p: Parser, start: Expr) -> Expr {
+  var e = start;
   while eat(p, ",") {
     let ln = peek(p).line;
     let r = parse_assign_expr(p);
@@ -3316,7 +3320,10 @@ fn compound_assign_op(s: Text) -> i64 {
 }
 
 fn parse_assign_expr(p: Parser) -> Expr {
-  let lhs = parse_cond_expr(p);
+  parse_assign_tail(p, parse_cond_expr(p))
+}
+
+fn parse_assign_tail(p: Parser, lhs: Expr) -> Expr {
   let t = peek(p);
   if eat(p, "=") {
     check_modifiable_lvalue(p, t, lhs, "assign");
@@ -3349,7 +3356,10 @@ fn parse_assign_expr(p: Parser) -> Expr {
 }
 
 fn parse_cond_expr(p: Parser) -> Expr {
-  let c = parse_bin_expr(p, 1);
+  parse_cond_tail(p, parse_bin_expr(p, 1))
+}
+
+fn parse_cond_tail(p: Parser, c: Expr) -> Expr {
   if not eat(p, "?") { return c; }
   let ln = peek(p).line;
   // GNU extension: `a ?: b` (omitted middle expression)
@@ -3453,7 +3463,11 @@ fn cond_result_type(p: Parser, a: Expr, b: Expr) -> CType {
 
 // Precedence climbing driven by c11.cspec's binop_prec / binop_code
 fn parse_bin_expr(p: Parser, min_prec: i64) -> Expr {
-  var lhs = parse_cast_expr(p);
+  parse_bin_tail(p, parse_cast_expr(p), min_prec)
+}
+
+fn parse_bin_tail(p: Parser, start: Expr, min_prec: i64) -> Expr {
+  var lhs = start;
   loop {
     let t = peek(p);
     let prec = spec::binop_prec(t.text);
@@ -4239,6 +4253,31 @@ fn int_lit_type(env: TypeEnv, il: IntLit) -> CType {
   }
 }
 
+// The opening '(' has been consumed. In a run of '(' tokens only the
+// innermost can start a cast, compound literal or statement expression.
+// Leave it to the normal grammar. Each closed group is a primary in
+// the next expression, so resume at the postfix operators on the way out.
+fn parse_grouped_expr(p: Parser) -> Expr {
+  var depth = 1;
+  while is_tok(p, "(") and peek_at(p, 1).text == "(" {
+    adv(p);
+    depth += 1;
+  }
+  var e = parse_expr(p);
+  while depth > 0 and eat(p, ")") {
+    depth -= 1;
+    if depth > 0 and not is_tok(p, ")") {
+      e = parse_postfix_tail(p, e);
+      e = parse_bin_tail(p, e, 1);
+      e = parse_cond_tail(p, e);
+      e = parse_assign_tail(p, e);
+      e = parse_comma_tail(p, e);
+    }
+  }
+  if depth > 0 { expect(p, ")"); }
+  e
+}
+
 fn parse_primary_expr(p: Parser) -> Expr {
   let t = peek(p);
   match t.kind {
@@ -4327,9 +4366,7 @@ fn parse_primary_expr(p: Parser) -> Expr {
         if is_tok(p, "\{") {
           return parse_stmt_expr(p, t.line);
         }
-        let e = parse_expr(p);
-        expect(p, ")");
-        return e;
+        return parse_grouped_expr(p);
       }
       p_err(p, t, "unexpected token '{t.text}' in expression");
       adv(p);
