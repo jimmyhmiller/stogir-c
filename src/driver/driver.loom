@@ -418,6 +418,20 @@ fn integer_macros(macros: List[Text], mac: bool, bits: i64, short_wchar: bool) {
   macros.push("#define __FLOAT_WORD_ORDER__ __ORDER_LITTLE_ENDIAN__");
 }
 
+// A path supplied when linking wins over an individual object's default.
+// Pass bytes to the C compiler, so even quotes and backslashes in a name
+// are data and cannot affect preprocessing of the training runtime.
+fn profile_path_option(path: Text) -> Text {
+  let b = loom::text_builder();
+  loom::add_text(b, "-DSTOGIR_PROFILE_PATH=");
+  for i in 0..len(path) {
+    let n = path[i] as i64;
+    loom::add_text(b, "{n},");
+  }
+  loom::add_text(b, "0");
+  loom::finish_text(b)
+}
+
 fn finish_link(files: List[Text], rc: i64) -> i64 {
   for tmp in files { be::remove_file(tmp); }
   rc
@@ -457,6 +471,7 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
   var explain_rules = false;
   let profiles = List[Text]();
   var training = "";
+  var link_path = false;
   var standard_pgo = true;
   var compile_only = false;
   var text_only = false;
@@ -665,6 +680,7 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
     else if a == "-fcommon" or a == "-fno-common" { common = a == "-fcommon"; i += 1; }
     else if a == "-fmath-errno" or a == "-fno-math-errno" { math_errno = if a == "-fmath-errno" { 1 } else { 0 }; i += 1; }
     else if a == "-fprofile-generate" or starts_with(a, "-fprofile-generate=") {
+      link_path = a != "-fprofile-generate";
       training = if a == "-fprofile-generate" { "default.stogirprof" }
                  else { loom::slice_text(a, len("-fprofile-generate="), len(a)) };
       if training == "" { be::write_stderr("stogir-cc: missing training output path"); return 1; }
@@ -682,6 +698,10 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
     else if starts_with(a, "-frules=") {
       if len(a) == len("-frules=") { be::write_stderr("stogir-cc: -frules requires a path"); return 1; }
       rule_files.push(loom::slice_text(a, len("-frules="), len(a))); i += 1;
+    }
+    else if a == "-fprint-rules" { return be::print_rules("standard-pgo"); }
+    else if starts_with(a, "-fprint-rules=") {
+      return be::print_rules(loom::slice_text(a, len("-fprint-rules="), len(a)));
     }
     else if a == "-fexplain-rules" { explain_rules = true; i += 1; }
     else if a == "-fno-builtin" or a == "-fbuiltin" { library_builtins = a == "-fbuiltin"; i += 1; }
@@ -1535,6 +1555,7 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
     }
     lcmd.push("-O2");
     lcmd.push("-pthread");
+    if link_path { lcmd.push(profile_path_option(training)); }
     lcmd.push(runtime);
   }
   lcmd.push("-o");
