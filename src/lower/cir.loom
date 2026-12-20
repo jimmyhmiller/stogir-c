@@ -512,7 +512,11 @@ fn tell_own_objects(lo: Lowerer, o: Offer) {
     let name = g.sym_name;
     if not lo.static_data.has?(name) or g.is_tls or named.has?(name) or o.in_data.has?(name) { continue; }
     let sym = be::sym_lookup(u, name);
-    if sym >= 0 and plain_storage(lo.env, g.ty, 0) { be::own_object(u, sym); }
+    if sym < 0 or not plain_storage(lo.env, g.ty, 0) { continue; }
+    be::own_object(u, sym);
+    // A table that begins as nothing but zeros is there to be written.
+    if is_array_ty(g.ty) and len(g.items) == 0 { continue; }
+    if let Some(bytes) = plain_bytes(lo, g) { be::own_data(u, sym, bytes); }
   }
 }
 
@@ -3214,30 +3218,37 @@ fn describe_table(lo: Lowerer, sym: i64, name: Text) {
       be::aligned_object(lo.u, sym, if def.align < 1 { 1 } else { def.align });
     }
   }
-  let g = match lo.readonly_data.find(name) { Some(x) => x, None => return };
-  if not is_array_ty(g.ty) and not is_floating(g.ty) and not is_integer(g.ty) { return; }
-  if is_volatile_ty(g.ty) or is_atomic_object_ty(g.ty) { return; }
+  if let Some(g) = lo.readonly_data.find(name) {
+    if let Some(bytes) = plain_bytes(lo, g) { be::immutable_data(lo.u, sym, bytes); }
+  }
+}
+
+// What a small table or a number holds as the program begins, if no part of it is an
+// address or a bit-field.
+fn plain_bytes(lo: Lowerer, g: GlobalVar) -> Option[List[i64]] {
+  if not is_array_ty(g.ty) and not is_floating(g.ty) and not is_integer(g.ty) { return None; }
+  if is_volatile_ty(g.ty) or is_atomic_object_ty(g.ty) { return None; }
   let size = storage_bytes(lo.env, g.sym_name, g.ty);
-  if size <= 0 or size > 16384 { return; }
+  if size <= 0 or size > 16384 { return None; }
   let bytes = List[i64]();
   for _ in 0..size { bytes.push(0); }
   for it in g.items {
     let n = type_size(lo.env, it.ty);
     let fp = is_floating(it.ty) and (n == 4 or n == 8);
-    if it.reverse or it.is_bitfield or is_atomic_object_ty(it.ty) or is_volatile_ty(it.ty) { return; }
-    if not fp and not fold::small(lo.env, it.ty) { return; }
-    if it.offset < 0 or it.offset + n > size { return; }
+    if it.reverse or it.is_bitfield or is_atomic_object_ty(it.ty) or is_volatile_ty(it.ty) { return None; }
+    if not fp and not fold::small(lo.env, it.ty) { return None; }
+    if it.offset < 0 or it.offset + n > size { return None; }
     let cv = kconst::eval_const(lo.env, it.expr);
-    if not cv.ok or cv.is_addr or kconst::cv_is_ld(cv) { return; }
+    if not cv.ok or cv.is_addr or kconst::cv_is_ld(cv) { return None; }
     if fp {
       let fv = if cv.is_float { cv.fv } else { cv.iv as f64 };
       write_le_bytes(bytes, it.offset, if n == 4 { kconst::literal_f32_bits(fv) } else { be::f64_bits(fv) }, n);
     } else {
-      if cv.is_float { return; }
+      if cv.is_float { return None; }
       write_le_bytes(bytes, it.offset, cv.iv, n);
     }
   }
-  be::immutable_data(lo.u, sym, bytes);
+  Some(bytes)
 }
 
 fn lower_lval_addr(lo: Lowerer, e: Expr) -> i64 {

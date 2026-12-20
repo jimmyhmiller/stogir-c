@@ -223,6 +223,13 @@
   (let [u (get-unit h)]
     (when (adding? u) (nb/module-own-object! (.module u) (cast u32 sym)))))
 
+;; What one of those begins with, which holds no address.
+(defn own-data [(h i64) (sym i64) (bytes (loom/List i64))] (-> void)
+  (let [u (get-unit h)]
+    (when (adding? u)
+      (let [data (nb/module-own-data! (.module u) (cast u32 sym) (len bytes))]
+        (for [i (range 0 (len bytes))] (push! data (cast u8 (get bytes i))))))))
+
 (defn immutable-data [(h i64) (sym i64) (bytes (loom/List i64))] (-> void)
   (let [u (get-unit h)
         data (if (adding? u)
