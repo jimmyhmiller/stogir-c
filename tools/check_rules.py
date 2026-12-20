@@ -12,8 +12,8 @@ ENV.pop("STOGIR_PROFILE_FILE", None)
 ENV.setdefault("DEVELOPER_DIR", "/Library/Developer/CommandLineTools")
 
 
-def command(args, *, error=None, env=ENV):
-    result = subprocess.run(args, text=True, capture_output=True, env=env, timeout=60)
+def command(args, *, error=None, env=ENV, cwd=None):
+    result = subprocess.run(args, text=True, capture_output=True, env=env, cwd=cwd, timeout=60)
     if error is None:
         if result.returncode:
             raise AssertionError(f"{args}\n{result.stdout}\n{result.stderr}")
@@ -291,6 +291,15 @@ def separate_link(folder):
     assert last.is_file() and not first.exists()
     command([CC, "-O2", "-c", src, "-o", obj, f"-fprofile-use={last}"])
     assert "__stogir_" not in command(["nm", obj]).stdout
+
+    # Relative output names are relative to the launch directory, even for
+    # applications that finish their work elsewhere.
+    src.write_text('#include <unistd.h>\nint main(void) { return chdir("child"); }\n')
+    (folder / "child").mkdir()
+    command([CC, "-O2", "-fprofile-generate", src, "-o", exe])
+    command([exe], cwd=folder, env=dict(ENV, STOGIR_PROFILE_FILE="from-start.prof"))
+    assert (folder / "from-start.prof").is_file()
+    assert not (folder / "child/from-start.prof").exists()
 
 
 def check():
