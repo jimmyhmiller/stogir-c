@@ -123,6 +123,7 @@ record Parser {
   cached: Token,
   env: TypeEnv,
   scopes: List[Scope],
+  empty_scopes: List[Scope],  // those popped with nothing in them
   implicit_depth: i64,
   globals: List[GlobalVar],
   global_idx: Map[Text, i64],
@@ -213,6 +214,7 @@ fn new_parser(toks: List[Token], env: TypeEnv) -> Parser {
     cached: mk_tok(TkEof, "", "", 0, false, false),
     env: env,
     scopes: scopes,
+    empty_scopes: List[Scope](),
     implicit_depth: 0,
     globals: List[GlobalVar](),
     global_idx: Map[Text, i64](),
@@ -316,7 +318,7 @@ fn p_err(p: Parser, t: Token, msg: Text) {
 
 // Refresh lookahead once per cursor position. Keep pragma application
 // on the slow path, including when the parser restores a saved position.
-fn refresh(p: Parser) -> Token {
+seldom fn refresh(p: Parser) -> Token {
   while p.pos < len(p.toks) {
     let t = p.toks[p.pos];
     match t.kind {
@@ -427,7 +429,9 @@ fn expect(p: Parser, s: Text) {
   }
 }
 
-fn push_scope(p: Parser) { p.scopes.push(new_scope()); }
+fn push_scope(p: Parser) {
+  p.scopes.push(if len(p.empty_scopes) > 0 { p.empty_scopes.pop() } else { new_scope() });
+}
 
 // The block locals are being declared in now; -1 outside any.
 fn cur_block(p: Parser) -> i64 {
@@ -447,7 +451,13 @@ fn open_block(p: Parser, same: bool) {
 }
 
 fn close_block(p: Parser) { p.blk_stack.pop(); }
-fn pop_scope(p: Parser) { if len(p.scopes) > 1 { p.scopes.pop(); } }
+// Most blocks declare nothing: their scope is the next block's.
+fn pop_scope(p: Parser) {
+  if len(p.scopes) <= 1 { return; }
+  let scope = p.scopes[len(p.scopes) - 1];
+  p.scopes.pop();
+  if len(scope.syms) == 0 and len(scope.tags) == 0 and len(scope.labels) == 0 { p.empty_scopes.push(scope); }
+}
 
 fn block_label(p: Parser, name: Text) -> Option[BlockLabel] {
   var i = len(p.scopes);

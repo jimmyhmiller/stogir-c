@@ -309,19 +309,20 @@ fn compile_input(cfg: PpConfig, inp: Text, env: TypeEnv, obj_file: Text, deps: D
                  is_x64: bool, opt: i64, default_vis: i64, syntax_only: bool,
                  text_only: bool, no_pic: bool, kernel_model: bool, no_sse: bool, do_time: bool) -> bool {
   let t0 = if do_time { be::now_us() } else { 0 };
-  let pr = preprocess_file(cfg, inp);
-  for err in pr.errors { be::write_stderr(err); }
-  if len(pr.errors) > 0 { return false; }
+  let pr = match preprocess_apart(cfg, inp) { Some(x) => x, None => { return false; } };
+  let ntoks = len(pr.tokens);
   let t1 = if do_time { be::now_us() } else { 0 };
 
   if env.rules != 0 and be::uses_profile?(env.rules) { env.profile_input = profile_input(pr.tokens); }
   let tu = parse_unit(pr.tokens, env, base_name(inp), pr.renamed);
   for err in tu.errors { be::write_stderr(err); }
-  if len(tu.errors) > 0 { return false; }
+  let ok = len(tu.errors) == 0;
+  if ok and env.rules != 0 and deps.file != "" { be::rule_dependencies(env.rules, pr.deps); }
+  let written = ok and write_deps(deps, inp, pr.deps);
+  // The tree has no use for the tokens it was read from.
+  loom::heap_arena_free!(pr.arena);
+  if not written { return false; }
   let t2 = if do_time { be::now_us() } else { 0 };
-
-  if env.rules != 0 and deps.file != "" { be::rule_dependencies(env.rules, pr.deps); }
-  if not write_deps(deps, inp, pr.deps) { return false; }
   if syntax_only { return true; }
 
   if not lower_unit(tu, is_x64, opt, default_vis, text_only, (is_x64 or tu.env.arm_linux) and (no_pic or kernel_model), kernel_model, no_sse, obj_file) {
@@ -334,7 +335,6 @@ fn compile_input(cfg: PpConfig, inp: Text, env: TypeEnv, obj_file: Text, deps: D
     let pa_ms = (t2 - t1) / 1000;
     let lo_ms = (t3 - t2) / 1000;
     let tot_ms = (t3 - t0) / 1000;
-    let ntoks = len(pr.tokens);
     be::write_stderr("[time] {base_name(inp)}: total={tot_ms}ms (pp={pp_ms}ms parse={pa_ms}ms lower+cg={lo_ms}ms) toks={ntoks}");
   }
   true

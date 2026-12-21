@@ -1284,11 +1284,21 @@ record Keep {
   strings: Map[Text, Text],
   lo: i64,
   hi: i64,
+  // The file last named and what is kept of it: one names many tokens in a row.
+  file: Text,
+  kept_file: Text,
   ident: TokKind,
   number: TokKind,
   punct: TokKind,
   str: TokKind,
   chr: TokKind,
+}
+
+fn new_keep(lo: i64, hi: i64) -> Keep {
+  Keep {
+    strings: Map[Text, Text](), lo: lo, hi: hi, file: "", kept_file: "",
+    ident: TkIdent, number: TkNum, punct: TkPunct, str: TkStr, chr: TkChar,
+  }
 }
 
 fn keep_text(keep: Keep, s: Text) -> Text {
@@ -1304,8 +1314,16 @@ fn keep_text(keep: Keep, s: Text) -> Text {
   x
 }
 
-fn keep_token(keep: Keep, t: Token, hide: List[i64]) -> Token {
-  let kind = match t.kind {
+fn keep_file(keep: Keep, file: Text) -> Text {
+  if not loom::same_text?(file, keep.file) {
+    keep.kept_file = keep_text(keep, file);
+    keep.file = file;
+  }
+  keep.kept_file
+}
+
+fn keep_kind(keep: Keep, kind: TokKind) -> TokKind {
+  match kind {
     TkIdent => keep.ident
     TkNum => keep.number
     TkPunct => keep.punct
@@ -1319,17 +1337,17 @@ fn keep_token(keep: Keep, t: Token, hide: List[i64]) -> Token {
     TkPragmaVis(x) => TkPragmaVis(keep_text(keep, x))
     TkPragmaFuse(x) => TkPragmaFuse(x)
     TkPragmaName(x, y) => TkPragmaName(keep_text(keep, x), keep_text(keep, y))
-  };
-  mk_tok_h(kind, keep_text(keep, t.text), keep_text(keep, t.file), t.line, t.bol, t.has_space, hide)
+  }
+}
+
+fn keep_token(keep: Keep, t: Token, hide: List[i64]) -> Token {
+  mk_tok_h(keep_kind(keep, t.kind), keep_text(keep, t.text), keep_file(keep, t.file), t.line, t.bol, t.has_space, hide)
 }
 
 fn expand_run(st: PpState, input: List[Token], start: i64, end: i64, out: List[Token], pend: List[Token]) {
   var pos = expand_into(st, input, start, end, out, pend, -1, None);
   if pos < 0 { return; }
-  let keep = Keep {
-    strings: Map[Text, Text](), lo: 0, hi: 0,
-    ident: TkIdent, number: TkNum, punct: TkPunct, str: TkStr, chr: TkChar,
-  };
+  let keep = new_keep(0, 0);
   let empty = List[i64]();
   while pos >= 0 {
     let parent = st.unions;
@@ -1346,6 +1364,7 @@ fn expand_run(st: PpState, input: List[Token], start: i64, end: i64, out: List[T
     let temp = loom::heap_arena_close!(before);
     keep.lo = loom::heap_arena_bound(temp, false);
     keep.hi = loom::heap_arena_bound(temp, true);
+    keep.file = "";
     for t in batch { out.push(keep_token(keep, t, empty)); }
     while len(pend) > 0 { pend.pop(); }
     var prior = empty;
@@ -2870,6 +2889,62 @@ record PpResult {
   deps: List[Text],
   tokens: List[Token],
   errors: List[Text],
+}
+
+// A file's tokens for the parser. They are in `arena` with all that making them
+// took, to be freed once parsed; what they spell is not, as the tree goes on
+// naming it.
+record Preprocessed {
+  renamed: bool,
+  deps: List[Text],
+  tokens: List[Token],
+  arena: i64,
+}
+
+// What `tokens` spell is put one after another in a text of the caller's.
+fn move_spellings(keep: Keep, tokens: List[Token]) {
+  let b = loom::text_builder();
+  for t in tokens { if loom::text_in_range?(t.text, keep.lo, keep.hi) { loom::add_text(b, t.text); } }
+  let all = loom::finish_text(b);
+  var at = 0;
+  for t in tokens {
+    if loom::text_in_range?(t.text, keep.lo, keep.hi) {
+      let end = at + len(t.text);
+      t.text = loom::slice_text(all, at, end);
+      at = end;
+    } else if loom::text_within?(t.text, all) {
+      // One that comes again has been moved, and has its place here too.
+      at += len(t.text);
+    }
+  }
+}
+
+// None after errors, which it has written.
+fn preprocess_apart(cfg: PpConfig, path: Text) -> Option[Preprocessed] {
+  let before = loom::heap_arena_open!();
+  let pr = preprocess_file(cfg, path);
+  let arena = loom::heap_arena_close!(before);
+  for err in pr.errors { be::write_stderr(err); }
+  if len(pr.errors) > 0 {
+    loom::heap_arena_free!(arena);
+    return None;
+  }
+  let keep = new_keep(loom::heap_arena_bound(arena, false), loom::heap_arena_bound(arena, true));
+  move_spellings(keep, pr.tokens);
+  for t in pr.tokens {
+    t.file = keep_file(keep, t.file);
+    match t.kind {
+      TkIdent => {}
+      TkNum => {}
+      TkPunct => {}
+      TkStr => {}
+      TkChar => {}
+      _ => { t.kind = keep_kind(keep, t.kind); }
+    }
+  }
+  let deps = List[Text]();
+  for d in pr.deps { deps.push(keep_text(keep, d)); }
+  Some(Preprocessed { renamed: pr.renamed, deps: deps, tokens: pr.tokens, arena: arena })
 }
 
 fn format_pp_output(pp: PpResult) -> Text {

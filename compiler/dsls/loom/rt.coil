@@ -124,6 +124,11 @@
             (primitive/cast (ptr i8) start))
         (arena-more! a bytes al))))
 
+;;; The last BYTES of what was just taken, not wanted after all. They stay
+;;; within the chunk, so whoever reads the whole of it still may.
+(defn arena-give-back! :inline (Always) [(a (ptr HeapArena)) (bytes i64)] (-> void)
+  (store! (field a used) (- (load (field a used)) bytes)))
+
 (impl alloc/Allocator HeapArena
   (allocate [(self (ptr HeapArena)) (request (ref alloc/AllocRequest))] (-> (Option (ptr i8)))
     (Some (arena-take! self (load (field request bytes)) (load (field request align)))))
@@ -296,6 +301,15 @@
   (let [p (primitive/cast i64 (data s))]
     (and (>= p lo) (< p hi))))
 
+;;; Whether A and B are the same bytes in the same place, which says nothing of
+;;; equal ones elsewhere.
+(defn same-text? [(a String) (b String)] (-> bool)
+  (and (= (primitive/cast i64 (data a)) (primitive/cast i64 (data b))) (= (len a) (len b))))
+
+;;; Whether S is in the bytes of ALL.
+(defn text-within? [(s String) (all String)] (-> bool)
+  (let [from (primitive/cast i64 (data all))] (text-in-range? s from (+ from (len all)))))
+
 ;;; Everything the arena A held, let go.
 (defn heap-arena-free! [(a i64)] (-> void)
   (let [arena (primitive/cast (ptr HeapArena) a)
@@ -345,7 +359,9 @@
               (+ base 1))))))
 
 ;;; A record or data value: its data, in a cell of its own (a header: where
-;;; it was copied to, its identity and its copier; loom.region).
+;;; it was copied to, its identity and its copier; loom.region). In an arena a
+;;; data type's value has room only for the variant it is, which it stays: what
+;;; the widest would have more is the next value's.
 (defn box [(T Headed)] [(v T)] (-> (ptr T))
   (let [a (value-arena)
         bytes (+ (primitive/sizeof T) (region/header-bytes))
@@ -356,9 +372,29 @@
     (store! (primitive/cast (ptr i64) (- p 8)) (region/cell-evacuator (primitive/zeroed T)))
     (if (region/counting?) (region/first-count-now! p (heap-arena?)) (region/set-count! p (region/permanent)))
     (store! (primitive/cast (ptr T) p) v)
+    (when (!= a 0) (arena-give-back! (primitive/cast (ptr HeapArena) a) (- (primitive/sizeof T) (region/filled-bytes v))))
     (region/made! (region/fields-evacuator (primitive/zeroed T)) p)
     (region/made-counted! (region/cell-evacuator (primitive/zeroed T)) p)
     (primitive/cast (ptr T) p)))
+
+;;; A variant with no fields. An arena's values need no cell each for one: it
+;;; is a cell of the process's, the same whenever it is made, as nothing in it
+;;; can come to differ.
+(const BARE-VARIANTS 128)
+(defstruct BareCell [T] [(count i64) (id i64) (evacuator i64) (value T)])
+(defn box-bare [(T Headed)] [(v T)] (-> (ptr T))
+  (let [(mut made) v
+        variant (load (primitive/cast (ptr i64) (mut made)))]
+    (if (or (= (value-arena) 0) (< variant 0) (>= variant BARE-VARIANTS))
+        (box v)
+        (let [cell (primitive/index (primitive/cast (ptr (BareCell T)) (primitive/alloc-static (array (BareCell T) 128))) variant)
+              at (field cell value)]
+          (when (= (load (field cell evacuator)) 0)
+            (store! (field cell id) (region/next-identity))
+            (region/set-count! (primitive/cast i64 at) (region/permanent))
+            (store! at v)
+            (store! (field cell evacuator) (region/cell-evacuator v)))
+          at))))
 
 ;;; A Coil value of a library's (a backend's module, an assembler) that a
 ;;; Loom program holds by pointer: malloc's, no region's, given back with

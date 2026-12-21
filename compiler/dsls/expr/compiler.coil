@@ -327,7 +327,7 @@
     (cond (= name "None") `(None)
           (and (ctor-name? (qual-last (mut c) q))
                (not (and (qualified? (mut c) q) (upper? (ident (mut c) (kid (mut c) q 0))))))
-            `(loom/box (~(sym name)))
+            `(loom/box-bare (~(sym name)))
           :else (sym name))))
 
 (defn compile-postfix [(c (mut Cx)) (id i64)] (-> Code)
@@ -1017,6 +1017,22 @@
                                     `(~(p/code-nth v 0) [~@(p/code-list-done wild)]
                                        (let [~@(p/code-list-done steps) (mut ~deepest) 0] ~@(p/code-list-done uses) ~deepest)))))))
                    `(match (load (loom-region/record-at [~name] ~at)) ~@(p/code-list-done arms))))
+        ;; how far the variant VALUE is reaches, by the same offsets
+        value (p/code-symbol "loom-value")
+        filled (if (p/code-eq kind `record)
+                   `(loom-region/bytes-of-type [~name])
+                   (let [(mut arms) (p/code-list-new)]
+                     (for [i (range 0 (p/code-count parts))]
+                       (let [v (p/code-nth parts i)
+                             vfields (p/code-nth v 1)
+                             (mut wild) (p/code-list-new)
+                             (mut end) `8]
+                         (for [j (range 0 (p/code-count vfields))]
+                           (let [ft (p/code-nth (p/code-nth vfields j) 1)]
+                             (push! (mut wild) `_)
+                             (set! end `(+ (loom-region/field-start [~ft] ~end) (loom-region/field-bytes [~ft])))))
+                         (push! (mut arms) `(~(p/code-nth v 0) [~@(p/code-list-done wild)] ~end))))
+                     `(match ~value ~@(p/code-list-done arms))))
         ;; each field said, of a type and not of a value (loom.region: parts-query)
         said (let [(mut steps) (p/code-list-new)
                    x (p/code-symbol "loom-record")]
@@ -1055,7 +1071,8 @@
       (defn ~layout-fn [] (-> i64) ~layout)
       (impl loom-region/Headed ~name
         (cell-evacuator [(x ~name)] (-> i64) (loom-region/fn-address (fnptr-of ~evacuate)))
-        (fields-evacuator [(x ~name)] (-> i64) (loom-region/fn-address (fnptr-of ~fields-fn))))
+        (fields-evacuator [(x ~name)] (-> i64) (loom-region/fn-address (fnptr-of ~fields-fn)))
+        (filled-bytes [(~value ~name)] (-> i64) ~filled))
       (impl loom-region/Refers (ptr ~name) (refers! [(x (ptr ~name))] (-> void) (loom-region/type-found! (loom-region/fn-address (fnptr-of ~evacuate)))))
       (impl loom-region/Refers ~name (refers! [(x ~name)] (-> void) (loom-region/type-found! (loom-region/fn-address (fnptr-of ~evacuate)))))
       (impl loom-region/Kept (ptr ~name) (evacuator [(x (ptr ~name))] (-> i64) (loom-region/pointer-evacuator)))

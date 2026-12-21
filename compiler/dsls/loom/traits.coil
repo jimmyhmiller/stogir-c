@@ -24,7 +24,10 @@
 ;;; itself.
 (deftrait Headed [Self]
   (cell-evacuator [(x Self)] (-> i64))
-  (fields-evacuator [(x Self)] (-> i64)))
+  (fields-evacuator [(x Self)] (-> i64))
+  ;; how many bytes from its start have something in them: of a data type's
+  ;; value, up to the last field of the variant it is
+  (filled-bytes [(x Self)] (-> i64)))
 
 ;;; T refers to the types it finds (loom.region: type-found!): those a value of it
 ;;; has references to in it.

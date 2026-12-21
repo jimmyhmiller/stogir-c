@@ -53,6 +53,15 @@
                   (if has-params
                       `(defn ~name [~@params] [~@formals-done] (-> ~result) (block :return ~compiled))
                       `(defn ~name [~@formals-done] (-> ~result) (block :return ~compiled))))))
+          (= t "seldom")
+            (let [f (compile-item* (mut c) (get parts 0))
+                  (mut out) (p/code-list-new)]
+              (push! (mut out) (p/code-nth f 0))
+              (push! (mut out) (p/code-nth f 1))
+              (push! (mut out) `:inline)
+              (push! (mut out) `(Never))
+              (for [j (range 2 (p/code-count f))] (push! (mut out) (p/code-nth f j)))
+              (p/code-list-done out))
           (= t "extern")
             (let [name (ident-sym (mut c) (get parts 0))
                   (mut types) (p/code-list-new)]
