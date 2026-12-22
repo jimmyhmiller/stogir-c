@@ -1,6 +1,6 @@
 # stogir-c
 
-A standalone C11/C17 compiler with GNU extensions, targeting [`coil-stogir-declarative`](https://github.com/jimmyhmiller/coil-stogir-declarative) (`-O0/-O1` direct CIR lowering and `-O2/-O3` optimizing Sea-of-Nodes codegen on arm64 macOS, arm64 Linux and x86-64 Linux). Linux x86 also has an ILP32 emitter for `-m32` and `-m16`.
+A standalone C11/C17 compiler with GNU extensions, targeting [`coil-stogir-declarative`](https://github.com/jimmyhmiller/coil-stogir-declarative) (`-O0` direct CIR lowering, `-O1` the backend's light Sea-of-Nodes plan, and `-O2/-O3` its full optimizing codegen, on arm64 macOS, arm64 Linux and x86-64 Linux). Linux x86 also has an ILP32 emitter for `-m32` and `-m16`.
 
 See [Building and testing Linux](LINUX.md) for kernel configurations, QEMU smoke tests, limitations, and reproducible comparisons with Clang.
 
@@ -179,7 +179,10 @@ in every mode. See the [inlining measurements](EXPERIMENTS.md#does-the-c-inliner
 On x86-64, i386 and arm64 Linux, `-g` and `-gdwarf-4` emit DWARF 4.
 `-g1` and `-gline-tables-only` request line information. Full debug
 information includes types, functions, non-TLS globals and variables with
-known locations. Optimized locations and source lines can be incomplete.
+known locations: at `-O0` the locals the backend keeps in a register for the
+whole function are described there, and `.debug_frame` says how to find each
+caller and the registers it saved. Optimized locations and source lines can be
+incomplete.
 Inline call stacks, lexical scopes, macro information and DWARF 5 remain
 unsupported. `-g3` currently gives the same information as `-g`.
 

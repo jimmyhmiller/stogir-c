@@ -5297,7 +5297,7 @@ fn compile(tu: TransUnit, state: gas::Assembly, u: i64, defs: Map[Text, FuncDef]
         offsets.push(if local_alignment(f, id) == 0 { f.slots[id] } else { 0 });
       }
     }
-    dwarf::add_function(state.debug, f.env, def, sym, locations, offsets);
+    dwarf::add_function(state.debug, f.env, def, sym, locations, offsets, List[dwarf::Change]());
   }
   loom::add_text(b, ".size {name},.-{name}\n");
   tu.file_asm.push(loom::finish_text(b));

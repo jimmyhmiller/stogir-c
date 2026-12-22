@@ -2703,6 +2703,29 @@ def test_fp_comparisons(flags=()):
     return True, "PASS quiet and signaling comparisons"
 
 
+def debugged_registers(gdb, flags, exe):
+    """Locals that -O0 keeps in registers, read in a loop and in the frames of its callers."""
+    src = os.path.join(TESTS_DIR, "debug", "registers.c")
+    with open(src) as source:
+        line = next(i for i, text in enumerate(source, 1) if "/* inspect */" in text)
+    built = run_cmd([STOGIR_CC, *flags, "-O0", "-g", src, "-o", exe])
+    if built.returncode or run_cmd([exe]).returncode:
+        return False, f"DWARF registers build or execution failed\n{built.stderr}"
+    steps = ["info locals"] + ["up", "info locals"] * 5
+    result = run_cmd([gdb, "-nx", "-q", "-batch", "-ex", f"break registers.c:{line} if i == 2", "-ex", "run",
+                      *(arg for step in steps for arg in ("-ex", step)), exe])
+    expected = ["total = 12", "tiny = 253 ", "sum = 9.5", "big = -7000000000", "i = 2", "twice = 6"]
+    for depth in range(4):
+        expected += [f"kept = {11 * depth}", f"other = {100 + depth}", f"wide = {5000000000 + depth}"]
+    expected.append("answer = 42")
+    at = 0
+    for word in expected:
+        at = result.stdout.find(word, at)
+        if at < 0:
+            return False, f"DWARF registers: no {word}\n{result.stdout}{result.stderr}"
+    return True, ""
+
+
 def test_debug_info(flags=()):
     """Resolve optimized code labels and recover a caller with a large frame."""
     import shutil
@@ -2749,6 +2772,10 @@ def test_debug_info(flags=()):
                     expected.append("y = 8")
                 if result.returncode or not all(word in result.stdout for word in expected):
                     return False, f"DWARF {opt} debugger output\n{result.stdout}{result.stderr}"
+        if gdb:
+            ok, message = debugged_registers(gdb, flags, exe)
+            if not ok:
+                return False, message
         for level, enabled in [("-g0", False), ("-g1", True)]:
             result = run_cmd([STOGIR_CC, *flags, "-O2", "-g", level, "-c", src, "-o", exe])
             sections = run_cmd(["readelf", "-SW", exe])

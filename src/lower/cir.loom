@@ -178,9 +178,13 @@ const INLINE_ROUND_SPREAD: i64 = 300;
 
 fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: bool, direct_symbols: bool, kernel_model: bool, no_sse: bool, obj_path: Text) -> bool {
   // At -O1 let the backend promote locals, fold constants and
-  // remove dead paths. Reserve automatic inlining and unrolling for -O2.
+  // remove dead paths, by its light plan. Reserve automatic inlining, and all
+  // that is done to loops, for -O2.
   // It has the unit's functions as one module, so that it can inline them.
   let u = be::unit_new(x64, tu.env.arm_linux, if opt == 1 { 2 } else { opt }, tu.env.backend_inlines);
+  if opt == 1 { be::light_plan(u); }
+  // Only at -O0 are locals kept in registers that a debugger is told of.
+  if opt == 0 and tu.env.debug_level != 0 { be::describe_frames(u); }
   if tu.env.backend_inlines {
     // More of it buys speed for size, which is what -O3 is for.
     let small = if tu.env.optimize_size { INLINE_SMALL_SIZE } else if opt >= 3 { INLINE_SMALL_O3 } else { INLINE_SMALL };
