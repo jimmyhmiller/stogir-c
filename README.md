@@ -92,8 +92,8 @@ really is (`out/bin/stogir-cc`, symlinks followed), so it can be run from
 On 64-bit targets the backend gets the whole translation unit and
 inlines in it once it has simplified each function. `-O1` inlines only
 functions declared `inline`. `-Os`, `-O2` and `-O3` inline
-functions of up to 15, 25 and 60 of its instructions, as counted for the
-call. The front end still expands what the backend cannot:
+functions of up to 5, 25 and 60 of its instructions, as counted for the
+call; `-Oz` inlines none for its size alone. The front end still expands what the backend cannot:
 `always_inline` calls, argument packs, and functions whose meaning can
 depend on the call, through an asm operand, `__builtin_constant_p`,
 `__builtin_object_size` or a call with the GNU `error` attribute. A
@@ -130,7 +130,11 @@ unrolling. `-fno-vectorize`, `-fno-tree-vectorize` and
 `-fno-tree-loop-vectorize` turn off its loop vectorizer. At `-Os` and
 `-Oz` both optimizations default to off and the preprocessor defines
 `__OPTIMIZE_SIZE__`. Use `-funroll-loops` or `-fvectorize` to enable
-them individually. Explicit loop flags take precedence in either order.
+them individually. `-Os` also tells the backend to weigh bytes against
+speed: blocks that end alike share one ending, functions are not padded
+apart unless `aligned` or `-falign-functions` asks for it, and copies,
+saved registers and block layout are chosen by size. `-Oz` goes further
+wherever that makes code smaller, at some cost in speed. Explicit loop flags take precedence in either order.
 Explicit vector operations remain available.
 
 At `-O3` on x86-64 and Arm64, a small loop that still
