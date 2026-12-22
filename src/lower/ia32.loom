@@ -3755,6 +3755,17 @@ fn expr(f: Frame, e: Expr) {
         vector_binary(f, op, expr_ty(l), r, ty);
       } else if op == BIN_COMPLEX { make_parts(f, real_type(ty), [l, r]); }
       else if op == BIN_LAND or op == BIN_LOR or (op >= BIN_EQ and op <= BIN_GE) { logical(f, e); }
+      else if is_complex_ty(ty) and not is_complex_ty(expr_ty(l)) {
+        // A real number beside a complex one: the same as the other way about, or that taken away from it.
+        if op == BIN_SUB {
+          expr(f, r);
+          complex_unary(f, UN_NEG, ty);
+          complex_binary(f, BIN_ADD, ty, l);
+        } else {
+          expr(f, r);
+          complex_binary(f, op, ty, l);
+        }
+      }
       else {
         expr(f, l);
         math(f, op, decay(expr_ty(l)), r);

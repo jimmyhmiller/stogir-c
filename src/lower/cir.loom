@@ -185,10 +185,13 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
     // More of it buys speed for size, which is what -O3 is for.
     let small = if tu.env.optimize_size { INLINE_SMALL_SIZE } else if opt >= 3 { INLINE_SMALL_O3 } else { INLINE_SMALL };
     be::inline_limits(u, small, tu.env.inline_once);
-    if x64 and not tu.env.optimize_size { be::align_loops(u, 16); }
+    // On AArch64 every instruction is as aligned as it needs; asking for that much keeps a
+    // short loop to one line of the cache, which a loop across a 4 KiB boundary pays dearly for.
+    if not tu.env.optimize_size { be::align_loops(u, if x64 { 16 } else { 4 }); }
     if not tu.env.optimize_size { be::inline_round_limits(u, INLINE_ROUND, INLINE_ROUND_SPREAD); }
     if tu.env.rules != 0 { be::attach_rules(u, tu.env.rules, tu.env.profile_input); }
     if tu.env.debug_level != 0 { be::describe_module(u); }
+    if not tu.env.zero_is_address { be::nothing_at_zero(u); }
   }
   if direct_symbols { be::direct_symbols(u, kernel_model); }
   if tu.env.omit_frame { be::omit_frame_pointer(u); }
@@ -199,6 +202,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
   if tu.env.fp_contract { be::fp_contract(u); }
   if tu.env.arm_crc { be::arm_crc(u); }
   if tu.env.arm_dot { be::arm_dot(u); }
+  if tu.env.arm_sha3 { be::arm_sha3(u); }
   if opt < 2 or not tu.env.vectorize_loops { be::no_loop_simd(u); }
   if not tu.env.vectorize_slp { be::no_slp(u); }
   if not tu.env.unroll_loops { be::no_unroll(u); }
@@ -795,6 +799,20 @@ fn use_common(lo: Lowerer, g: GlobalVar) -> bool {
   true
 }
 
+// Where `g`, defined here, is put: at a multiple of 16 if it is that long, so that what is
+// read or written in it at once, being neighbours, does not lie across two lines of the cache.
+// Not what goes to a named section, which is gone through as an array, nor what another
+// definition can take the place of.
+fn placed_align(lo: Lowerer, g: GlobalVar) -> i64 {
+  let al = if g.align < 1 { 1 } else { g.align };
+  if al >= 16 or g.is_tls or lo.env.optimize_size or storage_bytes(lo.env, g.sym_name, g.ty) < 16 { return al; }
+  if let Some(a) = lo.tu.symbol_attrs.find(g.sym_name) {
+    if a.section != "" or a.weak { return al; }
+  }
+  if use_common(lo, g) or (not g.is_static and preemptible(lo.tu, g.sym_name)) { return al; }
+  16
+}
+
 fn emit_global(lo: Lowerer, g: GlobalVar) {
   // An alias names the target's storage, including a tentative
   // declaration written without an explicit extern.
@@ -810,7 +828,7 @@ fn emit_global(lo: Lowerer, g: GlobalVar) {
     let end_off = it.offset + init_bytes(lo.env, it);
     if end_off > sz { sz = end_off; }
   }
-  let al = if g.align < 1 { 1 } else { g.align };
+  let al = placed_align(lo, g);
 
   if g.is_tls and gas::elf_tls(lo.env) { lo.assembly.tls = true; }
   else if g.is_tls {
@@ -3285,7 +3303,7 @@ fn describe_table(lo: Lowerer, sym: i64, name: Text) {
     let n = type_size(lo.env, def.ty);
     if n > 0 and not def.is_tls {
       be::unique_object(lo.u, sym, n);
-      be::aligned_object(lo.u, sym, if def.align < 1 { 1 } else { def.align });
+      be::aligned_object(lo.u, sym, placed_align(lo, def));
     }
   } else if let Some(def) = lo.shared_data.find(name) {
     // Wherever it is defined, it is an object apart from those of other names.
@@ -3977,6 +3995,24 @@ fn complex_helper(lo: Lowerer, name: Text, elem: CType, a: i64, b: i64, c: i64, 
   let cty = cir_ty_of(elem);
   let v = be::call(u, sym, -1, [a, b, c, d], [0, 0, 0, 0], [cty, cty], false);
   make_complex(lo, elem, be::call_result(u, v, 0), be::call_result(u, v, 1))
+}
+
+// A real number acts on each part of a complex one by itself, and is no complex number with an
+// imaginary part of zero: that can raise spurious exceptions and affect signed zeros,
+// infinities and NaNs.
+fn complex_by_real(lo: Lowerer, op: i64, z: i64, r: i64, elem: CType) -> i64 {
+  let re = apply_bin_val(lo, op, load_scalar(lo, z, elem), r, elem);
+  let im = imag_part(lo, z, elem);
+  make_complex(lo, elem, re, if op == BIN_ADD or op == BIN_SUB { im } else { apply_bin_val(lo, op, im, r, elem) })
+}
+
+fn real_by_complex(lo: Lowerer, op: i64, r: i64, z: i64, elem: CType) -> i64 {
+  let re = apply_bin_val(lo, op, r, load_scalar(lo, z, elem), elem);
+  let im = imag_part(lo, z, elem);
+  let other = if op == BIN_ADD { im }
+    else if op == BIN_SUB { negate_part(lo, im, elem) }
+    else { apply_bin_val(lo, op, r, im, elem) };
+  make_complex(lo, elem, re, other)
 }
 
 fn complex_binary(lo: Lowerer, op: i64, x: i64, y: i64, elem: CType) -> i64 {
@@ -5371,6 +5407,11 @@ fn lower_bin(lo: Lowerer, op: i64, lhs: Expr, rhs: Expr, ty: CType) -> i64 {
     if is_vector_ty(lt) { return vector_binary(lo, op, lv, rv, lt); }
     return compare_scalar(lo, op, lv, rv, lt);
   }
+  if is_complex_ty(ty) and op != BIN_COMPLEX {
+    let elem = real_type(ty);
+    if not is_complex_ty(rt) { return complex_by_real(lo, op, lv, rv, elem); }
+    if not is_complex_ty(lt) { return real_by_complex(lo, op, lv, rv, elem); }
+  }
   apply_bin_val(lo, op, lv, rv, ty)
 }
 
@@ -6285,10 +6326,19 @@ fn library_operation(lo: Lowerer, callee: Expr, args: List[Expr], ret: CType) ->
           }
         }
       }
+      // Of numbers known here it is one. (Where that is no ordinary number the library may set errno.)
+      if pp::unary_math(stem) or pp::binary_math(stem) {
+        let known = List[Expr]();
+        for arg in args { known.push(substitute_args(lo, arg)); }
+        let v = kconst::math_constant(lo.env, stem, known, elem);
+        if v.ok and v.is_float and (v.fv >= 0.000001 or v.fv + 0.000001 <= 0.0) { return Some(lower_expr(lo, EFloat(v.fv, "", elem, 0))); }
+      }
       // What these give is a value and nothing else, for the backend too. (lgamma leaves a sign.)
-      if not lo.env.math_errno and stem != "lgamma" and (pp::unary_math(stem) or pp::binary_math(stem)) {
+      // But where the library sets errno, they may do that.
+      if stem != "lgamma" and (pp::unary_math(stem) or pp::binary_math(stem)) {
         let sym = be::sym_intern(u, name, -1);
-        if lo.env.sincos_pair and (stem == "sin" or stem == "cos") {
+        if lo.env.math_errno { be::repeats(u, sym); }
+        else if lo.env.sincos_pair and (stem == "sin" or stem == "cos") {
           let both = be::sym_intern(u, if wide { "__sincos_stret" } else { "__sincosf_stret" }, -1);
           be::gives_half(u, sym, both, if stem == "cos" { 1 } else { 0 });
         } else { be::gives(u, sym); }
@@ -6623,15 +6673,8 @@ fn updated_value(lo: Lowerer, up: Update, cur: i64, lhs_ty: CType) -> i64 {
   }
   let cur_cast = cast_val(lo, cur, lhs_ty, op_ty);
   if is_complex_ty(op_ty) and not is_complex_ty(up.rhs_ty) {
-    // A real divisor or factor acts independently on both components.
-    // Introducing a zero imaginary operand can raise spurious exceptions
-    // and affect signed zeros, infinities and NaNs.
     let elem = real_type(op_ty);
-    let rhs = cast_val(lo, up.rhs, up.rhs_ty, elem);
-    let re = apply_bin_val(lo, op, load_scalar(lo, cur_cast, elem), rhs, elem);
-    let im = imag_part(lo, cur_cast, elem);
-    let next = if op == BIN_ADD or op == BIN_SUB { im } else { apply_bin_val(lo, op, im, rhs, elem) };
-    return cast_val(lo, make_complex(lo, elem, re, next), op_ty, ty);
+    return cast_val(lo, complex_by_real(lo, op, cur_cast, cast_val(lo, up.rhs, up.rhs_ty, elem), elem), op_ty, ty);
   }
   let res_op = if is_ptr_ty(op_ty) and (op == BIN_ADD or op == BIN_SUB) {
     let off = scaled_offset(lo, up.rhs, pointee_of(op_ty));

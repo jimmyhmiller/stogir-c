@@ -3604,6 +3604,14 @@ fn make_bin_expr(p: Parser, op: i64, lhs: Expr, rhs: Expr, token: Token) -> Expr
   }
   // Arithmetic & bitwise: usual arithmetic conversions
   let ct = usual_arith(env, integer_storage(env, lt), integer_storage(env, rt));
+  // A real operand beside a complex one takes on its precision and stays real (6.3.1.8): with an
+  // imaginary part of zero, infinities and the signs of zeros would come out otherwise. But
+  // dividing by a complex number takes both parts of what is divided.
+  if is_complex_ty(ct) and (op == BIN_ADD or op == BIN_SUB or op == BIN_MUL or op == BIN_DIV) {
+    let left = if is_complex_ty(lt) or op == BIN_DIV { ct } else { real_type(ct) };
+    let right = if is_complex_ty(rt) { ct } else { real_type(ct) };
+    return EBin(op, implicit_cast(env, lhs, left), implicit_cast(env, rhs, right), ct, line);
+  }
   EBin(op, implicit_cast(env, lhs, ct), implicit_cast(env, rhs, ct), ct, line)
 }
 

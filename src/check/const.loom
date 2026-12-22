@@ -518,6 +518,18 @@ fn cv_part_op(env: TypeEnv, op: i64, a: ConstVal, b: ConstVal, t: CType) -> Cons
   cv_bin(env, op, a, b, t, t, t)
 }
 
+// The same where one of the two is real: what that does it does to each part of the other.
+fn cv_real_op(env: TypeEnv, op: i64, a: ConstVal, b: ConstVal, t: CType) -> ConstVal {
+  let re = cv_part_op(env, op, a, b, t);
+  match a.imag {
+    Some(im) => cv_complex(re, if op == BIN_ADD or op == BIN_SUB { im } else { cv_part_op(env, op, im, b, t) })
+    None => match b.imag {
+      Some(im) => cv_complex(re, if op == BIN_ADD { im } else if op == BIN_SUB { cv_neg(env, im, t) } else { cv_part_op(env, op, a, im, t) })
+      None => cv_fail()
+    }
+  }
+}
+
 fn cv_complex_op(env: TypeEnv, op: i64, a: ConstVal, b: ConstVal, c: ConstVal, d: ConstVal, t: CType) -> ConstVal {
   if op == BIN_EQ or op == BIN_NE {
     let re = cv_part_op(env, BIN_EQ, a, c, t);
@@ -1294,6 +1306,9 @@ fn eval_const(env: TypeEnv, e: Expr) -> ConstVal {
       if lv.is_addr or rv.is_addr { return cv_fail(); }
 
       if op == BIN_COMPLEX { return cv_complex(lv, rv); }
+      if is_complex_ty(ty) and not (is_complex_ty(expr_ty(lhs)) and is_complex_ty(expr_ty(rhs))) {
+        return cv_real_op(env, op, lv, rv, real_type(ty));
+      }
       if let Some(b) = lv.imag {
         let d = match rv.imag { Some(i) => i, None => return cv_fail() };
         return cv_complex_op(env, op, lv, b, rv, d, real_type(expr_ty(lhs)));

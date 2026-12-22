@@ -210,6 +210,11 @@
   (let [u (get-unit h)]
     (when (adding? u) (nb/module-gives! (.module u) (cast u32 sym)))))
 
+;; The same, but that it may set errno.
+(defn repeats [(h i64) (sym i64)] (-> void)
+  (let [u (get-unit h)]
+    (when (adding? u) (nb/module-repeats! (.module u) (cast u32 sym)))))
+
 ;; A call of it gives the address of memory that is nobody else's, and writes none; and
 ;; a call of this one takes such memory back.
 (defn allocates [(h i64) (sym i64)] (-> void)
@@ -450,6 +455,11 @@
 ;; Each loop starts at a multiple of `bytes` bytes.
 (defn align-loops [(h i64) (bytes i64)] (-> void)
   (nb/module-align-loops! (.module (get-unit h)) bytes)
+  0)
+
+;; Nothing is at address 0, and what would read or write there never runs.
+(defn nothing-at-zero [(h i64)] (-> void)
+  (nb/module-nothing-at-zero! (.module (get-unit h)))
   0)
 
 ;; The module keeps what a debugger is told of each function.
@@ -1082,6 +1092,10 @@
 
 (defn arm-dot [(h i64)] (-> void)
   (set! (.arm-dot (.ta (get-unit h))) true)
+  0)
+
+(defn arm-sha3 [(h i64)] (-> void)
+  (set! (.arm-sha3 (.ta (get-unit h))) true)
   0)
 
 (defn no-loop-simd [(h i64)] (-> void)

@@ -25,6 +25,12 @@
 (defn align-up [(v i64) (a i64)] (-> i64)
   (if (<= a 1) v (& (+ v (- a 1)) (- 0 a))))
 
+(defn most-aligned [(a (ptr asm/Asm)) (sections (ArrayList i64))] (-> i64)
+  (let [(mut most) 16]
+    (for [k (range 0 (len sections))]
+      (set! most (max most (<< 1 (.align (asm/sect-at a (get sections k)))))))
+    most))
+
 (defn sym-display-name [(a (ptr asm/Asm)) (idx i64) (prefix String)] (-> String)
   (let [s (asm/sym-at a (cast u32 idx))
         n (.name s)]
@@ -199,9 +205,11 @@
                     (buf/emit32! rb word)
                     (set! (mut sec-nrelocs) k (+ (get sec-nrelocs k) 1)))))))
           ;; Compute layout offsets
+          ;; The sections start as far into the file as into memory: the data starts at a multiple
+          ;; of the most any of them is aligned to, so that aligning one pads both alike.
           (let [seg-cmd-size (+ 72 (* 80 nsects))
                 sizeofcmds (+ seg-cmd-size (+ 24 (+ 24 80)))
-                data-start (align-up (+ 32 sizeofcmds) 16)
+                data-start (align-up (+ 32 sizeofcmds) (most-aligned a active))
                 (mut sec-vmaddr) (ArrayList::new [i64] (loom/heap))
                 (mut sec-fileoff) (ArrayList::new [i64] (loom/heap))
                 (mut sec-size) (ArrayList::new [i64] (loom/heap))

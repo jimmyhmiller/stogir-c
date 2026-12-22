@@ -544,6 +544,7 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
   var vectorize_loops = -1;
   var vectorize_slp = true;
   var zero_in_bss = true;
+  var zero_is_address = false;
   var common = false;
   var short_wchar = false;
   let as_options = List[Text]();
@@ -676,6 +677,9 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
     else if a == "-ftrivial-auto-var-init=uninitialized" { auto_fill = -1; i += 1; }
     else if a == "-fzero-initialized-in-bss" or a == "-fno-zero-initialized-in-bss" {
       zero_in_bss = a == "-fzero-initialized-in-bss"; i += 1;
+    }
+    else if a == "-fdelete-null-pointer-checks" or a == "-fno-delete-null-pointer-checks" {
+      zero_is_address = a == "-fno-delete-null-pointer-checks"; i += 1;
     }
     else if a == "-fcommon" or a == "-fno-common" { common = a == "-fcommon"; i += 1; }
     else if a == "-fmath-errno" or a == "-fno-math-errno" { math_errno = if a == "-fmath-errno" { 1 } else { 0 }; i += 1; }
@@ -1455,6 +1459,7 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
       env.arm_linux = arm_linux;
       env.arm_crc = arm_crc;
       env.arm_dot = not spec::target_x64(target) and arm_extension(arm_target, "dotprod", spec::target_macos(target));
+      env.arm_sha3 = not spec::target_x64(target) and arm_extension(arm_target, "sha3", spec::target_macos(target));
       if debug_level != 0 and code_bits >= 32 and (is_x64 or arm_linux) {
         env.debug_level = debug_level;
         env.debug_source = inp;
@@ -1507,6 +1512,7 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
       env.unswitch_loops = if unswitch_loops < 0 { env.aggressive }
         else { unswitch_loops == 1 and opt >= 2 and code_bits == 64 };
       env.zero_in_bss = zero_in_bss;
+      env.zero_is_address = zero_is_address;
       env.common = common;
       env.vectorize_loops = if vectorize_loops < 0 { not optimize_size } else { vectorize_loops == 1 };
       env.vectorize_slp = vectorize_slp;

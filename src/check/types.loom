@@ -161,6 +161,7 @@ record TypeEnv {
   arm_pac: i64,
   arm_crc: bool,
   arm_dot: bool,
+  arm_sha3: bool,
   arm_target: Text,
   assembler_flags: List[Text],
   profiling: i64,
@@ -193,6 +194,7 @@ record TypeEnv {
   vectorize_loops: bool,
   vectorize_slp: bool,
   zero_in_bss: bool,
+  zero_is_address: bool,   // -fno-delete-null-pointer-checks: something may be at address 0
   common: bool,         // a tentative definition is joined with those of other units
   library_builtins: bool,
   sincos_pair: bool,    // there is a __sincos_stret, which returns both
@@ -270,6 +272,7 @@ fn new_type_env(is_x64: bool, char_signed: bool) -> TypeEnv {
     arm_pac: 0,
     arm_crc: false,
     arm_dot: false,
+    arm_sha3: false,
     arm_target: "",
     assembler_flags: List[Text](),
     profiling: 0,
@@ -299,6 +302,7 @@ fn new_type_env(is_x64: bool, char_signed: bool) -> TypeEnv {
     vectorize_loops: true,
     vectorize_slp: true,
     zero_in_bss: true,
+    zero_is_address: false,
     common: false,
     library_builtins: true,
     sincos_pair: false,
