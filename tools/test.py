@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Differential C11/C17 compliance test runner for stogir-cc vs clang."""
+import concurrent.futures
 import ctypes.util
 import glob
 import os
@@ -2822,8 +2823,10 @@ def main():
         else:
             failed += 1
 
-    for f in files:
-        report(test_single(f, opts=("-O0", "-O2", "-O3")))
+    # Each works in a directory of its own.
+    with concurrent.futures.ThreadPoolExecutor(max(1, (os.cpu_count() or 2) // 2)) as pool:
+        for result in pool.map(lambda f: test_single(f, opts=("-O0", "-O2", "-O3", "-Os", "-Oz")), files):
+            report(result)
     if len(sys.argv) <= 1:
         for extra in (
             test_abi_crosslink, test_array_abi, test_half_abi, test_multi_tu, test_cmdline_macros, test_dialects,
