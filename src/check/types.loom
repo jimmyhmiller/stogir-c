@@ -186,6 +186,7 @@ record TypeEnv {
   // The backend has the whole unit and inlines in it (64-bit targets, from -O1).
   backend_inlines: bool,
   optimize_size: bool,
+  smallest: bool,              // -Oz: size before speed throughout
   semantic_interposition: bool,
   shared_object: bool,   // position-independent ELF code that may go into a shared library
   default_visibility: i64,
@@ -294,6 +295,7 @@ fn new_type_env(is_x64: bool, char_signed: bool) -> TypeEnv {
     inline_once: true,
     backend_inlines: false,
     optimize_size: false,
+    smallest: false,
     semantic_interposition: true,
     shared_object: false,
     default_visibility: 0,

@@ -168,7 +168,9 @@ fn cir_ty_of(t: CType) -> i64 {
 // The most instructions a function may come to and be put in place of its
 // calls by the backend for that alone, as it counts them once they are
 // simplified for the call. See EXPERIMENTS.md for what each costs and buys.
-const INLINE_SMALL_SIZE: i64 = 15;
+// At -Os a copy may be a little more than the call it is instead of; at -Oz, no more.
+const INLINE_SMALL_SIZE: i64 = 5;
+const INLINE_SMALLEST: i64 = 0;
 const INLINE_SMALL: i64 = 25;
 const INLINE_SMALL_O3: i64 = 60;
 // The same of a call in a loop, of a function called from few places: as many
@@ -183,8 +185,9 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
   let u = be::unit_new(x64, tu.env.arm_linux, if opt == 1 { 2 } else { opt }, tu.env.backend_inlines);
   if tu.env.backend_inlines {
     // More of it buys speed for size, which is what -O3 is for.
-    let small = if tu.env.optimize_size { INLINE_SMALL_SIZE } else if opt >= 3 { INLINE_SMALL_O3 } else { INLINE_SMALL };
+    let small = if tu.env.smallest { INLINE_SMALLEST } else if tu.env.optimize_size { INLINE_SMALL_SIZE } else if opt >= 3 { INLINE_SMALL_O3 } else { INLINE_SMALL };
     be::inline_limits(u, small, tu.env.inline_once);
+    if tu.env.optimize_size { be::code_size(u, if tu.env.smallest { 2 } else { 1 }); }
     // On AArch64 every instruction is as aligned as it needs; asking for that much keeps a
     // short loop to one line of the cache, which a loop across a 4 KiB boundary pays dearly for.
     if not tu.env.optimize_size { be::align_loops(u, if x64 { 16 } else { 4 }); }

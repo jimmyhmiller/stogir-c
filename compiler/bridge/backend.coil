@@ -452,6 +452,11 @@
   (nb/module-round-limits! (.module (get-unit h)) round spread)
   0)
 
+;; What optimized code is for: 0 to be fast, 1 to be small and little slower, 2 to be smallest.
+(defn code-size [(h i64) (size i64)] (-> void)
+  (nb/module-size! (.module (get-unit h)) size)
+  0)
+
 ;; Each loop starts at a multiple of `bytes` bytes.
 (defn align-loops [(h i64) (bytes i64)] (-> void)
   (nb/module-align-loops! (.module (get-unit h)) bytes)
