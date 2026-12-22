@@ -5384,6 +5384,10 @@ fn lower_bin(lo: Lowerer, op: i64, lhs: Expr, rhs: Expr, ty: CType) -> i64 {
 
   // Pointer arithmetic
   if op == BIN_ADD and is_ptr_ty(lt) {
+    // One operation, which the compile straight from CIR makes part of the access.
+    if lo.opt == 0 and not has_runtime_size(lo.env, pointee_of(lt)) {
+      return be::op2(u, OP_PTRADD, T_I64, lv, rv, type_size(lo.env, pointee_of(lt)), 0);
+    }
     let off = scaled_offset(lo, rv, pointee_of(lt));
     return be::op2(u, OP_ADD, T_I64, lv, off, 0, 0);
   }
