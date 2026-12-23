@@ -1535,8 +1535,11 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
           let ptr_v = be::arg(u, T_I64, false, be::arg_flags_byval(sz, al));
           be::op2(u, OP_MEMCPY, T_VOID, slot, ptr_v, sz, 0);
         } else {
-          // AAPCS64: caller passes pointer to copy in GPR
+          // AAPCS64 (6.8.2, B.4): the caller passes the address of a copy it
+          // has made for this call, which is the function's to change. Nothing
+          // else leads there unless the function gives that address away.
           let ptr_v = be::arg(u, T_I64, false, 0);
+          if f.apply_id < 0 { be::sole_argument(u, fsym, ptr_v); }
           be::op2(u, OP_MEMCPY, T_VOID, slot, ptr_v, sz, 0);
         }
       }
