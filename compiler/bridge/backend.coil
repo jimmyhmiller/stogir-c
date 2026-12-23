@@ -328,6 +328,14 @@
 (defn func-no-contract [(h i64)] (-> void)
   (set! (.no-contract (.func (get-unit h))) true))
 
+;; Instructions an x86-64 may not have for the function being built.
+(defn func-lacks [(h i64) (lzcnt bool) (tzcnt bool) (popcnt bool) (rounding bool)] (-> void)
+  (let [u (get-unit h)]
+    (set! (.no-lzcnt (.func u)) lzcnt)
+    (set! (.no-tzcnt (.func u)) tzcnt)
+    (set! (.no-popcnt (.func u)) popcnt)
+    (set! (.no-rounding (.func u)) rounding)))
+
 (defn func-mark-inline [(h i64) (never bool) (always bool) (private bool)] (-> void)
   (let [u (get-unit h)]
     (set! (.private u) private)

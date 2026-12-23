@@ -62,6 +62,7 @@ native-backend = { path = "../coil-stogir-declarative" }
 "c.ia32" = "src/lower/ia32.loom"
 "c.inline_asm" = "src/lower/inline.loom"
 "c.arm_asm" = "src/lower/arm_asm.loom"
+"c.x64_machine" = "src/driver/x64_machine.loom"
 "c.recurrence" = "src/lower/recurrence.loom"
 "c.unswitch" = "src/lower/unswitch.loom"
 "c.fold" = "src/check/fold.loom"

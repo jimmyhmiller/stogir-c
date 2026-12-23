@@ -2137,6 +2137,55 @@ def test_kernel_index():
     return True, "PASS fixed counter checks without loop unrolling"
 
 
+def test_x64_switches():
+    """-march and the -m switches of x86-64: only what they allow is in the code, which
+    gives the same as Clang's, and the macros say what Clang's say."""
+    target = ["-target", "x86_64-linux-gnu"]
+    later = {"lzcnt": r"\blzcnt", "bmi": r"\btzcnt|\brep bsf", "popcnt": r"\bpopcnt", "sse4.1": r"\brounds[sd]"}
+    # The switches, and what may not be there with them.
+    cases = [([], ()), (["-march=x86-64"], tuple(later)), (["-march=x86-64-v2"], ("lzcnt", "bmi")), (["-march=x86-64-v3"], ()),
+             (["-march=x86-64", "-mpopcnt"], ("lzcnt", "bmi", "sse4.1")), (["-march=x86-64-v3", "-mno-sse3"], ("sse4.1",))]
+    cases += [([f"-mno-{name}"], (name,)) for name in later]
+    macros = ("__SSE3__", "__SSSE3__", "__SSE4_1__", "__SSE4_2__", "__POPCNT__", "__LZCNT__")
+    runs = sys.platform == "linux" and platform.machine() == "x86_64"
+    src = os.path.join(TESTS_DIR, "x64_switches", "bits.c")
+    with tempfile.TemporaryDirectory() as td:
+        said = os.path.join(td, "macros.c")
+        with open(said, "w") as f:
+            f.write(" ".join(macros) + "\n")
+        for flags, _ in cases + [([f"-march={cpu}"], ()) for cpu in ("k8", "core2", "penryn", "nehalem", "barcelona", "bdver1", "haswell", "znver4")]:
+            ours, theirs = (run_cmd([cc, *target, *flags, "-E", "-P", said]).stdout.split() for cc in (STOGIR_CC, CLANG))
+            if ours != theirs or len(ours) != len(macros):
+                return False, f"FAIL macros of {' '.join(flags)}: {ours}, not {theirs}"
+        r = run_cmd([STOGIR_CC, *target, "-march=no-such", "-E", said])
+        if not r.returncode or "unknown x86-64 processor 'no-such'" not in r.stderr:
+            return False, "FAIL an unknown x86-64 processor is accepted"
+        if not runs:
+            return True, "PASS macros of x86-64's -march and -m (its code requires Linux x86-64)"
+        program, obj = os.path.join(td, "bits"), os.path.join(td, "bits.o")
+        r = run_cmd([CLANG, "-O1", src, "-o", program, "-lm"])
+        want = run_cmd([program]).stdout
+        if r.returncode or not want:
+            return False, f"FAIL clang bits.c\n{r.stderr}"
+        for flags, absent in cases:
+            for level in ("-O0", "-O1", "-O2", "-O3", "-Os", "-Oz"):
+                label = " ".join([*flags, level])
+                r = run_cmd([STOGIR_CC, *flags, level, "-c", src, "-o", obj])
+                if r.returncode:
+                    return False, f"FAIL {label}\n{r.stderr}"
+                code = run_cmd(["objdump", "-d", "--no-show-raw-insn", obj]).stdout
+                for name in absent:
+                    if re.search(later[name], code):
+                        return False, f"FAIL {label}: {name} is in the code"
+                if not flags and any(not re.search(later[name], code) for name in later if level != "-O0"):
+                    return False, f"FAIL {label}: the disassembly does not show what it is searched for"
+                r = run_cmd([CLANG, obj, "-o", program, "-lm"])
+                got = run_cmd([program]).stdout
+                if r.returncode or got != want:
+                    return False, f"FAIL {label}: gives something else than Clang's\n{r.stderr}"
+    return True, f"PASS x86-64's -march and -m ({len(cases)} choices at six levels)"
+
+
 def test_x86_kernel_flags():
     if sys.platform != "linux" or platform.machine() != "x86_64":
         return None, "SKIP x86 kernel flags (requires Linux x86-64)"
@@ -3047,7 +3096,7 @@ def main():
             test_gnu_functions, test_i386, test_i386_hosted,
             test_sse, test_object_limits, test_zero_storage, test_flexible_sizes, test_unsigned_streams,
             test_unsigned_division, test_integer_widths, test_member_access, test_narrow_arithmetic, test_rotates, test_membership,
-            test_x86_kernel_flags, test_kernel_masks, test_kernel_index, test_kernel_branches,
+            test_x64_switches, test_x86_kernel_flags, test_kernel_masks, test_kernel_index, test_kernel_branches,
             test_trace_pc, test_fortify, test_stdin_deps, test_make_deps, test_debug_info, test_fenv, test_fp_contract, test_immediates, test_o3_controls,
             test_table_crc, test_common, test_external_names, test_constexpr, test_errors,
         ):

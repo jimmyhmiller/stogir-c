@@ -1,0 +1,122 @@
+// Which instructions later than SSE2 a program for x86-64 may be made of, as -march,
+// -msse4.1, -mno-popcnt and their like say it.
+
+record X64Machine {
+  sse: i64,         // 2 SSE2, 3 SSE3, 4 SSSE3, 5 SSE4.1, 6 SSE4.2 or later
+  popcnt: bool, lzcnt: bool, bmi: bool,
+}
+
+// The machine to be ready for, as -march names it.
+fn x64_cpu(name: Text) -> Option[X64Machine] {
+  for n in ["x86-64", "k8", "opteron", "athlon64", "athlon-fx"] {
+    if name == n { return Some(X64Machine { sse: 2, popcnt: false, lzcnt: false, bmi: false }); }
+  }
+  for n in ["nocona", "k8-sse3", "opteron-sse3", "athlon64-sse3"] {
+    if name == n { return Some(X64Machine { sse: 3, popcnt: false, lzcnt: false, bmi: false }); }
+  }
+  for n in ["amdfam10", "barcelona"] {
+    if name == n { return Some(X64Machine { sse: 3, popcnt: true, lzcnt: true, bmi: false }); }
+  }
+  for n in ["core2", "atom", "bonnell"] {
+    if name == n { return Some(X64Machine { sse: 4, popcnt: false, lzcnt: false, bmi: false }); }
+  }
+  if name == "btver1" { return Some(X64Machine { sse: 4, popcnt: true, lzcnt: true, bmi: false }); }
+  if name == "penryn" { return Some(X64Machine { sse: 5, popcnt: false, lzcnt: false, bmi: false }); }
+  for n in ["x86-64-v2", "nehalem", "corei7", "westmere", "sandybridge", "corei7-avx", "ivybridge", "core-avx-i",
+            "silvermont", "slm", "goldmont", "goldmont-plus", "tremont"] {
+    if name == n { return Some(X64Machine { sse: 6, popcnt: true, lzcnt: false, bmi: false }); }
+  }
+  if name == "bdver1" { return Some(X64Machine { sse: 6, popcnt: true, lzcnt: true, bmi: false }); }
+  for n in ["x86-64-v3", "x86-64-v4", "haswell", "core-avx2", "broadwell", "skylake", "skylake-avx512", "skx", "cascadelake",
+            "cooperlake", "cannonlake", "icelake-client", "icelake-server", "tigerlake", "rocketlake", "alderlake",
+            "raptorlake", "meteorlake", "arrowlake", "arrowlake-s", "lunarlake", "pantherlake", "wildcatlake", "novalake",
+            "gracemont", "sierraforest", "grandridge", "clearwaterforest", "sapphirerapids", "emeraldrapids",
+            "graniterapids", "graniterapids-d", "diamondrapids", "knl", "knm", "bdver2", "bdver3", "bdver4", "btver2",
+            "znver1", "znver2", "znver3", "znver4", "znver5", "znver6",
+            "c86-4g-m4", "c86-4g-m6", "c86-4g-m7", "c86-4g-m8"] {
+    if name == n { return Some(X64Machine { sse: 6, popcnt: true, lzcnt: true, bmi: true }); }
+  }
+  None
+}
+
+// Which level of SSE a switch allows at least, or, one of -mno-, at most; -1 if it is about something else.
+fn sse_at_least(switch: Text) -> i64 {
+  if switch == "-msse" { 1 } else if switch == "-msse2" { 2 } else if switch == "-msse3" { 3 }
+  else if switch == "-mssse3" { 4 } else if switch == "-msse4.1" { 5 }
+  // AVX machines also have SSE4.2. 256-bit vectors are not made here, nor said to be.
+  else if switch == "-msse4" or switch == "-msse4.2" or switch == "-mavx" or switch == "-mavx2" { 6 }
+  else { -1 }
+}
+fn sse_at_most(switch: Text) -> i64 {
+  if switch == "-mno-sse" { 0 } else if switch == "-mno-sse2" { 1 } else if switch == "-mno-sse3" { 2 }
+  else if switch == "-mno-ssse3" { 3 } else if switch == "-mno-sse4" or switch == "-mno-sse4.1" { 4 }
+  else if switch == "-mno-sse4.2" { 5 } else { -1 }
+}
+
+// The level after `switch`.
+fn sse_after(level: i64, switch: Text) -> i64 {
+  let least = sse_at_least(switch);
+  let most = sse_at_most(switch);
+  if least > level { least } else if most >= 0 and most < level { most } else { level }
+}
+
+// Whether a later switch is about the same instruction set as the one at `at`: then this one says nothing.
+fn said_again(switches: List[Text], at: i64) -> bool {
+  let s = switches[at];
+  let name = if len(s) > 5 and loom::slice_text(s, 0, 5) == "-mno-" { loom::slice_text(s, 5, len(s)) } else { loom::slice_text(s, 2, len(s)) };
+  for i in (at + 1)..len(switches) {
+    if switches[i] == "-m{name}" or switches[i] == "-mno-{name}" { return true; }
+  }
+  false
+}
+
+// What was said of one instruction set: 1 to use it, 0 not to, -1 nothing. The last switch counts.
+fn said_of(switches: List[Text], name: Text) -> i64 {
+  var said = -1;
+  for s in switches {
+    if s == "-m{name}" { said = 1; } else if s == "-mno-{name}" { said = 0; }
+  }
+  said
+}
+
+// Whether code uses LZCNT, TZCNT, POPCNT and SSE4.1's rounding where nothing said whether
+// it may: without -march, or with -march=native, and with no switch about that one. Clang
+// does not. No macro says that it is so.
+fn used_unsaid() -> bool { true }
+
+record X64Allowed {
+  sse: i64,                           // for the macros of SSE, 0 where nothing asks for more than SSE2
+  popcnt: bool, lzcnt: bool,          // for theirs
+  lacks_lzcnt: bool, lacks_tzcnt: bool, lacks_popcnt: bool, lacks_rounding: bool,
+}
+
+// `cpu` is what -march says, or "" for a 32-bit program, where it chooses nothing.
+fn x64_allowed(cpu: Text, switches: List[Text]) -> X64Allowed {
+  let named = if cpu == "" or cpu == "native" { None } else { x64_cpu(cpu) };
+  let known = match named { Some(m) => true, None => false };
+  let base = match named { Some(m) => m, None => X64Machine { sse: 0, popcnt: false, lzcnt: false, bmi: false } };
+  var sse = base.sse;
+  var refused = false;
+  for i in 0..len(switches) {
+    if said_again(switches, i) { continue; }
+    let s = switches[i];
+    sse = sse_after(sse, s);
+    let most = sse_at_most(s);
+    if most >= 0 and most < 5 { refused = true; }
+    if sse >= 5 { refused = false; }
+  }
+  let abm = said_of(switches, "abm");
+  let popcnt_said = if said_of(switches, "popcnt") >= 0 { said_of(switches, "popcnt") } else if sse >= 6 { 1 } else { abm };
+  let lzcnt_said = if said_of(switches, "lzcnt") >= 0 { said_of(switches, "lzcnt") } else { abm };
+  let bmi_said = said_of(switches, "bmi");
+  let otherwise = not known and used_unsaid();
+  X64Allowed {
+    sse: sse,
+    popcnt: popcnt_said == 1 or (popcnt_said < 0 and base.popcnt),
+    lzcnt: lzcnt_said == 1 or (lzcnt_said < 0 and base.lzcnt),
+    lacks_popcnt: popcnt_said == 0 or (popcnt_said < 0 and not base.popcnt and not otherwise),
+    lacks_lzcnt: lzcnt_said == 0 or (lzcnt_said < 0 and not base.lzcnt and not otherwise),
+    lacks_tzcnt: bmi_said == 0 or (bmi_said < 0 and not base.bmi and not otherwise),
+    lacks_rounding: sse < 5 and (refused or not otherwise),
+  }
+}
