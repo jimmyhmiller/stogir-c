@@ -77,10 +77,13 @@
 (defn get-unit [(h i64)] (-> (ptr Unit))
   (primitive/cast (ptr Unit) h))
 
+;;; The machine a unit is for, by the name a triple begins with.
+(defn arch-name [(x64 bool)] (-> String) (if x64 "x86_64" "aarch64"))
+
 ;; The instruction set and object format are independent for AArch64.
 (defn unit-new [(x64 bool) (arm-linux bool) (opt i64) (whole bool)] (-> i64)
   (let [ta (box! (malloc-allocator) asm/Asm (asm/Asm::new))
-        work (nb/work-create x64)
+        work (nb/work-create (arch-name x64))
         dummy-f (primitive/cast (ptr cir/Func) 0)
         u (box! (malloc-allocator) Unit
                 (Unit :x64 x64 :arm-linux arm-linux
@@ -95,7 +98,7 @@
                       :plan (primitive/cast (ptr app/Plan) 0)
                       :sealed false
                       :module (if whole
-                                  (box! (malloc-allocator) nb/Module (nb/module-create x64))
+                                  (box! (malloc-allocator) nb/Module (nb/module-create (arch-name x64)))
                                   (primitive/cast (ptr nb/Module) 0))
                       :added (ArrayList::new [(ptr cir/Func)] (malloc-allocator))
                       :waiting (ArrayList::new [bool] (malloc-allocator))
@@ -423,7 +426,7 @@
 
 (defn attach-rules [(h i64) (handle i64) (source i64)] (-> void)
   (let [u (get-unit h)]
-    (set! (.plan u) (app/create (loom/heap) (primitive/cast (ptr app/Session) handle) (.x64 u)))
+    (set! (.plan u) (app/create (loom/heap) (primitive/cast (ptr app/Session) handle) (arch-name (.x64 u))))
     (set! (.source (.plan u)) source))
   0)
 
@@ -537,13 +540,13 @@
   (cast i64 (primitive/load (primitive/index (.data (field (get-unit h) frame)) i))))
 
 ;; The number DWARF has for the register the backend numbers `r`.
-(defn dwarf-register [(x64 bool) (r i64)] (-> i64) (nb/dwarf-register x64 r))
+(defn dwarf-register [(x64 bool) (r i64)] (-> i64) (nb/dwarf-register (arch-name x64) r))
 
 ;; Puts what .debug_frame says once for all functions there instead. How many bytes it is.
 (defn debug-frames-shared [(h i64)] (-> i64)
   (let [u (get-unit h)]
     (forget-frame! u)
-    (nb/frames-shared! (.x64 u) (mut (field u frame)))
+    (nb/frames-shared! (arch-name (.x64 u)) (mut (field u frame)))
     (.len (field u frame))))
 (defn forget-frame! [(u (ptr Unit))] (-> void)
   (set! (.len (field u frame)) 0)
