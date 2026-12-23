@@ -43,6 +43,43 @@ fn protect_frame(tu: TransUnit, f: FuncDef, taken: List[bool]) -> bool {
   false
 }
 
+// The routines that copy and fill memory, where the unit has its own, by whatever
+// name the object file gives them (an asm label's or an alias's), and the
+// functions they come to. A copy or fill in one of those that became a call of
+// such a routine would be a call of itself, without end.
+fn memory_routines(tu: TransUnit, defs: Map[Text, FuncDef]) -> Map[Text, bool] {
+  let found = Map[Text, bool]();
+  let pending = List[Text]();
+  for f in tu.funcs {
+    if f.has_body and memory_routine_name(f.name) { found.put(f.name, true); pending.push(f.name); }
+  }
+  for name in tu.attributed {
+    if let Some(a) = tu.symbol_attrs.find(name) {
+      if a.alias != "" and memory_routine_name(name) and defs.has?(a.alias) and not found.has?(a.alias) {
+        found.put(a.alias, true);
+        pending.push(a.alias);
+      }
+    }
+  }
+  var i = 0;
+  while i < len(pending) {
+    if let Some(xs) = tu.mentions.find(pending[i]) {
+      for name in xs {
+        if defs.has?(name) and not found.has?(name) { found.put(name, true); pending.push(name); }
+      }
+    }
+    i += 1;
+  }
+  found
+}
+
+// What the backend calls by itself to copy or fill memory. An asm label has the
+// underscore that Mach-O puts before a C name.
+fn memory_routine_name(name: Text) -> bool {
+  name == "memcpy" or name == "memmove" or name == "memset" or name == "bzero"
+    or name == "_memcpy" or name == "_memmove" or name == "_memset" or name == "_bzero"
+}
+
 // The prologue precedes inlining. Propagate requirements along possible
 // calls eligible for substitution, including through wrappers. A call
 // folded away later can leave a redundant check, which is conservative.

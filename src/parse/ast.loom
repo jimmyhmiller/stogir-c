@@ -355,6 +355,7 @@ record TransUnit {
   globals: List[GlobalVar],
   funcs: List[FuncDef],
   guard_callers: Map[Text, List[Text]],
+  mentions: Map[Text, List[Text]],  // by function, the functions its body names
   guard_inlined: Map[Text, bool],
   errors: List[Text],
   // Visibility given to a symbol (by attribute or #pragma GCC visibility) on

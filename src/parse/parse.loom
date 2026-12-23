@@ -135,6 +135,7 @@ record Parser {
   global_idx: Map[Text, i64],
   funcs: List[FuncDef],
   guard_callers: Map[Text, List[Text]],
+  mentions: Map[Text, List[Text]],
   func_idx: Map[Text, i64],
   returns_twice: Map[Text, bool],
   errors: List[Text],
@@ -145,6 +146,7 @@ record Parser {
   blk_parent: List[i64],
   blk_stack: List[i64],
   cur_func_name: Text,
+  cur_func_symbol: Text,  // what the object file calls it, which an asm label may say
   func_objects: Map[Text, Expr],
   cur_ret_ty: CType,
   cur_locals: List[LocalVar],
@@ -226,11 +228,13 @@ fn new_parser(toks: List[Token], env: TypeEnv) -> Parser {
     global_idx: Map[Text, i64](),
     funcs: List[FuncDef](),
     guard_callers: Map[Text, List[Text]](),
+    mentions: Map[Text, List[Text]](),
     func_idx: Map[Text, i64](),
     returns_twice: Map[Text, bool](),
     errors: List[Text](),
     in_func: false,
     cur_func_name: "",
+    cur_func_symbol: "",
     func_objects: Map[Text, Expr](),
     cur_ret_ty: TyVoid,
     cur_locals: List[LocalVar](),
@@ -4149,12 +4153,16 @@ fn finish_call(p: Parser, t: Token, callee: Expr, args: List[Expr]) -> Expr {
 fn reference_function(p: Parser, name: Text) {
   if let Some(idx) = p.func_idx.find(name) {
     p.funcs[idx].references += 1;
+    if p.in_func {
+      if let Some(xs) = p.mentions.find(p.cur_func_symbol) { xs.push(name); }
+      else { p.mentions.put(p.cur_func_symbol, [name]); }
+    }
     // A designator passed as an argument or saved in an immutable local
     // can become a direct call during inlining, after the prologue has
     // been emitted. Include these possible edges in frame planning only.
     if p.in_func and (p.env.protection.mode == 1 or p.env.protection.mode == 3) {
-      if let Some(xs) = p.guard_callers.find(name) { xs.push(p.cur_func_name); }
-      else { p.guard_callers.put(name, [p.cur_func_name]); }
+      if let Some(xs) = p.guard_callers.find(name) { xs.push(p.cur_func_symbol); }
+      else { p.guard_callers.put(name, [p.cur_func_symbol]); }
     }
   }
 }
@@ -7047,6 +7055,7 @@ fn parse_nested(p: Parser, t: Token, ds: DeclSpecs, dr: DeclResult, attrs: AttrI
   ds.storage = SC_STATIC;
   tab.stack.push(f);
   let saved_cur_func_name = p.cur_func_name;
+  let saved_cur_func_symbol = p.cur_func_symbol;
   let saved_func_objects = p.func_objects;
   let saved_cur_ret_ty = p.cur_ret_ty;
   let saved_cur_has_return = p.cur_has_return;
@@ -7077,6 +7086,7 @@ fn parse_nested(p: Parser, t: Token, ds: DeclSpecs, dr: DeclResult, attrs: AttrI
   p.vla_inits = List[Stmt]();
   parse_func_def(p, ds, dr, f.symbol, attrs.returns_twice, attrs.gnu_inline);
   p.cur_func_name = saved_cur_func_name;
+  p.cur_func_symbol = saved_cur_func_symbol;
   p.func_objects = saved_func_objects;
   p.cur_ret_ty = saved_cur_ret_ty;
   p.cur_has_return = saved_cur_has_return;
@@ -7218,6 +7228,7 @@ fn parse_func_def(p: Parser, ds: DeclSpecs, dr: DeclResult, sym_name: Text, retu
 
   p.in_func = true;
   p.cur_func_name = dr.name;
+  p.cur_func_symbol = sym_name;
   p.func_objects = Map[Text, Expr]();
   p.cur_ret_ty = ret_ty;
   p.cur_has_return = false;
@@ -7633,6 +7644,7 @@ fn parse_unit(toks: List[Token], env: TypeEnv, filename: Text, renamed: bool) ->
     globals: p.globals,
     funcs: p.funcs,
     guard_callers: p.guard_callers,
+    mentions: p.mentions,
     guard_inlined: Map[Text, bool](),
     errors: p.errors,
     visibility: p.visibility,

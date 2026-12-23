@@ -690,6 +690,28 @@ def test_builtin_flags():
     return True, "PASS library builtin flags and explicit intrinsics"
 
 
+def test_own_memory():
+    """A program's own memcpy, memmove, memset and bzero never come to call themselves."""
+    src = os.path.join(TESTS_DIR, "cmdline", "own_memory.c")
+    ways = ("written out", "in functions they call", "by asm label", "by alias", "by the compiler's own")
+    with tempfile.TemporaryDirectory() as td:
+        exe = os.path.join(td, "own_memory")
+        for how, way in enumerate(ways):
+            if way == "by alias" and sys.platform == "darwin":
+                continue  # Mach-O has no aliases
+            for size in (64, 200, 4096):
+                for level in ("-O0", "-O1", "-O2", "-O3", "-Os", "-Oz"):
+                    for flags in ((), ("-ffreestanding",)):
+                        cc = run_cmd([STOGIR_CC, level, *flags, f"-DHOW={how}", f"-DSIZE={size}", src, "-o", exe])
+                        if cc.returncode:
+                            return False, f"FAIL {way}, {size} bytes, {level} {cc.stderr}"
+                        result = run_cmd([exe])
+                        if result.returncode:
+                            return False, (f"FAIL {way}, {size} bytes, {level} {' '.join(flags)}: "
+                                           f"exit {result.returncode}\n{result.stdout}")
+    return True, "PASS a program's own memcpy, memmove, memset and bzero"
+
+
 def test_header_macros():
     """A header and the same definitions in the main file must expand identically."""
     definitions = r"""
@@ -2863,7 +2885,7 @@ def main():
         for extra in (
             test_abi_crosslink, test_array_abi, test_half_abi, test_multi_tu, test_cmdline_macros, test_dialects,
             test_target_aliases,
-            test_conditional_directives, test_preprocessor_diagnostics, test_builtin_flags,
+            test_conditional_directives, test_preprocessor_diagnostics, test_builtin_flags, test_own_memory,
             test_macro_dumps, test_header_macros, test_physical_lines,
             test_large_macros, test_translation_limits,
             test_source_locations, test_asm_preprocessor, test_assembly, test_arm_bit_branches, test_temporary_files,

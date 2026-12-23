@@ -319,6 +319,11 @@
 (defn func-no-routines [(h i64)] (-> void)
   (set! (.no-routines (.func (get-unit h))) true))
 
+;; It is a routine that copies or fills memory, or one of those comes to it: what it
+;; copies and fills is done in it, and never by a call of such a routine.
+(defn func-memory-routine [(h i64)] (-> void)
+  (set! (.memory-routine (.func (get-unit h))) true))
+
 ;; No product and sum of the function being built may be made one.
 (defn func-no-contract [(h i64)] (-> void)
   (set! (.no-contract (.func (get-unit h))) true))

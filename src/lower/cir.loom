@@ -84,6 +84,7 @@ record Lowerer {
   tu: TransUnit,
   opt: i64,
   fn_defs: Map[Text, FuncDef],
+  memory_routines: Map[Text, bool],  // see analysis::memory_routines
   static_data: Map[Text, GlobalVar],
   shared_data: Map[Text, GlobalVar],   // what other units may name too
   readonly_data: Map[Text, GlobalVar],
@@ -272,6 +273,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
     tu: tu,
     opt: opt,
     fn_defs: fn_defs,
+    memory_routines: memory_routines(tu, fn_defs),
     static_data: static_data,
     shared_data: shared_data,
     readonly_data: readonly_data,
@@ -1335,6 +1337,7 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
   if lo.env.debug_level != 0 { be::set_location(u, dwarf::line(f.body)); }
   if f.returns_twice { be::func_mark_returns_twice(u); }
   if not fills_with_memset(lo) { be::func_no_routines(u); }
+  if lo.memory_routines.has?(f.name) { be::func_memory_routine(u); }
   if lo.env.unfused.has?(f.name) { be::func_no_contract(u); }
 
   let entry = be::new_block(u);

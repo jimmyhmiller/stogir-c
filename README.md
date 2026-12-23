@@ -138,6 +138,24 @@ wherever that makes code smaller, loops that run often included. Explicit
 loop flags take precedence in either order. Explicit vector operations
 remain available.
 
+`-ffreestanding` and `-fno-builtin` mean what they do in Clang and GCC.
+The C library's names have no meaning of their own, and no loop becomes
+a call of `memset` or `bzero`. An assignment or initialization of a large
+object may still call `memcpy` or `memset`: a freestanding program has to
+provide `memcpy`, `memmove` and `memset`. It never has to provide `bzero`,
+which Clang calls on macOS to clear a large object even with these flags.
+
+A unit may define `memcpy`, `memmove`, `memset` and `bzero`, under those
+names, by an asm label or as an alias, with or without these flags. In
+such a function, and in the functions of the unit it names, whatever is
+copied or cleared is done in place at every optimization level, by a loop
+if it is large. That includes `__builtin_memcpy` and the like of a size
+that is not known, which Clang makes a call of the function itself. Only a
+call the source makes by name stays a call. A function in another unit is
+not seen: one that `memcpy` calls there must not copy large objects. Nor is
+one that is called only through a pointer kept in a table or variable
+outside the function.
+
 Geometric means over Lua, QuickJS, SQLite, bzip2, zlib and CoreMark, with
 Clang `-Os` as 1.00 (lower is better):
 
