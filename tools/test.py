@@ -359,6 +359,36 @@ def test_inlining(flags=()):
     return True, "PASS inline flags, attributes, strong override, expression cost and single-use chains"
 
 
+def test_opt_levels():
+    """-O… is the level Clang takes it for, or an error: never silently none."""
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "level.c")
+        with open(src, "w") as f:
+            f.write("#include <math.h>\nint sum(const int *a, int n) { int s = 0; for (int i = 0; i < n; i++) s += a[i]; return s; }\n"
+                    "double root(double x) { return sqrt(x); }\n")
+
+        def made(*opts):
+            obj = os.path.join(td, "level.o")
+            r = run_cmd([STOGIR_CC, *opts, "-c", src, "-o", obj])
+            if r.returncode:
+                return None, r.stderr
+            with open(obj, "rb") as f:
+                return f.read(), r.stderr
+        for option, same, warning in (("-O", ["-O1"], ""), ("-Og", ["-O1"], ""), ("-O4", ["-O3"], "using '-O3' instead"),
+                                      ("-O9", ["-O3"], "using '-O3' instead"), ("-O123", ["-O3"], "using '-O3' instead"),
+                                      ("-Ofast", ["-O3", "-ffast-math"], "'-Ofast' is deprecated")):
+            got, err = made(option)
+            if got is None or got != made(*same)[0] or (warning not in err if warning else err):
+                return False, f"FAIL {option} is not {' '.join(same)}\n{err}"
+        if made("-Ofast", "-O2")[0] != made("-O2")[0]:
+            return False, "FAIL -O2 after -Ofast leaves its fast math"
+        for option in ("-Osize", "-Oq", "-O2x", "-O-1"):
+            got, err = made(option)
+            if got is not None or "invalid optimization level" not in err:
+                return False, f"FAIL {option} is accepted"
+    return True, "PASS optimization levels"
+
+
 def test_loop_flags():
     """Check the two independent controls and last-option wins."""
     if sys.platform != "linux" or platform.machine() != "x86_64":
@@ -2959,7 +2989,7 @@ def main():
             test_large_macros, test_translation_limits,
             test_source_locations, test_asm_preprocessor, test_assembly, test_arm_bit_branches, test_temporary_files,
             test_link_order, test_visibility, test_inline_attributes, test_private_addresses,
-            test_x64_elf_cross, test_ifunc, test_elf_tls, test_segments, test_qualified_members, test_inlining, test_loop_flags, test_rules,
+            test_x64_elf_cross, test_ifunc, test_elf_tls, test_segments, test_qualified_members, test_inlining, test_opt_levels, test_loop_flags, test_rules,
             test_gnu_functions, test_i386, test_i386_hosted,
             test_sse, test_object_limits, test_zero_storage, test_flexible_sizes, test_unsigned_streams,
             test_unsigned_division, test_integer_widths, test_member_access, test_narrow_arithmetic, test_rotates, test_membership,
