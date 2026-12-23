@@ -134,8 +134,23 @@ them individually. `-Os` also tells the backend to weigh bytes against
 speed: blocks that end alike share one ending, functions are not padded
 apart unless `aligned` or `-falign-functions` asks for it, and copies,
 saved registers and block layout are chosen by size. `-Oz` goes further
-wherever that makes code smaller, at some cost in speed. Explicit loop flags take precedence in either order.
-Explicit vector operations remain available.
+wherever that makes code smaller, loops that run often included. Explicit
+loop flags take precedence in either order. Explicit vector operations
+remain available.
+
+Geometric means over Lua, QuickJS, SQLite, bzip2, zlib and CoreMark, with
+Clang `-Os` as 1.00 (lower is better):
+
+| | Code, Arm64 | Code, x86-64 | Instructions run, Arm64 | Instructions run, x86-64 | Cycles, Arm64 |
+| --- | --- | --- | --- | --- | --- |
+| stogir-cc `-Os` | 1.03 | 1.03 | 0.99 | 1.01 | 0.98 |
+| stogir-cc `-Oz` | 0.98 | 0.98 | 1.07 | 1.08 | 1.10 |
+| Clang `-Oz` | 0.84 | 0.85 | 1.09 | 1.06 | 1.16 |
+
+At `-Oz` an interpreter's main loop pays most: QuickJS takes 1.44 times the
+cycles of Clang `-Os` on Arm64, where Clang `-Oz` takes 1.62. Use `-Os` for
+small code that is still to be fast. `tools/size.py` of the backend makes
+these measurements.
 
 At `-O3` on x86-64 and Arm64, a small loop that still
 tests an unchanged integer parameter can move that decision outside
