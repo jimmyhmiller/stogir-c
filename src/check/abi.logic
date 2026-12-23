@@ -7,6 +7,7 @@
 
 use c.types *;
 use c.conv *;
+use c.words *;
 
 data AbiClass {
   AbiVoid,
@@ -199,24 +200,20 @@ relation x64_abi_class(env: TypeEnv, t: CType) -> AbiClass otherwise AbiIndirect
   yield AbiInt(type_size(env, t), not is_unsigned_int(integer_storage(env, t))) when is_integer(t);
   yield AbiVoid when aggregate_storage(t), type_size(env, t) == 0;
   yield AbiIndirect(sz, type_align(env, t)) when aggregate_storage(t), sz = type_size(env, t), sz > 16;
+  yield x64_words_class(env, t, words / 8, words % 8) when aggregate_storage(t), words = abi_words(env, t);
+}
+
+// A record of 16 bytes or less by the classes of its two words.
+relation x64_words_class(env: TypeEnv, t: CType, lo: i64, hi: i64) -> AbiClass otherwise AbiIndirect(type_size(env, t), type_align(env, t)) {
   // A slice of class MEMORY, or X87 and X87UP but not as one long double: memory.
-  yield AbiIndirect(sz, type_align(env, t))
-    when aggregate_storage(t), sz = type_size(env, t),
-         lo = sysv_slice(env, t, 0, 0, 8), hi = sysv_slice(env, t, 0, 8, 16),
-         lo == 4 or hi == 4 or (lo == 3 and hi != 3) or (hi == 3 and lo != 3);
-  yield AbiX87
-    when aggregate_storage(t), sysv_slice(env, t, 0, 0, 8) == 3, sysv_slice(env, t, 0, 8, 16) == 3;
-  yield AbiEightbytes(if lo == 0 { 1 } else { lo }, 0, sz)
-    when aggregate_storage(t), sz = type_size(env, t), sz <= 8,
-         lo = sysv_slice(env, t, 0, 0, 8);
+  yield AbiIndirect(type_size(env, t), type_align(env, t))
+    when lo == 4 or hi == 4 or (lo == 3 and hi != 3) or (hi == 3 and lo != 3);
+  yield AbiX87 when lo == 3, hi == 3;
+  yield AbiEightbytes(if lo == 0 { 1 } else { lo }, 0, sz) when sz = type_size(env, t), sz <= 8;
   // One vector register for all of it, as for what is in it by itself.
-  yield AbiHfa(1, 16)
-    when aggregate_storage(t), sysv_slice(env, t, 0, 0, 8) == 2, sysv_slice(env, t, 0, 8, 16) == 5;
+  yield AbiHfa(1, 16) when lo == 2, hi == 5;
   // SSEUP that does not follow SSE is SSE.
-  yield AbiEightbytes(if lo == 0 { 1 } else { lo }, if hi == 5 { 2 } else { hi }, sz)
-    when aggregate_storage(t), sz = type_size(env, t), sz <= 16,
-         lo = sysv_slice(env, t, 0, 0, 8),
-         hi = sysv_slice(env, t, 0, 8, 16);
+  yield AbiEightbytes(if lo == 0 { 1 } else { lo }, if hi == 5 { 2 } else { hi }, type_size(env, t));
 }
 
 relation abi_class(env: TypeEnv, t: CType) -> AbiClass otherwise a64_abi_class(env, t) {

@@ -1,0 +1,21 @@
+use c.types *;
+use c.abi *;
+
+// The classes of both words of a record of 16 bytes or less on x86-64, the first one's times 8.
+// They are asked for at every call it is given to, and working them out looks at each scalar
+// in it many times: that is done once for a record.
+fn abi_words(env: TypeEnv, t: CType) -> i64 {
+  match unqual(t) {
+    TyStruct(id) | TyUnion(id) if env.tags[id].is_complete => {
+      if let Some(known) = env.record_words.find(id) { return known; }
+      let words = both_words(env, t);
+      env.record_words.put(id, words);
+      words
+    }
+    _ => both_words(env, t)
+  }
+}
+
+fn both_words(env: TypeEnv, t: CType) -> i64 {
+  8 * sysv_slice(env, t, 0, 0, 8) + sysv_slice(env, t, 0, 8, 16)
+}

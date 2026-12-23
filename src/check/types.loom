@@ -143,6 +143,7 @@ record TypeEnv {
   access_sizes: Map[Text, List[AccessSize]],
   allocation_sizes: Map[Text, AllocationSize],
   size_queries: Map[Text, bool],
+  record_words: Map[i64, i64], // of a complete record by its number: see abi_words
   tags: List[TagDef],
   is_x64: bool,
   arm_linux: bool,
@@ -257,6 +258,7 @@ fn new_type_env(is_x64: bool, char_signed: bool) -> TypeEnv {
     access_sizes: Map[Text, List[AccessSize]](),
     allocation_sizes: Map[Text, AllocationSize](),
     size_queries: Map[Text, bool](),
+    record_words: Map[i64, i64](),
     tags: List[TagDef](),
     is_x64: is_x64,
     arm_linux: false,

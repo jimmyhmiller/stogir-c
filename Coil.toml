@@ -39,6 +39,7 @@ native-backend = { path = "../coil-stogir-declarative" }
 "c.conv" = "src/check/conv.logic"
 "c.abi" = "src/check/abi.logic"
 "c.arguments" = "src/check/arguments.loom"
+"c.words" = "src/check/words.loom"
 "c.layout" = "src/check/layout.loom"
 "c.x80" = "src/check/x80.loom"
 "c.decimal" = "src/check/decimal.loom"
