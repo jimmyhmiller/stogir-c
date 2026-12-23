@@ -10,7 +10,7 @@ static unsigned long all;
 static volatile long from_, to_;
 
 #define BODIES(X, T, O, ON) \
-    X(T, O, ON, sum, s += j) X(T, O, ON, squares, s += (long)j * j) X(T, O, ON, mixed, s = (long)((unsigned long)s * 3 + j)) \
+    X(T, O, ON, sum, s += j) X(T, O, ON, squares, s = (long)((unsigned long)s + (unsigned long)j * j)) X(T, O, ON, mixed, s = (long)((unsigned long)s * 3 + j)) \
     X(T, O, ON, reads, s += *q++) X(T, O, ON, masked, s += p[(int)j & 127]) X(T, O, ON, fills, q[k++] = 7) \
     X(T, O, ON, copies, q[k] = r[k]; k++) X(T, O, ON, strides, q += 3; s ^= *q) X(T, O, ON, most, if (j > s) s = j) \
     X(T, O, ON, falls, k -= 2; s += k) X(T, O, ON, shifts, s ^= (long)((unsigned long)j << 3)) X(T, O, ON, puts, *q++ = j; s++) \
