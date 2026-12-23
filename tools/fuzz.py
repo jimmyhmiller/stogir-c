@@ -15,7 +15,9 @@ Differential oracle:
   2. stogir-cc -O0
   3. stogir-cc -O2
   4. stogir-cc -O3
-Compares exit codes and 64-bit FNV-1a checksums across all four runs.
+  5. stogir-cc -Os
+  6. stogir-cc -Oz
+Compares exit codes and 64-bit FNV-1a checksums across all six runs.
 """
 
 import argparse
@@ -938,8 +940,8 @@ def test_seed(seed: int, fail_dir: str, use_ubsan: bool, compile_timeout=30, m32
         ref_out = r_cl.stdout.strip()
         ref_fma = None
 
-        # 2. Check all three stogir-c builds against the same reference.
-        for opt in ("-O0", "-O2", "-O3"):
+        # 2. Check every stogir-c build against the same reference.
+        for opt in ("-O0", "-O2", "-O3", "-Os", "-Oz"):
             out_bin = os.path.join(tmp, opt[1:])
             try:
                 r_cc = subprocess.run(
@@ -974,7 +976,7 @@ def test_seed(seed: int, fail_dir: str, use_ubsan: bool, compile_timeout=30, m32
             got = r_run.stdout.strip()
             if got != ref_out:
                 # At optimized levels, C11 §6.5p8 allows FMA contraction (fmadd/fmsub); check against clang -ffp-contract=on.
-                if opt in ("-O2", "-O3"):
+                if opt != "-O0":
                     if ref_fma is None:
                         cl_fma = os.path.join(tmp, "cl_fma")
                         try:
