@@ -23,8 +23,6 @@ typedef struct { float a; int : 0; float b; } no_bits_amid;
 typedef struct { struct { int : 0; } e; double a, b; } no_bits_inside;
 typedef struct { struct { none e; } e; struct { none e; float a; } b[2]; } nested;
 typedef struct { union {} e; float a, b, c, d; } empty_union;
-typedef union { double a; unsigned char : 0; } no_bits_beside;
-typedef struct { union { double a; int : 0; } b; } no_bits_beside_inside;
 typedef struct { union { int : 0; } e; double a; } union_of_no_bits;
 typedef struct { none e; float a, b, c, d, f; } five;
 typedef union { none e; float a[3]; } one_of;
@@ -36,19 +34,21 @@ typedef struct { float f; __fp16 a[2]; } kept_float;
 typedef struct { __fp16 a[4]; long b; } kept_long;
 typedef struct { long b; struct { __fp16 a[4]; } c; } kept_inside;
 typedef union { __fp16 a; short b; } kept_or_short;
-/* On x86-64 gcc has bits without a name go in an integer register, as we do, and clang has them count for
-   nothing: only elsewhere is there one answer. */
+/* On x86-64 gcc has bits without a name go in an integer register, as we do, also those of no width in a
+   union, and clang has them count for nothing: only elsewhere is there one answer. */
 #ifndef __x86_64__
 typedef struct { int : 3; } unnamed;
 typedef struct { unnamed e; float a; } after_unnamed;
-#define EACH_UNNAMED(X) X(after_unnamed)
+typedef union { double a; unsigned char : 0; } no_bits_beside;
+typedef struct { union { double a; int : 0; } b; } no_bits_beside_inside;
+#define EACH_UNNAMED(X) X(after_unnamed) X(no_bits_beside) X(no_bits_beside_inside)
 #else
 #define EACH_UNNAMED(X)
 #endif
 
 #define EACH(X) X(first1) X(first2) X(first3) X(first4) X(first5) X(amid) X(last) X(array) X(no_array) \
     X(no_floats) X(no_floats_inside) X(no_bits) X(no_bits_amid) X(no_bits_inside) X(nested) X(empty_union) \
-    X(no_bits_beside) X(no_bits_beside_inside) X(union_of_no_bits) \
+    X(union_of_no_bits) \
     X(five) X(one_of) X(mixed) X(kept1) X(kept2) X(kept8) X(kept_float) X(kept_long) X(kept_inside) X(kept_or_short) EACH_UNNAMED(X)
 
 extern int bad;
