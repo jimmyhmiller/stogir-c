@@ -6108,8 +6108,10 @@ fn case_number(p: Parser, t: Token, e: Expr, ty: CType) -> kconst::ConstVal {
   let from = expr_ty(e);
   // As in Clang, that may read const objects whose values are known here.
   p.env.reading_constants = true;
+  p.env.dividing_strictly = true;
   let v = kconst::eval_const(p.env, e);
   p.env.reading_constants = false;
+  p.env.dividing_strictly = false;
   if not is_integer(from) or not v.ok or v.is_addr or v.is_float {
     p_err(p, t, "case label is not an integer constant expression");
     return kconst::cv_fail();

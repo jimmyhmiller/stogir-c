@@ -498,6 +498,7 @@ fn cv_bin(env: TypeEnv, op: i64, lv: ConstVal, rv: ConstVal, lty: CType, rty: CT
   if (op == BIN_SHL or op == BIN_SHR) and (b < 0 or b >= 8 * type_size(env, lty)) {
     return cv_fail();
   }
+  if env.dividing_strictly and (op == BIN_DIV or op == BIN_MOD) and b == 0 { return cv_fail(); }
   let res = match op {
     3 => a | b
     4 => a ^ b
