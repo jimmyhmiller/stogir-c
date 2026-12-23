@@ -32,8 +32,8 @@ relation homogeneous_kind(env: TypeEnv, t: CType) -> i64 otherwise 0 {
   yield homogeneous_kind(env, elem) when TyComplex(elem) = unqual(t);
   yield w + 32 when TyVector(_, w) = unqual(t), w == 8 or w == 16;
   yield 16 when TyFloat128 = unqual(t);
-  yield 2 when TyHalf(bf) = unqual(t), not bf;
-  yield 66 when TyHalf(bf) = unqual(t), bf;
+  yield 2 when TyHalf(bf, _) = unqual(t), not bf;
+  yield 66 when TyHalf(bf, _) = unqual(t), bf;
   yield 4 when TyFloat = unqual(t);
   yield 4 when TyFloat32 = unqual(t);
   yield 8 when TyDouble = unqual(t);
@@ -85,7 +85,7 @@ relation hfa_leaf_count(env: TypeEnv, t: CType) -> i64 otherwise 0 {
   yield 1 when TyVector(_, _) = unqual(t);
   yield 2 when TyComplex(_) = unqual(t);
   yield 1 when TyFloat128 = unqual(t);
-  yield 1 when TyHalf(_) = unqual(t);
+  yield 1 when TyHalf(_, _) = unqual(t);
   yield 1 when TyFloat = unqual(t);
   yield 1 when TyFloat32 = unqual(t);
   yield 1 when TyDouble = unqual(t);
@@ -123,7 +123,10 @@ relation sysv_slice(env: TypeEnv, t: CType, base: i64, lo: i64, hi: i64) -> i64 
   // At a multiple of 8 only what is larger than that can be so.
   yield 4 when base % 16 != 0, base % 8 != 0 or type_size(env, t) > 8, a = sysv_natural_align(env, t), base % a != 0;
   yield sysv_array_slice(env, elem, type_size(env, elem), 2, base, lo, hi) when TyComplex(elem) = unqual(t);
-  yield 2 when TyHalf(_) = unqual(t);
+  // __fp16 is not in the psABI, and gcc has none here. clang gives it no class of a register, so a
+  // record with one goes in memory.
+  yield 4 when TyHalf(_, true) = unqual(t);
+  yield 2 when TyHalf(_, _) = unqual(t);
   yield 2 when TyFloat = unqual(t);
   yield 2 when TyFloat32 = unqual(t);
   yield 2 when TyDouble = unqual(t);
@@ -178,7 +181,7 @@ relation a64_abi_class(env: TypeEnv, t: CType) -> AbiClass otherwise AbiIndirect
   yield AbiFloat(w) when TyVector(_, w) = unqual(t), w == 8 or w == 16;
   yield AbiInt(w, false) when TyVector(_, w) = unqual(t), w < 8;
   yield AbiFloat(16) when TyFloat128 = unqual(t);
-  yield AbiFloat(2) when TyHalf(_) = unqual(t);
+  yield AbiFloat(2) when TyHalf(_, _) = unqual(t);
   yield AbiFloat(4) when TyFloat = unqual(t);
   yield AbiFloat(4) when TyFloat32 = unqual(t);
   yield AbiFloat(8) when TyDouble = unqual(t);
@@ -209,7 +212,7 @@ relation x64_abi_class(env: TypeEnv, t: CType) -> AbiClass otherwise AbiIndirect
   yield AbiFloat(w) when TyVector(_, w) = unqual(t), w == 8 or w == 16;
   yield AbiInt(w, false) when TyVector(_, w) = unqual(t), w < 8;
   yield AbiFloat(16) when TyFloat128 = unqual(t);
-  yield AbiFloat(2) when TyHalf(_) = unqual(t);
+  yield AbiFloat(2) when TyHalf(_, _) = unqual(t);
   yield AbiFloat(4) when TyFloat = unqual(t);
   yield AbiFloat(4) when TyFloat32 = unqual(t);
   yield AbiFloat(8) when TyDouble = unqual(t);

@@ -1206,16 +1206,16 @@ fn mode_type(p: Parser, ty: CType, mode: Text) -> CType {
     if mode == "TI" or mode == "__TI__" { return if u { TyU128 } else { TyI128 }; }
   }
   if is_floating(ty) {
-    if mode == "HF" or mode == "__HF__" { return TyHalf(false); }
-    if mode == "BF" or mode == "__BF__" { return TyHalf(true); }
+    if mode == "HF" or mode == "__HF__" { return TyHalf(false, false); }
+    if mode == "BF" or mode == "__BF__" { return TyHalf(true, false); }
     if mode == "SF" or mode == "__SF__" { return TyFloat; }
     if mode == "DF" or mode == "__DF__" { return TyDouble; }
     if mode == "XF" or mode == "__XF__" { return TyLDouble; }
     if mode == "TF" or mode == "__TF__" { return TyFloat128; }
   }
   if is_complex_ty(ty) {
-    if mode == "HC" or mode == "__HC__" { return TyComplex(TyHalf(false)); }
-    if mode == "BC" or mode == "__BC__" { return TyComplex(TyHalf(true)); }
+    if mode == "HC" or mode == "__HC__" { return TyComplex(TyHalf(false, false)); }
+    if mode == "BC" or mode == "__BC__" { return TyComplex(TyHalf(true, false)); }
     if mode == "SC" or mode == "__SC__" { return TyComplex(TyFloat); }
     if mode == "DC" or mode == "__DC__" { return TyComplex(TyDouble); }
     if mode == "XC" or mode == "__XC__" { return TyComplex(TyLDouble); }
@@ -1405,7 +1405,7 @@ fn parse_decl_specs(p: Parser) -> DeclSpecs {
     if extended_float_name(w) or w == "__float128" {
       if has_ty or c_double > 0 or c_float > 0 { break; }
       adv(p);
-      base_ty = if w == "_Float16" or w == "__fp16" or w == "__bf16" { TyHalf(w == "__bf16") }
+      base_ty = if w == "_Float16" or w == "__fp16" or w == "__bf16" { TyHalf(w == "__bf16", w == "__fp16") }
         else if w == "_Float32" { TyFloat32 } else if w == "_Float64" { TyFloat64 }
         else if w == "_Float32x" { TyFloat32x } else if w == "_Float64x" { if p.env.arm_linux { TyFloat128 } else { TyFloat64x } }
         else { TyFloat128 };
@@ -3913,13 +3913,13 @@ fn parse_unary_expr(p: Parser) -> Expr {
   if w == "+" {
     adv(p);
     let x = parse_cast_expr(p);
-    let ty = if is_integer(expr_ty(x)) { integer_promote(integer_storage(p.env, arithmetic_input(x))) } else { unqual(expr_ty(x)) };
+    let ty = if is_integer(expr_ty(x)) { integer_promote(integer_storage(p.env, arithmetic_input(x))) } else { unary_promote(expr_ty(x)) };
     return field_value(EUnary(UN_POS, implicit_cast(p.env, x, ty), ty, t.line), x);
   }
   if w == "-" {
     adv(p);
     let x = parse_cast_expr(p);
-    let ty = if is_integer(expr_ty(x)) { integer_promote(integer_storage(p.env, arithmetic_input(x))) } else { unqual(expr_ty(x)) };
+    let ty = if is_integer(expr_ty(x)) { integer_promote(integer_storage(p.env, arithmetic_input(x))) } else { unary_promote(expr_ty(x)) };
     return field_value(EUnary(UN_NEG, implicit_cast(p.env, x, ty), ty, t.line), x);
   }
   if w == "~" {
@@ -4391,7 +4391,7 @@ fn parse_primary_expr(p: Parser) -> Expr {
           }
         }
         let fl = decode_float(text);
-        let ty = if fl.is_half { TyHalf(fl.bfloat) } else if fl.extended {
+        let ty = if fl.is_half { TyHalf(fl.bfloat, false) } else if fl.extended {
           if fl.x_suffix { if fl.is_ldouble { TyFloat64x } else { TyFloat32x } }
           else if fl.is_float { TyFloat32 } else { TyFloat64 }
         } else if fl.is_quad { TyFloat128 } else if fl.is_float { TyFloat } else if fl.is_ldouble { long_double_type(p) } else { TyDouble };
@@ -4841,7 +4841,7 @@ fn library_builtin(p: Parser, t: Token, builtin: Text) -> Expr {
     if stem != "" {
       let suffix = loom::slice_text(name, len(stem), len(name));
       result = if suffix == "" { TyDouble } else if suffix == "f" { TyFloat }
-        else if suffix == "l" { long_double_type(p) } else if suffix == "f16" { TyHalf(false) }
+        else if suffix == "l" { long_double_type(p) } else if suffix == "f16" { TyHalf(false, false) }
         else if suffix == "f32" { TyFloat32 } else if suffix == "f64" { TyFloat64 }
         else if suffix == "f32x" { TyFloat32x }
         else if suffix == "f64x" and not p.env.arm_linux { TyFloat64x }
@@ -5177,7 +5177,7 @@ fn tgmath_call(p: Parser, t: Token) -> Expr {
       p_err(p, t, "expected an arithmetic argument to __builtin_tgmath");
       return bad;
     }
-    if match base { TyHalf(_) | TyFloat32 | TyFloat64 | TyFloat32x | TyFloat64x | TyFloat128 => true, _ => false } {
+    if match base { TyHalf(_, _) | TyFloat32 | TyFloat64 | TyFloat32x | TyFloat64x | TyFloat128 => true, _ => false } {
       extended = true;
     }
     if not is_void_ty(common) and is_decimal(common) != is_decimal(base) {
@@ -5322,7 +5322,7 @@ fn try_parse_builtin(p: Parser) -> Option[Expr] {
     let kind = match unqual(decay(expr_ty(e))) {
       TyVoid => 0
       TyPtr(_) | TyNullptr | TyVaList => 5
-      TyDecimal(_) | TyHalf(_) | TyFloat | TyDouble | TyLDouble | TyFloat32 | TyFloat64 | TyFloat32x | TyFloat64x | TyFloat128 => 8
+      TyDecimal(_) | TyHalf(_, _) | TyFloat | TyDouble | TyLDouble | TyFloat32 | TyFloat64 | TyFloat32x | TyFloat64x | TyFloat128 => 8
       TyComplex(_) => 9
       TyStruct(_) => 12
       TyUnion(_) => 13
@@ -5732,7 +5732,7 @@ fn try_parse_builtin(p: Parser) -> Option[Expr] {
   let special = pp::special_float(w);
   if special != 0 {
     let tail = loom::slice_text(w, len(w) - 4, len(w));
-    let ty = if special == 5 or special == 6 { TyHalf(special == 6) }
+    let ty = if special == 5 or special == 6 { TyHalf(special == 6, false) }
       else if tail == "f32x" { TyFloat32x } else if tail == "f64x" { if p.env.arm_linux { TyFloat128 } else { TyFloat64x } }
       else if tail[1] == 'f' and tail[2] == '3' { TyFloat32 }
       else if tail[1] == 'f' and tail[2] == '6' { TyFloat64 }
@@ -5753,7 +5753,7 @@ fn try_parse_builtin(p: Parser) -> Option[Expr] {
         payload = decode_int(loom::finish_text(b)).value;
       }
       v = kconst::nan_payload(payload, special == 1, signaling);
-      if let TyHalf(bf) = ty { v = kconst::half_nan(payload, bf, signaling); }
+      if let TyHalf(bf, _) = ty { v = kconst::half_nan(payload, bf, signaling); }
     }
     expect(p, ")");
     return Some(EFloat(v, "", ty, ln));
@@ -7038,7 +7038,7 @@ fn reparse_vla_params(p: Parser, params_pos: i64, entry: List[Stmt]) {
 fn default_argument_type(env: TypeEnv, ty: CType) -> CType {
   let t = decay(ty);
   match unqual(t) {
-    TyFloat => TyDouble
+    TyFloat | TyHalf(_, true) => TyDouble
     _ => if is_integer(t) { integer_promote(integer_storage(env, t)) } else { t }
   }
 }

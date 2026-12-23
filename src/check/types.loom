@@ -74,7 +74,7 @@ data CType {
   TyLDouble,
   // IEC 60559 types retain their identity in _Generic and variadic
   // calls even when their object representation matches a C type.
-  TyHalf(bfloat: bool),
+  TyHalf(bfloat: bool, storage: bool),   // `storage`: __fp16, a float wherever it is computed with
   TyFloat32,
   TyFloat32x,
   TyFloat64,
@@ -513,7 +513,7 @@ fn is_x87_ty(env: TypeEnv, t: CType) -> bool {
   }
 }
 
-fn is_half(t: CType) -> bool { match unqual(t) { TyHalf(_) => true, _ => false } }
+fn is_half(t: CType) -> bool { match unqual(t) { TyHalf(_, _) => true, _ => false } }
 
 fn is_record_ty(t: CType) -> bool {
   match unqual(t) {
@@ -656,7 +656,7 @@ fn type_size(env: TypeEnv, t: CType) -> i64 {
     TyI128 | TyU128 | TyFloat128 => 16
     TyVector(_, n) => n
     TyComplex(elem) => 2 * type_size(env, elem)
-    TyHalf(_) => 2
+    TyHalf(_, _) => 2
     TyFloat | TyFloat32 | TyDecimal(4) => 4
     TyDouble | TyFloat64 | TyFloat32x | TyDecimal(8) => 8
     // x86-64: the x87's 80 bits, padded to 16 (SysV AMD64 §3.1.2); AArch64 macOS: double.
@@ -711,7 +711,7 @@ fn type_align(env: TypeEnv, t: CType) -> i64 {
     TyI128 | TyU128 | TyFloat128 => 16
     TyVector(_, n) => n
     TyComplex(elem) => type_align(env, elem)
-    TyHalf(_) => 2
+    TyHalf(_, _) => 2
     TyFloat | TyFloat32 | TyDecimal(4) => 4
     TyDouble | TyFloat64 | TyFloat32x => if env.code_bits < 64 { 4 } else { 8 }
     TyDecimal(8) => 8
@@ -809,7 +809,7 @@ fn base_type_text(env: TypeEnv, t: CType) -> Text {
     TyDouble => "double"
     TyDecimal(n) => if n == 4 { "_Decimal32" } else { "_Decimal64" }
     TyLDouble => "long double"
-    TyHalf(bf) => if bf { "__bf16" } else { "_Float16" }
+    TyHalf(bf, storage) => if bf { "__bf16" } else if storage { "__fp16" } else { "_Float16" }
     TyFloat32 => "_Float32"
     TyFloat32x => "_Float32x"
     TyFloat64 => "_Float64"
