@@ -90,6 +90,12 @@ record SwitchCtx {
   cases: List[CaseEntry],
   has_default: bool,
   default_id: i64,
+  ty: CType,   // the one in which it compares
+  // Every label, to find one given twice: by its low word where the 128 bits
+  // of a CaseEntry follow from it, and the rest one by one.
+  singles: Map[i64, bool],
+  single_words: List[i64],
+  others: List[CaseEntry],
   // How many scopes of variably modified identifiers enclose the switch.
   vm_depth: i64,
 }
@@ -6098,6 +6104,53 @@ fn vm_path_prefix(outer: List[i64], inner: List[i64]) -> bool {
 
 // §6.8.4.2p2: a case or default label inside the scope of a variably modified
 // identifier needs the whole switch statement inside that scope.
+// §6.8.4.2p3: a case label is an integer constant expression, and no two in a
+// switch are the same number once converted to its type.
+fn case_number(p: Parser, t: Token, e: Expr, ty: CType) -> kconst::ConstVal {
+  let from = expr_ty(e);
+  let v = kconst::eval_const(p.env, e);
+  if not is_integer(from) or not v.ok or v.is_addr or v.is_float {
+    p_err(p, t, "case label is not an integer constant expression");
+    return kconst::cv_fail();
+  }
+  kconst::switch_value(p.env, v, from, ty)
+}
+
+fn add_case(p: Parser, t: Token, sw: SwitchCtx, lo: kconst::ConstVal, hi: kconst::ConstVal, cid: i64) {
+  // An empty range has no number in it (a GNU extension).
+  if kconst::case_before(hi, lo, sw.ty) { return; }
+  let entry = CaseEntry { lo: lo.iv, lo_top: lo.hi, hi: hi.iv, hi_top: hi.hi, case_id: cid };
+  let one = lo.iv == hi.iv and lo.hi == hi.hi;
+  let plain = one and (not is_int128(sw.ty) or lo.hi == (if lo.iv < 0 { -1 } else { 0 }));
+  var twice = plain and sw.singles.has?(lo.iv);
+  for o in sw.others {
+    if not kconst::case_before(hi, kconst::case_low(o), sw.ty) and not kconst::case_before(kconst::case_high(o), lo, sw.ty) { twice = true; }
+  }
+  if not one {
+    for k in sw.single_words {
+      let top = if k < 0 and (is_int128(sw.ty) or not is_unsigned_int(sw.ty)) { -1 } else { 0 };
+      if kconst::case_has(entry, kconst::cv_int128(k, top), sw.ty) { twice = true; }
+    }
+  }
+  if twice { p_err(p, t, "duplicate case value"); return; }
+  if plain {
+    sw.singles.put(lo.iv, true);
+    sw.single_words.push(lo.iv);
+  } else { sw.others.push(entry); }
+  // Neighbours with one target are one range.
+  if len(sw.cases) > 0 {
+    let prev = sw.cases[len(sw.cases) - 1];
+    let next = kconst::binary128_int(BIN_ADD, kconst::case_high(prev), kconst::cv_int(1), false);
+    if prev.case_id == cid and next.iv == lo.iv and next.hi == lo.hi
+        and kconst::case_before(kconst::case_high(prev), lo, sw.ty) {
+      prev.hi = hi.iv;
+      prev.hi_top = hi.hi;
+      return;
+    }
+  }
+  sw.cases.push(CaseEntry { lo: lo.iv, lo_top: lo.hi, hi: hi.iv, hi_top: hi.hi, case_id: cid });
+}
+
 fn check_case_vm_scope(p: Parser, t: Token) {
   let sw = p.switches[len(p.switches) - 1];
   if len(p.vm_path) > sw.vm_depth {
@@ -6651,7 +6704,16 @@ fn statement(p: Parser, t: Token) -> Stmt {
     expect(p, "(");
     let expr = parse_expr(p);
     expect(p, ")");
-    let ctx = SwitchCtx { cases: List[CaseEntry](), has_default: false, default_id: -1, vm_depth: len(p.vm_path) };
+    var ty = expr_ty(expr);
+    if not is_integer(ty) {
+      p_err(p, t, "'switch' needs a value of integer type");
+      ty = TyInt;
+    }
+    let ctx = SwitchCtx {
+      cases: List[CaseEntry](), has_default: false, default_id: -1,
+      ty: kconst::switch_type(p.env, ty), singles: Map[i64, bool](), single_words: List[i64](), others: List[CaseEntry](),
+      vm_depth: len(p.vm_path),
+    };
     p.switches.push(ctx);
     let body = scoped_stmt(p, true);
     p.switches.pop();
@@ -6664,24 +6726,15 @@ fn statement(p: Parser, t: Token) -> Stmt {
     while is_tok(p, "case") {
       let label = adv(p);
       let lo_e = parse_cond_expr(p);
-      let lo = kconst::eval_const(p.env, lo_e).iv;
-      var hi = lo;
-      if eat(p, "...") {
-        let hi_e = parse_cond_expr(p);
-        hi = kconst::eval_const(p.env, hi_e).iv;
-      }
+      var hi_e: Option[Expr] = None;
+      if eat(p, "...") { hi_e = Some(parse_cond_expr(p)); }
       expect(p, ":");
       if len(p.switches) > 0 {
         check_case_vm_scope(p, label);
-        let cases = p.switches[len(p.switches) - 1].cases;
-        if len(cases) > 0 {
-          let prev = cases[len(cases) - 1];
-          if prev.case_id == cid and prev.hi + 1 == lo {
-            prev.hi = hi;
-            continue;
-          }
-        }
-        cases.push(CaseEntry { lo: lo, hi: hi, case_id: cid });
+        let sw = p.switches[len(p.switches) - 1];
+        let lo = case_number(p, label, lo_e, sw.ty);
+        let hi = match hi_e { Some(e) => case_number(p, label, e, sw.ty), None => lo };
+        if lo.ok and hi.ok { add_case(p, label, sw, lo, hi, cid); }
       } else {
         p_err(p, label, "'case' statement not in switch");
       }

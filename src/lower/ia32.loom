@@ -4533,14 +4533,11 @@ fn constant_switch(f: Frame, e: Expr, body: Stmt, cases: List[CaseEntry], fallba
   let cv = if direct.ok { direct } else { predict_value(f, e) };
   if not cv.ok or cv.is_addr or cv.is_float { return false; }
   let items = match body { SBlock(xs, _) => xs, _ => return false };
-  let ty = integer_promote(integer_storage(f.env, expr_ty(e)));
-  let key = k::trunc_to_ty(f.env, cv.iv, ty);
+  let ty = k::switch_type(f.env, expr_ty(e));
+  let key = k::switch_value(f.env, cv, expr_ty(e), ty);
+  if not key.ok { return false; }
   var selected = fallback;
-  for c in cases {
-    let lo = k::trunc_to_ty(f.env, c.lo, ty);
-    let hi = k::trunc_to_ty(f.env, c.hi, ty);
-    if be::ule64(key - lo, hi - lo) { selected = c.case_id; }
-  }
+  for c in cases { if k::case_has(c, key, ty) { selected = c.case_id; } }
   var start = -1;
   for i in 0..len(items) {
     var s = items[i];

@@ -196,9 +196,14 @@ data Stmt {
   SVlaScope(stmts: List[Stmt], line: i64),
 }
 
+// The labels of one case: the numbers from `lo` to `hi`, both among them and
+// converted to the promoted type of what the switch tests. Each has the 128
+// bits it has as an __int128, or as an unsigned one if that is the type.
 record CaseEntry {
   lo: i64,
+  lo_top: i64,
   hi: i64,
+  hi_top: i64,
   case_id: i64,
 }
 

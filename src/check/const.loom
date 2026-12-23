@@ -357,6 +357,25 @@ fn decimal_cast(env: TypeEnv, v: ConstVal, from: CType, to: CType) -> ConstVal {
   if is_int128(to) { integer } else { cv_int(trunc_to_ty(env, integer.iv, to)) }
 }
 
+// The type in which a switch on a value of type `t` compares.
+fn switch_type(env: TypeEnv, t: CType) -> CType { integer_promote(integer_storage(env, t)) }
+
+// An integer constant as such a switch sees it, in all of 128 bits.
+fn switch_value(env: TypeEnv, v: ConstVal, from: CType, to: CType) -> ConstVal {
+  let x = cv_cast(env, v, from, to);
+  if is_int128(to) or not x.ok { return x; }
+  cv_cast(env, x, to, TyI128)
+}
+
+fn case_low(c: CaseEntry) -> ConstVal { cv_int128(c.lo, c.lo_top) }
+fn case_high(c: CaseEntry) -> ConstVal { cv_int128(c.hi, c.hi_top) }
+fn case_before(a: ConstVal, b: ConstVal, ty: CType) -> bool {
+  binary128_int(BIN_LT, a, b, match unqual(ty) { TyU128 => true, _ => false }).iv != 0
+}
+fn case_has(c: CaseEntry, v: ConstVal, ty: CType) -> bool {
+  not case_before(v, case_low(c), ty) and not case_before(case_high(c), v, ty)
+}
+
 fn cv_cast(env: TypeEnv, v: ConstVal, from_ty: CType, to_ty: CType) -> ConstVal {
   if not v.ok { return cv_fail(); }
   if v.is_addr {

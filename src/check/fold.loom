@@ -282,17 +282,11 @@ fn run(f: Frame, s: Stmt) -> bool {
       // and embedded labels outside the direct cases stay in the code.
       let v = k::eval_const(f.env, subst(f, test));
       if not v.ok or v.is_addr or v.is_float { return false; }
-      let t = expr_ty(test);
+      let t = k::switch_type(f.env, expr_ty(test));
+      let key = k::switch_value(f.env, v, expr_ty(test), t);
+      if not key.ok { return false; }
       var target = -1;
-      for c in cases {
-        let lo = k::trunc_to_ty(f.env, c.lo, t);
-        let hi = k::trunc_to_ty(f.env, c.hi, t);
-        if (lo == hi and v.iv == lo) or (lo < hi and lo <= v.iv and v.iv <= hi) {
-          target = c.case_id;
-          break;
-        }
-        if lo > hi { return false; }
-      }
+      for c in cases { if k::case_has(c, key, t) { target = c.case_id; break; } }
       if target < 0 and not has_default { return true; }
       let ss = match body { SBlock(xs, _) => xs, _ => return false };
       for x in ss {

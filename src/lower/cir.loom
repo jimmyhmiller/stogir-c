@@ -2384,6 +2384,74 @@ fn lower_branch(lo: Lowerer, chosen: Stmt, other: Stmt) {
   be::set_block(u, done);
 }
 
+// Go from the word `sv` to the case that has it. Only the low words of the
+// cases count.
+fn switch_words(lo: Lowerer, sv: i64, cases: List[CaseEntry], def_blk: i64) {
+  let u = lo.u;
+  let cvals = List[i64]();
+  let ctgts = List[i64]();
+  for ce in cases {
+    let cb = get_case_block(lo, ce.case_id);
+    // Unsigned subtraction tests both bounds, including negative lows.
+    let span = ce.hi - ce.lo;
+    if be::ule64(span, 256) {
+      for d in 0..span + 1 {
+        cvals.push(ce.lo + d);
+        ctgts.push(cb);
+      }
+    } else {
+      // A large GNU case range must not expand into a huge switch.
+      let offset = be::op2(u, OP_SUB, T_I64, sv, be::iconst(u, ce.lo), 0, 0);
+      let hit = be::op2(u, OP_ICMP, T_I64, offset, be::iconst(u, span), P_ULE, 0);
+      let next = be::new_block(u);
+      be::condbr(u, hit, cb, next);
+      be::set_block(u, next);
+    }
+  }
+  if len(cvals) == 0 { be::br(u, def_blk); }
+  else { be::switch_br(u, sv, def_blk, cvals, ctgts); }
+}
+
+// The same from 128 bits. Cases that have one high word between them are told
+// apart by the low one, once the high one is known to be theirs.
+fn switch_pairs(lo: Lowerer, sv: i64, cases: List[CaseEntry], def_blk: i64) {
+  let u = lo.u;
+  let tops = List[i64]();
+  let groups = List[List[CaseEntry]]();
+  for ce in cases {
+    if ce.lo_top != ce.hi_top {
+      let low = be::i128const(u, ce.lo, ce.lo_top);
+      let span = kconst::binary128_int(BIN_SUB, kconst::case_high(ce), kconst::case_low(ce), true);
+      let offset = be::op2(u, OP_SUB, T_I128, sv, low, 0, 0);
+      let hit = be::op2(u, OP_ICMP, T_I64, offset, be::i128const(u, span.iv, span.hi), P_ULE, 0);
+      let next = be::new_block(u);
+      be::condbr(u, hit, get_case_block(lo, ce.case_id), next);
+      be::set_block(u, next);
+      continue;
+    }
+    var at = 0;
+    while at < len(tops) and tops[at] != ce.lo_top { at += 1; }
+    if at == len(tops) {
+      tops.push(ce.lo_top);
+      groups.push(List[CaseEntry]());
+    }
+    groups[at].push(ce);
+  }
+  if len(groups) > 0 {
+    let low = be::op1(u, OP_LO, T_I64, sv, 0, 0);
+    let high = be::op1(u, OP_HI, T_I64, sv, 0, 0);
+    for i in 0..len(groups) {
+      let theirs = be::new_block(u);
+      let next = be::new_block(u);
+      be::condbr(u, be::op2(u, OP_ICMP, T_I64, high, be::iconst(u, tops[i]), P_EQ, 0), theirs, next);
+      be::set_block(u, theirs);
+      switch_words(lo, low, groups[i], def_blk);
+      be::set_block(u, next);
+    }
+  }
+  be::br(u, def_blk);
+}
+
 fn lower_stmt(lo: Lowerer, s: Stmt) {
   let u = lo.u;
   if lo.env.debug_level != 0 and len(lo.inline_stack) == 1 {
@@ -2626,42 +2694,17 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
     }
     SSwitch(expr, body, cases, has_def, def_id, _) => {
       if be::terminated?(u) { return; }
-      let sw_ty = integer_promote(integer_storage(lo.env, expr_ty(expr)));
+      let sw_ty = kconst::switch_type(lo.env, expr_ty(expr));
       let sv = extend_int_val(lo, lower_expr(lo, expr), sw_ty);
       let b_exit = be::new_block(u);
       let def_blk = if has_def { get_case_block(lo, def_id) } else { b_exit };
-      let cvals = List[i64]();
-      let ctgts = List[i64]();
-      let known = kconst::eval_const(lo.env, expr);
-      let constant = known.ok and not known.is_addr and not known.is_float;
-      let key = kconst::trunc_to_ty(lo.env, known.iv, sw_ty);
-      var selected = def_blk;
-      for ce in cases {
-        let cb = get_case_block(lo, ce.case_id);
-        // Case constants are converted to the promoted controlling type.
-        // Unsigned subtraction tests both bounds, including negative lows.
-        let low = kconst::trunc_to_ty(lo.env, ce.lo, sw_ty);
-        let high = kconst::trunc_to_ty(lo.env, ce.hi, sw_ty);
-        let span = high - low;
-        if constant {
-          if be::ule64(key - low, span) { selected = cb; }
-        } else if be::ule64(span, 256) {
-          for d in 0..span + 1 {
-            cvals.push(low + d);
-            ctgts.push(cb);
-          }
-        } else {
-          // A large GNU case range must not expand into a huge switch.
-          let offset = be::op2(u, OP_SUB, T_I64, sv, be::iconst(u, low), 0, 0);
-          let hit = be::op2(u, OP_ICMP, T_I64, offset, be::iconst(u, span), P_ULE, 0);
-          let next = be::new_block(u);
-          be::condbr(u, hit, cb, next);
-          be::set_block(u, next);
-        }
-      }
-      if constant { be::br(u, selected); }
-      else if len(cvals) == 0 { be::br(u, def_blk); }
-      else { be::switch_br(u, sv, def_blk, cvals, ctgts); }
+      let key = kconst::switch_value(lo.env, kconst::eval_const(lo.env, expr), expr_ty(expr), sw_ty);
+      if key.ok and not key.is_addr {
+        var selected = def_blk;
+        for ce in cases { if kconst::case_has(ce, key, sw_ty) { selected = get_case_block(lo, ce.case_id); } }
+        be::br(u, selected);
+      } else if is_int128(sw_ty) { switch_pairs(lo, sv, cases, def_blk); }
+      else { switch_words(lo, sv, cases, def_blk); }
       lo.break_stack.push(b_exit);
       lo.break_vla.push(len(lo.vla_saves));
       let b_dead = be::new_block(u);
