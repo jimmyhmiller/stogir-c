@@ -95,7 +95,8 @@ relation sysv_slice(env: TypeEnv, t: CType, base: i64, lo: i64, hi: i64) -> i64 
   yield 0 when base + type_size(env, t) <= lo;
   // A field that is not where its type is aligned to puts all of the record in memory, whatever a
   // `packed` or `aligned(1)` says of that (§3.2.3). Bit-fields are asked nothing: they are no slices.
-  yield 4 when a = sysv_natural_align(env, t), base % a != 0;
+  // At a multiple of 8 only what is larger than that can be so.
+  yield 4 when base % 16 != 0, base % 8 != 0 or type_size(env, t) > 8, a = sysv_natural_align(env, t), base % a != 0;
   yield sysv_array_slice(env, elem, type_size(env, elem), 2, base, lo, hi) when TyComplex(elem) = unqual(t);
   yield 2 when TyHalf(_) = unqual(t);
   yield 2 when TyFloat = unqual(t);
