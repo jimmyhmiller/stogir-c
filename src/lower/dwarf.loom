@@ -17,6 +17,14 @@ record Function {
   file: i64,
   rows: List[Row],
   offsets: List[i64],
+  frame: List[Change],
+}
+
+// From this place in the code on, what the bytes say of the frame (DWARF's call
+// frame instructions): where the caller's stack pointer and saved registers are.
+record Change {
+  at: i64,
+  bytes: List[i64],
 }
 
 record Info {
@@ -52,13 +60,13 @@ fn file_id(d: Info, path: Text) -> i64 {
   i
 }
 
-fn add_function(d: Info, env: TypeEnv, f: FuncDef, id: i64, rows: List[Row], offsets: List[i64]) {
+fn add_function(d: Info, env: TypeEnv, f: FuncDef, id: i64, rows: List[Row], offsets: List[i64], frame: List[Change]) {
   if len(d.files) == 0 { file_id(d, env.debug_source); }
   let file = match env.debug_files.find(f.name) {
     Some(name) if name != "" => file_id(d, name)
     _ => 1
   };
-  d.funcs.push(Function { id: id, def: f, file: file, rows: rows, offsets: offsets });
+  d.funcs.push(Function { id: id, def: f, file: file, rows: rows, offsets: offsets, frame: frame });
 }
 
 fn capture(d: Info, env: TypeEnv, u: i64, f: FuncDef, id: i64, slots: List[i64]) {
@@ -77,7 +85,18 @@ fn capture(d: Info, env: TypeEnv, u: i64, f: FuncDef, id: i64, slots: List[i64])
     d.labels.put(at, true);
     rows.push(Row { at: at, line: n });
   }
-  add_function(d, env, f, id, rows, offsets);
+  let frame = List[Change]();
+  var from = 0;
+  for i in 0..be::debug_frame_count(u) {
+    let bytes = List[i64]();
+    while from < be::debug_frame_end(u, i) { bytes.push(be::debug_frame_byte(u, from)); from += 1; }
+    let at = be::debug_frame_place(u, i);
+    // Past the last instruction it is said of none.
+    if at >= end { break; }
+    d.labels.put(at, true);
+    frame.push(Change { at: at, bytes: bytes });
+  }
+  add_function(d, env, f, id, rows, offsets, frame);
 }
 
 // Quote arbitrary paths for .asciz, including names from #line directives.
@@ -131,6 +150,33 @@ fn lines(d: Info, env: TypeEnv) -> Text {
   }
   loom::add_text(b, ".Lsc_line_end:\n");
   loom::finish_text(b)
+}
+
+// How a debugger finds each function's caller, and what it had in the registers
+// that the function saves. Nothing is said where the backend kept none of it.
+fn frames(d: Info, env: TypeEnv, u: i64) -> Text {
+  let b = loom::text_builder();
+  if not any_frame?(d) { return ""; }
+  loom::add_text(b, ".section .debug_frame,\"\",@progbits\n.Lsc_frame:\n");
+  for i in 0..be::debug_frames_shared(u) { loom::add_text(b, ".byte {be::debug_frame_byte(u, i)}\n"); }
+  for f in d.funcs {
+    var last = ".Lstogir_start{f.id}";
+    loom::add_text(b, ".long 8f-7f\n7:\n.long .Lsc_frame\n{address(env)} {last},.Lstogir_end{f.id}-{last}\n");
+    for change in f.frame {
+      // A row of the lines may have the same place, and so the same label.
+      let here = ".Lstogir_b{change.at}";
+      loom::add_text(b, ".byte 4\n.long {here}-{last}\n");
+      for byte in change.bytes { loom::add_text(b, ".byte {byte}\n"); }
+      last = here;
+    }
+    loom::add_text(b, ".balign {env.code_bits / 8}\n8:\n");
+  }
+  loom::finish_text(b)
+}
+
+fn any_frame?(d: Info) -> bool {
+  for f in d.funcs { if len(f.frame) > 0 { return true; } }
+  false
 }
 
 // Each abbreviation is a code, a tag, a child flag, then attribute/form
@@ -327,7 +373,11 @@ fn subprogram(t: Types, f: Function) -> Text {
     let code = if lv.is_param { 3 } else { 5 };
     let missing = if offset == 0 { 1 } else { 0 };
     loom::add_text(b, ".byte {code + missing}\n{asciz(lv.name)}{type_ref(t, lv.ty)}");
-    if offset != 0 {
+    if offset >> 56 == 1 {
+      // Kept in a register in all of the function (the backend's compile-debug!):
+      // DW_OP_regx, by the number DWARF has for it.
+      loom::add_text(b, ".uleb128 2f-1f\n1:\n.byte 144\n.uleb128 {be::dwarf_register(t.env.is_x64, offset & 255)}\n2:\n");
+    } else if offset != 0 {
       // DW_OP_fbreg takes a signed LEB128. Compute its size from the labels.
       loom::add_text(b, ".uleb128 2f-1f\n1:\n.byte 145\n.sleb128 {offset}\n2:\n");
     }
@@ -341,6 +391,7 @@ fn render(d: Info, tu: TransUnit, u: i64) -> Text {
   let env = tu.env;
   let t = Types { env: env, ids: Map[Text, i64](), pending: List[CType](), by_handle: Map[i64, i64]() };
   loom::add_text(b, lines(d, env));
+  loom::add_text(b, frames(d, env, u));
   loom::add_text(b, abbreviations());
   loom::add_text(b, ".section .debug_ranges,\"\",@progbits\n.Lsc_ranges:\n");
   for f in d.funcs { loom::add_text(b, "{address(env)} .Lstogir_start{f.id},.Lstogir_end{f.id}\n"); }

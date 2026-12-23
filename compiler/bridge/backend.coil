@@ -69,7 +69,10 @@
    ;; Empty without -g.
    (describing bool)
    (rows (ArrayList u64))
-   (offsets (ArrayList i64))])
+   (offsets (ArrayList i64))
+   ;; How its frame is built and taken down, as .debug_frame says it.
+   (frame buf/Buf)
+   (frame-at (ArrayList i64))])
 
 (defn get-unit [(h i64)] (-> (ptr Unit))
   (primitive/cast (ptr Unit) h))
@@ -103,6 +106,8 @@
                       :describing false
                       :rows (ArrayList::new [u64] (malloc-allocator))
                       :offsets (ArrayList::new [i64] (malloc-allocator))
+                      :frame (buf/Buf::new)
+                      :frame-at (ArrayList::new [i64] (malloc-allocator))
                       :vis (ArrayList::new [u8] (malloc-allocator))
                       :commons (ArrayList::new [i64] (malloc-allocator))))]
     (set! (.aapcs64 ta) arm-linux)
@@ -123,6 +128,8 @@
     (free! (field u commons))
     (free! (field u rows))
     (free! (field u offsets))
+    (buf/buf-free! (field u frame))
+    (free! (field u frame-at))
     (alloc/destroy [Unit] (malloc-allocator) u)
     0))
 
@@ -500,7 +507,8 @@
     (if (.describing u)
         (let [(mut objects) (ArrayList::new [i64] (malloc-allocator))]
           (clear! (mut (field u rows)))
-          (nb/place-debug! (.module u) (.ta u) sym (mut (field u rows)) (mut objects))
+          (forget-frame! u)
+          (nb/place-debug! (.module u) (.ta u) sym (mut (field u rows)) (mut objects) (mut (field u frame)) (mut (field u frame-at)))
           (frame-locations! u (get (.added u) (cast i64 sym)) objects)
           (free! (mut objects)))
         (nb/place! (.module u) (.ta u) sym))
@@ -508,6 +516,38 @@
 
 (defn set-location [(h i64) (line i64)] (-> void)
   (cir/set-loc! (.func (get-unit h)) (cast u64 line)))
+
+;; The backend's cheaper plan, from -O2, for the functions compiled from here on.
+(defn light-plan [(h i64)] (-> void)
+  (let [u (get-unit h)]
+    (when (!= (primitive/cast u64 (.module u)) 0) (nb/module-light! (.module u)))
+    (nb/work-light! (.work u))))
+
+;; Keeps how each function's frame is built, for a debugger to find what a caller had
+;; in the registers it saves.
+(defn describe-frames [(h i64)] (-> void)
+  (set! (.unwind-tables (.ta (get-unit h))) true))
+
+;; Each change of the frame of the function last put in the object: its place in the
+;; text, and what .debug_frame says of it, bytes `from` to the end of the change.
+(defn debug-frame-count [(h i64)] (-> i64) (/ (len (.frame-at (get-unit h))) 2))
+(defn debug-frame-place [(h i64) (i i64)] (-> i64) (get (.frame-at (get-unit h)) (* 2 i)))
+(defn debug-frame-end [(h i64) (i i64)] (-> i64) (get (.frame-at (get-unit h)) (+ (* 2 i) 1)))
+(defn debug-frame-byte [(h i64) (i i64)] (-> i64)
+  (cast i64 (primitive/load (primitive/index (.data (field (get-unit h) frame)) i))))
+
+;; The number DWARF has for the register the backend numbers `r`.
+(defn dwarf-register [(x64 bool) (r i64)] (-> i64) (nb/dwarf-register x64 r))
+
+;; Puts what .debug_frame says once for all functions there instead. How many bytes it is.
+(defn debug-frames-shared [(h i64)] (-> i64)
+  (let [u (get-unit h)]
+    (forget-frame! u)
+    (nb/frames-shared! (.x64 u) (mut (field u frame)))
+    (.len (field u frame))))
+(defn forget-frame! [(u (ptr Unit))] (-> void)
+  (set! (.len (field u frame)) 0)
+  (clear! (mut (field u frame-at))))
 
 ;; The backend numbers frame locations by alloca ordinal. Keep them indexed
 ;; by the original CIR value number so the front end can look up locals.
@@ -529,8 +569,9 @@
         (mut track) (ArrayList::new [u32] a)]
     (cir/finish! f)
     (clear! (mut (field u rows)))
+    (forget-frame! u)
     (nb/compile-debug! f (.ta u) (cast u32 sym) (.opt u)
-                       (mut (field u rows)) (mut marks) (mut objects) track (mut locs) (.work u))
+                       (mut (field u rows)) (mut marks) (mut objects) track (mut locs) (mut (field u frame)) (mut (field u frame-at)) (.work u))
     (frame-locations! u f objects)
     (free! (mut marks))
     (free! (mut objects))
