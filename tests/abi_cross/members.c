@@ -31,12 +31,19 @@ typedef struct { float f; __fp16 a[2]; } kept_float;
 typedef struct { __fp16 a[4]; long b; } kept_long;
 typedef struct { long b; struct { __fp16 a[4]; } c; } kept_inside;
 typedef union { __fp16 a; short b; } kept_or_short;
+/* On x86-64 gcc has bits without a name go in an integer register, as we do, and clang has them count for
+   nothing: only elsewhere is there one answer. */
+#ifndef __x86_64__
 typedef struct { int : 3; } unnamed;
 typedef struct { unnamed e; float a; } after_unnamed;
+#define EACH_UNNAMED(X) X(after_unnamed)
+#else
+#define EACH_UNNAMED(X)
+#endif
 
 #define EACH(X) X(first1) X(first2) X(first3) X(first4) X(first5) X(amid) X(last) X(array) X(no_array) \
     X(no_floats) X(no_floats_inside) X(no_bits) X(no_bits_amid) X(no_bits_inside) X(nested) X(empty_union) \
-    X(five) X(one_of) X(mixed) X(kept1) X(kept2) X(kept8) X(kept_float) X(kept_long) X(kept_inside) X(kept_or_short) X(after_unnamed)
+    X(five) X(one_of) X(mixed) X(kept1) X(kept2) X(kept8) X(kept_float) X(kept_long) X(kept_inside) X(kept_or_short) EACH_UNNAMED(X)
 
 extern int bad;
 static void fill(void *at, int n, int from)
@@ -57,12 +64,16 @@ static void check(const void *at, int n, int from, const char *name, const char 
 EACH(DECLARE)
 
 /* Bits without a name are nobody's: what is passed beside a record of them has to be right. */
+#ifndef __x86_64__
 long beside(unnamed a, long p, unnamed b, long q);
 unnamed gives(unnamed a, long p, long *out);
+#endif
 
 #ifdef CALLEE
+#ifndef __x86_64__
 long beside(unnamed a, long p, unnamed b, long q) { return p * 100 + q; }
 unnamed gives(unnamed a, long p, long *out) { *out = p; return a; }
+#endif
 #define DEFINE(T) T through_##T(long p, T x, float f, T y, int n, T z, long q)                      \
 {                                                                                                  \
     check(&x, sizeof x, 1, #T, "the first");                                                       \
@@ -83,12 +94,14 @@ int main(void)
         check(&r, sizeof r, 60, #T, "what is returned");                                           \
     }
     EACH(CALL)
+#ifndef __x86_64__
     unnamed u;
     long out = 0;
     memset(&u, 0, sizeof u);
     if (beside(u, 5, u, 7) != 507) { printf("beside bits without a name\n"); bad = 1; }
     gives(u, 9, &out);
     if (out != 9) { printf("after bits without a name\n"); bad = 1; }
+#endif
     return bad;
 }
 #endif
