@@ -56,6 +56,9 @@ const AF_SRET: i64 = 0x100;
 const AF_VARIADIC: i64 = 0x200;
 // On the stack at a multiple of 16: an argument whose type is aligned to 16.
 const AF_ALIGN16: i64 = 0x10000000;
+// Of 2 bytes in C: a half, which is in a register for singles.
+const AF_HALF: i64 = 0x2000000;
+fn float_size(bytes: i64) -> i64 { if bytes == 2 { AF_HALF } else { 0 } }
 
 // Asm sections
 const SEC_CONST: i64 = 1;
@@ -1464,7 +1467,7 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
       }
       AbiFloat(bytes) => {
         let cty = if bytes == 16 { T_V128 } else if bytes <= 4 { T_F32 } else { T_F64 };
-        let v = be::arg(u, cty, false, 0);
+        let v = be::arg(u, cty, false, float_size(bytes));
         store_home(lo, slot, if bytes == 2 { be::op1(u, OP_BITCAST, T_I64, v, 0, 0) } else { v }, 0, bytes);
       }
       AbiWide => {
@@ -1474,7 +1477,7 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
       AbiHfa(cnt, eb) => {
         let cty = if eb <= 4 { T_F32 } else if eb == 16 { T_V128 } else { T_F64 };
         for i in 0..cnt {
-          let fl = if i == 0 { hfa_flags(lo.env, pv.ty, cnt) } else { 0 };
+          let fl = (if i == 0 { hfa_flags(lo.env, pv.ty, cnt) } else { 0 }) | float_size(eb);
           let v = be::arg(u, cty, false, fl);
           store_home(lo, slot, if eb == 2 { be::op1(u, OP_BITCAST, T_I64, v, 0, 0) } else { v }, i * eb, eb);
         }
@@ -5884,7 +5887,11 @@ fn lower_call_common(lo: Lowerer, callee_e: Expr, args_e: List[Expr], ret_ty: CT
         c_args.push(v);
         c_flags.push(sz_fl | var_bit);
       }
-      AbiFloat(_) | AbiWide => {
+      AbiFloat(bytes) => {
+        c_args.push(lower_expr(lo, ae));
+        c_flags.push(var_bit | float_size(bytes));
+      }
+      AbiWide => {
         c_args.push(lower_expr(lo, ae));
         c_flags.push(var_bit);
       }
@@ -5904,7 +5911,7 @@ fn lower_call_common(lo: Lowerer, callee_e: Expr, args_e: List[Expr], ret_ty: CT
         }
         let cty = if eb <= 4 { T_F32 } else if eb == 16 { T_V128 } else { T_F64 };
         for k in 0..cnt {
-          let fl = (if k == 0 { hfa_flags(lo.env, aty, cnt) } else { 0 }) | var_bit;
+          let fl = (if k == 0 { hfa_flags(lo.env, aty, cnt) } else { 0 }) | var_bit | float_size(eb);
           c_args.push(load_fp_slot(u, cty, src, k * eb, eb, false));
           c_flags.push(fl);
         }
