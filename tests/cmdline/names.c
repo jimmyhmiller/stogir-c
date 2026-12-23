@@ -22,6 +22,10 @@ enum { typeof = 4 };
 #else
 static __inline int plus(int x) { return x + 1; }
 enum { four = 4 };
+#if !defined __STRICT_ANSI__
+extern int also(int) asm("elsewhere");
+typeof(four) other;
+#endif
 extern int renamed(int) __asm__("elsewhere");
 #endif
 

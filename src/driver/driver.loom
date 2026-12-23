@@ -1450,7 +1450,7 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
     } else {
       let before = loom::heap_arena_open!();
       let env = new_type_env(is_x64, char_signed);
-      env.gnu_mode = starts_with(standard, "gnu");
+      env.gnu_mode = standard == "" or starts_with(standard, "gnu");
       env.implicit_funcs = implicit_funcs == 1 or (implicit_funcs < 0 and pre_c99);
       env.allow_int_conversion = allow_int_conversion;
       env.lax_vectors = lax_vectors;
