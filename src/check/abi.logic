@@ -43,18 +43,42 @@ relation homogeneous_kind(env: TypeEnv, t: CType) -> i64 otherwise 0 {
   yield 8 when TyFloat64x = unqual(t);
   yield eb when TyArray(elem, cnt, true, _, _) = unqual(t), cnt > 0, cnt <= 4,
                 eb = homogeneous_kind(env, elem), eb > 0;
-  yield eb when TyStruct(id) = unqual(t), d = env.tags[id], len(d.fields) > 0,
-                eb = homogeneous_kind(env, d.fields[0].ty), eb > 0,
-                every f in d.fields satisfies {
-                  not f.is_bitfield,
-                  homogeneous_kind(env, f.ty) == eb
+  yield eb when TyStruct(id) = unqual(t), eb = homogeneous_fields(env, env.tags[id].fields), eb > 0;
+  yield eb when TyUnion(id) = unqual(t), eb = homogeneous_fields(env, env.tags[id].fields), eb > 0;
+}
+
+// All of the fields but those that count for nothing are of one kind.
+relation homogeneous_fields(env: TypeEnv, fields: List[FieldInfo]) -> i64 otherwise 0 {
+  yield eb when f in fields, not f.is_bitfield, eb = homogeneous_kind(env, f.ty), eb > 0,
+                every g in fields satisfies {
+                  counts_for_nothing(env, g) or (not g.is_bitfield and homogeneous_kind(env, g.ty) == eb)
                 };
-  yield eb when TyUnion(id) = unqual(t), d = env.tags[id], len(d.fields) > 0,
-                eb = homogeneous_kind(env, d.fields[0].ty), eb > 0,
-                every f in d.fields satisfies {
-                  not f.is_bitfield,
-                  homogeneous_kind(env, f.ty) == eb
-                };
+}
+
+// Bit-fields of no width and empty records, or arrays of those that have a length: whether a record
+// is homogeneous does not depend on them. An array of no length does count.
+relation counts_for_nothing(env: TypeEnv, f: FieldInfo) -> bool otherwise false {
+  yield f.bit_width == 0 when f.is_bitfield;
+  yield empty_elements(env, f.ty);
+}
+relation empty_elements(env: TypeEnv, t: CType) -> bool otherwise false {
+  yield cnt > 0 and empty_elements(env, elem) when TyArray(elem, cnt, true, _, _) = unqual(t);
+  yield empty_fields(env, env.tags[id].fields) when TyStruct(id) = unqual(t);
+  yield empty_fields(env, env.tags[id].fields) when TyUnion(id) = unqual(t);
+}
+
+// A record is empty if there is nothing in it but bit-fields without a name, arrays of no length
+// and what is empty itself.
+relation empty_fields(env: TypeEnv, fields: List[FieldInfo]) -> bool otherwise false {
+  yield true when every f in fields satisfies { empty_field(env, f) };
+}
+relation empty_field(env: TypeEnv, f: FieldInfo) -> bool otherwise false {
+  yield f.name == "" when f.is_bitfield;
+  yield empty_type(env, f.ty);
+}
+relation empty_type(env: TypeEnv, t: CType) -> bool otherwise false {
+  yield cnt == 0 or empty_type(env, elem) when TyArray(elem, cnt, true, _, _) = unqual(t);
+  yield empty_elements(env, t);
 }
 
 relation hfa_leaf_count(env: TypeEnv, t: CType) -> i64 otherwise 0 {
