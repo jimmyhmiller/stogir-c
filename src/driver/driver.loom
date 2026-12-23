@@ -9,6 +9,7 @@ use c.types *;
 use c.parse *;
 use c.lower *;
 use c.arm_asm as arm_asm;
+use c.x64_machine as x64;
 use stogir_c.backend as be;
 
 record DepOptions {
@@ -513,7 +514,8 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
   var kernel_model = false;
   var no_sse = false;
   var no_x87 = false;
-  var sse_level = 0;
+  let x64_switches = List[Text]();
+  var x64_cpu = "";
   var sse2_off = false;
   var mmx = -1;
   var gnu_version = "";
@@ -808,32 +810,27 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
       i += 1;
     }
     else if starts_with(a, "-march=") or starts_with(a, "-mcpu=") {
-      arm_target = a; i += 1;
+      arm_target = a;
+      if starts_with(a, "-march=") { x64_cpu = loom::slice_text(a, 7, len(a)); }
+      i += 1;
     }
-    else if a == "-mgeneral-regs-only" { no_sse = true; no_x87 = true; mmx = 0; sse_level = 0; i += 1; }
+    else if a == "-mgeneral-regs-only" { no_sse = true; no_x87 = true; mmx = 0; x64_switches.push("-mno-sse"); i += 1; }
     else if a == "-mno-80387" or a == "-msoft-float" { no_x87 = true; i += 1; }
     else if a == "-m80387" or a == "-mhard-float" { no_x87 = false; i += 1; }
-    else if a == "-mno-sse" { no_sse = true; sse_level = 0; sse2_off = true; i += 1; }
-    else if a == "-mno-sse2" or a == "-mno-sse3" or a == "-mno-ssse3"
-         or a == "-mno-sse4" or a == "-mno-sse4.1" or a == "-mno-sse4.2" {
-      let cap = if a == "-mno-sse2" { 1 } else if a == "-mno-sse3" { 2 }
-                else if a == "-mno-ssse3" { 3 } else if a == "-mno-sse4.2" { 5 } else { 4 };
-      if cap == 1 { sse2_off = true; }
-      if sse_level > cap { sse_level = cap; }
+    else if x64::sse_at_most(a) >= 0 {
+      if x64::sse_at_most(a) == 0 { no_sse = true; }
+      if x64::sse_at_most(a) <= 1 { sse2_off = true; }
+      x64_switches.push(a);
       i += 1;
     }
-    else if a == "-msse" or a == "-msse2" or a == "-msse3" or a == "-mssse3"
-         or a == "-msse4" or a == "-msse4.1" or a == "-msse4.2" or a == "-mavx" or a == "-mavx2" {
-      // AVX targets also have SSE4.2. Do not advertise 256-bit vector
-      // calling conventions until their register class is implemented.
-      let level = if a == "-msse" { 1 } else if a == "-msse2" { 2 }
-                  else if a == "-msse3" { 3 } else if a == "-mssse3" { 4 }
-                  else if a == "-msse4.1" { 5 } else { 6 };
+    else if x64::sse_at_least(a) >= 0 {
       no_sse = false;
-      if level >= 2 { sse2_off = false; }
-      if level > sse_level { sse_level = level; }
+      if x64::sse_at_least(a) >= 2 { sse2_off = false; }
+      x64_switches.push(a);
       i += 1;
     }
+    else if a == "-mpopcnt" or a == "-mno-popcnt" or a == "-mlzcnt" or a == "-mno-lzcnt"
+         or a == "-mbmi" or a == "-mno-bmi" or a == "-mabm" or a == "-mno-abm" { x64_switches.push(a); i += 1; }
     else if a == "-mmmx" or a == "-mno-mmx" { mmx = if a == "-mmmx" { 1 } else { 0 }; i += 1; }
     else if a == "-m16" or a == "-m32" or a == "-m64" {
       code_bits = if a == "-m16" { 16 } else if a == "-m32" { 32 } else { 64 };
@@ -1232,6 +1229,13 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
     be::write_stderr("stogir-cc: trace-pc requires a 64-bit target");
     return 1;
   }
+  if not spec::target_x64(target) or code_bits < 64 { x64_cpu = ""; }
+  if x64_cpu != "" and x64_cpu != "native" and x64::x64_cpu(x64_cpu) == None {
+    be::write_stderr("stogir-cc: unknown x86-64 processor '{x64_cpu}'");
+    return 1;
+  }
+  let x64_allowed = x64::x64_allowed(x64_cpu, x64_switches);
+  var sse_level = x64_allowed.sse;
   if code_bits < 64 {
     if not spec::target_x64(target) { be::write_stderr("stogir-cc: an x86 target is required for -m{code_bits}"); return 1; }
     no_sse = true;
@@ -1277,10 +1281,10 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
     macros.push("#undef __SSE2_MATH__");
   }
   if spec::target_x64(target) {
+    if code_bits == 64 and mmx < 0 { mmx = 1; }
     if code_bits == 64 and not no_sse {
       let baseline = if sse2_off { 1 } else { 2 };
       if sse_level < baseline { sse_level = baseline; }
-      if mmx < 0 { mmx = 1; }
       macros.push("#define __SSE_MATH__ 1");
       if sse_level > 1 { macros.push("#define __SSE2_MATH__ 1"); }
     }
@@ -1291,6 +1295,8 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
     if sse_level > 4 { macros.push("#define __SSE4_1__ 1"); }
     if sse_level > 5 { macros.push("#define __SSE4_2__ 1"); }
     if mmx == 1 { macros.push("#define __MMX__ 1"); }
+    if x64_allowed.popcnt { macros.push("#define __POPCNT__ 1"); }
+    if x64_allowed.lzcnt { macros.push("#define __LZCNT__ 1"); }
   }
   // The i386 scalar backend always uses x87, even when -msse2 enables
   // the half-precision ABI. Check the requested ISA level separately.
@@ -1604,6 +1610,7 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
       env.no_sse = no_sse;
       env.omit_frame = code_bits == 64 and is_x64 and omit_frame and env.debug_level < 2 and not profile and not kernel_model and opt >= 2;
       env.x86_sse = sse_level;
+      env.x64 = x64_allowed;
       env.i386_mmx = code_bits == 32 and mmx == 1;
       env.instrument_functions = instrument_functions;
       env.profiling = if not profile { 0 } else if fentry { 2 } else { 1 };

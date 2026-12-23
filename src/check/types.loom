@@ -5,6 +5,7 @@
 //   long double=8, __int128=16, _Bool=1.
 
 use c.ast as ast;
+use c.x64_machine as x64;
 
 record FieldInfo {
   align: i64,         // effective alignment after packing and attributes
@@ -217,6 +218,7 @@ record TypeEnv {
   no_sse: bool,
   omit_frame: bool,
   x86_sse: i64,
+  x64: x64::X64Allowed,
   i386_mmx: bool,
   short_wchar: bool,
   char_signed: bool,
@@ -327,6 +329,7 @@ fn new_type_env(is_x64: bool, char_signed: bool) -> TypeEnv {
     no_sse: false,
     omit_frame: false,
     x86_sse: 0,
+    x64: x64::x64_allowed("", List[Text]()),
     i386_mmx: false,
     short_wchar: false,
     char_signed: char_signed,
