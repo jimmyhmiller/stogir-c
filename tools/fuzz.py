@@ -18,6 +18,7 @@ Compares exit codes and 64-bit FNV-1a checksums across all seven runs.
 
 import argparse
 import concurrent.futures
+import functools
 import os
 import random
 import shutil
@@ -906,6 +907,20 @@ class CGen:
         return "\n".join(out) + "\n"
 
 
+@functools.cache
+def ubsan_stops(m32):
+    """How Clang's checks stop a program: saying what was wrong, or, where Clang has not
+    the library that says it, with a trap."""
+    says = ["-fno-sanitize-recover=all"]
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, "none.c")
+        with open(src, "w") as f:
+            f.write("int main(int n, char **v) { return n + 1 == 0; }\n")
+        r = subprocess.run([CLANG, *(["-m32"] if m32 else []), "-fsanitize=undefined", *says, src, "-o", src + ".bin"],
+                           env=ENV, capture_output=True)
+    return says if r.returncode == 0 else ["-fsanitize-trap=undefined"]
+
+
 def test_seed(seed: int, fail_dir: str, use_ubsan: bool, compile_timeout=30, m32=False):
     arch = ["-m32"] if m32 else []
     src = CGen(seed).gen_program()
@@ -919,13 +934,14 @@ def test_seed(seed: int, fail_dir: str, use_ubsan: bool, compile_timeout=30, m32
         # 1. Compile & run Clang reference (strict -ffp-contract=off + optional UBSan checks)
         cl_cmd = [CLANG, "-O1", *arch, "-ffp-contract=off", "-std=c11", cpath, "-lm", "-o", cl_bin]
         if use_ubsan:
-            cl_cmd[2:2] = ["-fsanitize=undefined", "-fno-sanitize-recover=all"]
+            cl_cmd[2:2] = ["-fsanitize=undefined", *ubsan_stops(m32)]
         try:
             r = subprocess.run(cl_cmd, env=ENV, capture_output=True, text=True, timeout=compile_timeout)
         except subprocess.TimeoutExpired:
             return (seed, "GEN_CLANG_TIMEOUT", "reference compilation timed out", src)
         if r.returncode != 0:
-            return (seed, "GEN_CLANG_FAIL", r.stderr[:400], src)
+            wrong = [line for line in r.stderr.splitlines() if "error" in line or "cannot find" in line]
+            return (seed, "GEN_CLANG_FAIL", "\n".join(wrong or [r.stderr])[:400], src)
 
         try:
             r_cl = subprocess.run([cl_bin], env=ENV, capture_output=True, text=True, timeout=5)
