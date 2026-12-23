@@ -20,20 +20,20 @@ static volatile long from_, to_;
 #define DEFINE(T, O, ON, NAME, ...) \
     KEEP long NAME##_##T##_##ON(uc *p, uc *restrict r, T from, T to) { \
         long s = 0, k = 0; double f = 0; uc *q = p + 100; \
-        LOOP(T, O, from, to, __VA_ARGS__) return s + k + (long)f; } \
+        LOOP(T, O, from, to, __VA_ARGS__) return (unsigned long)s + k + (long)f; } \
     KEEP long NAME##_##T##_##ON##_in(uc *p, uc *restrict r, T from, T to) { \
         long s = 0; double f = 0; \
         for (int i = 0; i < 9; i++) { long k = 0; uc *q = p + 100 + i; LOOP(T, O, from, to, __VA_ARGS__) p[1900 + i] += s; } \
-        return s + (long)f; } \
+        return (unsigned long)s + (long)f; } \
     /* what is written lies where another round of the outer loop reads */ \
     KEEP long NAME##_##T##_##ON##_near(uc *p, uc *restrict r, T from, T to) { \
-        long all = 0; double f = 0; \
+        unsigned long all = 0; double f = 0; \
         for (int i = 0; i < 40; i++) { long k = 0, s = 0; uc *q = p + 100; LOOP(T, O, from, to, __VA_ARGS__) p[101 + i] = s; all += s; } \
         return all + (long)f; } \
     KEEP long NAME##_##T##_##ON##_known(uc *p, uc *restrict r) { \
         long s = 0, k = 0; double f = 0; uc *q = p + 100; \
         LOOP(T, O, (T)-3, (T)((T)-3 + 13), __VA_ARGS__) \
-        LOOP(T, O, (T)-90, (T)-20, __VA_ARGS__) return s + k + (long)f; }
+        LOOP(T, O, (T)-90, (T)-20, __VA_ARGS__) return (unsigned long)s + k + (long)f; }
 
 #define FRESH for (int i = 0; i < 2048; i++) { buf[i] = i * 7 + (i >> 5); other[i] = i * 13; }
 #define ADD(V) { FRESH long v = V; all = all * 31 + v; for (int i = 0; i < 2048; i++) all = all * 31 + buf[i]; }
