@@ -3782,7 +3782,7 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
         return integer_write(lo, id, final_v);
       }
       let addr = lower_lval_addr(lo, lhs);
-      let up = Update { op: op, rhs: rv, rhs_ty: expr_ty(rhs), op_ty: op_ty, res_ty: ty, incdec: false };
+      let up = Update { op: op, of: Some(rhs), rhs: rv, rhs_ty: expr_ty(rhs), op_ty: op_ty, res_ty: ty, incdec: false };
       if is_atomic_object_ty(expr_ty(lhs)) {
         return lower_atomic_update(lo, addr, expr_ty(lhs), up, false);
       }
@@ -3816,7 +3816,7 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
         return if is_post { old_v } else { new_v };
       }
       let addr = lower_lval_addr(lo, x);
-      let up = Update { op: if is_inc { BIN_ADD } else { BIN_SUB }, rhs: -1, rhs_ty: ty, op_ty: ty, res_ty: ty, incdec: true };
+      let up = Update { op: if is_inc { BIN_ADD } else { BIN_SUB }, of: None, rhs: -1, rhs_ty: ty, op_ty: ty, res_ty: ty, incdec: true };
       if is_atomic_object_ty(expr_ty(x)) {
         return lower_atomic_update(lo, addr, expr_ty(x), up, is_post);
       }
@@ -5476,7 +5476,49 @@ fn lower_bin(lo: Lowerer, op: i64, lhs: Expr, rhs: Expr, ty: CType) -> i64 {
     if not is_complex_ty(rt) { return complex_by_real(lo, op, lv, rv, elem); }
     if not is_complex_ty(lt) { return real_by_complex(lo, op, lv, rv, elem); }
   }
+  let fused = fused_sum(lo, op, Term { of: lhs, value: lv }, Term { of: rhs, value: rv }, ty);
+  if fused >= 0 { return fused; }
   apply_bin_val(lo, op, lv, rv, ty)
+}
+
+// What an expression of the source says, and the value it was lowered to.
+record Term { of: Expr, value: i64 }
+
+// Whether `x` is a product in type `ty`, or the opposite of one, with nothing in between
+// that rounds it: it may then be made one with the sum it goes to (C11 6.5p8).
+fn says_product(x: Expr, ty: CType) -> bool {
+  match x {
+    EBin(op, _, _, t, _) => op == BIN_MUL and cir_ty_of(t) == cir_ty_of(ty)
+    EUnary(op, y, _, _) => (op == UN_NEG or op == UN_POS) and says_product(y, ty)
+    ECast(y, t, _) => is_floating(decay(expr_ty(y))) and cir_ty_of(t) == cir_ty_of(ty) and says_product(y, ty)
+    EComma(_, y, _, _) => says_product(y, ty)
+    _ => false
+  }
+}
+
+// a * b + c of one expression, rounded once, as Clang makes it: of two products it is the
+// first. Made here, it is the same in every function and at every level. -1 if it is none.
+fn fused_sum(lo: Lowerer, op: i64, left: Term, right: Term, ty: CType) -> i64 {
+  if not lo.env.fuses or (op != BIN_ADD and op != BIN_SUB) or not is_floating(ty) { return -1; }
+  if is_half(ty) or is_decimal(ty) or is_quad_ty(ty) or is_complex_ty(ty) or lo.env.unfused.has?(lo.cur_fn.name) { return -1; }
+  let u = lo.u;
+  let cty = cir_ty_of(ty);
+  for side in 0..2 {
+    let term = if side == 0 { left } else { right };
+    if not says_product(term.of, ty) { continue; }
+    var product = term.value;
+    var opposite = side == 1 and op == BIN_SUB;
+    while be::op_of(u, product) == OP_FNEG {
+      product = be::operand_of(u, product, 0);
+      opposite = not opposite;
+    }
+    if be::op_of(u, product) != OP_FMUL { continue; }
+    let a = be::operand_of(u, product, 0);
+    let b = be::operand_of(u, product, 1);
+    let c = if side == 1 { left.value } else if op == BIN_SUB { be::op1(u, OP_FNEG, cty, right.value, 0, 0) } else { right.value };
+    return be::op3(u, OP_FMA, cty, if opposite { be::op1(u, OP_FNEG, cty, a, 0, 0) } else { a }, b, c, 0, 0);
+  }
+  -1
 }
 
 fn compare_scalar(lo: Lowerer, op: i64, lv: i64, rv: i64, lt: CType) -> i64 {
@@ -6671,6 +6713,7 @@ const SEQ_CST: i64 = 5;
 // evaluated once.
 record Update {
   op: i64,
+  of: Option[Expr],   // the right side in the source
   rhs: i64,
   rhs_ty: CType,
   op_ty: CType,
@@ -6746,7 +6789,12 @@ fn updated_value(lo: Lowerer, up: Update, cur: i64, lhs_ty: CType) -> i64 {
     be::op2(u, if op == BIN_ADD { OP_ADD } else { OP_SUB }, T_I64, cur_cast, off, 0, 0)
   } else {
     let r_cast = update_rhs(lo, op, up.rhs, up.rhs_ty, op_ty);
-    apply_bin_val(lo, op, cur_cast, r_cast, op_ty)
+    let fused = if let Some(e) = up.of {
+      if cir_ty_of(up.rhs_ty) == cir_ty_of(op_ty) {
+        fused_sum(lo, op, Term { of: EZero(op_ty, 0), value: cur_cast }, Term { of: e, value: r_cast }, op_ty)
+      } else { -1 }
+    } else { -1 };
+    if fused >= 0 { fused } else { apply_bin_val(lo, op, cur_cast, r_cast, op_ty) }
   };
   cast_val(lo, res_op, op_ty, ty)
 }
@@ -7064,7 +7112,7 @@ fn lower_atomic(lo: Lowerer, encoded: i64, args: List[Expr], elem_ty: CType) -> 
     };
     return extend_int_val(lo, bits, elem_ty);
   }
-  let up = Update { op: bin, rhs: v, rhs_ty: elem_ty, op_ty: elem_ty, res_ty: elem_ty, incdec: false };
+  let up = Update { op: bin, of: None, rhs: v, rhs_ty: elem_ty, op_ty: elem_ty, res_ty: elem_ty, incdec: false };
   lower_atomic_update(lo, p, obj_ty, up, post)
 }
 

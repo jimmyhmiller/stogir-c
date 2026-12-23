@@ -696,6 +696,13 @@
   (let [x (cir/val (.func (get-unit h)) (cast u32 v))]
     (and (= (cast i64 (.op x)) cop/OP-CONST) (!= (.imm x) 0))))
 
+(defn op-of [(h i64) (v i64)] (-> i64)
+  (cast i64 (.op (cir/val (.func (get-unit h)) (cast u32 v)))))
+
+(defn operand-of [(h i64) (v i64) (i i64)] (-> i64)
+  (let [f (.func (get-unit h))]
+    (cast i64 (cir/operand f (cir/val f (cast u32 v)) (cast u32 i)))))
+
 (defn iconst [(h i64) (v i64)] (-> i64)
   (cast i64 (cir/const! (.func (get-unit h)) cop/T-I64 (cast u64 v) (: 0 u64))))
 
