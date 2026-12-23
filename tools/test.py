@@ -5,6 +5,7 @@ import ctypes.util
 import glob
 import os
 import platform
+import random
 import re
 import shutil
 import subprocess
@@ -855,6 +856,75 @@ def test_record_registers():
                 if result.returncode:
                     return False, f"FAIL records of misaligned fields and vectors, {level} {pair}: {result.stdout}{result.stderr}"
     return True, "PASS records of misaligned fields and of vectors, with another compiler's"
+
+
+def last_calls(seed, count=120):
+    """C whose functions end by calling another, with more of each kind of argument than there are
+    registers for, in another order. Half are in WHO 1 and half in 2, each called from the other."""
+    draw = random.Random(seed)
+    kinds = {"i": ("int", "{}", "{}"), "l": ("long", "{}", "{}"), "f": ("float", "{}", "{}"), "d": ("double", "{}", "{}"),
+             "V": ("V", "(V){{ {0}000000007L, {0}000000013L }}", "({0}[0] % 100003 * 3 + {0}[1] % 100019)"), "F": ("F", "(F){{ {0}, {0} + 1, {0} + 2, {0} + 3 }}", "({0}[0] + {0}[1] * 3 + {0}[2] * 5 + {0}[3] * 7)"),
+             "P": ("P", "(P){{ {0}, {0} + 9 }}", "({0}.a + {0}.b * 3)"), "Q": ("Q", "(Q){{ {0}, {0} + 4 }}", "({0}.a + {0}.b * 5)")}
+    out = ["#include <stdio.h>", "typedef long V __attribute__((vector_size(16))); typedef float F __attribute__((vector_size(16)));",
+           "typedef struct { long a, b; } P; typedef struct { double a, b; } Q;"]
+    calls = []
+    for k in range(count):
+        given = [draw.choice(draw.choice(("V", "F", "VF", "VFdf", "ilVF", "ildfVFPQ", "dfQ", "ilP"))) for _ in range(draw.randint(1, 22))]
+        order = list(range(len(given)))
+        for i, a in enumerate(given):        # exchanged only with others of its kind, so that a jump can do
+            j = draw.choice([j for j, b in enumerate(given) if a == b])
+            order[i], order[j] = order[j], order[i]
+        params = ", ".join(f"{kinds[a][0]} a{i}" for i, a in enumerate(given))
+        weigh = " + ".join(f"{i + 1} * (double){kinds[a][2].format(f'a{i}')}" for i, a in enumerate(given))
+        out.append(f"double end{k}({params}); double begin{k}({params});")
+        out.append(f"#if WHO == {k % 2 + 1}\ndouble end{k}({params}) {{ return {weigh}; }}\n#else")
+        out.append(f"double begin{k}({params}) {{ return end{k}({', '.join(f'a{i}' for i in order)}); }}\n#endif")
+        values = [draw.randint(1, 1000) for _ in given]
+        passed = ", ".join(kinds[a][1].format(v) for a, v in zip(given, values))
+        def one(a, v):
+            return {"V": (v * 10**9 + 7) % 100003 * 3 + (v * 10**9 + 13) % 100019, "F": v * 16 + 34, "P": v * 4 + 27, "Q": v * 6 + 20}.get(a, v)
+        want = sum((i + 1) * one(given[j], values[j]) for i, j in enumerate(order))
+        calls.append(f"    if (begin{k}({passed}) != {want}) {{ printf(\"{k}: {''.join(given)}\\n\"); bad = 1; }}")
+    out += ["#if WHO == 1", "int main(void)", "{", "    int bad = 0;", *calls, "    return bad;", "}", "#endif"]
+    return "\n".join(out) + "\n"
+
+
+def test_last_calls():
+    """Calls that a function ends with, of more arguments than registers, with another compiler's code."""
+    other = shutil.which("gcc") or shutil.which("clang")
+    whose = [(STOGIR_CC, level) for level in ("-O0", "-O1", "-O2", "-Oz")] + ([(other, "-O1")] if other else [])
+    with tempfile.TemporaryDirectory() as td, concurrent.futures.ThreadPoolExecutor(4) as pool:
+        def at(seed, k, who):
+            return os.path.join(td, f"{seed}-{k}-{who}.o")
+
+        def compiled(job):
+            seed, k, who = job
+            cc, level = whose[k]
+            made = run_cmd([cc, level, "-w", *(["-Wno-psabi"] if cc != STOGIR_CC else []), f"-DWHO={who}",
+                            "-c", os.path.join(td, f"{seed}.c"), "-o", at(*job)])
+            return f"seed {seed} {level} {cc}: {made.stderr}" if made.returncode else ""
+
+        def ran(job):
+            seed, one, two = job
+            exe = os.path.join(td, f"{seed}-{one}-{two}")
+            linked = run_cmd([other or STOGIR_CC, at(seed, one, 1), at(seed, two, 2), "-o", exe])
+            result = run_cmd([exe]) if linked.returncode == 0 else linked
+            return f"seed {seed} {whose[one]} {whose[two]}: {result.stdout}{result.stderr}" if result.returncode else ""
+
+        seeds = range(2)
+        for seed in seeds:
+            with open(os.path.join(td, f"{seed}.c"), "w") as f:
+                f.write(last_calls(seed))
+        n = len(whose)
+        jobs = [(seed, k, who) for seed in seeds for k in range(n) for who in (1, 2)]
+        pairs = [(seed, a, b) for seed in seeds for a in range(n) for b in range(n) if a == b or (other and n - 1 in (a, b))]
+        for bad in [*pool.map(compiled, jobs)]:
+            if bad:
+                return False, f"FAIL last calls, {bad}"
+        for bad in pool.map(ran, pairs):
+            if bad:
+                return False, f"FAIL last calls, {bad}"
+    return True, "PASS calls that a function ends with, of more arguments than registers"
 
 
 def test_header_macros():
@@ -3120,7 +3190,7 @@ def main():
             test_sse, test_object_limits, test_zero_storage, test_flexible_sizes, test_unsigned_streams,
             test_unsigned_division, test_integer_widths, test_member_access, test_narrow_arithmetic, test_rotates, test_membership,
             test_x64_switches, test_x86_kernel_flags, test_kernel_masks, test_kernel_index, test_kernel_branches,
-            test_trace_pc, test_fortify, test_stdin_deps, test_make_deps, test_debug_info, test_fenv, test_fp_contract, test_immediates, test_o3_controls,
+            test_trace_pc, test_fortify, test_stdin_deps, test_make_deps, test_debug_info, test_fenv, test_last_calls, test_fp_contract, test_immediates, test_o3_controls,
             test_table_crc, test_common, test_external_names, test_constexpr, test_errors,
         ):
             report(done(extra.__name__, extra))
