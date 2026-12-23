@@ -27,6 +27,9 @@ ENV.setdefault("DECLARATIVE_CHECK", "1")
 ENV.setdefault("DEVELOPER_DIR", "/Library/Developer/CommandLineTools")
 
 
+LEVELS = ("-O0", "-O1", "-O2", "-O3", "-Os", "-Oz")
+
+
 def run_cmd(cmd, timeout=30):
     return subprocess.run(cmd, env=ENV, capture_output=True, text=True, timeout=timeout)
 
@@ -2976,9 +2979,17 @@ def main():
         else:
             failed += 1
 
+    def done(name, test):
+        """What `test` says; one that waits too long for a program has failed, and the others go on."""
+        try:
+            return test()
+        except subprocess.TimeoutExpired as late:
+            command = late.cmd if isinstance(late.cmd, str) else " ".join(map(str, late.cmd))
+            return False, f"FAIL {name}: not done after {late.timeout} seconds: {command}"
+
     # Each works in a directory of its own.
     with concurrent.futures.ThreadPoolExecutor(max(1, (os.cpu_count() or 2) // 2)) as pool:
-        for result in pool.map(lambda f: test_single(f, opts=("-O0", "-O2", "-O3", "-Os", "-Oz")), files):
+        for result in pool.map(lambda f: done(os.path.basename(f), lambda: test_single(f, opts=LEVELS)), files):
             report(result)
     if len(sys.argv) <= 1:
         for extra in (
@@ -2997,7 +3008,7 @@ def main():
             test_trace_pc, test_fortify, test_stdin_deps, test_make_deps, test_debug_info, test_fenv, test_fp_contract, test_immediates, test_o3_controls,
             test_table_crc, test_common, test_external_names, test_constexpr, test_errors,
         ):
-            report(extra())
+            report(done(extra.__name__, extra))
     print(f"\nSummary: {passed} passed, {skipped} skipped, {failed} failed")
     sys.exit(1 if failed else 0)
 
