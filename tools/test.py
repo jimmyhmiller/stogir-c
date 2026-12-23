@@ -501,6 +501,16 @@ def test_dialects():
             cc = run_cmd([STOGIR_CC, "-std=gnu89", "-O3", *opts, "-c", src, "-o", exe])
             if cc.returncode:
                 return False, f"FAIL nonstandard math declarations {opts} {cc.stderr}"
+        src = os.path.join(TESTS_DIR, "cmdline", "names.c")
+        for std, names in (("gnu89", 1), ("c89", 2), ("iso9899:199409", 2), ("c99", 0), ("gnu99", 0), ("gnu17", 0)):
+            for level in ("-O0", "-O2"):
+                cc = run_cmd([STOGIR_CC, "-std=" + std, f"-DNAMES={names}", level, src, "-o", exe])
+                if cc.returncode or run_cmd([exe]).returncode:
+                    return False, f"FAIL names and keywords of {std} {level} {cc.stderr}"
+        # Each is a keyword where it is one.
+        for std, names in (("gnu89", 2), ("c99", 1), ("gnu17", 1)):
+            if run_cmd([STOGIR_CC, "-std=" + std, f"-DNAMES={names}", "-c", src, "-o", exe]).returncode == 0:
+                return False, f"FAIL keywords of {std} taken for names"
         src = os.path.join(TESTS_DIR, "cmdline", "tokens.c")
         for std in ("c90", "iso9899:199409", "c99"):
             cc = run_cmd([STOGIR_CC, "-std=" + std, "-O2", src, "-o", exe])

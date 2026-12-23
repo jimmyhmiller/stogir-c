@@ -168,6 +168,8 @@ record TypeEnv {
   instrument_functions: bool,
   trace_pc: bool,
   c23: bool,
+  // C89 or C94: restrict is a name, and in strict modes inline too.
+  before_c99: bool,
   strict_fp: bool,
   fp_contract: bool,
   // The functions in which `#pragma STDC FP_CONTRACT OFF` holds somewhere.
@@ -280,6 +282,7 @@ fn new_type_env(is_x64: bool, char_signed: bool) -> TypeEnv {
     instrument_functions: false,
     trace_pc: false,
     c23: false,
+    before_c99: false,
     strict_fp: false,
     fp_contract: true,
     unfused: Map[Text, bool](),

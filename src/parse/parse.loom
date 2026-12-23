@@ -997,7 +997,7 @@ fn parse_attrs(p: Parser, initial: AttrInfo, declaration: bool) -> AttrInfo {
         expect(p, close);
         expect(p, close);
       }
-    } else if declaration and (t == "__asm" or t == "__asm__" or t == "asm") {
+    } else if declaration and asm_token(p, t) {
       a = writable_attrs(p, a);
       adv(p);
       if is_tok(p, "volatile") or is_tok(p, "__volatile__") or is_tok(p, "__volatile") or is_tok(p, "goto") {
@@ -1090,8 +1090,30 @@ fn typeof_token(p: Parser, name: Text) -> bool {
     or (name == "typeof" and (p.env.gnu_mode or p.env.c23))
 }
 
+// C99 made keywords of restrict and inline, and GNU C already had inline.
+// Only GNU C has asm. Elsewhere they are names like any other.
+fn restrict_token(p: Parser, name: Text) -> bool {
+  name == "__restrict" or name == "__restrict__" or (name == "restrict" and not p.env.before_c99)
+}
+
+fn inline_token(p: Parser, name: Text) -> bool {
+  name == "__inline" or name == "__inline__" or (name == "inline" and (p.env.gnu_mode or not p.env.before_c99))
+}
+
+fn asm_token(p: Parser, name: Text) -> bool {
+  name == "__asm" or name == "__asm__" or (name == "asm" and p.env.gnu_mode)
+}
+
 fn ordinary_name(p: Parser, name: Text) -> bool {
-  not spec::is_keyword(name) or (name == "typeof" and not p.env.gnu_mode and not p.env.c23)
+  if not spec::is_keyword(name) { return true; }
+  (name == "typeof" and not typeof_token(p, name)) or (name == "restrict" and not restrict_token(p, name))
+    or (name == "inline" and not inline_token(p, name)) or (name == "asm" and not asm_token(p, name))
+}
+
+// What `name` is as a keyword (spec::keyword_role); 0 if it is a name here.
+fn role_here(p: Parser, name: Text) -> i64 {
+  let r = spec::keyword_role(name);
+  if r != 0 and ordinary_name(p, name) { 0 } else { r }
 }
 
 // Repeated typedefs in the same scope keep their strongest explicit
@@ -1119,7 +1141,7 @@ fn is_type_start(p: Parser) -> bool {
   let t = peek_at(p, k);
   match t.kind {
     TkIdent => {
-      let r = spec::keyword_role(t.text);
+      let r = role_here(p, t.text);
       if p.env.c23 and t.text == "constexpr" { return true; }
       if r == 1 or r == 2 or r == 3 or r == 4 or r == 6 { return true; }
       if t.text == "_Alignas" or typeof_token(p, t.text)
@@ -1142,7 +1164,7 @@ fn is_type_name_start(p: Parser) -> bool {
   let t = peek_at(p, skip_extension_offset(p));
   match t.kind {
     TkIdent => {
-      let r = spec::keyword_role(t.text);
+      let r = role_here(p, t.text);
       if r == 1 or r == 3 or r == 6 { return true; }
       if typeof_token(p, t.text)
          or t.text == "__signed" or t.text == "__signed__"
@@ -1292,12 +1314,12 @@ fn parse_decl_specs(p: Parser) -> DeclSpecs {
     if w == "register" { adv(p); if storage == SC_NONE { storage = SC_REGISTER; } continue; }
     if w == "_Thread_local" or w == "__thread" { adv(p); is_tls = true; continue; }
     // Function specifiers
-    if w == "inline" or w == "__inline" or w == "__inline__" { adv(p); is_inline = true; continue; }
+    if inline_token(p, w) { adv(p); is_inline = true; continue; }
     if w == "_Noreturn" { adv(p); is_noreturn = true; continue; }
     // Type qualifiers
     if w == "const" or w == "__const" or w == "__const__" { adv(p); q_const = true; continue; }
     if w == "volatile" or w == "__volatile" or w == "__volatile__" { adv(p); q_vol = true; continue; }
-    if w == "restrict" or w == "__restrict" or w == "__restrict__" { adv(p); q_rest = true; continue; }
+    if restrict_token(p, w) { adv(p); q_rest = true; continue; }
     let seg = named_segment(p.env, w);
     if seg != 0 {
       if segment != 0 and segment != seg { p_err(p, t, "conflicting address spaces"); }
@@ -2034,7 +2056,7 @@ fn parse_suffixes(p: Parser, sufs: List[DeclSuffix], initial: AttrInfo) -> AttrI
         let w = peek(p).text;
         if w == "const" or w == "__const" or w == "__const__" { flags = flags | PARAM_CONST; }
         else if w == "volatile" or w == "__volatile" or w == "__volatile__" { flags = flags | PARAM_VOLATILE; }
-        else if w == "restrict" or w == "__restrict" or w == "__restrict__" { flags = flags | PARAM_RESTRICT; }
+        else if restrict_token(p, w) { flags = flags | PARAM_RESTRICT; }
         else if w == "_Atomic" { flags = flags | PARAM_ATOMIC; }
         else if w == "static" {
           if (flags & PARAM_STATIC) != 0 { p_err(p, peek(p), "duplicate static array bound"); }
@@ -2207,7 +2229,7 @@ fn parse_declarator(p: Parser, base: CType, allow_abstract: bool, parameter: boo
         let w = peek(p).text;
         if w == "const" or w == "__const" or w == "__const__" { adv(p); qc = true; }
         else if w == "volatile" or w == "__volatile" or w == "__volatile__" { adv(p); qv = true; }
-        else if w == "restrict" or w == "__restrict" or w == "__restrict__" { adv(p); qr = true; }
+        else if restrict_token(p, w) { adv(p); qr = true; }
         else if w == "_Atomic" { adv(p); qa = true; }
         else if named_segment(p.env, w) != 0 {
           let seg = named_segment(p.env, w);
@@ -6820,7 +6842,7 @@ fn statement(p: Parser, t: Token) -> Stmt {
     p.cur_jumps.push(PendingJump { label: lbl, path: copy_vm_path(p), tok: t, indirect: false });
     return SGoto(lbl, ln);
   }
-  if w == "__asm" or w == "__asm__" or w == "asm" {
+  if asm_token(p, w) {
     return parse_asm(p);
   }
   // Labeled statement `label: stmt`
@@ -7387,7 +7409,7 @@ fn parse_external_decl(p: Parser) {
     parse_static_assert(p);
     return;
   }
-  if is_tok(p, "__asm") or is_tok(p, "__asm__") or is_tok(p, "asm") {
+  if asm_token(p, peek(p).text) {
     adv(p);
     expect(p, "(");
     p.file_asm.push(parse_string_text(p));

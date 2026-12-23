@@ -1486,6 +1486,7 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
       env.return_thunk = return_thunk;
       env.trace_pc = trace_pc;
       env.c23 = c23;
+      env.before_c99 = pre_c99;
       env.strict_fp = strict_fp or signaling_nans;
       env.fp_contract = fp_contract and not env.strict_fp;
       // As GCC and Clang do: at -O2, unless told otherwise.
