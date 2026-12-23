@@ -6102,13 +6102,14 @@ fn vm_path_prefix(outer: List[i64], inner: List[i64]) -> bool {
   true
 }
 
-// §6.8.4.2p2: a case or default label inside the scope of a variably modified
-// identifier needs the whole switch statement inside that scope.
 // §6.8.4.2p3: a case label is an integer constant expression, and no two in a
 // switch are the same number once converted to its type.
 fn case_number(p: Parser, t: Token, e: Expr, ty: CType) -> kconst::ConstVal {
   let from = expr_ty(e);
+  // As in Clang, that may read const objects whose values are known here.
+  p.env.reading_constants = true;
   let v = kconst::eval_const(p.env, e);
+  p.env.reading_constants = false;
   if not is_integer(from) or not v.ok or v.is_addr or v.is_float {
     p_err(p, t, "case label is not an integer constant expression");
     return kconst::cv_fail();
@@ -6151,6 +6152,8 @@ fn add_case(p: Parser, t: Token, sw: SwitchCtx, lo: kconst::ConstVal, hi: kconst
   sw.cases.push(CaseEntry { lo: lo.iv, lo_top: lo.hi, hi: hi.iv, hi_top: hi.hi, case_id: cid });
 }
 
+// §6.8.4.2p2: a case or default label inside the scope of a variably modified
+// identifier needs the whole switch statement inside that scope.
 fn check_case_vm_scope(p: Parser, t: Token) {
   let sw = p.switches[len(p.switches) - 1];
   if len(p.vm_path) > sw.vm_depth {

@@ -97,6 +97,28 @@ NI int longs(long long v)
 NI int uints(unsigned v) { switch (v) { case -1: return 1; case 0x7ffffffe ... 0x80000005: return 2; default: return 0; } }
 NI int cut(int v) { switch (v) { case (int)0x100000003LL: return 1; case 9 ... 3: return 2; default: return 0; } }
 
+// Labels that are no strict constant expressions, but that compilers fold.
+struct at { char c; int f; short g[4]; };
+static const int held = 7;
+const int shown = 8;
+enum { FAR = 0x500000000LL };
+NI int folded(long long v)
+{
+    const int own = 9;
+    switch (v) {
+        case held: return 1;
+        case shown + 10: return 2;
+        case own: return 3;
+        case (long)&((struct at *)0)->f: return 4;
+        case (char *)&((struct at *)0)->g[1] - (char *)0: return 5;
+        case (int)1.5: return 6;
+        case __builtin_constant_p(3) + 1: return 7;
+        case __builtin_choose_expr(1, 20, 21): return 8;
+        case FAR: return 9;
+        default: return 0;
+    }
+}
+
 int main(void)
 {
     static const unsigned long long hs[] = { 0, 1, 2, 3, 4, 5, 6, 7, 9, -1, -2, -3, -4, -5, 0x7fffffffffffffff, 0x8000000000000000 };
@@ -110,5 +132,6 @@ int main(void)
         }
     for (int j = 0; j < (int)(sizeof ls / sizeof *ls); j++)
         printf("%d: %d %d %d %d\n", j, words(ls[j]), longs(ls[j]), uints(ls[j]), cut(ls[j]));
+    for (long long i = -3; i < 30; i++) printf("%d%d ", folded(i), folded(FAR + i));
     printf("%d %d %d %d\n", known(), chosen(0), chosen(B(1, 0)), chosen(B(2, 0)));
 }
