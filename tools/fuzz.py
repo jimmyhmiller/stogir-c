@@ -1055,6 +1055,8 @@ def main():
         print(f"Failing reproducers saved under: {args.fail_dir}")
         sys.exit(1)
     if gen_errs:
+        if passed * 10 < args.count:
+            print(f"FAIL: next to nothing was tested: Clang gave no answer to {gen_errs} of {args.count} programs")
         sys.exit(2)
 
 
