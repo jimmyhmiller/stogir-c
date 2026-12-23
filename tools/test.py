@@ -160,19 +160,18 @@ def test_array_abi():
     return True, "PASS SysV x86-64 array placement and cross-compiler copies"
 
 
-def test_half_abi(target=()):
-    if sys.platform != "linux" or platform.machine() != "x86_64":
-        return None, "SKIP binary16 SysV ABI"
-    src = os.path.join(TESTS_DIR, "abi_cross", "half.c")
-    variants = {"clang": (CLANG, "-O2"), "O0": (STOGIR_CC, "-O0"), "O2": (STOGIR_CC, "-O2")}
+def nine_pairs(source, target=(), levels=("-O0", "-O2")):
+    """What goes wrong between a caller and a callee of clang's or ours, in any of the pairs; or nothing."""
+    src = os.path.join(TESTS_DIR, "abi_cross", source)
+    variants = {"clang": (CLANG, "-O2"), **{level: (STOGIR_CC, level) for level in levels}}
     with tempfile.TemporaryDirectory() as td:
         exe = os.path.join(td, "probe")
         for name, flags in variants.items():
             for role, opts in (("caller", []), ("callee", ["-DCALLEE"])):
                 obj = os.path.join(td, f"{role}-{name}.o")
-                r = run_cmd([*flags, *target, *opts, "-c", src, "-o", obj])
+                r = run_cmd([*flags, "-w", *target, *opts, "-c", src, "-o", obj])
                 if r.returncode:
-                    return False, f"binary16 {role} {name} failed to compile\n{r.stderr}"
+                    return f"{role} {name} failed to compile\n{r.stderr}"
         for caller in variants:
             for callee in variants:
                 r = run_cmd([CLANG, *target, os.path.join(td, f"caller-{caller}.o"),
@@ -180,8 +179,21 @@ def test_half_abi(target=()):
                 if not r.returncode:
                     r = run_cmd([exe])
                 if r.returncode:
-                    return False, f"binary16 {caller}/{callee} exited {r.returncode}\n{r.stderr}"
-    return True, "PASS binary16 SysV ABI, all nine caller/callee pairs"
+                    return f"{caller}/{callee} exited {r.returncode}\n{r.stdout}{r.stderr}"
+    return ""
+
+
+def test_half_abi(target=()):
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        return None, "SKIP binary16 SysV ABI"
+    wrong = nine_pairs("half.c", target)
+    return not wrong, f"binary16 {wrong}" if wrong else "PASS binary16 SysV ABI, all nine caller/callee pairs"
+
+
+def test_members_abi():
+    wrong = nine_pairs("members.c")
+    return not wrong, (f"FAIL records with empty members and kept halves, {wrong}" if wrong else
+                       "PASS records with empty members and kept halves, all nine caller/callee pairs")
 
 
 def test_ifunc(flags=()):
@@ -860,20 +872,26 @@ def test_record_registers():
 
 def last_calls(seed, count=120):
     """C whose functions end by calling another, with more of each kind of argument than there are
-    registers for, in another order. Half are in WHO 1 and half in 2, each called from the other."""
+    registers for, in another order, some more than once. Half are in WHO 1 and half in 2, each called from the other."""
     draw = random.Random(seed)
     kinds = {"i": ("int", "{}", "{}"), "l": ("long", "{}", "{}"), "f": ("float", "{}", "{}"), "d": ("double", "{}", "{}"), "h": ("_Float16", "{}", "{}"), "R": ("R", "(R){{ {0}, {0} + 1, {0} + 2 }}", "((double){0}.a + (double){0}.b * 3 + (double){0}.c * 5)"),
              "V": ("V", "(V){{ {0}000000007L, {0}000000013L }}", "({0}[0] % 100003 * 3 + {0}[1] % 100019)"), "F": ("F", "(F){{ {0}, {0} + 1, {0} + 2, {0} + 3 }}", "({0}[0] + {0}[1] * 3 + {0}[2] * 5 + {0}[3] * 7)"),
              "P": ("P", "(P){{ {0}, {0} + 9 }}", "({0}.a + {0}.b * 3)"), "Q": ("Q", "(Q){{ {0}, {0} + 4 }}", "({0}.a + {0}.b * 5)")}
+    kinds["T"] = ("T", "(T){{ {{ {0}, {0} + 1, {0} + 2 }} }}", "({0}.a[0] + {0}.a[1] * 3 + {0}.a[2] * 5)")
+    kinds["U"] = ("U", "(U){{ {{ {0}, {0} + 1, {0} + 2, {0} + 3, {0} + 4 }} }}", "({0}.a[0] + {0}.a[1] * 3 + {0}.a[4] * 5)")
     out = ["#include <stdio.h>", "typedef long V __attribute__((vector_size(16))); typedef float F __attribute__((vector_size(16)));",
-           "typedef struct { long a, b; } P; typedef struct { double a, b; } Q; typedef struct { _Float16 a, b, c; } R;"]
+           "typedef struct { long a, b; } P; typedef struct { double a, b; } Q; typedef struct { _Float16 a, b, c; } R;",
+           "typedef struct { long a[3]; } T; typedef struct { long a[5]; } U;"]
     calls = []
     for k in range(count):
-        given = [draw.choice(draw.choice(("V", "F", "VF", "VFdf", "ilVF", "ildfVFPQ", "dfQ", "ilP", "h", "hfdV", "RRh", "hlRi"))) for _ in range(draw.randint(1, 22))]
+        given = [draw.choice(draw.choice(("V", "F", "VF", "VFdf", "ilVF", "ildfVFPQ", "dfQ", "ilP", "h", "hfdV", "RRh", "hlRi", "T", "TU", "TUlV", "UdiP"))) for _ in range(draw.randint(1, 22))]
         order = list(range(len(given)))
         for i, a in enumerate(given):        # exchanged only with others of its kind, so that a jump can do
             j = draw.choice([j for j, b in enumerate(given) if a == b])
             order[i], order[j] = order[j], order[i]
+        if draw.random() < 0.4:              # and some of them passed more than once, in the place of others
+            order = [draw.choice([j for j, b in enumerate(given) if a == b]) if draw.random() < 0.5 else order[i]
+                     for i, a in enumerate(given)]
         params = ", ".join(f"{kinds[a][0]} a{i}" for i, a in enumerate(given))
         weigh = " + ".join(f"{i + 1} * (double){kinds[a][2].format(f'a{i}')}" for i, a in enumerate(given))
         out.append(f"double end{k}({params}); double begin{k}({params});")
@@ -882,7 +900,7 @@ def last_calls(seed, count=120):
         values = [draw.randint(1, 1000) for _ in given]
         passed = ", ".join(kinds[a][1].format(v) for a, v in zip(given, values))
         def one(a, v):
-            return {"V": (v * 10**9 + 7) % 100003 * 3 + (v * 10**9 + 13) % 100019, "F": v * 16 + 34, "P": v * 4 + 27, "Q": v * 6 + 20, "R": v * 9 + 13}.get(a, v)
+            return {"V": (v * 10**9 + 7) % 100003 * 3 + (v * 10**9 + 13) % 100019, "F": v * 16 + 34, "P": v * 4 + 27, "Q": v * 6 + 20, "R": v * 9 + 13, "T": v * 9 + 13, "U": v * 9 + 23}.get(a, v)
         want = sum((i + 1) * one(given[j], values[j]) for i, j in enumerate(order))
         calls.append(f"    if (begin{k}({passed}) != {want}) {{ printf(\"{k}: {''.join(given)}\\n\"); bad = 1; }}")
     out += ["#if WHO == 1", "int main(void)", "{", "    int bad = 0;", *calls, "    return bad;", "}", "#endif"]
@@ -3155,7 +3173,7 @@ def main():
             report(result)
     if len(sys.argv) <= 1:
         for extra in (
-            test_abi_crosslink, test_array_abi, test_half_abi, test_multi_tu, test_cmdline_macros, test_arch, test_dialects,
+            test_abi_crosslink, test_array_abi, test_half_abi, test_members_abi, test_multi_tu, test_cmdline_macros, test_arch, test_dialects,
             test_target_aliases,
             test_conditional_directives, test_preprocessor_diagnostics, test_builtin_flags, test_own_memory, test_record_registers,
             test_macro_dumps, test_header_macros, test_physical_lines,
