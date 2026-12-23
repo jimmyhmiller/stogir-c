@@ -2066,7 +2066,9 @@ void thread(void) { __atomic_thread_fence(5); }
                 obj = os.path.join(td, "flags.o")
                 def disassembled(name):
                     return run_cmd(["objdump", "-d", "--disassemble=" + name, obj]).stdout
-                if "mfence" in disassembled("order") or "mfence" not in disassembled("thread"):
+                # A locked instruction that leaves memory as it was is the hardware's fence.
+                fence = re.compile(r"mfence|lock orl? +\$0x0,-0x40\(%rsp\)")
+                if fence.search(disassembled("order")) or not fence.search(disassembled("thread")):
                     return False, f"FAIL {level} compiler and hardware fences"
                 symbols = run_cmd(["nm", obj]).stdout
                 if level == "-O2" and " absent" in symbols:
@@ -2386,10 +2388,13 @@ def test_o3_controls():
                 (("-O2",), True),
                 (("-O3",), True),
                 (("-O3", "-fno-vectorize"), False))),
-            ("132_parallel_reductions.c", "signed_terms", x64, "VSXHI16", (
+            # Products twice as wide as what is multiplied come whole from the lanes: pmulhw
+            # (#1e5) and pmuludq (#1f4), umull2 (#6e20c000, #6e60c000), and smlal2 and umlal2
+            # (#4e608000, #6ea08000), which add them to a sum.
+            ("132_parallel_reductions.c", "signed_terms", x64, "SIMD2 v128 #1e5", (
                 (("-O3",), True),
                 (("-O3", "-fno-unroll-loops"), False))),
-            ("132_parallel_reductions.c", "unsigned_terms", cross, "VZXLO16", ((("-O3",), True),)),
+            ("132_parallel_reductions.c", "unsigned_terms", cross, "SIMD2 v128 #6e60c000", ((("-O3",), True),)),
             ("132_parallel_reductions.c", "filtered", x64, "v128", ((("-O3",), True),)),
             ("132_parallel_reductions.c", "neighbor", cross, "LOAD v128", ((("-O3",), False),)),
             ("133_subscript_ranges.c", "signed_rows", x64, "VMUL32", ((("-O3",), True),)),
@@ -2429,7 +2434,7 @@ def test_o3_controls():
             ("147_sum_intervals.c", "post_interval", cross, "VPAIRSUM32", ((("-O3",), True),)),
             ("147_sum_intervals.c", "local_interval", x64, "VMUL32", ((("-O3",), True),)),
             ("147_sum_intervals.c", "preceding", cross, "VPAIRSUM32", ((("-O3",), True),)),
-            ("147_sum_intervals.c", "wide_interval", cross, "VDOTU32", ((("-O3",), True),)),
+            ("147_sum_intervals.c", "wide_interval", cross, "SIMD-ON2 v128 #6ea08000", ((("-O3",), True),)),
             ("139_dependent_rows.c", "fresh", x64, "v128", (
                 (("-O2",), True),
                 (("-O3",), True),
@@ -2443,12 +2448,12 @@ def test_o3_controls():
                 (("-O3",), True),
                 (("-O3", "-fno-vectorize"), False),
                 (("-O3", "-mno-sse"), False))),
-            ("140_local_products.c", "squares", cross, "VSXHI16", ((("-O3",), True),)),
+            ("140_local_products.c", "squares", cross, "SIMD-ON2 v128 #4e608000", ((("-O3",), True),)),
             ("140_local_products.c", "positive", x64, "v128", ((("-O3",), True),)),
             ("132_parallel_reductions.c", "unsigned_terms", x64, "v128", ((("-O3",), True),)),
             ("140_local_products.c", "previous", x64, "VPAIRSUM32", ((("-O3",), True),)),
             ("140_local_products.c", "dependent", x64, "v128", ((("-O3",), False),)),
-            ("141_byte_products.c", "dot", cross, "VZXHI8", (
+            ("141_byte_products.c", "dot", cross, "SIMD2 v128 #6e20c000", (
                 (("-O2",), True),
                 (("-O3",), True),
                 (("-O3", "-fno-vectorize"), False))),
@@ -2462,12 +2467,12 @@ def test_o3_controls():
                 (("-O3", "-fno-unroll-loops"), False))),
             ("141_byte_products.c", "inverted", x64, "VSAD8", ((("-O3",), False),)),
             ("141_byte_products.c", "accumulate", x64, "VDOT16", ((("-O3",), True),)),
-            ("142_wide_products.c", "wide", cross, "VDOTU32", (
+            ("142_wide_products.c", "wide", cross, "SIMD-ON2 v128 #6ea08000", (
                 (("-O2",), True),
                 (("-O3",), True),
                 (("-O3", "-fno-vectorize"), False),
                 (("-O3", "-fno-unroll-loops"), False))),
-            ("142_wide_products.c", "narrow", cross, "VDOTU32", ((("-O3",), False),)),
+            ("142_wide_products.c", "narrow", cross, "SIMD-ON2 v128 #6ea08000", ((("-O3",), False),)),
             ("142_wide_products.c", "previous", x64, "VDOTU32", ((("-O3",), True),)),
             ("142_wide_products.c", "signed_word", x64, "VDOTU32", ((("-O3",), False),)),
             ("142_wide_products.c", "signed_word", x64, "VDOTI32", (
@@ -2508,7 +2513,7 @@ def test_o3_controls():
                 (("-O3", "-fno-vectorize"), False))),
             ("154_sliding_windows.c", "sparse", x64, "v128", ((("-O3",), True),)),
             ("154_sliding_windows.c", "sparse", cross, "VMUL32", ((("-O3",), True),)),
-            ("154_sliding_windows.c", "high_bits", x64, "v128", ((("-O3",), False),)),
+            ("154_sliding_windows.c", "high_bits", x64, "SIMD2 v128 #1f4", ((("-O3",), True),)),
             ("154_sliding_windows.c", "strided", x64, "v128", ((("-O3",), True),)),
             ("154_sliding_windows.c", "observed", cross, "v128", ((("-O3",), False),)),
             ("155_lag_sums.c", "row8", cross, "v128", (
