@@ -1,5 +1,6 @@
 /* Records with members that count for nothing where they are passed, and with halves that are only
-   kept (__fp16). Compile the two parts with different compilers. */
+   kept (__fp16). Compile the two parts with different compilers. On AArch64 Linux that is gcc: clang there
+   passes `no_floats_inside` and records of nothing but bits without a name otherwise, and we do as gcc. */
 #include <stdio.h>
 #include <string.h>
 

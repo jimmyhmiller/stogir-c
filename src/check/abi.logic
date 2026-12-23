@@ -77,7 +77,9 @@ relation empty_field(env: TypeEnv, f: FieldInfo) -> bool otherwise false {
   yield empty_type(env, f.ty);
 }
 relation empty_type(env: TypeEnv, t: CType) -> bool otherwise false {
-  yield cnt == 0 or empty_type(env, elem) when TyArray(elem, cnt, true, _, _) = unqual(t);
+  // On AArch64 Linux gcc and clang disagree on an array of no length in a record in the record, and
+  // we do as gcc: it is not empty.
+  yield (cnt == 0 and not env.arm_linux) or (cnt != 0 and empty_type(env, elem)) when TyArray(elem, cnt, true, _, _) = unqual(t);
   yield empty_elements(env, t);
 }
 
