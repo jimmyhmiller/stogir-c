@@ -1,6 +1,7 @@
 /* Records with members that count for nothing where they are passed, and with halves that are only
    kept (__fp16). Compile the two parts with different compilers. On AArch64 Linux that is gcc: clang there
-   passes `no_floats_inside` and records of nothing but bits without a name otherwise, and we do as gcc. */
+   passes `no_floats_inside`, unions with a bit-field of no width and records of nothing but bits without a
+   name otherwise, and we do as gcc. */
 #include <stdio.h>
 #include <string.h>
 
@@ -22,6 +23,9 @@ typedef struct { float a; int : 0; float b; } no_bits_amid;
 typedef struct { struct { int : 0; } e; double a, b; } no_bits_inside;
 typedef struct { struct { none e; } e; struct { none e; float a; } b[2]; } nested;
 typedef struct { union {} e; float a, b, c, d; } empty_union;
+typedef union { double a; unsigned char : 0; } no_bits_beside;
+typedef struct { union { double a; int : 0; } b; } no_bits_beside_inside;
+typedef struct { union { int : 0; } e; double a; } union_of_no_bits;
 typedef struct { none e; float a, b, c, d, f; } five;
 typedef union { none e; float a[3]; } one_of;
 typedef struct { none e; long a; float b[2]; } mixed;
@@ -44,6 +48,7 @@ typedef struct { unnamed e; float a; } after_unnamed;
 
 #define EACH(X) X(first1) X(first2) X(first3) X(first4) X(first5) X(amid) X(last) X(array) X(no_array) \
     X(no_floats) X(no_floats_inside) X(no_bits) X(no_bits_amid) X(no_bits_inside) X(nested) X(empty_union) \
+    X(no_bits_beside) X(no_bits_beside_inside) X(union_of_no_bits) \
     X(five) X(one_of) X(mixed) X(kept1) X(kept2) X(kept8) X(kept_float) X(kept_long) X(kept_inside) X(kept_or_short) EACH_UNNAMED(X)
 
 extern int bad;
