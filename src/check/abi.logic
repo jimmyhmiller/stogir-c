@@ -194,6 +194,8 @@ relation a64_abi_class(env: TypeEnv, t: CType) -> AbiClass otherwise AbiIndirect
   yield AbiInt(8, false) when TyNullptr = unqual(t);
   yield AbiInt(8, false) when TyVaList = unqual(t);
   yield AbiInt(type_size(env, t), not is_unsigned_int(integer_storage(env, t))) when is_integer(t);
+  // One with nothing in it but bit-fields without a name has a size, but on macOS no place either.
+  yield AbiVoid when aggregate_storage(t), not env.arm_linux, empty_elements(env, t);
   yield AbiHfa(cnt, eb)
     when aggregate_storage(t), sz = type_size(env, t), sz > 0,
          kind = homogeneous_kind(env, t), kind > 0, eb = kind % 32,
