@@ -2913,9 +2913,22 @@ def test_fp_contract():
                 return False, f"FAIL fp/contract.c {mode} exit {r.returncode}\n{r.stderr}"
     # An x86-64 fuses only where it is said to be able to.
     if sys.platform == "linux" and platform.machine() == "x86_64" and " fma " in open("/proc/cpuinfo").read():
-        ok, msg = test_single(os.path.join(TESTS_DIR, "190_fused_in_one_expression.c"), flags=("-mavx2", "-mfma"))
-        if not ok:
-            return False, "FAIL -mfma " + msg
+        # Clang's rules, whatever `cc` is: with those of what each expression is, no other digits.
+        src = os.path.join(TESTS_DIR, "190_fused_in_one_expression.c")
+        with tempfile.TemporaryDirectory() as td:
+            def printed(cc, *flags):
+                exe = os.path.join(td, "fused")
+                r = run_cmd([cc, "-w", *flags, src, "-lm", "-o", exe])
+                return run_cmd([exe]).stdout if not r.returncode else r.stderr
+            apart = printed(CLANG, "-O0", "-ffp-contract=off")
+            fused = printed(CLANG, "-O0", "-mfma", "-ffp-contract=on")
+            if apart == fused:
+                return False, "FAIL 190_fused_in_one_expression.c does not show what is fused"
+            for level in LEVELS:
+                for flags, want in ((("-mfma",), fused), (("-march=haswell",), fused), (("-mfma", "-mno-avx"), apart),
+                                    (("-march=haswell", "-mno-fma"), apart), ((), apart)):
+                    if printed(STOGIR_CC, level, *flags) != want:
+                        return False, f"FAIL 190_fused_in_one_expression.c {level} {' '.join(flags)}"
     return True, "PASS scalar and vector FP contraction controls"
 
 

@@ -3,30 +3,30 @@
 
 record X64Machine {
   sse: i64,         // 2 SSE2, 3 SSE3, 4 SSSE3, 5 SSE4.1, 6 SSE4.2 or later
-  popcnt: bool, lzcnt: bool, bmi: bool,
+  popcnt: bool, lzcnt: bool, bmi: bool, fma: bool,
 }
 
 // The machine to be ready for, as -march names it.
 fn x64_cpu(name: Text) -> Option[X64Machine] {
   for n in ["x86-64", "k8", "opteron", "athlon64", "athlon-fx"] {
-    if name == n { return Some(X64Machine { sse: 2, popcnt: false, lzcnt: false, bmi: false }); }
+    if name == n { return Some(X64Machine { sse: 2, popcnt: false, lzcnt: false, bmi: false, fma: false }); }
   }
   for n in ["nocona", "k8-sse3", "opteron-sse3", "athlon64-sse3"] {
-    if name == n { return Some(X64Machine { sse: 3, popcnt: false, lzcnt: false, bmi: false }); }
+    if name == n { return Some(X64Machine { sse: 3, popcnt: false, lzcnt: false, bmi: false, fma: false }); }
   }
   for n in ["amdfam10", "barcelona"] {
-    if name == n { return Some(X64Machine { sse: 3, popcnt: true, lzcnt: true, bmi: false }); }
+    if name == n { return Some(X64Machine { sse: 3, popcnt: true, lzcnt: true, bmi: false, fma: false }); }
   }
   for n in ["core2", "atom", "bonnell"] {
-    if name == n { return Some(X64Machine { sse: 4, popcnt: false, lzcnt: false, bmi: false }); }
+    if name == n { return Some(X64Machine { sse: 4, popcnt: false, lzcnt: false, bmi: false, fma: false }); }
   }
-  if name == "btver1" { return Some(X64Machine { sse: 4, popcnt: true, lzcnt: true, bmi: false }); }
-  if name == "penryn" { return Some(X64Machine { sse: 5, popcnt: false, lzcnt: false, bmi: false }); }
+  if name == "btver1" { return Some(X64Machine { sse: 4, popcnt: true, lzcnt: true, bmi: false, fma: false }); }
+  if name == "penryn" { return Some(X64Machine { sse: 5, popcnt: false, lzcnt: false, bmi: false, fma: false }); }
   for n in ["x86-64-v2", "nehalem", "corei7", "westmere", "sandybridge", "corei7-avx", "ivybridge", "core-avx-i",
             "silvermont", "slm", "goldmont", "goldmont-plus", "tremont"] {
-    if name == n { return Some(X64Machine { sse: 6, popcnt: true, lzcnt: false, bmi: false }); }
+    if name == n { return Some(X64Machine { sse: 6, popcnt: true, lzcnt: false, bmi: false, fma: false }); }
   }
-  if name == "bdver1" { return Some(X64Machine { sse: 6, popcnt: true, lzcnt: true, bmi: false }); }
+  if name == "bdver1" { return Some(X64Machine { sse: 6, popcnt: true, lzcnt: true, bmi: false, fma: false }); }
   for n in ["x86-64-v3", "x86-64-v4", "haswell", "core-avx2", "broadwell", "skylake", "skylake-avx512", "skx", "cascadelake",
             "cooperlake", "cannonlake", "icelake-client", "icelake-server", "tigerlake", "rocketlake", "alderlake",
             "raptorlake", "meteorlake", "arrowlake", "arrowlake-s", "lunarlake", "pantherlake", "wildcatlake", "novalake",
@@ -34,7 +34,7 @@ fn x64_cpu(name: Text) -> Option[X64Machine] {
             "graniterapids", "graniterapids-d", "diamondrapids", "knl", "knm", "bdver2", "bdver3", "bdver4", "btver2",
             "znver1", "znver2", "znver3", "znver4", "znver5", "znver6",
             "c86-4g-m4", "c86-4g-m6", "c86-4g-m7", "c86-4g-m8"] {
-    if name == n { return Some(X64Machine { sse: 6, popcnt: true, lzcnt: true, bmi: true }); }
+    if name == n { return Some(X64Machine { sse: 6, popcnt: true, lzcnt: true, bmi: true, fma: name != "btver2" }); }
   }
   None
 }
@@ -44,7 +44,7 @@ fn sse_at_least(switch: Text) -> i64 {
   if switch == "-msse" { 1 } else if switch == "-msse2" { 2 } else if switch == "-msse3" { 3 }
   else if switch == "-mssse3" { 4 } else if switch == "-msse4.1" { 5 }
   // AVX machines also have SSE4.2. 256-bit vectors are not made here, nor said to be.
-  else if switch == "-msse4" or switch == "-msse4.2" or switch == "-mavx" or switch == "-mavx2" { 6 }
+  else if switch == "-msse4" or switch == "-msse4.2" or switch == "-mavx" or switch == "-mavx2" or switch == "-mfma" { 6 }
   else { -1 }
 }
 fn sse_at_most(switch: Text) -> i64 {
@@ -58,6 +58,13 @@ fn sse_after(level: i64, switch: Text) -> i64 {
   let least = sse_at_least(switch);
   let most = sse_at_most(switch);
   if least > level { least } else if most >= 0 and most < level { most } else { level }
+}
+
+// Whether there is FMA after `switch`: it is there with AVX and all of SSE, or not.
+fn fma_after(fma: bool, switch: Text) -> bool {
+  if switch == "-mfma" { true }
+  else if switch == "-mno-fma" or switch == "-mno-avx" or sse_at_most(switch) >= 0 { false }
+  else { fma }
 }
 
 // Whether a later switch is about the same instruction set as the one at `at`: then this one says nothing.
@@ -88,13 +95,16 @@ record X64Allowed {
   sse: i64,                           // for the macros of SSE, 0 where nothing asks for more than SSE2
   popcnt: bool, lzcnt: bool,          // for theirs
   lacks_lzcnt: bool, lacks_tzcnt: bool, lacks_popcnt: bool, lacks_rounding: bool,
+  // A product and a sum may be one instruction. No macro says so, as none says AVX: the
+  // functions that programs ask those macros about are not here.
+  fma: bool,
 }
 
 // `cpu` is what -march says, or "" for a 32-bit program, where it chooses nothing.
 fn x64_allowed(cpu: Text, switches: List[Text]) -> X64Allowed {
   let named = if cpu == "" or cpu == "native" { None } else { x64_cpu(cpu) };
   let known = match named { Some(m) => true, None => false };
-  let base = match named { Some(m) => m, None => X64Machine { sse: 0, popcnt: false, lzcnt: false, bmi: false } };
+  let base = match named { Some(m) => m, None => X64Machine { sse: 0, popcnt: false, lzcnt: false, bmi: false, fma: false } };
   var sse = base.sse;
   var refused = false;
   for i in 0..len(switches) {
@@ -104,6 +114,11 @@ fn x64_allowed(cpu: Text, switches: List[Text]) -> X64Allowed {
     let most = sse_at_most(s);
     if most >= 0 and most < 5 { refused = true; }
     if sse >= 5 { refused = false; }
+  }
+  var fma = base.fma;
+  for i in 0..len(switches) {
+    if said_again(switches, i) { continue; }
+    fma = fma_after(fma, switches[i]);
   }
   let abm = said_of(switches, "abm");
   let popcnt_said = if said_of(switches, "popcnt") >= 0 { said_of(switches, "popcnt") } else if sse >= 6 { 1 } else { abm };
@@ -118,5 +133,6 @@ fn x64_allowed(cpu: Text, switches: List[Text]) -> X64Allowed {
     lacks_lzcnt: lzcnt_said == 0 or (lzcnt_said < 0 and not base.lzcnt and not otherwise),
     lacks_tzcnt: bmi_said == 0 or (bmi_said < 0 and not base.bmi and not otherwise),
     lacks_rounding: sse < 5 and (refused or not otherwise),
+    fma: fma,
   }
 }

@@ -1339,7 +1339,7 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
   if not fills_with_memset(lo) { be::func_no_routines(u); }
   if lo.memory_routines.has?(f.name) { be::func_memory_routine(u); }
   if lo.env.unfused.has?(f.name) { be::func_no_contract(u); }
-  be::func_lacks(u, lo.env.x64.lacks_lzcnt, lo.env.x64.lacks_tzcnt, lo.env.x64.lacks_popcnt, lo.env.x64.lacks_rounding);
+  be::func_lacks(u, lo.env.x64.lacks_lzcnt, lo.env.x64.lacks_tzcnt, lo.env.x64.lacks_popcnt, lo.env.x64.lacks_rounding, lo.env.x64.fma);
 
   let entry = be::new_block(u);
   be::set_block(u, entry);
