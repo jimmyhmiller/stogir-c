@@ -297,7 +297,7 @@ fn profile_input(tokens: List[Token]) -> i64 {
   for token in tokens {
     key = be::input_key(key, token.text);
     match token.kind {
-      TkPragmaPack(a) | TkPragmaVis(a) => { key = be::input_key(key, a); }
+      TkPragmaPack(a) | TkPragmaVis(a) | TkPragmaTarget(a) => { key = be::input_key(key, a); }
       TkPragmaName(a, b) => { key = be::input_key(be::input_key(key, a), b); }
       TkPragmaFuse(off) => { key = be::input_key(key, if off { "off" } else { "on" }); }
       _ => {}
@@ -1577,7 +1577,8 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
       // only the sign of what is not a number. With FMA they are made one here for "fast" too.
       let fuses = code_bits == 64 and (not is_x64 or x64_allowed.fma);
       env.fp_contract = (fp_contract == "fast" or fp_contract == "on" and not fuses) and not env.strict_fp;
-      env.fuses = fuses and (fp_contract == "on" or fp_contract == "fast" and is_x64) and not env.strict_fp;
+      env.fuses = code_bits == 64 and (fp_contract == "on" or fp_contract == "fast" and is_x64) and not env.strict_fp;
+      env.fuses_fast = fp_contract == "fast";
       // As GCC and Clang do: at -O2, unless told otherwise.
       env.strict_aliasing = opt > 0 and (strict_aliasing == 2 or (strict_aliasing == 1 and opt >= 2));
       env.wraps = wraps or opt == 0;
@@ -1621,6 +1622,8 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
       env.omit_frame = code_bits == 64 and is_x64 and omit_frame and env.debug_level < 2 and not profile and not kernel_model and opt >= 2;
       env.x86_sse = sse_level;
       env.x64 = x64_allowed;
+      env.x64_cpu = x64_cpu;
+      env.x64_switches = x64_switches;
       env.i386_mmx = code_bits == 32 and mmx == 1;
       env.instrument_functions = instrument_functions;
       env.profiling = if not profile { 0 } else if fentry { 2 } else { 1 };

@@ -19,6 +19,7 @@ use c.context as ctx;
 use c.apply as apply;
 use c.padding as padding;
 use c.const as kconst;
+use c.x64_machine as x64;
 
 data SymKind {
   SymVar(var_id: i64, sym_name: Text, is_global: bool, is_func: bool, is_tls: bool, ty: CType),
@@ -174,6 +175,9 @@ record Parser {
   // #pragma STDC FP_CONTRACT OFF is in force, and was anywhere in this function.
   fuse_off: bool,
   fuse_was_off: bool,
+  // What `#pragma GCC target` says from here on, and what is put by for pop_options.
+  target_said: Text,
+  target_stack: List[Text],
   // Explicit visibility by symbol name, from any declaration (the first wins).
   visibility: Map[Text, i64],
   visibility_names: List[Text],
@@ -258,6 +262,8 @@ fn new_parser(toks: List[Token], env: TypeEnv) -> Parser {
     vis_stack: List[i64](),
     fuse_off: false,
     fuse_was_off: false,
+    target_said: "",
+    target_stack: List[Text](),
     visibility: Map[Text, i64](),
     visibility_names: List[Text](),
     pending_tentative: List[PendingObj](),
@@ -341,6 +347,16 @@ seldom fn refresh(p: Parser) -> Token {
         if off { p.fuse_was_off = true; }
         p.pos += 1;
       }
+      TkPragmaTarget(arg) => {
+        if arg == "push" { p.target_stack.push(p.target_said); }
+        else if arg == "reset" { p.target_said = ""; }
+        else if arg == "pop" { p.target_said = if len(p.target_stack) == 0 { "" } else { p.target_stack.pop() }; }
+        else {
+          let said = loom::slice_text(arg, 1, len(arg));
+          p.target_said = "{p.target_said},{said}";
+        }
+        p.pos += 1;
+      }
       TkPragmaVis(arg) => {
         if arg == "" {
           if len(p.vis_stack) == 0 {
@@ -403,6 +419,7 @@ fn peek_at(p: Parser, delta: i64) -> Token {
       TkPragmaPack(_) => { i += 1; }
       TkPragmaVis(_) => { i += 1; }
       TkPragmaFuse(_) => { i += 1; }
+      TkPragmaTarget(_) => { i += 1; }
       _ => {
         if rem == 0 { return p.toks[i]; }
         rem -= 1;
@@ -574,13 +591,13 @@ record AttrInfo {
 }
 
 fn empty_symbol_attrs() -> SymbolAttrs {
-  SymbolAttrs { call_error: "", alloc_size: None, access_sizes: List[AccessSize](), function_alignment: 0, entry_nops: -1, entry_before: 0, constructor_priority: -1, destructor_priority: -1, keep_indirect: false, keep_return: false, protect: 0, no_instrument: false, no_cf_check: false, no_coverage: false, regparm: -1, noreturn: false, section: "", weak: false, used: false, alias: "", ifunc: false, always_inline: false, noinline: false, pure: false }
+  SymbolAttrs { call_error: "", alloc_size: None, access_sizes: List[AccessSize](), function_alignment: 0, entry_nops: -1, entry_before: 0, constructor_priority: -1, destructor_priority: -1, keep_indirect: false, keep_return: false, protect: 0, no_instrument: false, no_cf_check: false, no_coverage: false, regparm: -1, noreturn: false, section: "", target: "", weak: false, used: false, alias: "", ifunc: false, always_inline: false, noinline: false, pure: false }
 }
 
 fn note_symbol_attrs(p: Parser, name: Text, a: SymbolAttrs) {
   if loom::same?(a, p.no_attrs.symbol) { return; }
   if let Some(shape) = a.alloc_size { p.env.allocation_sizes.put(name, shape); }
-  if a.call_error == "" and a.function_alignment == 0 and a.entry_nops < 0 and a.section == "" and not a.weak and not a.used and a.alias == "" and not a.always_inline and not a.noinline and not a.pure and not a.noreturn and a.regparm < 0 and not a.keep_indirect and not a.keep_return and a.protect == 0 and not a.no_instrument and not a.no_cf_check and not a.no_coverage and len(a.access_sizes) == 0 and not p.env.allocation_sizes.has?(name) { return; }
+  if a.call_error == "" and a.target == "" and a.function_alignment == 0 and a.entry_nops < 0 and a.section == "" and not a.weak and not a.used and a.alias == "" and not a.always_inline and not a.noinline and not a.pure and not a.noreturn and a.regparm < 0 and not a.keep_indirect and not a.keep_return and a.protect == 0 and not a.no_instrument and not a.no_cf_check and not a.no_coverage and len(a.access_sizes) == 0 and not p.env.allocation_sizes.has?(name) { return; }
   let dest = if let Some(prev) = p.symbol_attrs.find(name) { prev } else {
     let fresh = empty_symbol_attrs();
     p.symbol_attrs.put(name, fresh);
@@ -602,6 +619,7 @@ fn note_symbol_attrs(p: Parser, name: Text, a: SymbolAttrs) {
     dest.ifunc = a.ifunc;
   }
   if a.regparm >= 0 { dest.regparm = a.regparm; }
+  if a.target != "" { dest.target = "{dest.target},{a.target}"; }
   dest.keep_indirect = dest.keep_indirect or a.keep_indirect;
   dest.keep_return = dest.keep_return or a.keep_return;
   if a.protect != 0 { dest.protect = a.protect; }
@@ -910,6 +928,14 @@ fn parse_attrs(p: Parser, initial: AttrInfo, declaration: bool) -> AttrInfo {
             a.symbol.call_error = "declared with attribute error: {message}";
           } else if nm == "noinline" or nm == "__noinline__" {
             a.symbol.noinline = true;
+          } else if (nm == "target" or nm == "__target__") and is_tok(p, "(") {
+            expect(p, "(");
+            loop {
+              let said = parse_string_text(p);
+              a.symbol.target = "{a.symbol.target},{said}";
+              if not eat(p, ",") { break; }
+            }
+            expect(p, ")");
           } else if nm == "section" or nm == "__section__" or nm == "alias" or nm == "__alias__" or nm == "ifunc" or nm == "__ifunc__" {
             expect(p, "(");
             let name = parse_string_text(p);
@@ -4044,8 +4070,9 @@ fn direct_intrinsic(p: Parser, e: Expr, args: List[Expr], ret: CType, ln: i64) -
       }
       EVar(name, id, true, true, false, _, _)
           if (name == "alloca" or name == "abs" or name == "labs" or name == "llabs"
-              or (p.env.optimized and (name == "fabs" or name == "fabsf" or name == "fabsl"
-                   or name == "floor" or name == "ceil" or name == "trunc" or name == "round")))
+              // (At every level, for what is a constant decides what is made one: known_product.)
+              or name == "fabs" or name == "fabsf" or name == "fabsl"
+              or name == "floor" or name == "ceil" or name == "trunc" or name == "round")
               and (id == -2 or (p.env.library_builtins and not p.env.disabled_builtins.has?(name))) => {
         if id != -2 {
           if let Some(idx) = p.func_idx.find(name) {
@@ -7316,10 +7343,17 @@ fn parse_func_def(p: Parser, ds: DeclSpecs, dr: DeclResult, sym_name: Text, retu
   // Count the exit hook as the outermost cleanup while recording
   // label depths. A goto inside the function must not trigger it.
   if instrument { open_vm_scope(p, true); }
+  let target_said = p.target_said; // (as it is where the body starts)
   let outer_was_off = p.fuse_was_off;
   p.fuse_was_off = p.fuse_off;
   let parsed_body = parse_compound_stmt(p);
   if p.fuse_was_off { p.env.unfused.put(sym_name, true); }
+  if p.env.is_x64 and p.env.code_bits == 64 {
+    let own = match p.symbol_attrs.find(sym_name) { Some(a) => a.target, None => "" };
+    if target_said != "" or own != "" {
+      p.env.x64_own.put(sym_name, x64::x64_function(p.env.x64_cpu, p.env.x64_switches, "{target_said},{own}"));
+    }
+  }
   p.fuse_was_off = p.fuse_was_off or outer_was_off;
   if p.env.is_x64 and p.env.code_bits == 64 {
     for lv in p.cur_locals {

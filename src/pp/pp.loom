@@ -1163,6 +1163,8 @@ fn expand_into(st: PpState, input: List[Token], start: i64, end: i64, out: List[
               if let Some(pt) = maybe_pack { out.push(pt); }
               if let Some(vt) = check_pragma_visibility(ptoks, t.file, t.line) { out.push(vt); }
               if let Some(ft) = pragma_contract(st, ptoks, 0, len(ptoks), t.file, t.line) { out.push(ft); }
+              if let Some(ft) = pragma_fp(ptoks, 0, len(ptoks), t.file, t.line) { out.push(ft); }
+              if let Some(ft) = pragma_target(ptoks, 0, len(ptoks), t.file, t.line) { out.push(ft); }
               continue;
             }
             pp_error(st, t.file, t.line, "_Pragma requires a parenthesized string literal");
@@ -1336,6 +1338,7 @@ fn keep_kind(keep: Keep, kind: TokKind) -> TokKind {
     TkPragmaPack(x) => TkPragmaPack(keep_text(keep, x))
     TkPragmaVis(x) => TkPragmaVis(keep_text(keep, x))
     TkPragmaFuse(x) => TkPragmaFuse(x)
+    TkPragmaTarget(x) => TkPragmaTarget(keep_text(keep, x))
     TkPragmaName(x, y) => TkPragmaName(keep_text(keep, x), keep_text(keep, y))
   }
 }
@@ -1485,6 +1488,41 @@ fn pragma_contract(st: PpState, toks: List[Token], start: i64, end: i64, file: T
     return None;
   }
   Some(mk_tok(TkPragmaFuse(word == "OFF"), "#pragma STDC FP_CONTRACT {word}", file, line, false, false))
+}
+
+// Clang's `clang fp contract(on|off|fast)`, alone or beside others in one pragma. Of `fast`
+// what the standard's ON gives is taken.
+fn pragma_fp(toks: List[Token], start: i64, end: i64, file: Text, line: i64) -> Option[Token] {
+  if end - start < 2 or toks[start].text != "clang" or toks[start + 1].text != "fp" { return None; }
+  for i in (start + 2)..(end - 3) {
+    if toks[i].text != "contract" or toks[i + 1].text != "(" or toks[i + 3].text != ")" { continue; }
+    let off = toks[i + 2].text == "off";
+    let word = if off { "OFF" } else { "ON" };
+    return Some(mk_tok(TkPragmaFuse(off), "#pragma STDC FP_CONTRACT {word}", file, line, false, false));
+  }
+  None
+}
+
+// `GCC target("...", ...)`, `GCC push_options`, `pop_options` and `reset_options`.
+fn pragma_target(toks: List[Token], start: i64, end: i64, file: Text, line: i64) -> Option[Token] {
+  if end - start < 2 or toks[start].text != "GCC" { return None; }
+  let word = toks[start + 1].text;
+  if word == "push_options" { return Some(mk_tok(TkPragmaTarget("push"), "#pragma GCC push_options", file, line, false, false)); }
+  if word == "pop_options" { return Some(mk_tok(TkPragmaTarget("pop"), "#pragma GCC pop_options", file, line, false, false)); }
+  if word == "reset_options" { return Some(mk_tok(TkPragmaTarget("reset"), "#pragma GCC reset_options", file, line, false, false)); }
+  if word != "target" { return None; }
+  let b = loom::text_builder();
+  for i in (start + 2)..end {
+    match toks[i].kind {
+      TkStr => {
+        let lit = decode_string_parts([toks[i].text]);
+        for k in 0..len(lit.bytes) - 1 { loom::add_byte(b, lit.bytes[k] as u8); }
+      }
+      _ => { if toks[i].text == "," { loom::add_byte(b, ','); } }
+    }
+  }
+  let said = loom::finish_text(b);
+  Some(mk_tok(TkPragmaTarget("={said}"), "#pragma GCC target(\"{said}\")", file, line, false, false))
 }
 
 fn check_pragma_visibility(toks: List[Token], file: Text, line: i64) -> Option[Token] {
@@ -2574,7 +2612,10 @@ fn preprocess_tokens(st: PpState, toks: List[Token], file: Text, dir_idx: i64, s
           pragma_extname(st, toks, dstart + 2, dend, file, line_num, out, 0);
         } else if dlen >= 2 and toks[dstart + 1].text == "STDC" {
           if let Some(ft) = pragma_contract(st, toks, dstart + 1, dend, file, line_num) { out.push(ft); }
+        } else if dlen >= 2 and toks[dstart + 1].text == "clang" {
+          if let Some(ft) = pragma_fp(toks, dstart + 1, dend, file, line_num) { out.push(ft); }
         } else if dlen >= 2 and toks[dstart + 1].text == "GCC" {
+          if let Some(ft) = pragma_target(toks, dstart + 1, dend, file, line_num) { out.push(ft); }
           if dlen >= 3 and toks[dstart + 2].text == "system_header" and st.include_depth > 0 {
             system = true;
             continue;
@@ -2957,7 +2998,7 @@ fn format_pp_output(pp: PpResult) -> Text {
       TkEof => break
       TkPragmaPack(_) => {}
       TkPragmaVis(_) => {}
-      TkDirective | TkPragmaName(_, _) | TkPragmaFuse(_) => {
+      TkDirective | TkPragmaName(_, _) | TkPragmaFuse(_) | TkPragmaTarget(_) => {
         if not line_start { loom::add_byte(b, '\n'); }
         loom::add_text(b, spelling(t));
         loom::add_byte(b, '\n');

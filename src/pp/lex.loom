@@ -20,6 +20,8 @@ data TokKind {
   TkPragmaPack(arg: Text), // internal synthetic token emitted for `#pragma pack(...)`
   TkPragmaName(symbol: Text, replacement: Text), // #pragma redefine_extname
   TkPragmaFuse(off: bool), // #pragma STDC FP_CONTRACT
+  // `#pragma GCC target("...")` and its kin: "push", "pop", "reset", or "=" and what it says.
+  TkPragmaTarget(arg: Text),
   TkPragmaVis(arg: Text),  // internal synthetic token for `#pragma GCC visibility push(V)` ("V") or `pop` ("")
 }
 

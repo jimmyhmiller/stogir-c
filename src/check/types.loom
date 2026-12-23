@@ -174,9 +174,11 @@ record TypeEnv {
   before_c99: bool,
   strict_fp: bool,
   // Products and sums are made one, rounded once, wherever they meet (-ffp-contract=fast);
-  // or where one expression has both (-ffp-contract=on), if the machine has that.
+  // or where one expression has both (-ffp-contract=on), in a function whose machine has that
+  // (fused_here).
   fp_contract: bool,
   fuses: bool,
+  fuses_fast: bool,
   // The functions in which `#pragma STDC FP_CONTRACT OFF` holds somewhere.
   unfused: Map[Text, bool],
   strict_aliasing: bool, // memory written as one type is not read as another
@@ -223,6 +225,9 @@ record TypeEnv {
   omit_frame: bool,
   x86_sse: i64,
   x64: x64::X64Allowed,
+  x64_cpu: Text,
+  x64_switches: List[Text],
+  x64_own: Map[Text, x64::X64Allowed], // of functions that say another machine for themselves
   i386_mmx: bool,
   short_wchar: bool,
   char_signed: bool,
@@ -252,6 +257,14 @@ fn global_gpr(name: Text) -> i64 {
     _ => -1
   }
 }
+
+// The instructions of x86-64 that function `name` may be made of.
+fn x64_of(env: TypeEnv, name: Text) -> x64::X64Allowed {
+  match env.x64_own.find(name) { Some(own) => own, None => env.x64 }
+}
+
+// Whether the machine that function `name` is for makes a product and a sum one.
+fn has_fused(env: TypeEnv, name: Text) -> bool { not env.is_x64 or x64_of(env, name).fma }
 
 fn new_type_env(is_x64: bool, char_signed: bool) -> TypeEnv {
   TypeEnv {
@@ -293,6 +306,7 @@ fn new_type_env(is_x64: bool, char_signed: bool) -> TypeEnv {
     strict_fp: false,
     fp_contract: false,
     fuses: false,
+    fuses_fast: false,
     unfused: Map[Text, bool](),
     strict_aliasing: false,
     wraps: true,
@@ -336,6 +350,9 @@ fn new_type_env(is_x64: bool, char_signed: bool) -> TypeEnv {
     omit_frame: false,
     x86_sse: 0,
     x64: x64::x64_allowed("", List[Text]()),
+    x64_cpu: "",
+    x64_switches: List[Text](),
+    x64_own: Map[Text, x64::X64Allowed](),
     i386_mmx: false,
     short_wchar: false,
     char_signed: char_signed,

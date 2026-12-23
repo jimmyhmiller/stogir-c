@@ -862,6 +862,8 @@ fn can_inline_func(tu: TransUnit, defs: Map[Text, FuncDef], stack: List[Text], f
     if f.local_static_data or not f.is_inline { return false; }
     if let Some(_) = f.label_table { return false; }
   }
+  // What it makes one with an instruction would be a call where the machine has none.
+  if len(stack) > 0 and has_fused(tu.env, f.name) and not has_fused(tu.env, stack[0]) { return false; }
   let force = match tu.symbol_attrs.find(f.name) {
     Some(a) => {
       if a.noinline or a.weak { return false; }

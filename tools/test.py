@@ -3002,6 +3002,40 @@ def test_fp_contract():
     return True, "PASS scalar and vector FP contraction controls"
 
 
+def test_function_targets():
+    """Each function of x86-64 fuses where its own target says it can, and nowhere else."""
+    src = os.path.join(TESTS_DIR, "fp", "targets.c")
+    own = {"asked_one", "haswell_one", "last_one", "inner_one", "small_one"}
+    with tempfile.TemporaryDirectory() as td:
+        obj, exe = os.path.join(td, "targets.o"), os.path.join(td, "targets")
+        for level in LEVELS:
+            for flags in ((), ("-mfma",), ("-march=haswell",), ("-mfma", "-ffp-contract=off"), ("-mfma", "-ffp-contract=fast")):
+                what = f"fp/targets.c {level} {' '.join(flags)}"
+                r = run_cmd([STOGIR_CC, "--target=x86_64-unknown-linux-gnu", level, *flags, "-c", src, "-o", obj])
+                if r.returncode:
+                    return False, f"FAIL {what}\n{r.stderr}"
+                found = {}
+                for line in run_cmd(["objdump", "-d", obj]).stdout.splitlines():
+                    if m := re.match(r"[0-9a-f]+ <(\w+)>:$", line):
+                        found[name := m[1]] = 0
+                    elif found and re.search(r"\tvfn?m(add|sub)", line):
+                        found[name] += 1
+                if len(found) < 20 or not own < set(found):
+                    return False, f"FAIL {what}: cannot read the functions, {sorted(found)}"
+                for name, count in found.items():
+                    fuses = name.endswith("_one") and "-ffp-contract=off" not in flags and (bool(flags) or name in own)
+                    if count != fuses:
+                        return False, f"FAIL {what}: {name} has {count} fused instructions"
+        if sys.platform == "linux" and platform.machine() == "x86_64" and " fma " in open("/proc/cpuinfo").read():
+            for level in LEVELS:
+                for flags in ((), ("-mfma", "-DFUSED")):
+                    r = run_cmd([STOGIR_CC, level, *flags, "-DRUN", src, "-lm", "-o", exe])
+                    r = r if r.returncode else run_cmd([exe])
+                    if r.returncode:
+                        return False, f"FAIL fp/targets.c run {level} {' '.join(flags)}: {r.stdout}{r.stderr}"
+    return True, "PASS fused instructions by each function's own target"
+
+
 def test_fp_comparisons(flags=()):
     with tempfile.TemporaryDirectory() as td:
         exe = os.path.join(td, "compare")
@@ -3190,7 +3224,7 @@ def main():
             test_sse, test_object_limits, test_zero_storage, test_flexible_sizes, test_unsigned_streams,
             test_unsigned_division, test_integer_widths, test_member_access, test_narrow_arithmetic, test_rotates, test_membership,
             test_x64_switches, test_x86_kernel_flags, test_kernel_masks, test_kernel_index, test_kernel_branches,
-            test_trace_pc, test_fortify, test_stdin_deps, test_make_deps, test_debug_info, test_fenv, test_last_calls, test_fp_contract, test_immediates, test_o3_controls,
+            test_trace_pc, test_fortify, test_stdin_deps, test_make_deps, test_debug_info, test_fenv, test_last_calls, test_fp_contract, test_function_targets, test_immediates, test_o3_controls,
             test_table_crc, test_common, test_external_names, test_constexpr, test_errors,
         ):
             report(done(extra.__name__, extra))

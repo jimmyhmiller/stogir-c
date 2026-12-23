@@ -1342,7 +1342,10 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
   if not fills_with_memset(lo) { be::func_no_routines(u); }
   if lo.memory_routines.has?(f.name) { be::func_memory_routine(u); }
   if lo.env.unfused.has?(f.name) { be::func_no_contract(u); }
-  be::func_lacks(u, lo.env.x64.lacks_lzcnt, lo.env.x64.lacks_tzcnt, lo.env.x64.lacks_popcnt, lo.env.x64.lacks_rounding, lo.env.x64.fma);
+  let machine = x64_of(lo.env, f.name);
+  be::func_lacks(u, machine.lacks_lzcnt, machine.lacks_tzcnt, machine.lacks_popcnt, machine.lacks_rounding, machine.fma);
+  // The unit may let any product and sum meet because its machine cannot make them one; this function's can.
+  if machine.fma and not lo.env.x64.fma and not lo.env.fuses_fast { be::func_no_contract(u); }
 
   let entry = be::new_block(u);
   be::set_block(u, entry);
@@ -5529,7 +5532,9 @@ fn known_factor(lo: Lowerer, x: Expr) -> bool {
 // a * b + c of one expression, rounded once, as Clang makes it: of two products it is the
 // first. Made here, it is the same in every function and at every level. -1 if it is none.
 fn fused_sum(lo: Lowerer, op: i64, left: Term, right: Term, ty: CType) -> i64 {
-  if not lo.env.fuses or (op != BIN_ADD and op != BIN_SUB) or not is_floating(ty) { return -1; }
+  if not lo.env.fuses or not has_fused(lo.env, lo.cur_fn.name) or (op != BIN_ADD and op != BIN_SUB) { return -1; }
+  if is_vector_ty(ty) { return fused_vector(lo, op, left, right, ty); }
+  if not is_floating(ty) { return -1; }
   if is_half(ty) or is_decimal(ty) or is_quad_ty(ty) or is_complex_ty(ty) or lo.env.unfused.has?(lo.cur_fn.name) { return -1; }
   let u = lo.u;
   let cty = cir_ty_of(ty);
@@ -5548,6 +5553,24 @@ fn fused_sum(lo: Lowerer, op: i64, left: Term, right: Term, ty: CType) -> i64 {
     let b = be::operand_of(u, product, 1);
     let c = if side == 1 { left.value } else if op == BIN_SUB { be::op1(u, OP_FNEG, cty, right.value, 0, 0) } else { right.value };
     return be::op3(u, OP_FMA, cty, if opposite { be::op1(u, OP_FNEG, cty, a, 0, 0) } else { a }, b, c, 0, 0);
+  }
+  -1
+}
+
+// a * b + c and c - a * b of vectors of 16 bytes on AArch64, which has one instruction for each
+// (FMLA, FMLS). -1 if it is neither. (On x86-64 they stay two.)
+fn fused_vector(lo: Lowerer, op: i64, left: Term, right: Term, ty: CType) -> i64 {
+  let elem = match unqual(ty) { TyVector(e, _) => e, _ => return -1 };
+  let bytes = type_size(lo.env, elem);
+  if lo.env.is_x64 or not is_floating(elem) or (bytes != 4 and bytes != 8) or type_size(lo.env, ty) != 16
+     or lo.env.unfused.has?(lo.cur_fn.name) { return -1; }
+  let u = lo.u;
+  for side in (if op == BIN_SUB { 1 } else { 0 })..2 {
+    let term = if side == 0 { left } else { right };
+    if not says_product(term.of, ty) or be::op_of(u, term.value) != (if bytes == 4 { OP_VFMUL32 } else { OP_VFMUL64 }) { continue; }
+    let what = (if bytes == 4 { 0x4E20CC00 } else { 0x4E60CC00 }) | (if op == BIN_SUB { 0x00800000 } else { 0 });
+    return be::op3(u, OP_SIMD_ON2, T_V128, if side == 1 { left.value } else { right.value },
+                   be::operand_of(u, term.value, 0), be::operand_of(u, term.value, 1), what, 0);
   }
   -1
 }
@@ -5631,7 +5654,8 @@ fn vector_binary(lo: Lowerer, op: i64, lhs: i64, rhs: i64, t: CType) -> i64 {
   let elem = match unqual(t) { TyVector(e, _) => e, _ => return lhs };
   let bytes = type_size(lo.env, elem);
   let n = type_size(lo.env, t);
-  if n == 16 and lo.opt >= 2 and not lo.no_sse {
+  // (On AArch64 at every level: fused_vector finds the product by its operation.)
+  if n == 16 and (lo.opt >= 2 or not lo.env.is_x64 and is_floating(elem)) and not lo.no_sse {
     if is_floating(elem) and (bytes == 4 or bytes == 8) and op >= BIN_ADD and op <= BIN_DIV {
       let code = if bytes == 4 {
         match op { 14 => OP_VFADD32, 15 => OP_VFSUB32, 16 => OP_VFMUL32, _ => OP_VFDIV32 }

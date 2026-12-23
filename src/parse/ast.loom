@@ -331,6 +331,7 @@ record SymbolAttrs {
   regparm: i64,
   noreturn: bool,
   section: Text,
+  target: Text, // what target("...") says, parted by commas
   weak: bool,
   used: bool,
   alias: Text,
