@@ -60,7 +60,7 @@ def clang_wrong(c_file):
         return any(line.startswith("// clang-wrong:") for line in f)
 
 
-def test_single(c_file, opts=("-O0", "-O2"), flags=()):
+def test_single(c_file, opts=LEVELS, flags=()):
     name = os.path.relpath(c_file, TESTS_DIR)
     libs = link_flags(c_file)
     with tempfile.TemporaryDirectory() as td:
@@ -102,7 +102,7 @@ def test_abi_crosslink():
             return False, f"abi_cross ref cc failed:\n{r.stderr}"
         ref_run = run_cmd([ref_bin])
 
-        for opt in ("-O0", "-O2", "-O3"):
+        for opt in LEVELS:
             for mode in ("stogir_callee", "stogir_caller", "both_stogir"):
                 o1 = os.path.join(td, f"callee_{opt}_{mode}.o")
                 o2 = os.path.join(td, f"caller_{opt}_{mode}.o")
@@ -141,7 +141,7 @@ def test_array_abi():
     src = os.path.join(TESTS_DIR, "abi_cross", "arrays.c")
     with tempfile.TemporaryDirectory() as td:
         provider, consumer, exe = (os.path.join(td, name) for name in ("arrays.o", "use.o", "test"))
-        for opt in ("-O0", "-O2"):
+        for opt in LEVELS:
             for a, b, extra in ((STOGIR_CC, CLANG, ["-DDIRECT"]), (STOGIR_CC, CLANG, []),
                                 (CLANG, STOGIR_CC, [])):
                 for cmd in ([a, opt, "-fPIC", "-DPROVIDER", *extra, "-c", src, "-o", provider],
@@ -195,7 +195,7 @@ def test_ifunc(flags=()):
         with open(caller, "w") as f:
             f.write("extern int plus(int, int), run(void);\n"
                     "int main(void) { return run() || plus(34, 8) != 42; }\n")
-        for opt in ("-O0", "-O2"):
+        for opt in LEVELS:
             c = run_cmd([STOGIR_CC, *flags, opt, "-fPIC", "-shared", "-DSHARED", src, "-o", lib])
             if c.returncode:
                 return False, f"FAIL IFUNC shared library {opt}\n{c.stderr}"
@@ -221,7 +221,7 @@ def test_elf_tls(flags=()):
     src = os.path.join(TESTS_DIR, "abi_cross", "tls.c")
     with tempfile.TemporaryDirectory() as td:
         binary = os.path.join(td, "tls")
-        for opt in ("-O0", "-O2"):
+        for opt in LEVELS:
             for shared in (False, True):
                 for provider, caller in ((STOGIR_CC, CLANG), (CLANG, STOGIR_CC)):
                     obj = binary + (".so" if shared else ".o")
@@ -254,7 +254,7 @@ def test_segments(flags=()):
     )
     with tempfile.TemporaryDirectory() as td:
         binary = os.path.join(td, "segments")
-        for opt in ("-O0", "-O2"):
+        for opt in LEVELS:
             for cmd in ([STOGIR_CC, *flags, opt, src, "-o", binary], [binary]):
                 r = run_cmd(cmd)
                 if r.returncode:
@@ -434,7 +434,7 @@ def test_x64_elf_cross():
     if not os.path.exists(src):
         return None, "SKIP x64_elf"
     with tempfile.TemporaryDirectory() as td:
-        for opt in ("-O0", "-O2"):
+        for opt in LEVELS:
             obj = os.path.join(td, f"x64_{opt.lstrip('-')}.o")
             c = run_cmd([STOGIR_CC, opt, "-target", "x86_64-unknown-linux-gnu", "-c", src, "-o", obj])
             if c.returncode != 0:
@@ -565,7 +565,7 @@ def test_dialects():
         exe = os.path.join(td, "dialect")
         for opts in (["-std=gnu89", "-DLEGACY"], ["-ansi", "-DLEGACY"],
                      ["-std=gnu11", "-fgnu89-inline", "-Wno-implicit-function-declaration"]):
-            for level in ("-O0", "-O2"):
+            for level in LEVELS:
                 cc = run_cmd([STOGIR_CC, *opts, level, src, "-o", exe])
                 if cc.returncode or run_cmd([exe]).returncode:
                     return False, f"FAIL {opts} {level} {cc.stderr}"
@@ -575,7 +575,7 @@ def test_dialects():
                 return False, f"FAIL implicit declaration diagnostic with {opts} {cc.stderr}"
         src = os.path.join(TESTS_DIR, "cmdline", "implicit_math.c")
         for opts in (["-std=gnu89"], ["-std=gnu17", "-Wno-implicit-function-declaration"]):
-            for level in ("-O0", "-O2", "-O3"):
+            for level in LEVELS:
                 cc = run_cmd([STOGIR_CC, *opts, level, src, "-lm", "-o", exe])
                 if cc.returncode or run_cmd([exe]).returncode:
                     return False, f"FAIL implicit math declarations {opts} {level} {cc.stderr}"
@@ -586,7 +586,7 @@ def test_dialects():
                 return False, f"FAIL nonstandard math declarations {opts} {cc.stderr}"
         src = os.path.join(TESTS_DIR, "cmdline", "names.c")
         for std, names in (("gnu89", 1), ("c89", 2), ("iso9899:199409", 2), ("c99", 0), ("gnu99", 0), ("gnu17", 0), ("", 0)):
-            for level in ("-O0", "-O2"):
+            for level in LEVELS:
                 cc = run_cmd([STOGIR_CC, *(["-std=" + std] if std else []), f"-DNAMES={names}", level, src, "-o", exe])
                 if cc.returncode or run_cmd([exe]).returncode:
                     return False, f"FAIL names and keywords of {std} {level} {cc.stderr}"
@@ -782,7 +782,7 @@ def test_builtin_flags():
         exe = os.path.join(td, "builtins")
         for opt, expected in (("-fno-builtin-llabs", -2), ("-fno-builtin", -2),
                               ("-ffreestanding", -2), ("-fno-builtin-abs", 9)):
-            for level in ("-O0", "-O2"):
+            for level in LEVELS:
                 cc = run_cmd([STOGIR_CC, opt, f"-DEXPECTED={expected}", level, src, "-o", exe])
                 if cc.returncode:
                     return False, f"FAIL {opt} {level} {cc.stderr}"
@@ -802,7 +802,7 @@ def test_own_memory():
             if way == "by alias" and sys.platform == "darwin":
                 continue  # Mach-O has no aliases
             for size in (64, 200, 4096):
-                for level in ("-O0", "-O1", "-O2", "-O3", "-Os", "-Oz"):
+                for level in LEVELS:
                     for flags in ((), ("-ffreestanding",)):
                         cc = run_cmd([STOGIR_CC, level, *flags, f"-DHOW={how}", f"-DSIZE={size}", src, "-o", exe])
                         if cc.returncode:
@@ -992,7 +992,7 @@ void huge(void) {
 void medium(void) { char a[3200000]; take(a); }
 """)
         for target in ("x86_64-unknown-linux-gnu", "arm64-apple-darwin"):
-            for opt in ("-O0", "-O2"):
+            for opt in LEVELS:
                 r = run_cmd([STOGIR_CC, "-target", target, "-ffreestanding", opt, "-c", src, "-o", obj])
                 if r.returncode:
                     return False, f"FAIL limits {target} {opt} ({r.returncode})\n{r.stderr[:500]}"
@@ -1013,7 +1013,7 @@ void medium(void) { char a[3200000]; take(a); }
             f.write(f"if ({call} != 27 || {assign} != 22 || x != 11) return 1;\n")
             f.write(f"return {array} != 4 || {cast} != 4 || {stmt} != 8; }}\n")
         exe = os.path.join(td, "groups")
-        for opt in ("-O0", "-O2"):
+        for opt in LEVELS:
             r = run_cmd([STOGIR_CC, opt, src, "-o", exe])
             if r.returncode:
                 return False, f"FAIL nested operators {opt} ({r.returncode})\n{r.stderr[:500]}"
@@ -1385,7 +1385,7 @@ def test_multi_tu():
         if r.returncode != 0:
             return False, f"multi_tu ref cc failed:\n{r.stderr}"
         ref_run = run_cmd([ref_bin])
-        for opt in ("-O0", "-O2"):
+        for opt in LEVELS:
             cand_bin = os.path.join(td, f"cand_{opt.lstrip('-')}")
             c = run_cmd([STOGIR_CC, opt, *srcs, "-o", cand_bin])
             if c.returncode != 0:
@@ -1408,7 +1408,7 @@ def test_external_names():
         if result.returncode:
             return False, f"FAIL redefine_extname preprocessing\n{result.stderr}"
         for unit in (src, pp):
-            for opt in ("-O0", "-O2"):
+            for opt in LEVELS:
                 result = run_cmd([STOGIR_CC, opt, unit, other, "-o", exe])
                 if result.returncode:
                     return False, f"FAIL redefine_extname link {unit} {opt}\n{result.stderr}"
@@ -1429,7 +1429,7 @@ def test_constexpr():
     invalid = os.path.join(directory, "invalid.c")
     with tempfile.TemporaryDirectory() as td:
         exe = os.path.join(td, "objects")
-        for opt in ("-O0", "-O2"):
+        for opt in LEVELS:
             result = run_cmd([STOGIR_CC, "-std=c23", opt, *units, "-o", exe])
             if result.returncode:
                 return False, f"FAIL C23 constexpr link {opt}\n{result.stderr}"
@@ -1563,42 +1563,42 @@ def check_shared_dispatch(td, path):
 def test_gnu_functions(flags=()):
     """Run self-checking cases for GNU extensions and link-time assertions."""
     with tempfile.TemporaryDirectory() as td:
-        cases = [(name, ["-O0", "-O2"]) for name in (
+        cases = [(name, LEVELS) for name in (
             "nested.c", "arg-pack.c", "variable-record.c", "vla-bounds.c", "powi.c", "context.c", "designators.c",
             "shuffle.c", "stack.c", "predicates.c", "tgmath.c")]
         if sys.platform == "linux" and platform.machine() == "x86_64":
-            cases.append(("prefetch.c", ["-O0", "-O2"]))
+            cases.append(("prefetch.c", LEVELS))
             cases.append(("checks.c", ["-O2"]))
-            cases.append(("padding.c", ["-O0", "-O2"]))
-            cases.append(("storage-order.c", ["-O0", "-O2"]))
-            cases.append(("operands.c", ["-O0", "-O2"]))
-            cases.append(("pairs.c", ["-O0", "-O2"]))
+            cases.append(("padding.c", LEVELS))
+            cases.append(("storage-order.c", LEVELS))
+            cases.append(("operands.c", LEVELS))
+            cases.append(("pairs.c", LEVELS))
             cases.append(("pure.c", ["-O2"]))
-            cases.append(("labels.c", ["-O0", "-O2"]))
-            cases.append(("entry.c", ["-O0", "-O2"]))
-            cases.append(("dispatch.c", ["-O0", "-O2"]))
-            cases.append(("field-offset.c", ["-O0", "-O2"]))
-            cases.append(("scope.c", ["-O0", "-O2"]))
-            cases.append(("range-init.c", ["-O0", "-O2"]))
+            cases.append(("labels.c", LEVELS))
+            cases.append(("entry.c", LEVELS))
+            cases.append(("dispatch.c", LEVELS))
+            cases.append(("field-offset.c", LEVELS))
+            cases.append(("scope.c", LEVELS))
+            cases.append(("range-init.c", LEVELS))
             cases.append(("predefines.c", ["-O2"]))
-            cases.append(("ms-layout.c", ["-O0", "-O2"]))
+            cases.append(("ms-layout.c", LEVELS))
             cases.append(("disabled.c", ["-Os", "-O2"]))
-            cases.append(("dead-branches.c", ["-O0", "-O2"]))
-            cases.append(("literal.c", ["-O0", "-O2"]))
-            cases.append(("c23.c", ["-O0", "-O2"]))
-            cases.append(("spelling.c", ["-O0", "-O2"]))
-            cases.append(("cpuid.c", ["-O0", "-O2"]))
-            cases.append(("atomic.c", ["-O0", "-O2"]))
-            cases.append(("division.c", ["-O0", "-O2"]))
-            cases.append(("decimal.c", ["-O0", "-O2"]))
-            cases.append(("floatn.c", ["-O0", "-O2"]))
-            cases.append(("half-math.c", ["-O0", "-O2"]))
-            cases.append(("sincos.c", ["-O0", "-O2"]))
-            cases.append(("registers.c", ["-O0", "-O2"]))
-            cases.append(("apply.c", ["-O0", "-O2"]))
-            cases.append(("instrument.c", ["-O0", "-O2"]))
-            cases.append(("autoinit.c", ["-O0", "-O2"]))
-            cases.append(("protector.c", ["-O0", "-O2"]))
+            cases.append(("dead-branches.c", LEVELS))
+            cases.append(("literal.c", LEVELS))
+            cases.append(("c23.c", LEVELS))
+            cases.append(("spelling.c", LEVELS))
+            cases.append(("cpuid.c", LEVELS))
+            cases.append(("atomic.c", LEVELS))
+            cases.append(("division.c", LEVELS))
+            cases.append(("decimal.c", LEVELS))
+            cases.append(("floatn.c", LEVELS))
+            cases.append(("half-math.c", LEVELS))
+            cases.append(("sincos.c", LEVELS))
+            cases.append(("registers.c", LEVELS))
+            cases.append(("apply.c", LEVELS))
+            cases.append(("instrument.c", LEVELS))
+            cases.append(("autoinit.c", LEVELS))
+            cases.append(("protector.c", LEVELS))
             # A captured callback uses the non-executable-stack trampoline
             # helpers in recent libgcc. Check the target runtime, including
             # multilib systems where only one ABI has these symbols.
@@ -1607,7 +1607,7 @@ def test_gnu_functions(flags=()):
                 out.write("extern void __gcc_nested_func_ptr_deleted(void);\n"
                           "int main(void) { __gcc_nested_func_ptr_deleted(); }\n")
             if not run_cmd([CLANG, *flags, probe, "-o", os.path.join(td, "runtime")]).returncode:
-                cases.append(("callbacks.c", ["-O0", "-O2"]))
+                cases.append(("callbacks.c", LEVELS))
         mpfr = ctypes.util.find_library("mpfr") == "libmpfr.so.6"
         for name, options in cases:
             path = os.path.join(TESTS_DIR, "gnu", name)
@@ -2163,7 +2163,7 @@ void order(void) {
 }
 void thread(void) { __atomic_thread_fence(5); }
 """)
-        for level in ["-O0", "-O2"]:
+        for level in LEVELS:
             for mode in ["thunk-extern", "thunk-inline"]:
                 r = run_cmd([STOGIR_CC, "-S", "-pg", "-mfentry", level, "-fno-pic",
                              "-mcmodel=kernel", "-mindirect-branch-register",
@@ -2276,7 +2276,7 @@ def test_trace_pc():
     src = os.path.join(TESTS_DIR, "coverage", "trace_pc.c")
     with tempfile.TemporaryDirectory() as td:
         exe = os.path.join(td, "trace")
-        for opt in ("-O0", "-O2"):
+        for opt in LEVELS:
             for flags in ([], ["-fno-sanitize-coverage=trace-pc", "-DDISABLED"]):
                 c = run_cmd([STOGIR_CC, opt, "-fsanitize-coverage=trace-pc", *flags, src, "-o", exe])
                 if c.returncode:
@@ -2734,7 +2734,7 @@ void g(void) { tent += big[99] * 4; s.l = tent * 3L; big[99]++; }
         for path, text in zip(src, units):
             with open(path, "w") as f:
                 f.write(text)
-        for level in ("-O0", "-O2"):
+        for level in LEVELS:
             for first, second in ((STOGIR_CC, STOGIR_CC), (STOGIR_CC, CLANG), (CLANG, STOGIR_CC)):
                 objs = [path + ".o" for path in src]
                 for cc, path, obj in zip((first, second), src, objs):
@@ -2823,7 +2823,7 @@ def test_fp_comparisons(flags=()):
         for name, modes in (("compare", ["-ftrapping-math"]), ("signaling", ["-fsignaling-nans"]),
                             ("magnitude", [])):
             src = os.path.join(TESTS_DIR, "fp", name + ".c")
-            for opt in ("-O0", "-O2"):
+            for opt in LEVELS:
                 r = run_cmd([STOGIR_CC, *flags, opt, *modes, src, "-lm", "-o", exe])
                 if r.returncode:
                     return False, f"FAIL fp/{name}.c {opt}\n{r.stderr}"
@@ -2875,7 +2875,7 @@ def test_debug_info(flags=()):
     }
     with tempfile.TemporaryDirectory() as td:
         exe = os.path.join(td, "frames")
-        for opt in ("-O0", "-O2"):
+        for opt in LEVELS:
             result = run_cmd([STOGIR_CC, *flags, opt, "-g", src, "-o", exe])
             if result.returncode or run_cmd([exe]).returncode:
                 return False, f"DWARF {opt} build or execution failed\n{result.stderr}"
@@ -2937,7 +2937,7 @@ def test_fenv():
     src = os.path.join(TESTS_DIR, "fp", "rounding.c")
     with tempfile.TemporaryDirectory() as td:
         exe = os.path.join(td, "rounding")
-        for opt in ("-O0", "-O2"):
+        for opt in LEVELS:
             r = run_cmd([STOGIR_CC, opt, "-frounding-math", src, "-lm", "-o", exe])
             if r.returncode:
                 return False, f"FAIL fenv {opt}\n{r.stderr}"
@@ -2989,7 +2989,7 @@ def main():
 
     # Each works in a directory of its own.
     with concurrent.futures.ThreadPoolExecutor(max(1, (os.cpu_count() or 2) // 2)) as pool:
-        for result in pool.map(lambda f: done(os.path.basename(f), lambda: test_single(f, opts=LEVELS)), files):
+        for result in pool.map(lambda f: done(os.path.basename(f), lambda: test_single(f)), files):
             report(result)
     if len(sys.argv) <= 1:
         for extra in (

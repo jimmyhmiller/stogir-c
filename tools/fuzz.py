@@ -12,12 +12,8 @@ Generates diverse random C11 programs exercising:
 
 Differential oracle:
   1. Apple Clang -O1 -fsanitize=undefined -fno-sanitize-recover=all (verifies 0 UB!)
-  2. stogir-cc -O0
-  3. stogir-cc -O2
-  4. stogir-cc -O3
-  5. stogir-cc -Os
-  6. stogir-cc -Oz
-Compares exit codes and 64-bit FNV-1a checksums across all six runs.
+  2. stogir-cc at -O0, -O1, -O2, -O3, -Os and -Oz
+Compares exit codes and 64-bit FNV-1a checksums across all seven runs.
 """
 
 import argparse
@@ -941,7 +937,7 @@ def test_seed(seed: int, fail_dir: str, use_ubsan: bool, compile_timeout=30, m32
         ref_fma = None
 
         # 2. Check every stogir-c build against the same reference.
-        for opt in ("-O0", "-O2", "-O3", "-Os", "-Oz"):
+        for opt in ("-O0", "-O1", "-O2", "-O3", "-Os", "-Oz"):
             out_bin = os.path.join(tmp, opt[1:])
             try:
                 r_cc = subprocess.run(
