@@ -195,6 +195,9 @@ link with `-latomic`, as GCC needs.
 Object files, archives, `-l` and `-Wl,` reach the linker in the order given,
 as GCC passes them (`-Wl,--whole-archive x.a -Wl,--no-whole-archive` works). On Linux,
 Stogir preprocesses `.S` inputs and invokes GNU as for both `.s` and `.S`.
+On macOS `-arch` is Apple Clang's: `-arch arm64` compiles for arm64, and any
+other machine, alone or in a universal binary, is refused with an error.
+
 For Linux arm64 cross-compilation use `--target=aarch64-linux-gnu` and
 the `aarch64-linux-gnu-` binutils. Hosted linking uses aarch64-linux-gnu-gcc
 as the linker driver. The [Linux guide](LINUX.md) covers kernel builds,

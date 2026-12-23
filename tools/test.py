@@ -476,6 +476,56 @@ def test_target_aliases():
     return True, "PASS Linux target aliases, multilib and predefined macros"
 
 
+def test_arch():
+    """-arch names a macOS target's machine; any that is not compiled for is refused."""
+    mac = ["-target", "arm64-apple-darwin"]
+    with tempfile.TemporaryDirectory() as td:
+        src, asm, out = (os.path.join(td, name) for name in ("a.c", "a.S", "a.o"))
+        with open(src, "w") as f:
+            f.write("int main(void) { return 0; }\n")
+        with open(asm, "w") as f:
+            f.write(".globl f\nf: ret\n")
+        only = "arm64 is the only one supported on macOS"
+        elf = "unsupported option '-arch' for target"
+        refused = [
+            ([*mac, "-arch", "x86_64"], f"unsupported architecture '-arch x86_64': {only}"),
+            (["-arch", "x86_64", *mac], f"unsupported architecture '-arch x86_64': {only}"),
+            ([*mac, "-arch", "arm64", "-arch", "x86_64"], f"unsupported architecture '-arch x86_64': {only}"),
+            ([*mac, "-arch", "arm64e"], f"unsupported architecture '-arch arm64e': {only}"),
+            ([*mac, "-arch", "sparc"], f"unsupported architecture '-arch sparc': {only}"),
+            ([*mac, "-arch"], "missing argument to '-arch'"),
+            (["-target", "x86_64-unknown-linux-gnu", "-arch", "x86_64"], elf),
+            (["-arch", "arm64", "--target=aarch64-linux-gnu"], elf),
+        ]
+        if platform.system() == "Darwin":
+            refused.append((["-arch", "x86_64"], only))
+        for flags, message in refused:
+            for mode in (["-c", src], ["-S", src], ["-E", src], ["-c", asm], ["-dumpmachine"], [src]):
+                if os.path.exists(out):
+                    os.remove(out)
+                r = run_cmd([STOGIR_CC, *mode, "-o", out, *flags])
+                if r.returncode != 1 or message not in r.stderr or os.path.exists(out):
+                    return False, f"FAIL -arch {mode} {flags}: exit {r.returncode}, expected {message!r}\n{r.stderr}"
+        for flags in ([*mac, "-arch", "arm64"], [*mac, "-arch", "arm64", "-arch", "arm64"],
+                      ["-arch", "arm64", "-target", "x86_64-apple-darwin"]):
+            machine = run_cmd([STOGIR_CC, "-dumpmachine", *flags])
+            macros = run_cmd([STOGIR_CC, "-E", "-dM", src, *flags])
+            if machine.stdout != "arm64-apple-darwin\n" or "#define __arm64__ 1" not in macros.stdout:
+                return False, f"FAIL -arch {flags}\n{machine.stdout}{machine.stderr}{macros.stderr}"
+            r = run_cmd([STOGIR_CC, "-c", src, "-o", out, *flags])
+            if r.returncode:
+                return False, f"FAIL -arch {flags}\n{r.stderr}"
+            with open(out, "rb") as f:
+                if f.read(8) != bytes.fromhex("cffaedfe0c000001"):
+                    return False, f"FAIL -arch {flags} did not write an arm64 Mach-O object"
+        if platform.system() == "Darwin":
+            exe = os.path.join(td, "a")
+            r = run_cmd([STOGIR_CC, "-arch", "arm64", src, asm, "-o", exe])
+            if r.returncode or run_cmd([exe]).returncode:
+                return False, f"FAIL -arch arm64 did not link a program that runs\n{r.stderr}"
+    return True, "PASS -arch"
+
+
 def test_dialects():
     src = os.path.join(TESTS_DIR, "cmdline", "gnu89.c")
     with tempfile.TemporaryDirectory() as td:
@@ -2902,7 +2952,7 @@ def main():
             report(result)
     if len(sys.argv) <= 1:
         for extra in (
-            test_abi_crosslink, test_array_abi, test_half_abi, test_multi_tu, test_cmdline_macros, test_dialects,
+            test_abi_crosslink, test_array_abi, test_half_abi, test_multi_tu, test_cmdline_macros, test_arch, test_dialects,
             test_target_aliases,
             test_conditional_directives, test_preprocessor_diagnostics, test_builtin_flags, test_own_memory,
             test_macro_dumps, test_header_macros, test_physical_lines,

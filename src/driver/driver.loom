@@ -575,6 +575,7 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
   // `-l`. A source input is its object, by index into `inputs`; -1 is as is.
   let link_flags = List[Text]();
   let link_input = List[i64]();
+  let archs = List[Text]();
 
   var i = 1;
   while i < len(args) {
@@ -1016,7 +1017,9 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
     // Flags that take a following argument (do not misparse as input files!)
     else if a == "-x" and i + 1 < len(args) { language = args[i + 1]; i += 2; }
     else if starts_with(a, "-x") and len(a) > 2 { language = loom::slice_text(a, 2, len(a)); i += 1; }
-    else if a == "-arch" and i + 1 < len(args) {
+    else if a == "-arch" {
+      if i + 1 >= len(args) { be::write_stderr("stogir-cc: missing argument to '-arch'"); return 1; }
+      archs.push(args[i + 1]);
       link_flags.push("-arch");
       link_input.push(-1);
       link_flags.push(args[i + 1]);
@@ -1086,10 +1089,25 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
       if code_bits == 0 { code_bits = 32; }
     }
   }
+  // As Apple's Clang has it, -arch names a macOS target's machine, whichever
+  // one -target names. An object for several would be one for each.
+  if os == "-apple-darwin" and len(archs) > 0 {
+    for name in archs {
+      if name != "arm64" {
+        be::write_stderr("stogir-cc: unsupported architecture '-arch {name}': arm64 is the only one supported on macOS");
+        return 1;
+      }
+    }
+    target = "arm64-apple-darwin";
+  }
   if code_bits == 0 { code_bits = 64; }
   let arm_linux = target == "aarch64-unknown-linux-gnu";
   if target != "x86_64-unknown-linux-gnu" and not arm_linux and target != "arm64-apple-darwin" {
     be::write_stderr("stogir-cc: unsupported target '{target}'");
+    return 1;
+  }
+  if len(archs) > 0 and not spec::target_macos(target) {
+    be::write_stderr("stogir-cc: unsupported option '-arch' for target '{target}'");
     return 1;
   }
   if dump_machine {
