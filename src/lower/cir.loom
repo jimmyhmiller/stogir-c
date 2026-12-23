@@ -5496,10 +5496,25 @@ fn says_product(x: Expr, ty: CType) -> bool {
   }
 }
 
-fn plain_number(u: i64, v: i64) -> bool {
-  var x = v;
-  while be::op_of(u, x) == OP_FNEG { x = be::operand_of(u, x, 0); }
-  be::op_of(u, x) == OP_CONST
+// Whether both factors of product `x` are known to the compiler. Clang reads
+// variables that are const for this too; C leaves it to the compiler, and here the same is
+// done with them at every level: they are fused.
+fn known_product(lo: Lowerer, x: Expr) -> bool {
+  match x {
+    EBin(_, a, b, _, _) => known_factor(lo, a) and known_factor(lo, b)
+    EUnary(_, y, _, _) => known_product(lo, y)
+    ECast(y, _, _) => known_product(lo, y)
+    EComma(_, y, _, _) => known_product(lo, y)
+    _ => false
+  }
+}
+
+fn known_factor(lo: Lowerer, x: Expr) -> bool {
+  match x {
+    ECast(y, _, _) => known_factor(lo, y)
+    EUnary(op, y, _, _) if op == UN_NEG or op == UN_POS => known_factor(lo, y)
+    _ => kconst::eval_const(lo.env, x).ok
+  }
 }
 
 // a * b + c of one expression, rounded once, as Clang makes it: of two products it is the
@@ -5511,7 +5526,8 @@ fn fused_sum(lo: Lowerer, op: i64, left: Term, right: Term, ty: CType) -> i64 {
   let cty = cir_ty_of(ty);
   for side in 0..2 {
     let term = if side == 0 { left } else { right };
-    if not says_product(term.of, ty) { continue; }
+    // Of two constants it is a constant itself, and rounded.
+    if not says_product(term.of, ty) or known_product(lo, term.of) { continue; }
     var product = term.value;
     var opposite = side == 1 and op == BIN_SUB;
     while be::op_of(u, product) == OP_FNEG {
@@ -5521,8 +5537,6 @@ fn fused_sum(lo: Lowerer, op: i64, left: Term, right: Term, ty: CType) -> i64 {
     if be::op_of(u, product) != OP_FMUL { continue; }
     let a = be::operand_of(u, product, 0);
     let b = be::operand_of(u, product, 1);
-    // Of two constants it is a constant itself, and rounded.
-    if plain_number(u, a) and plain_number(u, b) { continue; }
     let c = if side == 1 { left.value } else if op == BIN_SUB { be::op1(u, OP_FNEG, cty, right.value, 0, 0) } else { right.value };
     return be::op3(u, OP_FMA, cty, if opposite { be::op1(u, OP_FNEG, cty, a, 0, 0) } else { a }, b, c, 0, 0);
   }

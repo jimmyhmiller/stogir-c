@@ -2615,8 +2615,12 @@ def test_o3_controls():
             ("132_parallel_reductions.c", "neighbor", cross, "LOAD v128", ((("-O3",), False),)),
             ("133_subscript_ranges.c", "signed_rows", x64, "VMUL32", ((("-O3",), True),)),
             ("133_subscript_ranges.c", "wide_rows", cross, "VMUL32", ((("-O3",), True),)),
-            ("134_ordered_rows.c", "floats", cross, "VFADD32", (
+            # A product and its sum are one there (fmla, #4e20cc00 and #4e60cc00): x86-64 has no
+            # such instruction unless told it has.
+            ("134_ordered_rows.c", "floats", cross, "SIMD-ON2 v128 #4e20cc00", (
                 (("-O3",), True),
+                (("-O3", "-ffp-contract=off"), False))),
+            ("134_ordered_rows.c", "floats", cross, "VFADD32", (
                 (("-O3", "-ffp-contract=off"), True),
                 (("-O3", "-ffp-model=strict"), False))),
             ("134_ordered_rows.c", "doubles", x64, "VFSUB64", (
@@ -2624,7 +2628,8 @@ def test_o3_controls():
                 (("-O3", "-frounding-math"), False))),
             ("135_reduction_seeds.c", "update", x64, "VADD32", ((("-O3",), True),)),
             ("135_reduction_seeds.c", "local_sum", cross, "VADD32", ((("-O3",), True),)),
-            ("135_reduction_seeds.c", "add", cross, "VFADD64", ((("-O3",), True),)),
+            ("135_reduction_seeds.c", "add", cross, "SIMD-ON2 v128 #4e60cc00", ((("-O3",), True),)),
+            ("135_reduction_seeds.c", "add", cross, "VFADD64", ((("-O3", "-ffp-contract=off"), True),)),
             ("135_reduction_seeds.c", "sum", x64, "VFADD32", ((("-O3",), True),)),
             # (Where its rows lie goes by a square, which may wrap: they cannot be told apart from `c`.)
             ("136_reduction_edges.c", "quadratic", (), "v128", ((("-O3",), False),)),
@@ -2906,6 +2911,11 @@ def test_fp_contract():
             r = run_cmd([exe])
             if r.returncode:
                 return False, f"FAIL fp/contract.c {mode} exit {r.returncode}\n{r.stderr}"
+    # An x86-64 fuses only where it is said to be able to.
+    if sys.platform == "linux" and platform.machine() == "x86_64" and " fma " in open("/proc/cpuinfo").read():
+        ok, msg = test_single(os.path.join(TESTS_DIR, "190_fused_in_one_expression.c"), flags=("-mavx2", "-mfma"))
+        if not ok:
+            return False, "FAIL -mfma " + msg
     return True, "PASS scalar and vector FP contraction controls"
 
 

@@ -931,8 +931,8 @@ def test_seed(seed: int, fail_dir: str, use_ubsan: bool, compile_timeout=30, m32
 
         cl_bin = os.path.join(tmp, "cl")
 
-        # 1. Compile & run Clang reference (strict -ffp-contract=off + optional UBSan checks)
-        cl_cmd = [CLANG, "-O1", *arch, "-ffp-contract=off", "-std=c11", cpath, "-lm", "-o", cl_bin]
+        # 1. Compile & run Clang reference (a sum of a product rounded once where one expression has both, as ours at every level)
+        cl_cmd = [CLANG, "-O1", *arch, "-ffp-contract=on", "-std=c11", cpath, "-lm", "-o", cl_bin]
         if use_ubsan:
             cl_cmd[2:2] = ["-fsanitize=undefined", *ubsan_stops(m32)]
         try:
@@ -950,7 +950,6 @@ def test_seed(seed: int, fail_dir: str, use_ubsan: bool, compile_timeout=30, m32
         if r_cl.returncode != 0:
             return (seed, "GEN_UBSAN_FAIL", r_cl.stderr[:400], src)
         ref_out = r_cl.stdout.strip()
-        ref_fma = None
 
         # 2. Check every stogir-c build against the same reference.
         for opt in ("-O0", "-O1", "-O2", "-O3", "-Os", "-Oz"):
@@ -987,20 +986,6 @@ def test_seed(seed: int, fail_dir: str, use_ubsan: bool, compile_timeout=30, m32
 
             got = r_run.stdout.strip()
             if got != ref_out:
-                # At optimized levels, C11 §6.5p8 allows FMA contraction (fmadd/fmsub); check against clang -ffp-contract=on.
-                if opt != "-O0":
-                    if ref_fma is None:
-                        cl_fma = os.path.join(tmp, "cl_fma")
-                        try:
-                            subprocess.run([CLANG, "-O2", *arch, "-ffp-contract=on", "-std=c11", cpath, "-lm", "-o", cl_fma],
-                                           env=ENV, capture_output=True, text=True, timeout=compile_timeout, check=True)
-                            ref_fma = subprocess.run([cl_fma], env=ENV, capture_output=True, text=True,
-                                                     timeout=5, check=True).stdout.strip()
-                        except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
-                            # Keep the original mismatch if the second reference failed.
-                            ref_fma = None
-                    if got == ref_fma:
-                        continue
                 if fail_dir:
                     os.makedirs(fail_dir, exist_ok=True)
                     shutil.copyfile(cpath, os.path.join(fail_dir, f"fail_{seed}_{opt[1:]}.c"))
