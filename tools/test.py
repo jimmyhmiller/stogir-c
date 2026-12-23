@@ -392,6 +392,26 @@ def test_opt_levels():
     return True, "PASS optimization levels"
 
 
+FLOAT_FLAGS = ("-ffast-math", "-Ofast", "-Ofast -O2", "-ffast-math -fno-fast-math", "-fno-fast-math -Ofast",
+               "-O2 -Ofast -fno-fast-math", "-ffinite-math-only", "-ffast-math -fno-finite-math-only",
+               "-ffast-math -fmath-errno", "-ffast-math -ffp-contract=off", "-ffast-math -ftrapping-math",
+               "-fno-math-errno", "-fmath-errno", "-O2")
+
+
+def test_float_macros():
+    """What the flags of floating point say of themselves to a program is what Clang's do."""
+    told = ("__FAST_MATH__", "__FINITE_MATH_ONLY__", "__NO_MATH_ERRNO__", "__ARM_FP_FAST")
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "none.c")
+        open(src, "w").close()
+        for flags in FLOAT_FLAGS:
+            ours, theirs = ([line for line in sorted(run_cmd([cc, *flags.split(), "-dM", "-E", src]).stdout.splitlines())
+                             if line.split()[1:2] and line.split()[1] in told] for cc in (STOGIR_CC, CLANG))
+            if ours != theirs or not ours:
+                return False, f"FAIL macros of {flags}: {ours}, and Clang's {theirs}"
+    return True, f"PASS macros of floating-point flags ({len(FLOAT_FLAGS)} choices)"
+
+
 def test_loop_flags():
     """Check the two independent controls and last-option wins."""
     if sys.platform != "linux" or platform.machine() != "x86_64":
@@ -3000,7 +3020,7 @@ def main():
             test_large_macros, test_translation_limits,
             test_source_locations, test_asm_preprocessor, test_assembly, test_arm_bit_branches, test_temporary_files,
             test_link_order, test_visibility, test_inline_attributes, test_private_addresses,
-            test_x64_elf_cross, test_ifunc, test_elf_tls, test_segments, test_qualified_members, test_inlining, test_opt_levels, test_loop_flags, test_rules,
+            test_x64_elf_cross, test_ifunc, test_elf_tls, test_segments, test_qualified_members, test_inlining, test_opt_levels, test_float_macros, test_loop_flags, test_rules,
             test_gnu_functions, test_i386, test_i386_hosted,
             test_sse, test_object_limits, test_zero_storage, test_flexible_sizes, test_unsigned_streams,
             test_unsigned_division, test_integer_widths, test_member_access, test_narrow_arithmetic, test_rotates, test_membership,
