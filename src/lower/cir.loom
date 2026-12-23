@@ -4394,7 +4394,7 @@ fn x64_va_prologue(lo: Lowerer, f: FuncDef, ret_cls: AbiClass) {
         // A mixed-class record may occupy one register from each bank.
         let slot = lo.local_slots[pv.id];
         let n = type_size(lo.env, pv.ty);
-        let single = match cls { AbiFloat(16) => true, _ => false };
+        let single = match cls { AbiFloat(16) | AbiHfa(1, 16) => true, _ => false };
         var g = gp;
         var s = fp;
         for k in 0..(need[0] + need[1]) {
@@ -4456,7 +4456,7 @@ fn x64_va_arg(lo: Lowerer, ap: Expr, ty: CType) -> i64 {
     let fp_at = be::op2(u, OP_ADD, T_I64, save, fp, 0, 0);
     let from = match cls {
       AbiInt(_, _) | AbiWide => gp_at
-      AbiFloat(_) => fp_at
+      AbiFloat(_) | AbiHfa(1, _) => fp_at
       AbiEightbytes(lo_c, hi_c, _) => {
         // Each eightbyte from the area of its class, gathered.
         let gather = be::alloca(u, 16, 16);

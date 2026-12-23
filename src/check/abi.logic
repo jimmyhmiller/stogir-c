@@ -75,12 +75,27 @@ relation hfa_leaf_count(env: TypeEnv, t: CType) -> i64 otherwise 0 {
                 mx = max hfa_leaf_count(env, f.ty) for f in d.fields;
 }
 
+// What the scalars that type t is made of are aligned to when nothing else is said; 1 for a record,
+// whose fields are each asked for themselves.
+relation sysv_natural_align(env: TypeEnv, t: CType) -> i64 otherwise 1 {
+  yield sysv_natural_align(env, elem) when TyArray(elem, _, _, _, _) = unqual(t);
+  yield sysv_natural_align(env, elem) when TyComplex(elem) = unqual(t);
+  yield 1 when aggregate_storage(t);
+  yield 16 when TyI128 = unqual(t);
+  yield 16 when TyU128 = unqual(t);
+  yield 8 when is_integer(t), type_size(env, t) > 8;
+  yield sz when sz = type_size(env, t), sz > 0;
+}
+
 // Classify one 8-byte slice [lo, hi) of type t at base offset `base` (0=NO_CLASS,
-// 1=INTEGER, 2=SSE, 3=X87 or X87UP, 4=MEMORY). A long double is 16-aligned, so
+// 1=INTEGER, 2=SSE, 3=X87 or X87UP, 4=MEMORY, 5=SSEUP). A long double is 16-aligned, so
 // in a record of 16 bytes or less it fills both slices: X87 then X87UP.
 relation sysv_slice(env: TypeEnv, t: CType, base: i64, lo: i64, hi: i64) -> i64 otherwise 0 {
   yield 0 when base >= hi;
   yield 0 when base + type_size(env, t) <= lo;
+  // A field that is not where its type is aligned to puts all of the record in memory, whatever a
+  // `packed` or `aligned(1)` says of that (§3.2.3). Bit-fields are asked nothing: they are no slices.
+  yield 4 when a = sysv_natural_align(env, t), base % a != 0;
   yield sysv_array_slice(env, elem, type_size(env, elem), 2, base, lo, hi) when TyComplex(elem) = unqual(t);
   yield 2 when TyHalf(_) = unqual(t);
   yield 2 when TyFloat = unqual(t);
@@ -89,6 +104,12 @@ relation sysv_slice(env: TypeEnv, t: CType, base: i64, lo: i64, hi: i64) -> i64 
   yield 2 when TyFloat64 = unqual(t);
   yield 2 when TyFloat32x = unqual(t);
   yield 2 when TyDecimal(_) = unqual(t);
+  // Sixteen bytes in one vector register: SSE and then SSEUP.
+  yield 2 when TyFloat128 = unqual(t), base >= lo;
+  yield 5 when TyFloat128 = unqual(t);
+  yield 1 when TyVector(_, w) = unqual(t), w < 8;
+  yield 2 when TyVector(_, _) = unqual(t), base >= lo;
+  yield 5 when TyVector(_, _) = unqual(t);
   yield 3 when TyLDouble = unqual(t);
   yield 3 when TyFloat64x = unqual(t);
   yield 1 when is_integer(t);
@@ -103,12 +124,13 @@ relation sysv_slice(env: TypeEnv, t: CType, base: i64, lo: i64, hi: i64) -> i64 
 }
 
 // The classes of what shares a slice merge (§3.2.3): MEMORY over all, then
-// INTEGER, then MEMORY again where X87 meets SSE, then SSE, then X87.
+// INTEGER, then MEMORY again where X87 meets SSE or SSEUP, then SSE, then X87, then SSEUP.
 relation sysv_array_slice(env: TypeEnv, elem: CType, esz: i64, cnt: i64, base: i64, lo: i64, hi: i64) -> i64 otherwise 0 {
   yield 4 when i in 0..cnt, sysv_slice(env, elem, base + i * esz, lo, hi) == 4;
   yield 1 when i in 0..cnt, sysv_slice(env, elem, base + i * esz, lo, hi) == 1;
   yield 2 when i in 0..cnt, sysv_slice(env, elem, base + i * esz, lo, hi) == 2;
   yield 3 when i in 0..cnt, sysv_slice(env, elem, base + i * esz, lo, hi) == 3;
+  yield 5 when i in 0..cnt, sysv_slice(env, elem, base + i * esz, lo, hi) == 5;
 }
 
 relation sysv_record_slice(env: TypeEnv, fields: List[FieldInfo], base: i64, lo: i64, hi: i64) -> i64 otherwise 0 {
@@ -116,9 +138,10 @@ relation sysv_record_slice(env: TypeEnv, fields: List[FieldInfo], base: i64, lo:
   yield 1 when f in fields, f.is_bitfield, base + f.offset < hi, base + f.offset + type_size(env, f.ty) > lo;
   yield 1 when f in fields, not f.is_bitfield, sysv_slice(env, f.ty, base + f.offset, lo, hi) == 1;
   yield 4 when f in fields, not f.is_bitfield, sysv_slice(env, f.ty, base + f.offset, lo, hi) == 3,
-               g in fields, not g.is_bitfield, sysv_slice(env, g.ty, base + g.offset, lo, hi) == 2;
+               g in fields, not g.is_bitfield, k = sysv_slice(env, g.ty, base + g.offset, lo, hi), k == 2 or k == 5;
   yield 2 when f in fields, not f.is_bitfield, sysv_slice(env, f.ty, base + f.offset, lo, hi) == 2;
   yield 3 when f in fields, not f.is_bitfield, sysv_slice(env, f.ty, base + f.offset, lo, hi) == 3;
+  yield 5 when f in fields, not f.is_bitfield, sysv_slice(env, f.ty, base + f.offset, lo, hi) == 5;
 }
 
 // Top-level AArch64 classification
@@ -185,7 +208,11 @@ relation x64_abi_class(env: TypeEnv, t: CType) -> AbiClass otherwise AbiIndirect
   yield AbiEightbytes(if lo == 0 { 1 } else { lo }, 0, sz)
     when aggregate_storage(t), sz = type_size(env, t), sz <= 8,
          lo = sysv_slice(env, t, 0, 0, 8);
-  yield AbiEightbytes(if lo == 0 { 1 } else { lo }, hi, sz)
+  // One vector register for all of it, as for what is in it by itself.
+  yield AbiHfa(1, 16)
+    when aggregate_storage(t), sysv_slice(env, t, 0, 0, 8) == 2, sysv_slice(env, t, 0, 8, 16) == 5;
+  // SSEUP that does not follow SSE is SSE.
+  yield AbiEightbytes(if lo == 0 { 1 } else { lo }, if hi == 5 { 2 } else { hi }, sz)
     when aggregate_storage(t), sz = type_size(env, t), sz <= 16,
          lo = sysv_slice(env, t, 0, 0, 8),
          hi = sysv_slice(env, t, 0, 8, 16);

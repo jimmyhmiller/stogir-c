@@ -834,6 +834,29 @@ def test_own_memory():
     return True, "PASS a program's own memcpy, memmove, memset and bzero"
 
 
+def test_record_registers():
+    """Records of misaligned fields and of vectors go between our objects and those of the system's compiler."""
+    src = os.path.join(TESTS_DIR, "cmdline", "misaligned_fields.c")
+    other = shutil.which("gcc") or shutil.which("clang")
+    with tempfile.TemporaryDirectory() as td:
+        exe = os.path.join(td, "fields")
+        makers = [(STOGIR_CC, STOGIR_CC)] + ([(STOGIR_CC, other), (other, STOGIR_CC)] if other else [])
+        for level in ("-O0", "-O1", "-O2", "-Oz"):
+            for pair in makers:
+                objects = []
+                for who, cc in enumerate(pair, 1):
+                    objects.append(os.path.join(td, f"{who}.o"))
+                    made = run_cmd([cc, level if cc == STOGIR_CC else "-O1", "-w", f"-DWHO={who}",
+                                    *(["-DMIXED"] if pair[0] != pair[1] else []), "-c", src, "-o", objects[-1]])
+                    if made.returncode:
+                        return False, f"FAIL records of misaligned fields and vectors, {level} {cc}: {made.stderr}"
+                linked = run_cmd([other or STOGIR_CC, *objects, "-o", exe])
+                result = run_cmd([exe]) if linked.returncode == 0 else linked
+                if result.returncode:
+                    return False, f"FAIL records of misaligned fields and vectors, {level} {pair}: {result.stdout}{result.stderr}"
+    return True, "PASS records of misaligned fields and of vectors, with another compiler's"
+
+
 def test_header_macros():
     """A header and the same definitions in the main file must expand identically."""
     definitions = r"""
@@ -3015,7 +3038,7 @@ def main():
         for extra in (
             test_abi_crosslink, test_array_abi, test_half_abi, test_multi_tu, test_cmdline_macros, test_arch, test_dialects,
             test_target_aliases,
-            test_conditional_directives, test_preprocessor_diagnostics, test_builtin_flags, test_own_memory,
+            test_conditional_directives, test_preprocessor_diagnostics, test_builtin_flags, test_own_memory, test_record_registers,
             test_macro_dumps, test_header_macros, test_physical_lines,
             test_large_macros, test_translation_limits,
             test_source_locations, test_asm_preprocessor, test_assembly, test_arm_bit_branches, test_temporary_files,
