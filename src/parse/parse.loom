@@ -728,6 +728,23 @@ fn bracket_attrs(p: Parser) -> bool {
   peek(p).text == "[" and peek_at(p, 1).text == "["
 }
 
+// The value of an integer constant expression, or nothing. As in Clang, it may
+// read const objects whose values are known here.
+fn integer_constant(p: Parser, e: Expr) -> kconst::ConstVal {
+  if not is_integer(expr_ty(e)) { return kconst::cv_fail(); }
+  p.env.reading_constants = true;
+  let v = kconst::eval_const(p.env, e);
+  p.env.reading_constants = false;
+  if v.is_addr or v.is_float { kconst::cv_fail() } else { v }
+}
+
+// The same where there must be one; `what` it is for is said if there is none.
+fn required_constant(p: Parser, t: Token, e: Expr, what: Text) -> i64 {
+  let v = integer_constant(p, e);
+  if not v.ok { p_err(p, t, "{what} is not an integer constant expression"); }
+  v.iv
+}
+
 fn entry_count(p: Parser, t: Token) -> i64 {
   let cv = kconst::eval_const(p.env, parse_assign_expr(p));
   if not cv.ok or cv.is_addr or cv.is_float or cv.iv < 0 or cv.iv > 65535 {
@@ -929,9 +946,8 @@ fn parse_attrs(p: Parser, initial: AttrInfo, declaration: bool) -> AttrInfo {
             a.packed = true;
           } else if nm == "aligned" or nm == "__aligned__" {
             if eat(p, "(") {
-              let e = parse_assign_expr(p);
-              let cv = kconst::eval_const(p.env, e);
-              if cv.ok and cv.iv > a.align { a.align = cv.iv; }
+              let n = required_constant(p, ntok, parse_assign_expr(p), "alignment");
+              if n > a.align { a.align = n; }
               expect(p, ")");
             } else {
               if 16 > a.align { a.align = 16; }
@@ -1306,8 +1322,7 @@ fn parse_decl_specs(p: Parser) -> DeclSpecs {
         let ty = parse_unevaluated_type_name(p);
         if w == "_Alignof" { type_align(p.env, ty) } else { preferred_align(p.env, ty) }
       } else {
-        let e = parse_assign_expr(p);
-        kconst::eval_const(p.env, e).iv
+        required_constant(p, t, parse_assign_expr(p), "alignment")
       };
       expect(p, ")");
       if al > explicit_align { explicit_align = al; }
@@ -1572,8 +1587,12 @@ fn parse_struct_or_union(p: Parser) -> CType {
       }
       if eat(p, ":") {
         is_bf = true;
-        let bwe = parse_cond_expr(p);
-        bw = kconst::eval_const(p.env, bwe).iv;
+        let wt = peek(p);
+        bw = required_constant(p, wt, parse_cond_expr(p), "width of bit-field '{mname}'");
+        if bw < 0 {
+          p_err(p, wt, "bit-field '{mname}' has negative width");
+          bw = 0;
+        }
         mattrs = parse_gnu_attrs(p, mattrs);
       }
       let mal = if mattrs.align > ds.explicit_align { mattrs.align } else { ds.explicit_align };
@@ -1807,8 +1826,7 @@ fn parse_enum(p: Parser) -> CType {
       let explicit = eat(p, "=");
       if explicit {
         let ce = parse_cond_expr(p);
-        let cv = kconst::eval_const(p.env, ce);
-        next_val = cv.iv;
+        next_val = required_constant(p, etok, ce, "value of '{ename}'");
         previous = integer_storage(p.env, expr_ty(ce));
         unsigned_high = next_val < 0 and is_unsigned_int(previous);
       }
@@ -6106,13 +6124,8 @@ fn vm_path_prefix(outer: List[i64], inner: List[i64]) -> bool {
 // switch are the same number once converted to its type.
 fn case_number(p: Parser, t: Token, e: Expr, ty: CType) -> kconst::ConstVal {
   let from = expr_ty(e);
-  // As in Clang, that may read const objects whose values are known here.
-  p.env.reading_constants = true;
-  p.env.dividing_strictly = true;
-  let v = kconst::eval_const(p.env, e);
-  p.env.reading_constants = false;
-  p.env.dividing_strictly = false;
-  if not is_integer(from) or not v.ok or v.is_addr or v.is_float {
+  let v = integer_constant(p, e);
+  if not v.ok {
     p_err(p, t, "case label is not an integer constant expression");
     return kconst::cv_fail();
   }

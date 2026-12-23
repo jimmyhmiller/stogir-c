@@ -498,7 +498,8 @@ fn cv_bin(env: TypeEnv, op: i64, lv: ConstVal, rv: ConstVal, lty: CType, rty: CT
   if (op == BIN_SHL or op == BIN_SHR) and (b < 0 or b >= 8 * type_size(env, lty)) {
     return cv_fail();
   }
-  if env.dividing_strictly and (op == BIN_DIV or op == BIN_MOD) and b == 0 { return cv_fail(); }
+  // A quotient by zero is no number, so nothing that has one is a constant.
+  if (op == BIN_DIV or op == BIN_MOD) and b == 0 { return cv_fail(); }
   let res = match op {
     3 => a | b
     4 => a ^ b
@@ -514,8 +515,8 @@ fn cv_bin(env: TypeEnv, op: i64, lv: ConstVal, rv: ConstVal, lty: CType, rty: CT
     14 => a + b
     15 => a - b
     16 => a * b
-    17 => if b == 0 { 0 } else if is_u { be::udiv64(a, b) } else { a / b }
-    18 => if b == 0 { 0 } else if is_u { be::urem64(a, b) } else { a % b }
+    17 => if is_u { be::udiv64(a, b) } else { a / b }
+    18 => if is_u { be::urem64(a, b) } else { a % b }
     _ => 0
   };
   cv_int(trunc_to_ty(env, res, ty))

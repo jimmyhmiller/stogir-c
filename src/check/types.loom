@@ -230,8 +230,6 @@ record TypeEnv {
   function_strings: Map[Text, List[i64]],
   local_constants: Map[i64, i64],
   reading_constants: bool,
-  // A division by zero has no value; otherwise it counts as 0.
-  dividing_strictly: bool,
 }
 
 // Physical register numbers in the x86 backend. Reserve all uses of
@@ -337,7 +335,6 @@ fn new_type_env(is_x64: bool, char_signed: bool) -> TypeEnv {
     function_strings: Map[Text, List[i64]](),
     local_constants: Map[i64, i64](),
     reading_constants: false,
-    dividing_strictly: false,
   }
 }
 
