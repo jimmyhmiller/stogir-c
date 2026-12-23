@@ -507,6 +507,15 @@ def test_dialects():
                 cc = run_cmd([STOGIR_CC, *(["-std=" + std] if std else []), f"-DNAMES={names}", level, src, "-o", exe])
                 if cc.returncode or run_cmd([exe]).returncode:
                     return False, f"FAIL names and keywords of {std} {level} {cc.stderr}"
+        # What each says it is, and none is GNU C17.
+        macros = os.path.join(td, "macros.c")
+        with open(macros, "w") as f:
+            f.write("__STRICT_ANSI__ __STDC_VERSION__\n")
+        for std, version in (("89", None), ("99", 199901), ("11", 201112), ("17", 201710), ("2x", 202311), ("23", 202311), (None, 201710)):
+            for kind, strict in (("gnu", "__STRICT_ANSI__"), ("c", "1")) if std else ((None, "__STRICT_ANSI__"),):
+                said = run_cmd([STOGIR_CC, *([f"-std={kind}{std}"] if std else []), "-E", "-P", macros]).stdout.split()
+                if said != [strict, f"{version}L" if version else "__STDC_VERSION__"]:
+                    return False, f"FAIL macros of {kind}{std}: {said}"
         # Each is a keyword where it is one.
         for std, names in (("gnu89", 2), ("c99", 1), ("gnu17", 1)):
             if run_cmd([STOGIR_CC, "-std=" + std, f"-DNAMES={names}", "-c", src, "-o", exe]).returncode == 0:
@@ -1378,7 +1387,7 @@ def test_errors():
                 if r.returncode == 0:
                     problems.append(f"{name}: clang accepts it, so it is not a constraint violation")
                     continue
-            c = run_cmd([STOGIR_CC, "-c", f, "-o", obj])
+            c = run_cmd([STOGIR_CC, "-std=c11", "-c", f, "-o", obj])
             if c.returncode == 0:
                 problems.append(f"{name}: stogir-cc accepted invalid code")
                 continue

@@ -1277,6 +1277,8 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
     macros.push("#define __SIZEOF_WCHAR_T__ 2");
     macros.push("#define __WCHAR_WIDTH__ 16");
   }
+  // What C is without -std, as Clang has it.
+  if standard == "" { standard = "gnu17"; }
   // Header feature gates use the requested language version, even when
   // accepting newer syntax as an extension.
   let c90 = standard == "c89" or standard == "c90" or standard == "gnu89" or standard == "gnu90" or standard == "iso9899:1990";
@@ -1287,20 +1289,18 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
     macros.push("#define __GNUC_GNU_INLINE__ 1");
   }
   var stdc_version = "";
-  if standard != "" {
-    if starts_with(standard, "gnu") { macros.push("#undef __STRICT_ANSI__"); }
-    else { macros.push("#define __STRICT_ANSI__ 1"); }
-    if standard == "iso9899:199409" {
-      stdc_version = "199409L";
-    } else if standard == "c99" or standard == "gnu99" or standard == "iso9899:1999" or standard == "c9x" or standard == "gnu9x" {
-      stdc_version = "199901L";
-    } else if standard == "c17" or standard == "gnu17" or standard == "c18" or standard == "gnu18" or standard == "iso9899:2017" or standard == "iso9899:2018" {
-      stdc_version = "201710L";
-    }
+  if starts_with(standard, "gnu") { macros.push("#undef __STRICT_ANSI__"); }
+  else { macros.push("#define __STRICT_ANSI__ 1"); }
+  if standard == "iso9899:199409" {
+    stdc_version = "199409L";
+  } else if standard == "c99" or standard == "gnu99" or standard == "iso9899:1999" or standard == "c9x" or standard == "gnu9x" {
+    stdc_version = "199901L";
+  } else if standard == "c17" or standard == "gnu17" or standard == "c18" or standard == "gnu18" or standard == "iso9899:2017" or standard == "iso9899:2018" {
+    stdc_version = "201710L";
   }
   let c23 = standard == "gnu2x" or standard == "c2x" or standard == "gnu23" or standard == "c23";
   if c23 {
-    stdc_version = if standard == "gnu23" or standard == "c23" { "202311L" } else { "202000L" };
+    stdc_version = "202311L";
     macros.push("#define __CHAR8_TYPE__ unsigned char");
   }
   if arm_sysreg and (not arm_linux or protection.segment == "" or protection.segment == "fs"
@@ -1339,7 +1339,7 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
       strict_pre_c99: strict_pre_c99,
       digraphs: not (strict_pre_c99 and c90),
       c23: c23,
-      gnu: standard == "" or starts_with(standard, "gnu"),
+      gnu: starts_with(standard, "gnu"),
     },
     assembler_input: false,
     no_predefs: no_predefs,
@@ -1450,7 +1450,7 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
     } else {
       let before = loom::heap_arena_open!();
       let env = new_type_env(is_x64, char_signed);
-      env.gnu_mode = standard == "" or starts_with(standard, "gnu");
+      env.gnu_mode = starts_with(standard, "gnu");
       env.implicit_funcs = implicit_funcs == 1 or (implicit_funcs < 0 and pre_c99);
       env.allow_int_conversion = allow_int_conversion;
       env.lax_vectors = lax_vectors;
