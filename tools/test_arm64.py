@@ -38,6 +38,17 @@ def test_calls(cc, ref, runner, src):
     print(f"PASS {src.name} all nine AAPCS64 caller/callee pairs")
 
 
+def test_records(cc, ref, runner):
+    src = TESTS / "cmdline" / "misaligned_fields.c"
+    for opt in ("-O0", "-O2"):
+        for made, caller in ((cc, cc), (cc, ref), (ref, cc)):
+            for who, compiler in enumerate((made, caller), 1):
+                run(*compiler, opt, "-w", f"-DWHO={who}", "-c", src, "-o", f"records{who}.o")
+            run(*ref, "records1.o", "records2.o", "-o", "records")
+            run(*runner, "./records")
+    print(f"PASS {src.name} records of every alignment between compilers")
+
+
 def test_tls(cc, ref, runner):
     src = TESTS / "abi_cross" / "tls.c"
     for opt in ("-O0", "-O2"):
@@ -186,6 +197,7 @@ def main():
             os.chdir(work)
             test_calls(cc, ref, runner, ARM / "calls.c")
             test_calls(cc, ref, runner, TESTS / "abi_cross/half.c")
+            test_records(cc, ref, runner)
             test_tls(cc, ref, runner)
             check_rules.policy_equivalence(Path(work), cc, ref, runner)
             print("PASS AArch64 profile training, policy reload and rollback at O2, O3, Os and Oz")

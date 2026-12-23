@@ -951,15 +951,16 @@ fn array_storage_align(env: TypeEnv, ty: CType) -> i64 {
 }
 
 // Stage B passes a copy of an over-aligned aggregate using its natural
-// alignment. An explicit alignment on the aggregate alone does not force
-// the start of a pair into an even register.
+// alignment, that of its members with what is said of each. An explicit
+// alignment on the aggregate alone does not force the start of a pair into
+// an even register.
 fn aligned_pair(env: TypeEnv, ty: CType) -> bool {
   if type_align(env, ty) < 16 { return false; }
   if env.arm_linux {
     match unqual(ty) {
       TyStruct(id) | TyUnion(id) => {
         for member in env.tags[id].fields {
-          if type_align(env, member.ty) >= 16 { return true; }
+          if member.align >= 16 { return true; }
         }
         return false;
       }

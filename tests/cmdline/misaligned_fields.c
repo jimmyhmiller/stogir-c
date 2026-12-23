@@ -31,7 +31,13 @@ typedef union { V4 b; int i; } Mixed;
 typedef struct __attribute__((aligned(16))) { long b; } Padded;
 typedef struct __attribute__((aligned(16))) { double b; } PaddedDouble;
 typedef struct __attribute__((aligned(16))) { char a; short b; } PaddedSmall;
-#define ALL(X) X(Padded, b) X(PaddedDouble, b) X(PaddedSmall, b) X(Vector, b[3]) X(Deep, b.x[0][2]) X(Half, b[1]) X(Halves, b[1]) X(Floats, b[3]) X(Mixed, b[3]) X(Int, b) X(Double, b) X(Tail, b) X(Bits, b) X(Chars, b[2]) X(Shorts, b[1]) X(Inner, b.x) \
+/* Aligned by a member's own attribute, larger than two words, and not aligned at all. */
+typedef struct { __attribute__((aligned(16))) long b; } Member;
+typedef struct { __attribute__((aligned(16))) long a; long b; } Members;
+typedef struct __attribute__((aligned(16))) { long a, b, c; } Large;
+typedef struct PK { long double b; } PackedLong;
+typedef struct { long double b; } Long;
+#define ALL(X) X(Member, b) X(Members, b) X(Large, c) X(PackedLong, b) X(Long, b) X(Padded, b) X(PaddedDouble, b) X(PaddedSmall, b) X(Vector, b[3]) X(Deep, b.x[0][2]) X(Half, b[1]) X(Halves, b[1]) X(Floats, b[3]) X(Mixed, b[3]) X(Int, b) X(Double, b) X(Tail, b) X(Bits, b) X(Chars, b[2]) X(Shorts, b[1]) X(Inner, b.x) \
   X(Both, b.x) X(Loose, b) X(Union, b) X(Late, b) X(None, a)
 #define DECLARE(T, f) long take_##T(long x, T r, double d, T s, long y); T give_##T(long x, int v); \
   long late_##T(long i1, long i2, long i3, long i4, long i5, long i6, double d1, double d2, double d3, double d4, \
@@ -47,7 +53,8 @@ long take_Complex(long x, Complex r, long y);
     return i1 + i6 + (long)d8 + 3 * x + 5 * (long)r.f + 7 * y + 11 * (long)s.f + 13 * (long)t.f + 17 * z; } \
   long some_##T(int n, ...) {                                                                 \
     va_list ap; long sum = 0; va_start(ap, n);                                                \
-    for (int i = 0; i < n; i++) { T r = va_arg(ap, T); sum = sum * 3 + (long)r.f + va_arg(ap, int); } \
+    for (int i = 0; i < n; i++) { T r = va_arg(ap, T); sum = sum * 3 + (long)r.f + va_arg(ap, int); \
+      if (i == 0) sum += va_arg(ap, int); } /* what follows is at the other eightbyte */ \
     va_end(ap); return sum; }
 ALL(DEFINE)
 long take_Complex(long x, Complex r, long y) { return x + (long)__real__ r.b * 3 + (long)__imag__ r.b * 5 + y; }
@@ -55,7 +62,7 @@ long take_Complex(long x, Complex r, long y) { return x + (long)__real__ r.b * 3
 #if WHO != 1
 /* clang for macOS puts an unnamed record of a 16-byte vector where its own va_arg does not look for it. */
 #if defined __APPLE__ && defined MIXED
-#define VARIADIC(T) (_Alignof(T) <= 8)
+#define VARIADIC(T) (_Alignof(T) <= 8 || sizeof(T) > 16)
 #else
 #define VARIADIC(T) 1
 #endif
@@ -70,10 +77,10 @@ int main(void) {
     want = 1 + 2 + 3 + 12 + 55 + 35 + 253 + 143 + 102;                                        \
     if (got != want) { printf("late " #T ": %ld, not %ld\n", got, want); bad++; }             \
     if (VARIADIC(T)) {                                                                      \
-    got = some_##T(9, r, 1, s, 2, r, 3, s, 4, r, 5, s, 6, r, 7, s, 8, r, 9); want = 0;        \
+    got = some_##T(9, r, 1, 0, s, 2, r, 3, s, 4, r, 5, s, 6, r, 7, s, 8, r, 9); want = 0;        \
     for (int i = 0; i < 9; i++) want = want * 3 + (i & 1 ? 23 : 11) + i + 1;                  \
     if (got != want) { printf("some " #T ", nine: %ld, not %ld\n", got, want); bad++; }       \
-    got = some_##T(3, r, 1, s, 2, r, 3); want = ((11 + 1) * 3 + 23 + 2) * 3 + 11 + 3;         \
+    got = some_##T(3, r, 1, 0, s, 2, r, 3); want = ((11 + 1) * 3 + 23 + 2) * 3 + 11 + 3;         \
     if (got != want) { printf("some " #T ": %ld, not %ld\n", got, want); bad++; } } }
   ALL(CHECK)
   Complex c; __real__ c.b = 6; __imag__ c.b = 8;
