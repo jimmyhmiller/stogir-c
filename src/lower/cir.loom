@@ -1474,7 +1474,7 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
       AbiHfa(cnt, eb) => {
         let cty = if eb <= 4 { T_F32 } else if eb == 16 { T_V128 } else { T_F64 };
         for i in 0..cnt {
-          let fl = if i == 0 and cnt > 1 { (cnt - 1) << 16 } else { 0 };
+          let fl = if i == 0 { hfa_flags(lo.env, pv.ty, cnt) } else { 0 };
           let v = be::arg(u, cty, false, fl);
           store_home(lo, slot, if eb == 2 { be::op1(u, OP_BITCAST, T_I64, v, 0, 0) } else { v }, i * eb, eb);
         }
@@ -4308,6 +4308,12 @@ fn arm_va_prologue(lo: Lowerer, f: FuncDef) {
   lo.va_fp_used = fp;
 }
 
+// What is said of the first of the cnt floats of a record: how many follow, and for Linux on
+// AArch64 that on the stack they start at a multiple of 16 (C.4), where a member asks for it.
+fn hfa_flags(env: TypeEnv, ty: CType, cnt: i64) -> i64 {
+  ((cnt - 1) << 16) | (if env.arm_linux and aligned_pair(env, ty) { AF_ALIGN16 } else { 0 })
+}
+
 fn arm_va_arg(lo: Lowerer, ap: Expr, ty: CType) -> i64 {
   let u = lo.u;
   let tag = lower_lval_addr(lo, ap);
@@ -5898,7 +5904,7 @@ fn lower_call_common(lo: Lowerer, callee_e: Expr, args_e: List[Expr], ret_ty: CT
         }
         let cty = if eb <= 4 { T_F32 } else if eb == 16 { T_V128 } else { T_F64 };
         for k in 0..cnt {
-          let fl = (if k == 0 and cnt > 1 { (cnt - 1) << 16 } else { 0 }) | var_bit;
+          let fl = (if k == 0 { hfa_flags(lo.env, aty, cnt) } else { 0 }) | var_bit;
           c_args.push(load_fp_slot(u, cty, src, k * eb, eb, false));
           c_flags.push(fl);
         }
