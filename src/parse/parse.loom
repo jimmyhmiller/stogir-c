@@ -950,8 +950,11 @@ fn parse_attrs(p: Parser, initial: AttrInfo, declaration: bool) -> AttrInfo {
             a.packed = true;
           } else if nm == "aligned" or nm == "__aligned__" {
             if eat(p, "(") {
-              let n = required_constant(p, ntok, parse_assign_expr(p), "alignment");
-              if n > a.align { a.align = n; }
+              let said = integer_constant(p, parse_assign_expr(p));
+              if not said.ok { p_err(p, ntok, "alignment is not an integer constant expression"); }
+              else if said.iv <= 0 or (said.iv & (said.iv - 1)) != 0 { p_err(p, ntok, "alignment is not a power of two"); }
+              else if said.iv > 4294967296 { p_err(p, ntok, "alignment is more than 4294967296 bytes"); }
+              else if said.iv > a.align { a.align = said.iv; }
               expect(p, ")");
             } else {
               if 16 > a.align { a.align = 16; }
