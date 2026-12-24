@@ -350,7 +350,7 @@ seldom fn refresh(p: Parser) -> Token {
       TkPragmaTarget(arg) => {
         if arg == "push" { p.target_stack.push(p.target_said); }
         else if arg == "reset" { p.target_said = ""; }
-        else if arg == "pop" { p.target_said = if len(p.target_stack) == 0 { "" } else { p.target_stack.pop() }; }
+        else if arg == "pop" { if len(p.target_stack) > 0 { p.target_said = p.target_stack.pop(); } }
         else {
           let said = loom::slice_text(arg, 1, len(arg));
           p.target_said = x64::x64_said(p.target_said, said);

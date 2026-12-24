@@ -3024,7 +3024,8 @@ def test_function_targets():
     """Each function of x86-64 fuses where its own target says it can, and nowhere else."""
     src = os.path.join(TESTS_DIR, "fp", "targets.c")
     own = {"asked_one", "haswell_one", "last_one", "inner_one", "small_one", "both_one", "both_turned_one", "off_on_one",
-           "replaced_one", "kept_one", "over_other_one", "pragma_attribute_one", "over_asked_one"}
+           "replaced_one", "kept_one", "over_other_one", "pragma_attribute_one", "over_asked_one",
+           "processor_and_one", "better_processor_one", "not_taken_back_one"}
     with tempfile.TemporaryDirectory() as td:
         obj, exe = os.path.join(td, "targets.o"), os.path.join(td, "targets")
         for level in LEVELS:
@@ -3178,13 +3179,16 @@ def test_fenv():
     src = os.path.join(TESTS_DIR, "fp", "rounding.c")
     with tempfile.TemporaryDirectory() as td:
         exe = os.path.join(td, "rounding")
+        fused = " fma " in open("/proc/cpuinfo").read()
         for opt in LEVELS:
-            r = run_cmd([STOGIR_CC, opt, "-frounding-math", src, "-lm", "-o", exe])
-            if r.returncode:
-                return False, f"FAIL fenv {opt}\n{r.stderr}"
-            r = run_cmd([exe])
-            if r.returncode:
-                return False, f"FAIL fenv {opt} exit {r.returncode}\n{r.stderr}"
+            for flags in ((), ("-mfma",)) if fused else ((),):
+                what = " ".join((opt, *flags))
+                r = run_cmd([STOGIR_CC, opt, "-frounding-math", *flags, src, "-lm", "-o", exe])
+                if r.returncode:
+                    return False, f"FAIL fenv {what}\n{r.stderr}"
+                r = run_cmd([exe])
+                if r.returncode:
+                    return False, f"FAIL fenv {what} exit {r.returncode}\n{r.stderr}"
     ok, msg = test_fp_comparisons()
     if not ok:
         return False, msg

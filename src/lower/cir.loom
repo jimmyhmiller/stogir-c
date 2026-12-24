@@ -6474,7 +6474,7 @@ fn library_operation(lo: Lowerer, callee: Expr, args: List[Expr], ret: CType) ->
         let x = lower_expr(lo, args[0]);
         let y = lower_expr(lo, args[1]);
         let z = lower_expr(lo, args[2]);
-        return Some(be::op3(u, OP_FMA, t, x, y, z, 0, 0));
+        return Some(observe(lo, t, be::op3(u, OP_FMA, t, observe(lo, t, x), y, z, 0, 0)));
       }
       if lo.env.strict_fp { return None; }
       if stem == "pow" {

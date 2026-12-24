@@ -27,6 +27,11 @@ __attribute__((target("fma"))) __attribute__((target("no-fma"))) F on_off_two BO
 /* A later declaration that says anything says all of it. */
 T("no-fma") replaced_one(double, double, double);
 T("fma") replaced_one BODY
+/* A processor is all that is said: nothing before it counts. */
+T("fma,arch=x86-64") only_processor_two BODY
+T("arch=x86-64") plain_processor_two BODY
+T("arch=x86-64,fma") processor_and_one BODY
+T("no-fma,arch=haswell") better_processor_one BODY
 T("fma") kept_one(double, double, double);
 F kept_one(double, double, double);
 F kept_one BODY
@@ -56,10 +61,18 @@ T("fma") pragma_attribute_one BODY
 #pragma GCC target("fma")
 F over_asked_one(double, double, double);
 T("no-fma") pragma_refused_two BODY
+#pragma GCC target("arch=x86-64")
+F pragma_processor_two BODY
 #pragma GCC pop_options
 F over_declaration_two BODY
 T("fma") over_other_one BODY
 F over_asked_one BODY
+
+/* What was never put by cannot be taken back. */
+#pragma GCC target("fma")
+#pragma GCC pop_options
+F not_taken_back_one BODY
+#pragma GCC reset_options
 
 #pragma clang fp contract(off)
 F clang_two BODY
@@ -96,6 +109,8 @@ int main(void) {
   ONE(asked_one) ONE(haswell_one) ONE(last_one) ONE(inner_one)
   ONE(both_one) ONE(both_turned_one) ONE(off_on_one) ONE(replaced_one) ONE(kept_one)
   ONE(over_other_one) ONE(pragma_attribute_one) ONE(over_asked_one)
+  ONE(processor_and_one) ONE(better_processor_one) ONE(not_taken_back_one)
+  TWO(only_processor_two) TWO(plain_processor_two) TWO(pragma_processor_two)
   TWO(on_off_two) TWO(over_declaration_two) TWO(pragma_refused_two)
   TWO(attribute_two) TWO(without_avx_two) TWO(processor_two) TWO(declared_two) TWO(pragma_two) TWO(outer_two)
   TWO(operator_two) TWO(clang_two) TWO(clang_inside_two) TWO(constant_two)

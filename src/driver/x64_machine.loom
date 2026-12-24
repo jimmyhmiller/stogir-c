@@ -136,10 +136,11 @@ fn x64_said(before: Text, more: Text) -> Text {
 
 // The same for one function, of which `said` is what its attribute target("...") and the
 // pragmas before it say, parted by commas: "no-fma", "arch=haswell". They come after the
-// command line's. A processor not known here gets the least that any x86-64 has.
+// command line's. As GCC has it, a processor is all of what is said: nothing before it counts,
+// the command line's switches neither. One not known here gets the least that any x86-64 has.
 fn x64_function(cpu: Text, switches: List[Text], said: Text) -> X64Allowed {
   var named = cpu;
-  let all = List[Text]();
+  var all = List[Text]();
   for s in switches { all.push(s); }
   var start = 0;
   for i in 0..(len(said) + 1) {
@@ -153,6 +154,7 @@ fn x64_function(cpu: Text, switches: List[Text], said: Text) -> X64Allowed {
     if len(word) > 5 and loom::slice_text(word, 0, 5) == "arch=" {
       named = loom::slice_text(word, 5, len(word));
       if named != "native" and x64_cpu(named) == None { named = "x86-64"; }
+      all = List[Text]();
     } else if word != "" {
       all.push("-m{word}"); // (tune= and fpmath= name no instruction set, and are passed over)
     }
