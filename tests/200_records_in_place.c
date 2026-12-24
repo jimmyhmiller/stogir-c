@@ -57,11 +57,18 @@ __attribute__((noinline)) long down(int n, Ints r) {
   Ints next = {{r.i[8], r.i[0], r.i[1], r.i[2], r.i[3], r.i[4], r.i[5], r.i[6], r.i[7] + n}};
   return down(n - 1, next) + r.i[3];
 }
+/* Beside an object too large for the others to be placed after it. */
+__attribute__((noinline)) void fill(char *big, int x) { big[0] = x; big[(17 << 20) - 1] = x + 1; }
+__attribute__((noinline)) long beside(int x, int deep) {
+  if (deep) { char big[17 << 20]; fill(big, x); Ints r = {{x, 1, 2, 3, 4, 5, 6, 7, big[(17 << 20) - 1]}}; return ints(x, r, 1) + big[0]; }
+  return x;
+}
 
 int main(void) {
   for (int x = 0; x < 6; x++)
     printf("%ld %ld %ld %ld %ld %ld %ld %ld %ld\n", made(x), parts(x, x + .25), twice(x), again(x), between(x), some(x), kept(x), crossed(x), rounds(x * 3));
   Ints r = {{1, 2, 3, 4, 5, 6, 7, 8, 9}};
   printf("%ld %d\n", down(20, r), calls);
+  printf("%ld\n", beside(5, 1));
   return 0;
 }
