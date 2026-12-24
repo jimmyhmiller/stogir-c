@@ -276,7 +276,7 @@ fn half_literal(s: Text, bf: bool) -> f64 {
 // Convert binary64 to the two-byte IEEE format or bfloat16. Carry out
 // of the rounded significand goes directly into the biased exponent.
 fn half_bits(v: f64, ty: CType) -> i64 {
-  let bf = match unqual(ty) { TyHalf(b) => b, _ => false };
+  let bf = match unqual(ty) { TyHalf(b, _) => b, _ => false };
   let bits = be::f64_bits(v);
   let sign = if bits < 0 { 32768 } else { 0 };
   let frac = bits & 0xfffffffffffff;
@@ -298,7 +298,7 @@ fn half_bits(v: f64, ty: CType) -> i64 {
 }
 
 fn rounded(v: f64, ty: CType) -> ConstVal {
-  if let TyHalf(bf) = unqual(ty) {
+  if let TyHalf(bf, _) = unqual(ty) {
     if (be::f64_bits(v) & 0x7fffffffffffffff) >= 0x7ff0000000000000 { return cv_float(v); }
     return cv_float(x80_to_half(x80_from_f64(v), bf));
   }
@@ -405,14 +405,14 @@ fn cv_cast(env: TypeEnv, v: ConstVal, from_ty: CType, to_ty: CType) -> ConstVal 
   // §6.3.1.2: any nonzero value, however small, converts to 1.
   if to_bool and (v.is_float or cv_is_ld(v) or is_int128(from_ty)) { return cv_int(if cv_truth(v) { 1 } else { 0 }); }
   if let ExtendedValue(ld) = v.payload {
-    if let TyHalf(bf) = unqual(to_ty) { return cv_float(x80_to_half(ld, bf)); }
+    if let TyHalf(bf, _) = unqual(to_ty) { return cv_float(x80_to_half(ld, bf)); }
     let as_float = match unqual(to_ty) { TyFloat | TyFloat32 => true, _ => false };
     if is_floating(to_ty) { return cv_float(x80_to_f64(ld, as_float)); }
     return fp_integer(env, ld, to_ty);
   }
   if is_floating(to_ty) {
     if v.is_float { return rounded(v.fv, to_ty); }
-    if let TyHalf(bf) = unqual(to_ty) { return cv_float(x80_to_half(cv_to_x80(env, v, from_ty), bf)); }
+    if let TyHalf(bf, _) = unqual(to_ty) { return cv_float(x80_to_half(cv_to_x80(env, v, from_ty), bf)); }
     let single = match unqual(to_ty) { TyFloat | TyFloat32 => true, _ => false };
     if is_int128(from_ty) or (v.iv < 0 and is_unsigned_int(integer_storage(env, from_ty)))
        or (single and (v.iv < -9007199254740992 or v.iv > 9007199254740992)) {
@@ -690,7 +690,7 @@ fn fp_class(env: TypeEnv, op: i64, args: List[Expr]) -> ConstVal {
       else if op == BI_ISNAN { x80_is_nan(value) } else if op == BI_ISFINITE { finite }
       else if op == BI_ISNORMAL {
         let nonzero = if let ExtendedValue(ld) = x.payload { ld.exp != 0 } else if is_half(t) {
-          let mask = match unqual(t) { TyHalf(true) => 0x7f80, _ => 0x7c00 };
+          let mask = match unqual(t) { TyHalf(true, _) => 0x7f80, _ => 0x7c00 };
           (half_bits(x.fv, t) & mask) != 0
         } else if type_size(env, t) == 4 {
           (be::f32_bits_of(x.fv) & 0x7f800000) != 0
@@ -803,7 +803,7 @@ fn math_result(env: TypeEnv, s: Text, ty: CType) -> ConstVal {
     return fp_integer(env, x, ty);
   }
   if is_quad_ty(ty) or is_x87_ty(env, ty) { return cv_ld(x); }
-  let v = if let TyHalf(bf) = unqual(ty) { x80_to_half(x, bf) } else { x80_to_f64(x, type_size(env, ty) == 4) };
+  let v = if let TyHalf(bf, _) = unqual(ty) { x80_to_half(x, bf) } else { x80_to_f64(x, type_size(env, ty) == 4) };
   if x80_is_inf(x80_from_f64(v)) { return cv_fail(); }
   cv_float(v)
 }
@@ -878,7 +878,7 @@ fn math_constant(env: TypeEnv, stem: Text, args: List[Expr], ty: CType) -> Const
         else if stem == "fdim" { "dim" } else if stem == "fmax" { "max" } else if stem == "fmin" { "min" }
         else { stem };
   let bits = match unqual(ty) {
-    TyHalf(bf) => if bf { 8 } else { 11 }
+    TyHalf(bf, _) => if bf { 8 } else { 11 }
     _ => if is_quad_ty(ty) { 113 } else if integer or is_x87_ty(env, ty) { 64 }
          else if type_size(env, ty) == 4 { 24 } else { 53 }
   };

@@ -825,8 +825,8 @@ fn half_helper(f: Frame, name: Text, from: CType, to: CType) {
 }
 
 fn half_cast(f: Frame, from: CType, to: CType) {
-  if let TyHalf(bf) = unqual(from) {
-    if let TyHalf(target) = unqual(to) { if target == bf { return; } }
+  if let TyHalf(bf, _) = unqual(from) {
+    if let TyHalf(target, _) = unqual(to) { if target == bf { return; } }
     if let TyBool = unqual(to) {
       fp_truth(f, from);
       emit(f, "setne %al");
@@ -838,7 +838,7 @@ fn half_cast(f: Frame, from: CType, to: CType) {
     cast_result(f, TyFloat, to);
     return;
   }
-  let suffix = match unqual(to) { TyHalf(true) => "bf2", _ => "hf2" };
+  let suffix = match unqual(to) { TyHalf(true, _) => "bf2", _ => "hf2" };
   if not is_floating(from) or is_decimal(from) {
     let wide = if is_decimal(from) { TyDouble } else { TyLDouble };
     cast_result(f, from, wide);
@@ -3221,7 +3221,7 @@ fn floating_bits(f: Frame, op: i64, args: List[Expr]) {
   // ECX holds the sign and exponent. EDX is zero for a zero fraction,
   // excluding the explicit integer bit in the extended format.
   let half = is_half(ty);
-  let bf = match unqual(ty) { TyHalf(b) => b, _ => false };
+  let bf = match unqual(ty) { TyHalf(b, _) => b, _ => false };
   let shift = if half { if bf { 7 } else { 10 } } else if ext { 0 } else if wide { 20 } else { 23 };
   if op == BI_ISSIGNALING {
     if ext { emit(f, "testl $0x40000000,4(%eax)"); }

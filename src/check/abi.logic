@@ -32,8 +32,8 @@ relation homogeneous_kind(env: TypeEnv, t: CType) -> i64 otherwise 0 {
   yield homogeneous_kind(env, elem) when TyComplex(elem) = unqual(t);
   yield w + 32 when TyVector(_, w) = unqual(t), w == 8 or w == 16;
   yield 16 when TyFloat128 = unqual(t);
-  yield 2 when TyHalf(bf) = unqual(t), not bf;
-  yield 66 when TyHalf(bf) = unqual(t), bf;
+  yield 2 when TyHalf(bf, _) = unqual(t), not bf;
+  yield 66 when TyHalf(bf, _) = unqual(t), bf;
   yield 4 when TyFloat = unqual(t);
   yield 4 when TyFloat32 = unqual(t);
   yield 8 when TyDouble = unqual(t);
@@ -43,25 +43,56 @@ relation homogeneous_kind(env: TypeEnv, t: CType) -> i64 otherwise 0 {
   yield 8 when TyFloat64x = unqual(t);
   yield eb when TyArray(elem, cnt, true, _, _) = unqual(t), cnt > 0, cnt <= 4,
                 eb = homogeneous_kind(env, elem), eb > 0;
-  yield eb when TyStruct(id) = unqual(t), d = env.tags[id], len(d.fields) > 0,
-                eb = homogeneous_kind(env, d.fields[0].ty), eb > 0,
-                every f in d.fields satisfies {
-                  not f.is_bitfield,
-                  homogeneous_kind(env, f.ty) == eb
+  yield eb when TyStruct(id) = unqual(t), eb = homogeneous_fields(env, env.tags[id].fields), eb > 0;
+  yield eb when TyUnion(id) = unqual(t), not bits_in_union(env, id), eb = homogeneous_fields(env, env.tags[id].fields), eb > 0;
+}
+
+// All of the fields but those that count for nothing are of one kind.
+relation homogeneous_fields(env: TypeEnv, fields: List[FieldInfo]) -> i64 otherwise 0 {
+  yield eb when f in fields, not f.is_bitfield, eb = homogeneous_kind(env, f.ty), eb > 0,
+                every g in fields satisfies {
+                  counts_for_nothing(env, g) or (not g.is_bitfield and homogeneous_kind(env, g.ty) == eb)
                 };
-  yield eb when TyUnion(id) = unqual(t), d = env.tags[id], len(d.fields) > 0,
-                eb = homogeneous_kind(env, d.fields[0].ty), eb > 0,
-                every f in d.fields satisfies {
-                  not f.is_bitfield,
-                  homogeneous_kind(env, f.ty) == eb
-                };
+}
+
+// Bit-fields of no width and empty records, or arrays of those that have a length: whether a record
+// is homogeneous does not depend on them. An array of no length does count.
+relation counts_for_nothing(env: TypeEnv, f: FieldInfo) -> bool otherwise false {
+  yield f.bit_width == 0 when f.is_bitfield;
+  yield empty_elements(env, f.ty);
+}
+// On AArch64 Linux gcc and clang disagree on a bit-field of no width in a union, and we do as gcc:
+// what has such a union in it is not homogeneous.
+relation bits_in_union(env: TypeEnv, id: i64) -> bool otherwise false {
+  yield true when env.arm_linux, f in env.tags[id].fields, f.is_bitfield;
+}
+relation empty_elements(env: TypeEnv, t: CType) -> bool otherwise false {
+  yield cnt > 0 and empty_elements(env, elem) when TyArray(elem, cnt, true, _, _) = unqual(t);
+  yield empty_fields(env, env.tags[id].fields) when TyStruct(id) = unqual(t);
+  yield empty_fields(env, env.tags[id].fields) and not bits_in_union(env, id) when TyUnion(id) = unqual(t);
+}
+
+// A record is empty if there is nothing in it but bit-fields without a name, arrays of no length
+// and what is empty itself.
+relation empty_fields(env: TypeEnv, fields: List[FieldInfo]) -> bool otherwise false {
+  yield true when every f in fields satisfies { empty_field(env, f) };
+}
+relation empty_field(env: TypeEnv, f: FieldInfo) -> bool otherwise false {
+  yield f.name == "" when f.is_bitfield;
+  yield empty_type(env, f.ty);
+}
+relation empty_type(env: TypeEnv, t: CType) -> bool otherwise false {
+  // On AArch64 Linux gcc and clang disagree on an array of no length in a record in the record, and
+  // we do as gcc: it is not empty.
+  yield (cnt == 0 and not env.arm_linux) or (cnt != 0 and empty_type(env, elem)) when TyArray(elem, cnt, true, _, _) = unqual(t);
+  yield empty_elements(env, t);
 }
 
 relation hfa_leaf_count(env: TypeEnv, t: CType) -> i64 otherwise 0 {
   yield 1 when TyVector(_, _) = unqual(t);
   yield 2 when TyComplex(_) = unqual(t);
   yield 1 when TyFloat128 = unqual(t);
-  yield 1 when TyHalf(_) = unqual(t);
+  yield 1 when TyHalf(_, _) = unqual(t);
   yield 1 when TyFloat = unqual(t);
   yield 1 when TyFloat32 = unqual(t);
   yield 1 when TyDouble = unqual(t);
@@ -99,7 +130,10 @@ relation sysv_slice(env: TypeEnv, t: CType, base: i64, lo: i64, hi: i64) -> i64 
   // At a multiple of 8 only what is larger than that can be so.
   yield 4 when base % 16 != 0, base % 8 != 0 or type_size(env, t) > 8, a = sysv_natural_align(env, t), base % a != 0;
   yield sysv_array_slice(env, elem, type_size(env, elem), 2, base, lo, hi) when TyComplex(elem) = unqual(t);
-  yield 2 when TyHalf(_) = unqual(t);
+  // __fp16 is not in the psABI, and gcc has none here. clang gives it no class of a register, so a
+  // record with one goes in memory.
+  yield 4 when TyHalf(_, true) = unqual(t);
+  yield 2 when TyHalf(_, _) = unqual(t);
   yield 2 when TyFloat = unqual(t);
   yield 2 when TyFloat32 = unqual(t);
   yield 2 when TyDouble = unqual(t);
@@ -154,7 +188,7 @@ relation a64_abi_class(env: TypeEnv, t: CType) -> AbiClass otherwise AbiIndirect
   yield AbiFloat(w) when TyVector(_, w) = unqual(t), w == 8 or w == 16;
   yield AbiInt(w, false) when TyVector(_, w) = unqual(t), w < 8;
   yield AbiFloat(16) when TyFloat128 = unqual(t);
-  yield AbiFloat(2) when TyHalf(_) = unqual(t);
+  yield AbiFloat(2) when TyHalf(_, _) = unqual(t);
   yield AbiFloat(4) when TyFloat = unqual(t);
   yield AbiFloat(4) when TyFloat32 = unqual(t);
   yield AbiFloat(8) when TyDouble = unqual(t);
@@ -167,6 +201,8 @@ relation a64_abi_class(env: TypeEnv, t: CType) -> AbiClass otherwise AbiIndirect
   yield AbiInt(8, false) when TyNullptr = unqual(t);
   yield AbiInt(8, false) when TyVaList = unqual(t);
   yield AbiInt(type_size(env, t), not is_unsigned_int(integer_storage(env, t))) when is_integer(t);
+  // One with nothing in it but bit-fields without a name has a size, but on macOS no place either.
+  yield AbiVoid when aggregate_storage(t), not env.arm_linux, empty_elements(env, t);
   yield AbiHfa(cnt, eb)
     when aggregate_storage(t), sz = type_size(env, t), sz > 0,
          kind = homogeneous_kind(env, t), kind > 0, eb = kind % 32,
@@ -185,7 +221,7 @@ relation x64_abi_class(env: TypeEnv, t: CType) -> AbiClass otherwise AbiIndirect
   yield AbiFloat(w) when TyVector(_, w) = unqual(t), w == 8 or w == 16;
   yield AbiInt(w, false) when TyVector(_, w) = unqual(t), w < 8;
   yield AbiFloat(16) when TyFloat128 = unqual(t);
-  yield AbiFloat(2) when TyHalf(_) = unqual(t);
+  yield AbiFloat(2) when TyHalf(_, _) = unqual(t);
   yield AbiFloat(4) when TyFloat = unqual(t);
   yield AbiFloat(4) when TyFloat32 = unqual(t);
   yield AbiFloat(8) when TyDouble = unqual(t);

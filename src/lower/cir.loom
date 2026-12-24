@@ -160,7 +160,7 @@ fn plain_local(e: Expr, taken: List[bool]) -> i64 {
 fn cir_ty_of(t: CType) -> i64 {
   match unqual(t) {
     TyVoid => T_VOID
-    TyHalf(_) | TyFloat | TyFloat32 | TyDecimal(4) => T_F32
+    TyHalf(_, _) | TyFloat | TyFloat32 | TyDecimal(4) => T_F32
     TyDouble | TyFloat64 | TyFloat32x | TyLDouble | TyFloat64x | TyDecimal(8) => T_F64
     TyI128 | TyU128 => T_I128
     TyVector(_, 8) => T_F64
@@ -1901,7 +1901,7 @@ fn to_bool_cond(lo: Lowerer, e: Expr) -> i64 {
   if is_quad_ty(ty) { return quad_compare(lo, BIN_NE, v, vector_zero(lo)); }
   if is_x87_ty(lo.env, ty) { return x87_truth(lo, v); }
   match unqual(ty) {
-    TyHalf(_) => half_truth(lo, v)
+    TyHalf(_, _) => half_truth(lo, v)
     TyFloat | TyFloat32 => fp_compare(lo, T_F32, v, be::f32const(u, 0.0), F_UNE)
     TyDouble | TyFloat64 | TyFloat32x | TyLDouble | TyFloat64x => fp_compare(lo, T_F64, v, be::f64const(u, 0.0), F_UNE)
     _ => be::integer_nonzero(u, v)
@@ -3084,7 +3084,7 @@ fn load_at(lo: Lowerer, addr: i64, ty: CType, member: Option[access::Member]) ->
   if is_x87_ty(lo.env, ty) { return x87_load(lo, addr, vol); }
   let ut = unqual(ty);
   match ut {
-    TyHalf(_) => load_fp_slot(u, T_F32, addr, 0, 2, vol)
+    TyHalf(_, _) => load_fp_slot(u, T_F32, addr, 0, 2, vol)
     TyFloat | TyFloat32 | TyDecimal(4) => access::note(u, be::load_kind(u, T_F32, addr, 0, 4, false, vol, kept_at(lo, addr, ty)), member)
     TyDouble | TyFloat64 | TyFloat32x | TyLDouble | TyFloat64x | TyDecimal(8) => access::note(u, be::load_kind(u, T_F64, addr, 0, 8, false, vol, kept_at(lo, addr, ty)), member)
     TyVector(_, n) if n > 16 => {
@@ -3163,7 +3163,7 @@ fn store_at(lo: Lowerer, addr: i64, ty: CType, value: i64, member: Option[access
       access::note(u, be::store_kind(u, addr, b, 0, 1, vol, kept_at(lo, addr, ty)), member);
       b
     }
-    TyHalf(_) => { store_fp_slot(u, addr, value, 0, 2, vol); value }
+    TyHalf(_, _) => { store_fp_slot(u, addr, value, 0, 2, vol); value }
     TyFloat | TyFloat32 | TyDecimal(4) => { access::note(u, be::store_kind(u, addr, value, 0, 4, vol, kept_at(lo, addr, ty)), member); value }
     TyDouble | TyFloat64 | TyFloat32x | TyLDouble | TyFloat64x | TyDecimal(8) => { access::note(u, be::store_kind(u, addr, value, 0, 8, vol, kept_at(lo, addr, ty)), member); value }
     TyVector(_, n) if n > 16 => { be::op2(u, OP_MEMCPY, T_VOID, addr, value, n, 0); value }
@@ -3600,7 +3600,7 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
       if is_complex_ty(ty) { return complex_cast(lo, be::iconst(u, 0), TyInt, ty); }
       if is_x87_ty(lo.env, ty) { return x87_const(lo, x80_zero(false)); }
       match unqual(ty) {
-        TyHalf(_) | TyFloat | TyFloat32 | TyDecimal(4) => be::f32const(u, 0.0)
+        TyHalf(_, _) | TyFloat | TyFloat32 | TyDecimal(4) => be::f32const(u, 0.0)
         TyDouble | TyFloat64 | TyFloat32x | TyLDouble | TyFloat64x | TyDecimal(8) => be::f64const(u, 0.0)
         TyVector(_, _) => zero_lanes(lo, ty)
         TyFloat128 => vector_zero(lo)
@@ -4000,7 +4000,7 @@ fn negate_part(lo: Lowerer, v: i64, elem: CType) -> i64 {
 // four reals. Their result follows the target's complex calling convention.
 fn complex_product(lo: Lowerer, op: i64, elem: CType, a: i64, b: i64, c: i64, d: i64) -> i64 {
   let u = lo.u;
-  if let TyHalf(bf) = unqual(elem) {
+  if let TyHalf(bf, _) = unqual(elem) {
     let wide = complex_product(lo, op, TyFloat, extend_half(lo, a, bf), extend_half(lo, b, bf),
                                extend_half(lo, c, bf), extend_half(lo, d, bf));
     return complex_cast(lo, wide, TyComplex(TyFloat), TyComplex(elem));
@@ -4153,15 +4153,15 @@ fn cast_val(lo: Lowerer, v: i64, from_raw: CType, to_raw: CType) -> i64 {
     store_scalar(lo, at, from, v);
     return load_scalar(lo, at, to);
   }
-  if let TyHalf(bf) = from {
-    if let TyHalf(other) = to { if other == bf { return v; } }
+  if let TyHalf(bf, _) = from {
+    if let TyHalf(other, _) = to { if other == bf { return v; } }
     if let TyBool = to { return half_truth(lo, v); }
     if not lo.env.is_x64 and not bf and is_floating(to) and not is_decimal(to) and cir_ty_of(to) == T_F64 {
       return fp_convert(lo, OP_HFEXT, T_F32, T_F64, v, 0);
     }
     return cast_val(lo, extend_half(lo, v, bf), TyFloat, to);
   }
-  if let TyHalf(bf) = to { return truncate_half(lo, v, from, bf); }
+  if let TyHalf(bf, _) = to { return truncate_half(lo, v, from, bf); }
   if is_decimal(from) or is_decimal(to) { return decimal_cast(lo, v, from, to); }
   if is_quad_ty(from) or is_quad_ty(to) { return quad_cast(lo, v, from, to); }
   if is_x87_ty(lo.env, from) or is_x87_ty(lo.env, to) { return x87_cast(lo, v, from, to); }
@@ -5577,7 +5577,7 @@ fn fused_vector(lo: Lowerer, op: i64, left: Term, right: Term, ty: CType) -> i64
 
 fn compare_scalar(lo: Lowerer, op: i64, lv: i64, rv: i64, lt: CType) -> i64 {
   let u = lo.u;
-  if let TyHalf(bf) = unqual(lt) {
+  if let TyHalf(bf, _) = unqual(lt) {
     return compare_scalar(lo, op, extend_half(lo, lv, bf), extend_half(lo, rv, bf), TyFloat);
   }
   if is_decimal(lt) { return decimal_compare(lo, op, lv, rv, lt); }
@@ -5753,7 +5753,7 @@ fn apply_bin_val(lo: Lowerer, op: i64, lv: i64, rv: i64, ty: CType) -> i64 {
     return be::call(u, be::sym_intern(u, name, -1), -1, [lv, rv], [0, 0], [T_V128], false);
   }
   if is_x87_ty(lo.env, ty) { return x87_binary(lo, x87_arith(op), lv, rv); }
-  if let TyHalf(bf) = unqual(ty) {
+  if let TyHalf(bf, _) = unqual(ty) {
     let wide = apply_bin_val(lo, op, extend_half(lo, lv, bf), extend_half(lo, rv, bf), TyFloat);
     return truncate_half(lo, wide, TyFloat, bf);
   }
@@ -6284,7 +6284,7 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType, p
     if ret_slot != -1 and not aggregate_storage(f.ret_ty) {
       let z = if is_x87_ty(lo.env, f.ret_ty) { x87_const(lo, x80_zero(false)) } else {
         match unqual(f.ret_ty) {
-          TyHalf(_) | TyFloat | TyFloat32 | TyDecimal(4) => be::f32const(u, 0.0)
+          TyHalf(_, _) | TyFloat | TyFloat32 | TyDecimal(4) => be::f32const(u, 0.0)
           TyDouble | TyFloat64 | TyFloat32x | TyLDouble | TyFloat64x | TyDecimal(8) => be::f64const(u, 0.0)
           TyVector(_, _) => zero_lanes(lo, f.ret_ty)
           TyFloat128 => vector_zero(lo)
@@ -6919,7 +6919,7 @@ fn atomic_to_bits(lo: Lowerer, v: i64, vty: CType, n: i64) -> i64 {
     return be::load_mem(u, T_I64, atomic_spill(lo, v, vty, n), 0, n, false, false);
   }
   match unqual(vty) {
-    TyHalf(_) | TyFloat | TyFloat32 | TyDouble | TyFloat64 | TyFloat32x | TyLDouble | TyFloat64x | TyDecimal(_) => be::op1(u, OP_BITCAST, T_I64, v, 0, 0)
+    TyHalf(_, _) | TyFloat | TyFloat32 | TyDouble | TyFloat64 | TyFloat32x | TyLDouble | TyFloat64x | TyDecimal(_) => be::op1(u, OP_BITCAST, T_I64, v, 0, 0)
     TyBool => be::integer_nonzero(u, v)
     _ => v
   }
@@ -6934,7 +6934,7 @@ fn atomic_from_bits(lo: Lowerer, bits: i64, vty: CType, n: i64) -> i64 {
     return tmp;
   }
   match unqual(vty) {
-    TyHalf(_) | TyFloat | TyFloat32 | TyDecimal(4) => be::op1(u, OP_BITCAST, T_F32, bits, 0, 0)
+    TyHalf(_, _) | TyFloat | TyFloat32 | TyDecimal(4) => be::op1(u, OP_BITCAST, T_F32, bits, 0, 0)
     TyDouble | TyFloat64 | TyFloat32x | TyLDouble | TyFloat64x | TyDecimal(8) => be::op1(u, OP_BITCAST, T_F64, bits, 0, 0)
     _ => extend_int_val(lo, bits, vty)
   }
@@ -7291,7 +7291,7 @@ fn floating_bits(lo: Lowerer, op: i64, args: List[Expr]) -> i64 {
   let quad = is_quad_ty(t);
   let sign_pos = if ext or is_half(t) { 15 } else if single { 31 } else { 63 };
   let fraction_bits = match t {
-    TyHalf(bf) => if bf { 7 } else { 10 }
+    TyHalf(bf, _) => if bf { 7 } else { 10 }
     _ => if ext { 0 } else if quad { 48 } else if single { 23 } else { 52 }
   };
   let x = lower_expr(lo, args[0]);
@@ -7588,7 +7588,7 @@ fn lower_builtin(lo: Lowerer, op: i64, args: List[Expr], ty: CType) -> i64 {
     let b = lower_expr(lo, args[1]);
     let pred = if op == BI_UNORDERED { F_UNO } else if op == BI_LESSGREATER { F_ONE }
                else if op == BI_ISGREATER { F_OGT } else { F_OGE };
-    if let TyHalf(bf) = unqual(aty) {
+    if let TyHalf(bf, _) = unqual(aty) {
       return fp_compare(lo, T_F32, extend_half(lo, a, bf), extend_half(lo, b, bf), pred);
     }
     if is_x87_ty(lo.env, aty) { return x87_compare(lo, op, a, b); }

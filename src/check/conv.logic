@@ -34,7 +34,7 @@ relation is_decimal(t: CType) -> bool otherwise false {
 }
 
 relation is_floating(t: CType) -> bool otherwise false {
-  yield true when TyHalf(_) = unqual(t);
+  yield true when TyHalf(_, _) = unqual(t);
   yield true when TyFloat = unqual(t);
   yield true when TyDouble = unqual(t);
   yield true when TyLDouble = unqual(t);
@@ -73,6 +73,11 @@ relation is_unsigned_int(t: CType) -> bool otherwise false {
 relation integer_promote(t: CType) -> CType otherwise unqual(t) {
   yield TyInt when int_rank(t) > 0, int_rank(t) < 4;
   yield TyInt when TyEnum(_) = unqual(t);
+}
+
+// The type a lone operand of `+` or `-` is computed in.
+relation unary_promote(t: CType) -> CType otherwise integer_promote(t) {
+  yield TyFloat when TyHalf(_, true) = unqual(t);
 }
 
 // Signed/unsigned partner at the same rank
@@ -129,8 +134,11 @@ relation usual_arith(env: TypeEnv, a: CType, b: CType) -> CType otherwise a {
   yield TyFloat32 when TyFloat32 = unqual(b);
   yield TyFloat when TyFloat = unqual(a);
   yield TyFloat when TyFloat = unqual(b);
-  yield TyHalf(bf) when TyHalf(bf) = unqual(a);
-  yield TyHalf(bf) when TyHalf(bf) = unqual(b);
+  // What is only kept as a half is a float when it is computed with.
+  yield TyFloat when TyHalf(_, true) = unqual(a);
+  yield TyFloat when TyHalf(_, true) = unqual(b);
+  yield TyHalf(bf, false) when TyHalf(bf, _) = unqual(a);
+  yield TyHalf(bf, false) when TyHalf(bf, _) = unqual(b);
   // 2. Integer promotions on both operands, then rank + signedness rules
   yield usual_int(env, integer_promote(a), integer_promote(b)) when true;
 }
@@ -175,7 +183,7 @@ relation types_compat(env: TypeEnv, a: CType, b: CType) -> bool otherwise false 
   yield true when TyULLong = a, TyULLong = b;
   yield true when TyI128 = a, TyI128 = b;
   yield true when TyU128 = a, TyU128 = b;
-  yield true when TyHalf(x) = a, TyHalf(y) = b, x == y;
+  yield true when TyHalf(x, kept) = a, TyHalf(y, stored) = b, x == y, kept == stored;
   yield true when TyFloat = a, TyFloat = b;
   yield true when TyDouble = a, TyDouble = b;
   yield true when TyLDouble = a, TyLDouble = b;
