@@ -1081,7 +1081,7 @@
     (None [] "")))
 
 (defn write-text-file [(path String) (content String)] (-> bool)
-  (match (fs/write-file (malloc-allocator) path (cast (slice u8) content))
+  (match (fs/write-file (malloc-allocator) path content)
     (Ok [_] true)
     (Err [_] false)))
 

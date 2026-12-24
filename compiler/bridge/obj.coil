@@ -64,7 +64,7 @@
 
 (defn write-bytes! [(path String) (b (ptr buf/Buf))] (-> bool)
   (let [sl (buf/as-slice b)]
-    (match (fs/write-file (malloc-allocator) path sl)
+    (match (fs/write-file-bytes (malloc-allocator) path sl)
       (Ok [_] true)
       (Err [_] false))))
 
