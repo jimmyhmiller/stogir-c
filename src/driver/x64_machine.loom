@@ -100,6 +100,40 @@ record X64Allowed {
   fma: bool,
 }
 
+// What a word says something about: "fma" for "no-fma", "arch=" for a processor.
+fn x64_about(word: Text) -> Text {
+  if len(word) > 3 and loom::slice_text(word, 0, 3) == "no-" { return loom::slice_text(word, 3, len(word)); }
+  if len(word) > 5 and loom::slice_text(word, 0, 5) == "arch=" { return "arch="; }
+  word
+}
+
+// The words of `before` and then of `more`, parted by commas. Of those about one thing only the
+// last is kept, for it is the one that counts; so however many pragmas come one after another,
+// there are no more than there are things to say.
+fn x64_said(before: Text, more: Text) -> Text {
+  let words = List[Text]();
+  for text in [before, more] {
+    var start = 0;
+    for i in 0..(len(text) + 1) {
+      if i < len(text) and text[i] != ',' { continue; }
+      var from = start;
+      var to = i;
+      while from < to and text[from] == ' ' { from += 1; }
+      while to > from and text[to - 1] == ' ' { to -= 1; }
+      if from < to { words.push(loom::slice_text(text, from, to)); }
+      start = i + 1;
+    }
+  }
+  var said = "";
+  for i in 0..len(words) {
+    let about = x64_about(words[i]);
+    var again = false;
+    for k in (i + 1)..len(words) { if x64_about(words[k]) == about { again = true; break; } }
+    if not again { said = if said == "" { words[i] } else { "{said},{words[i]}" }; }
+  }
+  said
+}
+
 // The same for one function, of which `said` is what its attribute target("...") and the
 // pragmas before it say, parted by commas: "no-fma", "arch=haswell". They come after the
 // command line's. A processor not known here gets the least that any x86-64 has.

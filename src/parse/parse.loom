@@ -353,7 +353,7 @@ seldom fn refresh(p: Parser) -> Token {
         else if arg == "pop" { p.target_said = if len(p.target_stack) == 0 { "" } else { p.target_stack.pop() }; }
         else {
           let said = loom::slice_text(arg, 1, len(arg));
-          p.target_said = "{p.target_said},{said}";
+          p.target_said = x64::x64_said(p.target_said, said);
         }
         p.pos += 1;
       }
@@ -594,10 +594,23 @@ fn empty_symbol_attrs() -> SymbolAttrs {
   SymbolAttrs { call_error: "", alloc_size: None, access_sizes: List[AccessSize](), function_alignment: 0, entry_nops: -1, entry_before: 0, constructor_priority: -1, destructor_priority: -1, keep_indirect: false, keep_return: false, protect: 0, no_instrument: false, no_cf_check: false, no_coverage: false, regparm: -1, noreturn: false, section: "", target: "", weak: false, used: false, alias: "", ifunc: false, always_inline: false, noinline: false, pure: false }
 }
 
+// The machine that a declaration of function `name` says it is for: what the pragmas say where
+// it starts (`before`), then its own attributes. As GCC has it, one that says anything says all
+// of it anew, and one that says nothing, like a body after its declaration, leaves it as it was.
+fn note_target(p: Parser, name: Text, before: Text, specs: SymbolAttrs, own: SymbolAttrs) {
+  if not p.env.is_x64 or p.env.code_bits != 64 { return; }
+  if before == "" and specs.target == "" and own.target == "" { return; }
+  let said = x64::x64_said(before, "{specs.target},{own.target}");
+  if let Some(prev) = p.symbol_attrs.find(name) { prev.target = said; return; }
+  let fresh = empty_symbol_attrs();
+  fresh.target = said;
+  p.symbol_attrs.put(name, fresh);
+}
+
 fn note_symbol_attrs(p: Parser, name: Text, a: SymbolAttrs) {
   if loom::same?(a, p.no_attrs.symbol) { return; }
   if let Some(shape) = a.alloc_size { p.env.allocation_sizes.put(name, shape); }
-  if a.call_error == "" and a.target == "" and a.function_alignment == 0 and a.entry_nops < 0 and a.section == "" and not a.weak and not a.used and a.alias == "" and not a.always_inline and not a.noinline and not a.pure and not a.noreturn and a.regparm < 0 and not a.keep_indirect and not a.keep_return and a.protect == 0 and not a.no_instrument and not a.no_cf_check and not a.no_coverage and len(a.access_sizes) == 0 and not p.env.allocation_sizes.has?(name) { return; }
+  if a.call_error == "" and a.function_alignment == 0 and a.entry_nops < 0 and a.section == "" and not a.weak and not a.used and a.alias == "" and not a.always_inline and not a.noinline and not a.pure and not a.noreturn and a.regparm < 0 and not a.keep_indirect and not a.keep_return and a.protect == 0 and not a.no_instrument and not a.no_cf_check and not a.no_coverage and len(a.access_sizes) == 0 and not p.env.allocation_sizes.has?(name) { return; }
   let dest = if let Some(prev) = p.symbol_attrs.find(name) { prev } else {
     let fresh = empty_symbol_attrs();
     p.symbol_attrs.put(name, fresh);
@@ -619,7 +632,6 @@ fn note_symbol_attrs(p: Parser, name: Text, a: SymbolAttrs) {
     dest.ifunc = a.ifunc;
   }
   if a.regparm >= 0 { dest.regparm = a.regparm; }
-  if a.target != "" { dest.target = "{dest.target},{a.target}"; }
   dest.keep_indirect = dest.keep_indirect or a.keep_indirect;
   dest.keep_return = dest.keep_return or a.keep_return;
   if a.protect != 0 { dest.protect = a.protect; }
@@ -6466,6 +6478,7 @@ fn parse_local_decl(p: Parser, out: List[Stmt]) {
       }
       note_symbol_attrs(p, sym_nm, ds.symbol);
       note_symbol_attrs(p, sym_nm, attrs.symbol);
+      if is_func_ty(dr.ty) { note_target(p, sym_nm, p.target_said, ds.symbol, attrs.symbol); }
       note_visibility(p, sym_nm, if attrs.visibility != VIS_NONE { attrs.visibility } else { ds.visibility });
       // A visible declaration with linkage contributes its known array
       // bound to the composite type of a block-scope extern (C11 6.2.7).
@@ -7099,6 +7112,7 @@ fn parse_nested(p: Parser, t: Token, ds: DeclSpecs, dr: DeclResult, attrs: AttrI
   }
   note_symbol_attrs(p, f.symbol, ds.symbol);
   note_symbol_attrs(p, f.symbol, attrs.symbol);
+  note_target(p, f.symbol, p.target_said, ds.symbol, attrs.symbol);
   if eat(p, ";") {
     register_func_decl(p, dr.name, f.symbol, dr.ty, true, ds.is_inline, false, false, attrs.returns_twice);
     return;
@@ -7343,16 +7357,13 @@ fn parse_func_def(p: Parser, ds: DeclSpecs, dr: DeclResult, sym_name: Text, retu
   // Count the exit hook as the outermost cleanup while recording
   // label depths. A goto inside the function must not trigger it.
   if instrument { open_vm_scope(p, true); }
-  let target_said = p.target_said; // (as it is where the body starts)
   let outer_was_off = p.fuse_was_off;
   p.fuse_was_off = p.fuse_off;
   let parsed_body = parse_compound_stmt(p);
   if p.fuse_was_off { p.env.unfused.put(sym_name, true); }
   if p.env.is_x64 and p.env.code_bits == 64 {
     let own = match p.symbol_attrs.find(sym_name) { Some(a) => a.target, None => "" };
-    if target_said != "" or own != "" {
-      p.env.x64_own.put(sym_name, x64::x64_function(p.env.x64_cpu, p.env.x64_switches, "{target_said},{own}"));
-    }
+    if own != "" { p.env.x64_own.put(sym_name, x64::x64_function(p.env.x64_cpu, p.env.x64_switches, own)); }
   }
   p.fuse_was_off = p.fuse_was_off or outer_was_off;
   if p.env.is_x64 and p.env.code_bits == 64 {
@@ -7455,6 +7466,7 @@ fn parse_external_decl(p: Parser) {
     return;
   }
   let start = peek(p);
+  let target_said = p.target_said; // (before what follows it is looked at)
   let ds = parse_decl_specs(p);
   if ds.is_constexpr { ds.storage = SC_STATIC; }
   if eat(p, ";") {
@@ -7486,6 +7498,7 @@ fn parse_external_decl(p: Parser) {
       }
       note_symbol_attrs(p, sym_nm, ds.symbol);
       note_symbol_attrs(p, sym_nm, attrs.symbol);
+      if is_func_ty(dr.ty) { note_target(p, sym_nm, target_said, ds.symbol, attrs.symbol); }
       note_visibility(p, sym_nm, if attrs.visibility != VIS_NONE { attrs.visibility } else { ds.visibility });
     }
 

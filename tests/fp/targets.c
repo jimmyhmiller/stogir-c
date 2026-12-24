@@ -19,6 +19,18 @@ T("no-popcnt") population_one(double a, double b, double c) { return a * b + c +
 __attribute__((target("no-fma"))) double declared_two(double, double, double);
 F declared_two BODY
 
+/* Of several attributes, each says something; about one thing, the last. */
+__attribute__((target("fma"))) __attribute__((target("avx2"))) F both_one BODY
+__attribute__((target("avx2"))) __attribute__((target("fma"))) F both_turned_one BODY
+__attribute__((target("no-fma"))) __attribute__((target("fma"))) F off_on_one BODY
+__attribute__((target("fma"))) __attribute__((target("no-fma"))) F on_off_two BODY
+/* A later declaration that says anything says all of it. */
+T("no-fma") replaced_one(double, double, double);
+T("fma") replaced_one BODY
+T("fma") kept_one(double, double, double);
+F kept_one(double, double, double);
+F kept_one BODY
+
 #pragma GCC push_options
 #pragma GCC target("no-fma")
 F pragma_two BODY
@@ -34,6 +46,20 @@ F after_one BODY
 _Pragma("GCC push_options") _Pragma("GCC target(\"no-fma\")")
 F operator_two BODY
 _Pragma("GCC pop_options")
+
+/* A pragma over the declaration alone is of the body too, and an attribute comes after it. */
+#pragma GCC push_options
+#pragma GCC target("no-fma")
+F over_declaration_two(double, double, double);
+F over_other_one(double, double, double);
+T("fma") pragma_attribute_one BODY
+#pragma GCC target("fma")
+F over_asked_one(double, double, double);
+T("no-fma") pragma_refused_two BODY
+#pragma GCC pop_options
+F over_declaration_two BODY
+T("fma") over_other_one BODY
+F over_asked_one BODY
 
 #pragma clang fp contract(off)
 F clang_two BODY
@@ -63,6 +89,9 @@ int main(void) {
 #define ONE(f) if (f(u, u, c) != 0x1p-56) { printf("%s %a\n", #f, f(u, u, c)); bad = 1; }
 #define TWO(f) if (f(u, u, c) != 0) { printf("%s %a\n", #f, f(u, u, c)); bad = 1; }
   ONE(asked_one) ONE(haswell_one) ONE(last_one) ONE(inner_one)
+  ONE(both_one) ONE(both_turned_one) ONE(off_on_one) ONE(replaced_one) ONE(kept_one)
+  ONE(over_other_one) ONE(pragma_attribute_one) ONE(over_asked_one)
+  TWO(on_off_two) TWO(over_declaration_two) TWO(pragma_refused_two)
   TWO(attribute_two) TWO(without_avx_two) TWO(processor_two) TWO(declared_two) TWO(pragma_two) TWO(outer_two)
   TWO(operator_two) TWO(clang_two) TWO(clang_inside_two) TWO(constant_two)
   if (merged_none(u, u, c) != 0x1p-56) bad = 1;
