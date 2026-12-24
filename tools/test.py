@@ -3023,7 +3023,8 @@ def test_fp_contract():
 def test_function_targets():
     """Each function of x86-64 fuses where its own target says it can, and nowhere else."""
     src = os.path.join(TESTS_DIR, "fp", "targets.c")
-    own = {"asked_one", "haswell_one", "last_one", "inner_one", "small_one"}
+    own = {"asked_one", "haswell_one", "last_one", "inner_one", "small_one", "both_one", "both_turned_one", "off_on_one",
+           "replaced_one", "kept_one", "over_other_one", "pragma_attribute_one", "over_asked_one"}
     with tempfile.TemporaryDirectory() as td:
         obj, exe = os.path.join(td, "targets.o"), os.path.join(td, "targets")
         for level in LEVELS:
