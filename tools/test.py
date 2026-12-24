@@ -3041,6 +3041,9 @@ def test_function_targets():
                         found[name] += 1
                 if len(found) < 20 or not own < set(found):
                     return False, f"FAIL {what}: cannot read the functions, {sorted(found)}"
+                for name, asked in (("asks_for_it", 1), ("asks_for_float", 1), ("asks_in_vain", 0)):
+                    if found.pop(name) != (asked if level != "-O0" else 0):
+                        return False, f"FAIL {what}: {name} asks for fma"
                 for name, count in found.items():
                     fuses = name.endswith("_one") and "-ffp-contract=off" not in flags and (bool(flags) or name in own)
                     if count != fuses:

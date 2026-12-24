@@ -6469,6 +6469,13 @@ fn library_operation(lo: Lowerer, callee: Expr, args: List[Expr], ret: CType) ->
         let y = lower_expr(lo, args[1]);
         return Some(fp_math(lo, if stem == "fmin" { OP_FMINNM } else { OP_FMAXNM }, t, x, y));
       }
+      // (The library's is the same, rounded once, where the machine has no instruction for it.)
+      if len(args) == 3 and stem == "fma" and has_fused(lo.env, lo.cur_fn.name) {
+        let x = lower_expr(lo, args[0]);
+        let y = lower_expr(lo, args[1]);
+        let z = lower_expr(lo, args[2]);
+        return Some(be::op3(u, OP_FMA, t, x, y, z, 0, 0));
+      }
       if lo.env.strict_fp { return None; }
       if stem == "pow" {
         let v = kconst::eval_const(lo.env, substitute_args(lo, args[1]));

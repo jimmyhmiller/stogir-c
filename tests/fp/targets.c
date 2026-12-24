@@ -75,6 +75,11 @@ F clang_after_one BODY
 static inline __attribute__((target("fma"))) double small_one(double a, double b, double c) { return a * b + c; }
 T("no-fma") merged_none(double a, double b, double c) { return small_one(a, b, c); }
 
+/* The library's fma is that instruction where there is one, and a call elsewhere. */
+T("fma") asks_for_it(double a, double b, double c) { return __builtin_fma(a, b, c); }
+__attribute__((noinline, target("fma"))) float asks_for_float(float a, float b, float c) { return __builtin_fmaf(a, b, c); }
+T("no-fma") asks_in_vain(double a, double b, double c) { return __builtin_fma(a, b, c); }
+
 /* A product of constants is rounded first, at every level. */
 #define U 0x1.0000001p0
 F constant_two(double a, double b, double c) { return fabs(U) * U + c; }
@@ -95,6 +100,8 @@ int main(void) {
   TWO(attribute_two) TWO(without_avx_two) TWO(processor_two) TWO(declared_two) TWO(pragma_two) TWO(outer_two)
   TWO(operator_two) TWO(clang_two) TWO(clang_inside_two) TWO(constant_two)
   if (merged_none(u, u, c) != 0x1p-56) bad = 1;
+  if (asks_for_it(u, u, c) != 0x1p-56 || asks_in_vain(u, u, c) != 0x1p-56) bad = 1;
+  if (asks_for_float(0x1.002p0f, 0x1.002p0f, -0x1.004p0f) != 0x1p-22f) bad = 1;
 #ifdef FUSED
   ONE(plain_one) ONE(population_one) ONE(reset_one) ONE(after_one) ONE(clang_one) ONE(clang_after_one)
 #else
