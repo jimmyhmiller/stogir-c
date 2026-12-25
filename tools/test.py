@@ -323,9 +323,10 @@ def test_inlining(flags=()):
         separate = {"once", "forward", "set_bit", "lookup"}
         for options, no_inline, kept in (
                 (("-O0",), True, separate),
-                (("-O1",), False, set()),
+                # At -O1 those two stay that are larger than their call.
+                (("-O1",), False, {"once", "lookup"}),
                 (("-O1", "-fno-inline-functions"), False, separate),
-                (("-O1", "-fno-inline-functions-called-once"), False, {"once"}),
+                (("-O1", "-fno-inline-functions-called-once"), False, {"once", "lookup"}),
                 (("-O2",), False, set()),
                 (("-O2", "-fno-inline"), True, separate),
                 (("-O2", "-fno-inline-functions"), False, separate),
