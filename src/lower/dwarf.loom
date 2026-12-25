@@ -11,13 +11,33 @@ record Row {
   line: i64,
 }
 
+record LocEntry {
+  place: i64,
+  from: i64,
+  bytes: i64,
+  start: i64,
+  end: i64,
+  how: i64,
+  where_val: i64,
+  plus: i64,
+}
+
+record CallSite {
+  ret_off: i64,
+  callee: i64,
+}
+
 record Function {
   id: i64,
   def: FuncDef,
   file: i64,
+  size: i64,
   rows: List[Row],
   offsets: List[i64],
   frame: List[Change],
+  locs: List[LocEntry],
+  steps: List[i64],
+  calls: List[CallSite],
 }
 
 // From this place in the code on, what the bytes say of the frame (DWARF's call
@@ -61,12 +81,19 @@ fn file_id(d: Info, path: Text) -> i64 {
 }
 
 fn add_function(d: Info, env: TypeEnv, f: FuncDef, id: i64, rows: List[Row], offsets: List[i64], frame: List[Change]) {
+  add_function_full(d, env, f, id, 0, rows, offsets, frame, List[LocEntry](), List[i64](), List[CallSite]());
+}
+
+fn add_function_full(d: Info, env: TypeEnv, f: FuncDef, id: i64, size: i64, rows: List[Row],
+                     offsets: List[i64], frame: List[Change], locs: List[LocEntry],
+                     steps: List[i64], calls: List[CallSite]) {
   if len(d.files) == 0 { file_id(d, env.debug_source); }
   let file = match env.debug_files.find(f.name) {
     Some(name) if name != "" => file_id(d, name)
     _ => 1
   };
-  d.funcs.push(Function { id: id, def: f, file: file, rows: rows, offsets: offsets, frame: frame });
+  d.funcs.push(Function { id: id, def: f, file: file, size: size, rows: rows,
+                          offsets: offsets, frame: frame, locs: locs, steps: steps, calls: calls });
 }
 
 fn capture(d: Info, env: TypeEnv, u: i64, f: FuncDef, id: i64, slots: List[i64]) {
@@ -76,7 +103,8 @@ fn capture(d: Info, env: TypeEnv, u: i64, f: FuncDef, id: i64, slots: List[i64])
     for slot in slots { offsets.push(be::debug_offset(u, slot)); }
   }
   let start = be::symbol_offset(u, id);
-  let end = start + be::symbol_size(u, id);
+  let size = be::symbol_size(u, id);
+  let end = start + size;
   for i in 0..be::debug_row_count(u) {
     let at = be::debug_row(u, 2 * i);
     let n = be::debug_row(u, 2 * i + 1);
@@ -96,7 +124,49 @@ fn capture(d: Info, env: TypeEnv, u: i64, f: FuncDef, id: i64, slots: List[i64])
     d.labels.put(at, true);
     frame.push(Change { at: at, bytes: bytes });
   }
-  add_function(d, env, f, id, rows, offsets, frame);
+  let locs = List[LocEntry]();
+  let steps = List[i64]();
+  let calls = List[CallSite]();
+  if env.debug_level >= 2 {
+    let nsaid = be::debug_said_count(u);
+    for i in 0..nsaid {
+      let o = 8 * i;
+      let place = be::debug_said(u, o);
+      if place <= 0 or place > len(f.locals) { continue; }
+      locs.push(LocEntry {
+        place: place,
+        from: be::debug_said(u, o + 1),
+        bytes: be::debug_said(u, o + 2),
+        start: be::debug_said(u, o + 3),
+        end: be::debug_said(u, o + 4),
+        how: be::debug_said(u, o + 5),
+        where_val: be::debug_said(u, o + 6),
+        plus: be::debug_said(u, o + 7),
+      });
+    }
+    if len(locs) > 0 {
+      for i in 0..be::debug_said_steps_count(u) {
+        steps.push(be::debug_said_step(u, i));
+      }
+      // Record direct call sites for debuggers evaluating DW_OP_entry_value.
+      for i in 0..be::reloc_count(u) {
+        let sec = be::reloc_info(u, i, 0);
+        if sec != 0 { continue; }
+        let off = be::reloc_info(u, i, 1);
+        if off < start or off >= end { continue; }
+        let rk = be::reloc_info(u, i, 3);
+        let is_call = if env.arm_linux {
+          rk == 0 and (be::section_byte(u, 0, off + 3) & 128) != 0
+        } else {
+          (rk == 7 or rk == 6) and off > start and be::section_byte(u, 0, off - 1) == 232
+        };
+        if is_call {
+          calls.push(CallSite { ret_off: (off - start) + 4, callee: be::reloc_info(u, i, 2) });
+        }
+      }
+    }
+  }
+  add_function_full(d, env, f, id, size, rows, offsets, frame, locs, steps, calls);
 }
 
 // Quote arbitrary paths for .asciz, including names from #line directives.
@@ -205,7 +275,12 @@ fn abbreviations() -> Text {
   loom::add_text(b, ".byte 28,33,0,0,0\n.byte 29,13,0,73,19,56,15,0,0\n");
   loom::add_text(b, ".byte 30,21,0,73,19,0,0\n.byte 31,46,0,3,8,73,19,17,1,18,6,58,15,59,15,64,24,63,12,0,0\n");
   loom::add_text(b, ".byte 32,17,0,3,8,27,8,37,8,19,5,16,23,85,23,0,0\n");
-  loom::add_text(b, ".byte 33,19,0,3,8,11,15,0,0\n.byte 34,23,0,3,8,11,15,0,0\n.byte 35,4,0,3,8,11,15,73,19,0,0\n.byte 0\n");
+  loom::add_text(b, ".byte 33,19,0,3,8,11,15,0,0\n.byte 34,23,0,3,8,11,15,0,0\n.byte 35,4,0,3,8,11,15,73,19,0,0\n");
+  // Location-list parameters/variables (DW_FORM_sec_offset = 23) and call sites (DW_TAG_call_site = 72).
+  loom::add_text(b, ".byte 36,5,0,3,8,73,19,2,23,0,0\n.byte 37,52,0,3,8,73,19,2,23,0,0\n");
+  loom::add_text(b, ".byte 38,72,0,125,1,0,0\n.byte 39,72,0,125,1,127,19,0,0\n");
+  // Subprogram with call sites: carries DW_AT_call_all_calls (122, DW_FORM_flag_present = 25).
+  loom::add_text(b, ".byte 40,46,1,3,8,73,19,17,1,18,6,58,15,59,15,64,24,63,12,122,25,0,0\n.byte 0\n");
   loom::finish_text(b)
 }
 
@@ -354,32 +429,205 @@ fn describe(t: Types, ty: CType) -> Text {
   }
 }
 
-fn subprogram(t: Types, f: Function) -> Text {
+fn reg_loc_expr(is_x64: bool, reg: i64) -> Text {
+  let dreg = be::dwarf_register(is_x64, reg);
+  if dreg >= 0 and dreg < 32 { ".byte {80 + dreg}\n" }
+  else { ".byte 144\n.uleb128 {dreg}\n" }
+}
+
+fn breg_expr(is_x64: bool, reg: i64, off: i64) -> Text {
+  let dreg = be::dwarf_register(is_x64, reg);
+  if dreg >= 0 and dreg < 32 { ".byte {112 + dreg}\n.sleb128 {off}\n" }
+  else { ".byte 146\n.uleb128 {dreg}\n.sleb128 {off}\n" }
+}
+
+fn const_expr(v: i64) -> Text {
+  if v >= 0 and v <= 31 { ".byte {48 + v}\n" }
+  else { ".byte 17\n.sleb128 {v}\n" }
+}
+
+fn steps_expr(si: i64, steps: List[i64]) -> Text {
+  if si <= 0 or si - 1 >= len(steps) { return ""; }
+  let b = loom::text_builder();
+  let cnt = steps[si - 1];
+  for j in 0..cnt {
+    let idx = si + 2 * j;
+    if idx + 1 >= len(steps) { break; }
+    let does = steps[idx];
+    let by = steps[idx + 1];
+    loom::add_text(b, const_expr(by));
+    // rt/retold.coil: 1=PLUS, 2=TIMES, 3=AND, 4=OR, 5=XOR, 6=UP, 7=DOWN, 8=DOWN-SIGNED
+    let op = match does {
+      1 => 34   // DW_OP_plus
+      2 => 30   // DW_OP_mul
+      3 => 26   // DW_OP_and
+      4 => 33   // DW_OP_or
+      5 => 39   // DW_OP_xor
+      6 => 36   // DW_OP_shl
+      7 => 37   // DW_OP_shr
+      8 => 38   // DW_OP_shra
+      _ => 34
+    };
+    loom::add_text(b, ".byte {op}\n");
+  }
+  loom::finish_text(b)
+}
+
+fn entry_reg_expr(is_x64: bool, reg: i64) -> Text {
+  // DW_OP_entry_value (0xa3 = 163), ULEB128 length, DW_OP_regN / DW_OP_regx
+  ".byte 163\n.uleb128 4f-3f\n3:\n{reg_loc_expr(is_x64, reg)}4:\n"
+}
+
+// Render one backend/locate.pass location record (kinds 1..8) as DWARF expression bytes.
+fn loc_expr(env: TypeEnv, e: LocEntry, steps: List[i64]) -> Text {
+  let kind = e.how & 255;
+  let si = e.how >> 8;
+  let b = loom::text_builder();
+  if kind == 1 {
+    // IN-REGISTER
+    if si == 0 and e.plus == 0 {
+      loom::add_text(b, reg_loc_expr(env.is_x64, e.where_val));
+    } else {
+      loom::add_text(b, breg_expr(env.is_x64, e.where_val, 0));
+      if si > 0 { loom::add_text(b, steps_expr(si, steps)); }
+      else if e.plus > 0 { loom::add_text(b, "{const_expr(8 * e.plus)}.byte 37\n"); }
+      loom::add_text(b, ".byte 159\n");
+    }
+  } else if kind == 2 {
+    // IN-FRAME
+    loom::add_text(b, ".byte 145\n.sleb128 {e.where_val}\n");
+    if si > 0 {
+      loom::add_text(b, ".byte 6\n{steps_expr(si, steps)}.byte 159\n");
+    }
+  } else if kind == 3 {
+    // KNOWN
+    loom::add_text(b, "{const_expr(e.where_val)}.byte 159\n");
+  } else if kind == 4 {
+    // FRAME-ADDRESS
+    loom::add_text(b, ".byte 145\n.sleb128 {e.where_val}\n");
+    if si > 0 { loom::add_text(b, steps_expr(si, steps)); }
+    loom::add_text(b, ".byte 159\n");
+  } else if kind == 5 {
+    // AT-REGISTER
+    if si == 0 {
+      loom::add_text(b, breg_expr(env.is_x64, e.where_val, e.plus));
+    } else {
+      loom::add_text(b, "{breg_expr(env.is_x64, e.where_val, 0)}{steps_expr(si, steps)}");
+    }
+  } else if kind == 6 {
+    // AT-FRAME
+    loom::add_text(b, ".byte 145\n.sleb128 {e.where_val}\n.byte 6\n");
+    if si > 0 { loom::add_text(b, steps_expr(si, steps)); }
+    else if e.plus > 0 { loom::add_text(b, ".byte 35\n.uleb128 {e.plus}\n"); }
+    else if e.plus < 0 { loom::add_text(b, "{const_expr(e.plus)}.byte 34\n"); }
+  } else if kind == 7 {
+    // ENTRY-REGISTER (DW_OP_entry_value)
+    loom::add_text(b, entry_reg_expr(env.is_x64, e.where_val));
+    if si > 0 { loom::add_text(b, steps_expr(si, steps)); }
+    else if e.plus > 0 { loom::add_text(b, "{const_expr(8 * e.plus)}.byte 37\n"); }
+    loom::add_text(b, ".byte 159\n");
+  } else if kind == 8 {
+    // AT-ENTRY-REGISTER (memory at `plus` past entry register)
+    loom::add_text(b, entry_reg_expr(env.is_x64, e.where_val));
+    if si > 0 { loom::add_text(b, steps_expr(si, steps)); }
+    else if e.plus > 0 { loom::add_text(b, ".byte 35\n.uleb128 {e.plus}\n"); }
+    else if e.plus < 0 { loom::add_text(b, "{const_expr(e.plus)}.byte 34\n"); }
+  }
+  loom::finish_text(b)
+}
+
+fn local_entries(f: Function, id: i64) -> List[LocEntry] {
+  let out = List[LocEntry]();
+  let want = id + 1;
+  for e in f.locs {
+    if e.place == want and e.from == 0 and e.end > e.start {
+      let kind = e.how & 255;
+      if kind >= 1 and kind <= 8 { out.push(e); }
+    }
+  }
+  out
+}
+
+fn full_function_entry?(f: Function, entries: List[LocEntry]) -> bool {
+  len(entries) == 1 and entries[0].start == 0 and f.size > 0 and entries[0].end >= f.size - 1
+}
+
+fn loc_lists(d: Info, env: TypeEnv) -> Text {
+  let b = loom::text_builder();
+  var started = false;
+  for f in d.funcs {
+    if len(f.locs) == 0 { continue; }
+    for lv in f.def.locals {
+      if lv.name == "" or lv.id < 0 or lv.id >= len(f.offsets) { continue; }
+      let offset = if lv.is_vla { 0 } else { f.offsets[lv.id] };
+      if offset != 0 { continue; }
+      let entries = local_entries(f, lv.id);
+      if len(entries) == 0 or full_function_entry?(f, entries) { continue; }
+      if not started {
+        loom::add_text(b, ".section .debug_loc,\"\",@progbits\n.Lsc_loc:\n");
+        started = true;
+      }
+      loom::add_text(b, ".Lsc_loc_{f.id}_{lv.id}:\n{address(env)} -1,.Lstogir_start{f.id}\n");
+      for e in entries {
+        let end_expr = if e.end >= f.size { ".Lstogir_end{f.id}-.Lstogir_start{f.id}" } else { "{e.end}" };
+        let expr = loc_expr(env, e, f.steps);
+        loom::add_text(b, "{address(env)} {e.start},{end_expr}\n.short 2f-1f\n1:\n{expr}2:\n");
+      }
+      loom::add_text(b, "{address(env)} 0,0\n");
+    }
+  }
+  loom::finish_text(b)
+}
+
+fn subprogram(t: Types, f: Function, defined_funcs: Map[i64, bool]) -> Text {
   let b = loom::text_builder();
   let name = f.def.name;
   // DW_OP_reg5 (ebp), DW_OP_reg6 (rbp) or DW_OP_reg29 (x29).
   let frame = if t.env.code_bits == 32 { 85 } else if t.env.is_x64 { 86 } else { 109 };
   let external = if f.def.is_static { 0 } else { 1 };
-  var children = false;
-  for lv in f.def.locals {
-    if lv.name != "" and lv.id >= 0 and lv.id < len(f.offsets) { children = true; break; }
+  var children = len(f.calls) > 0;
+  if not children {
+    for lv in f.def.locals {
+      if lv.name != "" and lv.id >= 0 and lv.id < len(f.offsets) { children = true; break; }
+    }
   }
-  let sub_code = if children { 2 } else { 31 };
-  loom::add_text(b, ".byte {sub_code}\n{asciz(name)}{type_ref(t, f.def.ret_ty)}{address(t.env)} .Lstogir_start{f.id}\n.long .Lstogir_end{f.id}-.Lstogir_start{f.id}\n");
+  let sub_code = if len(f.calls) > 0 { 40 } else if children { 2 } else { 31 };
+  loom::add_text(b, ".Lsc_fn{f.id}:\n.byte {sub_code}\n{asciz(name)}{type_ref(t, f.def.ret_ty)}{address(t.env)} .Lstogir_start{f.id}\n.long .Lstogir_end{f.id}-.Lstogir_start{f.id}\n");
   loom::add_text(b, ".uleb128 {f.file}\n.uleb128 {line(f.def.body)}\n.byte 1,{frame},{external}\n");
   for lv in f.def.locals {
     if lv.name == "" or lv.id < 0 or lv.id >= len(f.offsets) { continue; }
     let offset = if lv.is_vla { 0 } else { f.offsets[lv.id] };
-    let code = if lv.is_param { 3 } else { 5 };
-    let missing = if offset == 0 { 1 } else { 0 };
-    loom::add_text(b, ".byte {code + missing}\n{asciz(lv.name)}{type_ref(t, lv.ty)}");
     if offset >> 56 == 1 {
       // Kept in a register in all of the function (the backend's compile-debug!):
       // DW_OP_regx, by the number DWARF has for it.
+      let code = if lv.is_param { 3 } else { 5 };
+      loom::add_text(b, ".byte {code}\n{asciz(lv.name)}{type_ref(t, lv.ty)}");
       loom::add_text(b, ".uleb128 2f-1f\n1:\n.byte 144\n.uleb128 {be::dwarf_register(t.env.is_x64, offset & 255)}\n2:\n");
     } else if offset != 0 {
       // DW_OP_fbreg takes a signed LEB128. Compute its size from the labels.
+      let code = if lv.is_param { 3 } else { 5 };
+      loom::add_text(b, ".byte {code}\n{asciz(lv.name)}{type_ref(t, lv.ty)}");
       loom::add_text(b, ".uleb128 2f-1f\n1:\n.byte 145\n.sleb128 {offset}\n2:\n");
+    } else {
+      let entries = local_entries(f, lv.id);
+      if len(entries) == 0 {
+        let code = if lv.is_param { 4 } else { 6 };
+        loom::add_text(b, ".byte {code}\n{asciz(lv.name)}{type_ref(t, lv.ty)}");
+      } else if full_function_entry?(f, entries) {
+        let code = if lv.is_param { 3 } else { 5 };
+        let expr = loc_expr(t.env, entries[0], f.steps);
+        loom::add_text(b, ".byte {code}\n{asciz(lv.name)}{type_ref(t, lv.ty)}.uleb128 2f-1f\n1:\n{expr}2:\n");
+      } else {
+        let code = if lv.is_param { 36 } else { 37 };
+        loom::add_text(b, ".byte {code}\n{asciz(lv.name)}{type_ref(t, lv.ty)}.long .Lsc_loc_{f.id}_{lv.id}-.Lsc_loc\n");
+      }
+    }
+  }
+  for cs in f.calls {
+    if defined_funcs.has?(cs.callee) {
+      loom::add_text(b, ".byte 39\n{address(t.env)} .Lstogir_start{f.id}+{cs.ret_off}\n.long .Lsc_fn{cs.callee}-.Lsc_cu\n");
+    } else {
+      loom::add_text(b, ".byte 38\n{address(t.env)} .Lstogir_start{f.id}+{cs.ret_off}\n");
     }
   }
   if children { loom::add_text(b, ".byte 0\n"); }
@@ -392,6 +640,7 @@ fn render(d: Info, tu: TransUnit, u: i64) -> Text {
   let t = Types { env: env, ids: Map[Text, i64](), pending: List[CType](), by_handle: Map[i64, i64]() };
   loom::add_text(b, lines(d, env));
   loom::add_text(b, frames(d, env, u));
+  loom::add_text(b, loc_lists(d, env));
   loom::add_text(b, abbreviations());
   loom::add_text(b, ".section .debug_ranges,\"\",@progbits\n.Lsc_ranges:\n");
   for f in d.funcs { loom::add_text(b, "{address(env)} .Lstogir_start{f.id},.Lstogir_end{f.id}\n"); }
@@ -420,7 +669,9 @@ fn render(d: Info, tu: TransUnit, u: i64) -> Text {
       let spelling = loom::handle(alias.spelling);
       if spelling != loom::handle(alias.target) { t.by_handle.put(spelling, -1 - which); }
     }
-    for f in d.funcs { loom::add_text(b, subprogram(t, f)); }
+    let defined_funcs = Map[i64, bool]();
+    for f in d.funcs { defined_funcs.put(f.id, true); }
+    for f in d.funcs { loom::add_text(b, subprogram(t, f, defined_funcs)); }
     let defined = Map[Text, bool]();
     for i in 0..be::symbol_count(u) {
       if be::symbol_section(u, i) > 0 { defined.put(be::symbol_name(u, i), true); }

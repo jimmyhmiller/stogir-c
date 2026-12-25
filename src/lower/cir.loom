@@ -1304,11 +1304,24 @@ fn return_one(lo: Lowerer, v: i64) {
 }
 fn return_many(lo: Lowerer, vs: List[i64]) { check_guard(lo); be::ret_many(lo.u, vs); }
 
-// A parameter on arrival. Keep the store available to a debugger. Other
-// frame objects remain eligible for promotion at -O1 and above.
+// A parameter on arrival. Keep the store available to a debugger when
+// the parameter is modified or address-taken (or at -O1); at -O2+ for
+// read-only / dead parameters, let backend/locate.pass track the value
+// (including DW_OP_entry_value for dead register parameters).
 fn store_home(lo: Lowerer, slot: i64, v: i64, off: i64, bytes: i64) {
   let at = be::store_mem(lo.u, slot, v, off, bytes, false);
   if lo.env.debug_level >= 2 and lo.opt > 0 { be::show_store(lo.u, at); }
+}
+
+fn store_param(lo: Lowerer, pv: LocalVar, slot: i64, raw: i64, stored: i64, off: i64, bytes: i64, raw_bytes: i64) {
+  let at = be::store_mem(lo.u, slot, stored, off, bytes, false);
+  if lo.env.debug_level >= 2 and lo.opt > 0 {
+    if lo.opt < 2 or lo.written[pv.id] or lo.taken[pv.id] or pv.name == "" {
+      be::show_store(lo.u, at);
+    } else if off == 0 {
+      be::say_local(lo.u, pv.id + 1, 1, raw, raw_bytes);
+    }
+  }
 }
 
 fn compile_func(lo: Lowerer, f: FuncDef) {
@@ -1473,17 +1486,18 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
           be::sole_argument(u, fsym, v);
         }
         if lo.local_integer[pv.id] == T_I64 {
-          store_home(lo, slot, extend_int_val(lo, v, pv.ty), 0, 8);
+          store_param(lo, pv, slot, v, extend_int_val(lo, v, pv.ty), 0, 8, bytes);
         } else if lo.local_integer[pv.id] != T_VOID {
           define_integer(lo, pv.id, v);
         } else {
-          store_home(lo, slot, v, 0, bytes);
+          store_param(lo, pv, slot, v, v, 0, bytes, bytes);
         }
       }
       AbiFloat(bytes) => {
         let cty = if bytes == 16 { T_V128 } else if bytes <= 4 { T_F32 } else { T_F64 };
         let v = be::arg(u, cty, false, float_size(bytes));
-        store_home(lo, slot, if bytes == 2 { be::op1(u, OP_BITCAST, T_I64, v, 0, 0) } else { v }, 0, bytes);
+        let stored = if bytes == 2 { be::op1(u, OP_BITCAST, T_I64, v, 0, 0) } else { v };
+        store_param(lo, pv, slot, v, stored, 0, bytes, bytes);
       }
       AbiWide => {
         let v = be::arg(u, T_I128, false, 0);
@@ -1559,6 +1573,9 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
           // else leads there unless the function gives that address away.
           let ptr_v = be::arg(u, T_I64, false, 0);
           if f.apply_id < 0 { be::sole_argument(u, fsym, ptr_v); }
+          if lo.env.debug_level >= 2 and lo.opt >= 2 and not lo.written[pv.id] and not taken[pv.id] and pv.name != "" {
+            be::say_local(u, pv.id + 1, 2, ptr_v, sz);
+          }
           be::op2(u, OP_MEMCPY, T_VOID, slot, ptr_v, sz, 0);
         }
       }
@@ -1602,6 +1619,20 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
     } else {
       let lv = f.locals[id];
       lo.local_slots[id] = large_local(lo, type_size(lo.env, lv.ty), lv.align);
+    }
+  }
+
+  // Track promoted scalar locals at -O2 -g so locate.pass can recover
+  // register values, constants, and expressions derived from entry params.
+  if lo.env.debug_level >= 2 and lo.opt >= 2 {
+    for lv in f.locals {
+      if lv.is_param or lv.is_vla or lv.name == "" or lv.id == f.apply_id { continue; }
+      let slot = lo.local_slots[lv.id];
+      if slot < 0 { continue; }
+      let sz = type_size(lo.env, lv.ty);
+      if sz > 0 and sz <= 8 and lo.local_integer[lv.id] == T_I64 or (lo.local_integer[lv.id] == T_VOID and sz > 0 and sz <= 8 and is_scalar(lv.ty)) {
+        be::say_local(u, lv.id + 1, 2, slot, sz);
+      }
     }
   }
 

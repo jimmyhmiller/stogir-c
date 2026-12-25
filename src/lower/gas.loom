@@ -483,9 +483,10 @@ fn render(u: i64, tu: TransUnit, a: Assembly) -> Text {
         if let Some(fragment) = a.fragments.find(sym) {
           loom::add_text(b, "{fragment}\n");
           at += if tu.env.arm_linux { 4 } else { 5 };
-        } else if tu.env.arm_linux and (rk <= 4 or rk == 10) {
+        } else if tu.env.arm_linux and (rk <= 4 or rk == 10 or (rk >= 27 and rk <= 30)) {
           let dest = if rk == 10 { ".Lstogir_b{start + add}" } else { "{target}{plus_offset(add)}" };
-          loom::add_text(b, "{arm_instruction(u, at, rk, dest)}\n");
+          let ark = if rk >= 27 and rk <= 30 { 2 } else { rk };
+          loom::add_text(b, "{arm_instruction(u, at, ark, dest)}\n");
           at += 4;
         } else if rk == 10 {
           loom::add_text(b, ".long .Lstogir_b{start + add} - . - 4\n");
