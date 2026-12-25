@@ -22,6 +22,7 @@
 (import "native.cir-ops" :as cop)
 (import "native.asm" :as asm)
 (import "native-backend.cir" :as nb)
+(import "native-backend.folded" :as folded)
 (import "native-backend.rt.policy" :as policy)
 (import "native-backend.policy-read" :as rules)
 (import "native-backend.policy-apply" :as app)
@@ -755,15 +756,15 @@
 (defn use-var [(h i64) (var-id i64)] (-> i64)
   (cast i64 (cir/use-var! (.func (get-unit h)) (cast u32 var-id))))
 
-;; Generic CIR instructions
+;; Generic CIR instructions. One on integers that are numbers is the number it gives, at -O0 too.
 (defn op0 [(h i64) (op i64) (ty i64) (imm i64) (imm2 i64)] (-> i64)
   (cast i64 (cir/op0! (.func (get-unit h)) op ty imm imm2)))
 
 (defn op1 [(h i64) (op i64) (ty i64) (a i64) (imm i64) (imm2 i64)] (-> i64)
-  (cast i64 (cir/op1! (.func (get-unit h)) op ty (cast u32 a) imm imm2)))
+  (cast i64 (folded/op1! (.func (get-unit h)) op ty (cast u32 a) imm imm2)))
 
 (defn op2 [(h i64) (op i64) (ty i64) (a i64) (b i64) (imm i64) (imm2 i64)] (-> i64)
-  (cast i64 (cir/op2! (.func (get-unit h)) op ty (cast u32 a) (cast u32 b) imm imm2)))
+  (cast i64 (folded/op2! (.func (get-unit h)) op ty (cast u32 a) (cast u32 b) imm imm2)))
 
 (defn bit-mask? [(x (ptr cir/Value))] (-> bool)
   (and (= (cast i64 (.op x)) cop/OP-CONST) (= (.imm2 x) 0)
