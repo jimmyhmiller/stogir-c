@@ -918,10 +918,11 @@
   0)
 
 ;; Object emission & linking
-(defn emit-object [(h i64) (path String)] (-> bool)
+;; `functions` and `data`: with a section each, where the object is ELF. A linker for Mach-O divides them itself.
+(defn emit-object [(h i64) (path String) (functions bool) (data bool)] (-> bool)
   (let [u (get-unit h)]
     (if (or (.x64 u) (.arm-linux u))
-        (obj/emit-elf! (.ta u) (field u vis) (field u commons) path (.arm-linux u))
+        (obj/emit-elf! (.ta u) (field u vis) (field u commons) path (.arm-linux u) functions data)
         (obj/emit-macho! (.ta u) (field u vis) (field u commons) path))))
 
 (defn run-linker [(args (loom/List String))] (-> i64)

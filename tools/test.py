@@ -1479,6 +1479,12 @@ def test_own_sections():
                 both = flags[:2] == ["-ffunction-sections", "-fdata-sections"] and len(flags) < 4
                 if both and left & {"unused", "only_unused", "dropped_data", "dropped_empty"}:
                     return False, f"FAIL sections {opt} {flags}: kept {sorted(left)}"
+    # A second writer, of assembly: what it says a variable is at a multiple of is what its address was used as.
+    code = "static struct S { char c[16]; } s; long f(void) { long x; __builtin_memcpy(&x, &s, 8); return x; } void g(int i) { s.c[i] = i; }\n"
+    for target in ([], ["--target=aarch64-linux-gnu"]):
+        c = run_cmd([STOGIR_CC, *target, "-O2", "-S", "-x", "c", "-", "-o", "-"], input=code)
+        if c.returncode or not re.search(r"\.balign 16\n(?:\.type s,.*\n)?s:", c.stdout):
+            return False, f"FAIL sections: s is not at a multiple of 16 for {target}\n{c.stdout}{c.stderr}"
     return True, "PASS sections of their own for functions and variables, dropped if unused"
 
 

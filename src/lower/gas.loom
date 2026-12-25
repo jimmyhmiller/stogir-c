@@ -9,6 +9,7 @@ use stogir_c.backend as be;
 record Assembly {
   debug: dwarf::Info,
   fragments: Map[i64, Text],
+  aligns: Map[Text, i64],     // what each variable was put at a multiple of
   literals: Map[Text, i64],
   diagnostics: Map[i64, Text],
   refs: List[Text],
@@ -21,7 +22,7 @@ record Assembly {
 }
 
 fn new_assembly() -> Assembly {
-  Assembly { debug: dwarf::new_info(), literals: Map[Text, i64](), diagnostics: Map[i64, Text](), refs: List[Text](), fragments: Map[i64, Text](), literal_count: 0, count: 0, statements: 0, tls: false, failed: false }
+  Assembly { debug: dwarf::new_info(), literals: Map[Text, i64](), diagnostics: Map[i64, Text](), refs: List[Text](), fragments: Map[i64, Text](), aligns: Map[Text, i64](), literal_count: 0, count: 0, statements: 0, tls: false, failed: false }
 }
 
 // Repeated lowering of the same string literal, including the copies of
@@ -192,7 +193,6 @@ fn section_for(env: TypeEnv, base: Text, name: Text, code: bool) -> Text {
 }
 
 fn needs_assembler(u: i64, tu: TransUnit, a: Assembly) -> bool {
-  if (tu.env.is_x64 or tu.env.arm_linux) and (tu.env.function_sections or tu.env.data_sections) { return true; }
   if a.tls or ((tu.env.is_x64 or tu.env.arm_linux) and tu.env.function_alignment > 1) { return true; }
   if tu.env.cf_protection != 0 or tu.env.entry_nops > 0 or tu.env.branch_thunk != 0 or tu.env.return_thunk or tu.env.profiling != 0 { return true; }
   if tu.env.code_bits < 64 or len(tu.file_asm) != 0 or has_fragment?(u, a) { return true; }
@@ -349,7 +349,8 @@ fn render(u: i64, tu: TransUnit, a: Assembly) -> Text {
   let readonly = Map[Text, bool]();
   let tls = Map[Text, bool]();
   for g in tu.globals {
-    aligns.put(g.sym_name, g.align);
+    // As the backend was told: it may use an address by its low bits.
+    aligns.put(g.sym_name, match a.aligns.find(g.sym_name) { Some(n) => n, None => g.align });
     if g.is_const_sec { readonly.put(g.sym_name, true); }
     if g.is_tls and elf_tls(tu.env) { tls.put(g.sym_name, true); }
   }
@@ -545,7 +546,7 @@ fn render(u: i64, tu: TransUnit, a: Assembly) -> Text {
 
 fn emit(u: i64, tu: TransUnit, a: Assembly, path: Text, text_only: bool) -> bool {
   if a.failed { return false; }
-  if not text_only and tu.env.debug_level == 0 and not needs_assembler(u, tu, a) { return be::emit_object(u, path); }
+  if not text_only and tu.env.debug_level == 0 and not needs_assembler(u, tu, a) { return be::emit_object(u, path, tu.env.function_sections, tu.env.data_sections); }
   if not tu.env.is_x64 and not tu.env.arm_linux {
     be::write_stderr("stogir-cc: GNU assembly output requires x86-64");
     return false;

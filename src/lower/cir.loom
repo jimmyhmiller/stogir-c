@@ -847,6 +847,7 @@ fn emit_global(lo: Lowerer, g: GlobalVar) {
     if end_off > sz { sz = end_off; }
   }
   let al = placed_align(lo, g);
+  lo.assembly.aligns.put(g.sym_name, al);
 
   if g.is_tls and gas::elf_tls(lo.env) { lo.assembly.tls = true; }
   else if g.is_tls {
