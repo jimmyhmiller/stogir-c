@@ -9,7 +9,7 @@ static int counter = 5;
 int *const to_number = &numbers[1];
 _Thread_local int each = 7;
 _Thread_local int each_empty;
-__attribute__((section("placed"))) int placed(int x) { return x + 1; }
+__attribute__((section("elsewhere"))) int placed(int x) { return x + 1; }
 
 int dropped_data[100] = {1};
 int dropped_empty[100];
