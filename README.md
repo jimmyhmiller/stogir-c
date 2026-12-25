@@ -90,10 +90,10 @@ really is (`out/bin/stogir-cc`, symlinks followed), so it can be run from
 `PATH`; without them it stops with an error.
 
 On 64-bit targets the backend gets the whole translation unit and
-inlines in it once it has simplified each function. `-O1` inlines only
-functions declared `inline`. `-Os`, `-O2` and `-O3` inline
-functions of up to 5, 25 and 60 of its instructions, as counted for the
-call; `-Oz` inlines none for its size alone. The front end still expands what the backend cannot:
+inlines in it once it has simplified each function. `-O1`, `-Os`, `-O2` and `-O3`
+inline functions of up to 1, 5, 25 and 60 of its instructions, as counted
+for the call; `-Oz` inlines none for its size alone. A `static` function with
+one call may have 2000, at `-O1` 100. The front end still expands what the backend cannot:
 `always_inline` calls, argument packs, and functions whose meaning can
 depend on the call, through an asm operand, `__builtin_constant_p`,
 `__builtin_object_size` or a call with the GNU `error` attribute. A

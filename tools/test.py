@@ -320,17 +320,17 @@ def test_inlining(flags=()):
     with tempfile.TemporaryDirectory() as td:
         binary = os.path.join(td, "inline")
         obj = binary + ".o"
-        separate = {"once", "forward", "set_bit", "lookup"}
+        separate = {"once", "middle", "forward", "set_bit", "lookup"}
         for options, no_inline, kept in (
                 (("-O0",), True, separate),
-                # At -O1 those two stay that are larger than their call.
+                # At -O1 these stay calls: one is too large even for its only caller, one has several.
                 (("-O1",), False, {"once", "lookup"}),
                 (("-O1", "-fno-inline-functions"), False, separate),
-                (("-O1", "-fno-inline-functions-called-once"), False, {"once", "lookup"}),
+                (("-O1", "-fno-inline-functions-called-once"), False, {"once", "middle", "lookup"}),
                 (("-O2",), False, set()),
                 (("-O2", "-fno-inline"), True, separate),
                 (("-O2", "-fno-inline-functions"), False, separate),
-                (("-O2", "-fno-inline-functions-called-once"), False, {"once"}),
+                (("-O2", "-fno-inline-functions-called-once"), False, {"once", "middle"}),
                 (("-O2", "-fno-inline", "-finline-functions"), True, separate),
                 (("-O2", "-fno-inline", "-finline"), False, set()),
                 (("-O2", "-fno-inline-functions-called-once", "-finline-functions-called-once"),

@@ -14,6 +14,7 @@ long original_accumulate(long);
 unsigned run(unsigned);
 unsigned force_call(unsigned);
 unsigned once_call(unsigned);
+unsigned middle_call(unsigned);
 unsigned many_calls(unsigned);
 unsigned lookup_calls(unsigned);
 unsigned taken_call(unsigned);
@@ -35,6 +36,7 @@ int main(void) {
     if (force_call(x) != LONG(x)) return 2;
     unsigned first = LONG(x);
     if (once_call(x) != LONG(first)) return 3;
+    if (middle_call(x) != SIXTEEN(FOUR(FOUR(x)))) return 14;
     if (taken_call(x) != saved(x)) return 4;
     if (shared_calls(x) != LONG(first)) return 5;
     if (alias_call(x) != other_name(x) || other_name(x) != first) return 6;
@@ -61,6 +63,9 @@ int main(void) {
 static unsigned pinned(unsigned) __attribute__((__noinline__));
 static unsigned pinned(unsigned x) { return STEP(x); }
 static __attribute__((noinline)) unsigned fixed(void) { return 13; }
+// Larger than its call, and called from this one place.
+static unsigned middle(unsigned x) { return SIXTEEN(FOUR(FOUR(x))); }
+unsigned middle_call(unsigned x) { return middle(x); }
 __attribute__((weak, always_inline)) unsigned optional(unsigned x) { return x; }
 unsigned run(unsigned x) { return optional(x) + pinned(x) + fixed(); }
 
