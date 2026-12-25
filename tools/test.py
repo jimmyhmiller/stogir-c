@@ -1439,6 +1439,49 @@ def test_visibility():
     return True, "PASS visibility (-fvisibility=hidden, attributes, #pragma GCC visibility; same exports as Clang)"
 
 
+def test_own_sections():
+    """-ffunction-sections and -fdata-sections name the sections of functions and variables as Clang does, and a
+    link with --gc-sections drops those that nothing uses. Without them the usual sections stay whole."""
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        return None, "SKIP sections of their own (requires Linux x86-64)"
+    src = os.path.join(TESTS_DIR, "gnu", "own-sections.c")
+    names = {"numbers", "fixed", "empty", "to_number", "each", "each_empty", "dropped_data", "dropped_empty",
+             "only_unused", "unused", "table", "main"}
+    def sections(obj):
+        found = set()
+        for line in run_cmd(["readelf", "-SW", obj]).stdout.splitlines():
+            m = re.match(r"\s*\[\s*\d+\]\s+(\S+)\s+(PROGBITS|NOBITS)\s+\S+\s+\S+\s+\S+\s+\S+\s+([A-Z]*)\s", line)
+            # Where a compiler has the table of a switch (Clang's .rodata.table) is its own affair.
+            if m and m[1].rsplit(".", 1)[-1] in names and not (m[1].startswith(".rodata") and m[1].endswith(".table")):
+                found.add(m.groups())
+        return found
+    with tempfile.TemporaryDirectory() as td:
+        obj, exe = os.path.join(td, "own.o"), os.path.join(td, "own")
+        for opt in LEVELS:
+            for flags in ([], ["-ffunction-sections"], ["-fdata-sections"], ["-ffunction-sections", "-fdata-sections"],
+                          ["-ffunction-sections", "-fdata-sections", "-g"],
+                          ["-ffunction-sections", "-fdata-sections", "-fno-function-sections", "-fno-data-sections"]):
+                got = []
+                for cc in (CLANG, STOGIR_CC):
+                    c = run_cmd([cc, opt, "-fPIC", *flags, "-c", src, "-o", obj])
+                    if c.returncode:
+                        return False, f"FAIL sections {opt} {flags}: {cc}\n{c.stderr}"
+                    got.append(sections(obj))
+                if got[0] != got[1]:
+                    return False, f"FAIL sections {opt} {flags}: only Clang {sorted(got[0] - got[1])}, only ours {sorted(got[1] - got[0])}"
+                c = run_cmd([CLANG, "-Wl,--gc-sections", obj, "-o", exe])
+                if c.returncode:
+                    return False, f"FAIL sections {opt} {flags}: link\n{c.stderr}"
+                r = run_cmd([exe])
+                if r.returncode or r.stdout != "3 20 2 6 7 6 -1 ok\n":
+                    return False, f"FAIL sections {opt} {flags}: {r.stdout}{r.stderr}"
+                left = {line.split()[-1] for line in run_cmd(["nm", exe]).stdout.splitlines()}
+                both = flags[:2] == ["-ffunction-sections", "-fdata-sections"] and len(flags) < 4
+                if both and left & {"unused", "only_unused", "dropped_data", "dropped_empty"}:
+                    return False, f"FAIL sections {opt} {flags}: kept {sorted(left)}"
+    return True, "PASS sections of their own for functions and variables, dropped if unused"
+
+
 def test_private_addresses():
     """A deferred static body still has a local address in a shared object."""
     if sys.platform != "linux" or platform.machine() != "x86_64":
@@ -3248,7 +3291,7 @@ def main():
             test_macro_dumps, test_header_macros, test_physical_lines,
             test_large_macros, test_translation_limits,
             test_source_locations, test_asm_preprocessor, test_assembly, test_arm_bit_branches, test_temporary_files,
-            test_link_order, test_visibility, test_inline_attributes, test_private_addresses,
+            test_link_order, test_visibility, test_own_sections, test_inline_attributes, test_private_addresses,
             test_x64_elf_cross, test_ifunc, test_elf_tls, test_segments, test_qualified_members, test_inlining, test_opt_levels, test_float_macros, test_loop_flags, test_rules,
             test_gnu_functions, test_i386, test_i386_hosted,
             test_sse, test_object_limits, test_zero_storage, test_flexible_sizes, test_unsigned_streams,

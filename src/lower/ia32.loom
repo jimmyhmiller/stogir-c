@@ -5182,7 +5182,7 @@ fn compile(tu: TransUnit, state: gas::Assembly, u: i64, defs: Map[Text, FuncDef]
   // Unlike a native code section the function text is emitted by gas.
   // Keep its binding and visibility directives even without any callers.
   state.refs.push(name);
-  var sec = ".text";
+  var sec = gas::section_for(tu.env, ".text", name, true);
   if let Some(a) = tu.symbol_attrs.find(name) { if a.section != "" { sec = a.section; } }
   loom::add_text(b, ".section {sec},\"ax\",@progbits\n");
   if tu.env.code_bits == 16 { loom::add_text(b, ".code16gcc\n"); }

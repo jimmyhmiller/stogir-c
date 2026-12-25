@@ -154,6 +154,9 @@ record TypeEnv {
   fixed_registers: i64,  // physical registers reserved throughout the translation unit
   branch_thunk: i64,
   no_jump_tables: bool,
+  // A section for each function, or each variable, so that a linker can drop one that nothing uses.
+  function_sections: bool,
+  data_sections: bool,
   no_sibling_calls: bool,
   return_thunk: bool,
   function_alignment: i64,
@@ -286,6 +289,8 @@ fn new_type_env(is_x64: bool, char_signed: bool) -> TypeEnv {
     fixed_registers: 0,
     branch_thunk: 0,
     no_jump_tables: false,
+    function_sections: false,
+    data_sections: false,
     no_sibling_calls: false,
     return_thunk: false,
     function_alignment: 0,

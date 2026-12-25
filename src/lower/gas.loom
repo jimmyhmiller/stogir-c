@@ -186,7 +186,13 @@ fn has_fragment?(u: i64, a: Assembly) -> bool {
   false
 }
 
+// The section of a definition that names none itself: `base`, or one of its own in that.
+fn section_for(env: TypeEnv, base: Text, name: Text, code: bool) -> Text {
+  if if code { env.function_sections } else { env.data_sections } { "{base}.{name}" } else { base }
+}
+
 fn needs_assembler(u: i64, tu: TransUnit, a: Assembly) -> bool {
+  if (tu.env.is_x64 or tu.env.arm_linux) and (tu.env.function_sections or tu.env.data_sections) { return true; }
   if a.tls or ((tu.env.is_x64 or tu.env.arm_linux) and tu.env.function_alignment > 1) { return true; }
   if tu.env.cf_protection != 0 or tu.env.entry_nops > 0 or tu.env.branch_thunk != 0 or tu.env.return_thunk or tu.env.profiling != 0 { return true; }
   if tu.env.code_bits < 64 or len(tu.file_asm) != 0 or has_fragment?(u, a) { return true; }
@@ -428,12 +434,13 @@ fn render(u: i64, tu: TransUnit, a: Assembly) -> Text {
     let ty = if local { "tls_object" } else if sec == 0 { "function" } else { "object" };
     let ro = sec == 1 or sec == 2 or readonly.has?(name);
     let custom = match tu.symbol_attrs.find(name) { Some(x) => x.section, None => "" };
-    let section = if custom != "" { custom }
-      else if local { if sec == 5 { ".tbss" } else { ".tdata" } }
+    let base = if local { if sec == 5 { ".tbss" } else { ".tdata" } }
       else if sec == 0 { ".text" } else if sec == 5 { ".bss" }
       else if sec == 6 { "stogir_prf" } else if sec == 4 { ".data.rel.ro" } else if ro { ".rodata" } else { ".data" };
-    let flags = if local { "awT" } else if sec == 0 { "ax" } else if section == ".bss" or sec == 4 { "aw" } else if ro { "a" } else { "aw" };
-    let bss = section == ".tbss" or section == ".bss" or (len(section) >= 5 and loom::slice_text(section, 0, 5) == ".bss.");
+    // A linker takes the counts of a profile from the one section that has them all.
+    let section = if custom != "" { custom } else if sec == 6 { base } else { section_for(tu.env, base, name, sec == 0) };
+    let flags = if local { "awT" } else if sec == 0 { "ax" } else if (custom == "" and sec == 5) or section == ".bss" or sec == 4 { "aw" } else if ro { "a" } else { "aw" };
+    let bss = (custom == "" and sec == 5) or section == ".tbss" or section == ".bss" or (len(section) >= 5 and loom::slice_text(section, 0, 5) == ".bss.");
     let note = len(section) >= 6 and loom::slice_text(section, 0, 6) == ".note.";
     let kind = if bss { "nobits" } else if note { "note" } else { "progbits" };
     var align = match aligns.find(name) { Some(n) => if n > 0 { n } else { 1 }, None => 16 };

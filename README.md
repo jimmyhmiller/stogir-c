@@ -206,6 +206,11 @@ Symbol visibility follows GCC: `-fvisibility=`, `__attribute__((visibility))`
 on any declaration of a symbol (its first one counts), and `#pragma GCC
 visibility push/pop`.
 
+On ELF targets `-ffunction-sections` and `-fdata-sections` give each function
+and each variable a section of its own, called as Clang calls it, so that a
+link with `--gc-sections` drops those nothing uses. Such a file goes through
+the system assembler, which takes longer than writing the object directly.
+
 On ELF targets ordinary public functions remain callable across shared
 library boundaries. For `-fPIC`, the optimizer allows an executable to
 override a default-visible definition. Use `-fno-semantic-interposition`
