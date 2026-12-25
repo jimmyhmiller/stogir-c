@@ -2462,16 +2462,9 @@
 ;;; say it but not said: what a process that outlives the mistake reads (a JIT
 ;;; session).
 (defn manifest-read-checked [(text String)] (-> (Result (ptr project/Manifest) String))
-  (let [e (project/manifest-errors)
-        prior (load e)]
-    (store! e (project/ManifestErrors :checked true :failed false :line 0 :message ""))
-    (let [m (project/parse-manifest (heap) text)
-          failed (.failed e)
-          message (.message e)]
-      (store! e prior)
-      (if failed
-          (Err [(ptr project/Manifest) String] message)
-          (Ok [(ptr project/Manifest) String] m)))))
+  (match (project/parse-manifest-checked (heap) text)
+    (Ok [m] (Ok [(ptr project/Manifest) String] m))
+    (Err [e] (Err [(ptr project/Manifest) String] (.message e)))))
 
 ;;; A Coil ArrayList behind a pointer, possibly null, as a Loom list.
 (defn array-items [(T Kept)] [(xs (ptr (ArrayList T)))] (-> (List T))
