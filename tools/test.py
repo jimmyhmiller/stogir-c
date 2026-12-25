@@ -31,8 +31,8 @@ ENV.setdefault("DEVELOPER_DIR", "/Library/Developer/CommandLineTools")
 LEVELS = ("-O0", "-O1", "-O2", "-O3", "-Os", "-Oz")
 
 
-def run_cmd(cmd, timeout=30):
-    return subprocess.run(cmd, env=ENV, capture_output=True, text=True, timeout=timeout)
+def run_cmd(cmd, timeout=30, **more):
+    return subprocess.run(cmd, env=ENV, capture_output=True, text=True, timeout=timeout, **more)
 
 
 def link_flags(c_file):
