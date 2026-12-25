@@ -11,6 +11,9 @@ _Thread_local int each = 7;
 _Thread_local int each_empty;
 __attribute__((section("elsewhere"))) int placed(int x) { return x + 1; }
 
+__attribute__((used, retain)) static const char kept_for_retain[] = "v1";
+__attribute__((used, retain)) static int kept_function(void) { return 3; }
+
 int dropped_data[100] = {1};
 int dropped_empty[100];
 __attribute__((noinline)) int only_unused(int x) { return x * 3 + dropped_data[x & 7]; }

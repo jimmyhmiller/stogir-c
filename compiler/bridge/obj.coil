@@ -422,6 +422,9 @@
         (or (= kind asm/SEC-CSTRING) (= kind asm/SEC-COUNT)) false
         :else data))
 
+;;; A string literal, which nothing can name. They stay together: each would be a section of a few bytes.
+(defn literal? [(s (ptr asm/Symbol))] (-> bool) (starts-with? (.name s) "L.str."))
+
 ;;; The file's sections, in the order of their kinds and places. A symbol within what another one names, a
 ;;; label in its code or a second name, starts none.
 (defn parts-of [(a (ptr asm/Asm)) (functions bool) (data bool)] (-> (ArrayList Part))
@@ -437,11 +440,11 @@
         (let [(mut end) 0]
           (for [i starts]
             (let [s (asm/sym-at a (cast u32 i)) first (= (len parts) before) from (if first 0 (.off s)) low (& from (- 0 from))]
-              (when (or first (>= from end))
+              (when (or first (and (>= from end) (not (and (literal? s) (< (.named (get parts (- (len parts) 1))) 0)))))
                 (unless first
                   (let [last (elem (mut parts) (- (len parts) 1))] (set! (.size last) (- from (.from last)))))
                 ; It starts at a multiple of what it asked for, so how far that goes is enough.
-                (push! (mut parts) (Part :kind kind :from from :size (- all from) :align (if (or (= from 0) (> low most)) most low) :named i)))
+                (push! (mut parts) (Part :kind kind :from from :size (- all from) :align (if (or (= from 0) (> low most)) most low) :named (if (literal? s) -1 i))))
               (set! end (max end (+ (.off s) (.size s)))))))
         (when (= (len parts) before)
           (push! (mut parts) (Part :kind kind :from 0 :size all :align most :named -1)))
@@ -475,6 +478,9 @@
     (when (!= (.kind (get parts low)) kind) (panic "no section of the file has byte {} of section {}" off kind))
     low))
 
+(defn any-true? [(list (ArrayList bool))] (-> bool)
+  (let [(mut any) false] (for [x list] (when x (set! any true))) (load any)))
+
 (defn part-name [(a (ptr asm/Asm)) (p Part) (before String)] (-> String)
   (let [(mut sb) (StringBuilder::new (loom/heap))]
     (push-str! (mut sb) before)
@@ -484,24 +490,33 @@
       (push-str! (mut sb) (sym-display-name a (.named p) "")))
     (finish! (mut sb))))
 
+;;; Whether a relocation names the section `s` is in, and how far on it is, in place of `s`.
+(defn for-section? [(a (ptr asm/Asm)) (s (ptr asm/Symbol))] (-> bool)
+  (and (and (.absolute-symbols a) (= (len (.name s)) 0))
+       (and (= (.binding s) (: 0 u8)) (or (= (.sect s) asm/SEC-TEXT) (= (.sect s) asm/SEC-CONST)))))
+
 ;;; From this number on, a section's does not fit a symbol.
 (const FAR-SECTIONS 0xff00)
 
 ;;; `functions` and `data`: each of them has a section of its own, for a linker to drop if nothing uses it.
-(defn emit-elf! [(a (ptr asm/Asm)) (vis (ArrayList u8)) (commons (ArrayList i64)) (path String) (arm bool) (functions bool) (data bool)] (-> bool)
+(defn emit-elf! [(a (ptr asm/Asm)) (vis (ArrayList u8)) (commons (ArrayList i64)) (kept (ArrayList i64)) (path String) (arm bool) (functions bool) (data bool)] (-> bool)
   ;; Data/code sections, optionally including the training table, then .rela for any with relocs,
   ;; then .symtab, .strtab, .note.GNU-stack, .shstrtab
   (let [nsyms (cast i64 (asm/sym-count a))
         parts (parts-of a functions data)
-        whole (and (not functions) (not data))
         ;; Order symbols: local first (required by ELF spec), then global/weak
         (mut order) (ArrayList::new [i64] (loom/heap))
         (mut sym-map) (ArrayList::new [i64] (loom/heap))
         ;; Kernel switch tables reference anonymous symbols in .rodata
         ;; and .text. As in GAS, relocate against one STT_SECTION per
         ;; section and carry the full offset in the addend.
-        (mut text-index) 0 (mut ro-index) 0
+        (mut section-symbols) (ArrayList::new [i64] (loom/heap))   ; by section, or 0
+        (mut keeps) (ArrayList::new [bool] (loom/heap))
         (mut first-global) 1] ; 1 because symbol 0 is STN_UNDEF
+    (for [_ parts] (push! (mut section-symbols) 0) (push! (mut keeps) false))
+    (for [i kept]
+      (let [s (asm/sym-at a (cast u32 i))]
+        (when (and (>= (.sect s) 0) (divided? (.sect s) functions data)) (set! (mut keeps) (part-at parts (.sect s) (.off s)) true))))
     (for [_ (range 0 nsyms)] (push! (mut sym-map) 0))
     ;; Only relocations that survive optimization require an undefined
     ;; symbol. A declaration or an eliminated call alone must not leave
@@ -514,15 +529,12 @@
     (for [i (range 0 nsyms)]
       (let [s (asm/sym-at a (cast u32 i))]
         (when (and (>= (.sect s) 0) (= (.binding s) (: 0 u8)))
-          (let [anon (and whole (and (.absolute-symbols a) (= (len (.name s)) 0)))
-                text (and anon (= (.sect s) asm/SEC-TEXT))
-                ro (and anon (= (.sect s) asm/SEC-CONST))
-                old (cond text text-index ro ro-index :else 0)]
+          (let [by-section (for-section? a s) part (part-at parts (.sect s) (.off s))
+                old (if by-section (get section-symbols part) 0)]
             (if (!= old 0)
                 (set! (mut sym-map) i old)
                 (do
-                  (when text (set! text-index first-global))
-                  (when ro (set! ro-index first-global))
+                  (when by-section (set! (mut section-symbols) part first-global))
                   (set! (mut sym-map) i first-global)
                   (push! (mut order) i)
                   (set! first-global (+ first-global 1))))))))
@@ -568,8 +580,8 @@
                                (.addend r))]
                 (buf/emit64! rb (cast u64 (- (.off r) (.from (get parts part)))))
                 (buf/emit64! rb (| (<< (cast u64 sym-i) 32) rtype))
-                (let [bias (if (or (= sym-i text-index) (= sym-i ro-index))
-                               (.off (asm/sym-at a (.sym r))) 0)]
+                (let [to (asm/sym-at a (.sym r))
+                      bias (if (for-section? a to) (- (.off to) (.from (get parts (part-at parts (.sect to) (.off to))))) 0)]
                   (buf/emit64! rb (cast u64 (+ addend bias))))
                 (set! (mut rela-counts) part (+ (get rela-counts part) 1))))))
         ;; Build .symtab buffer
@@ -587,7 +599,7 @@
                   bind (cond (and is-def (= (.binding s) (: 0 u8))) (: 0 u8)
                              (= (.binding s) (: 2 u8)) (: 2 u8)
                              :else (: 1 u8))
-                  section (or (= (+ i 1) text-index) (= (+ i 1) ro-index))
+                  section (for-section? a s)
                   common (common-size commons orig)
                   stype (cond section (: 3 u8) ; STT_SECTION
                               (> common 0) (: 1 u8)
@@ -670,6 +682,7 @@
                                   (buf/patch8! op 4 (: 2 u8))            ; 64-bit
                                   (buf/patch8! op 5 (: 1 u8))            ; little-endian
                                   (buf/patch8! op 6 (: 1 u8))            ; version 1
+                                  (when (any-true? keeps) (buf/patch8! op 7 (: 3 u8)))   ; with GNU's flag for it
                                   (buf/patch16! op 16 (: 1 u16))         ; ET_REL
                                   (buf/patch16! op 18 (if arm (: 183 u16) (: 62 u16))) ; EM_AARCH64 or EM_X86_64
                                   (buf/patch32! op 20 (: 1 u32))
@@ -690,7 +703,8 @@
                                       ;; An unused RELRO section is outside a freestanding
                                       ;; linker's script. SHF_EXCLUDE omits it at final link.
                                       (buf/emit64! op (if (and (= s asm/SEC-DATA-CONST) (= sz 0))
-                                                          (: 2147483651 u64) (elf-sect-flags s)))
+                                                          (: 2147483651 u64)
+                                                          (| (elf-sect-flags s) (if (get keeps k) (: 0x200000 u64) (: 0 u64)))))   ; SHF_GNU_RETAIN
                                       (buf/emit64! op (: 0 u64))
                                       (buf/emit64! op (cast u64 (get sec-offs k)))
                                       (buf/emit64! op (cast u64 sz))

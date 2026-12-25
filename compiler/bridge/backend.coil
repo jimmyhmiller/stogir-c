@@ -64,6 +64,8 @@
    ;; ELF visibility by symbol number (STV: 0 default, 1 internal, 2 hidden,
    ;; 3 protected); a symbol past the end is default.
    (vis (ArrayList u8))
+   ;; The symbols whose sections a linker is to keep, though nothing uses them.
+   (kept (ArrayList i64))
    ;; Size and alignment of each symbol the linker is to join with its like (obj/common-size).
    (commons (ArrayList i64))
    ;; Source rows and frame locations of the function last put in the object.
@@ -113,6 +115,7 @@
                       :frame (buf/Buf::new)
                       :frame-at (ArrayList::new [i64] (malloc-allocator))
                       :vis (ArrayList::new [u8] (malloc-allocator))
+                      :kept (ArrayList::new [i64] (malloc-allocator))
                       :commons (ArrayList::new [i64] (malloc-allocator))))]
     (set! (.aapcs64 ta) arm-linux)
     (primitive/cast i64 u)))
@@ -129,6 +132,7 @@
     (alloc/destroy [asm/Asm] (malloc-allocator) (.ta u))
     (free! (field u sym-map))
     (free! (field u vis))
+    (free! (field u kept))
     (free! (field u commons))
     (free! (field u rows))
     (free! (field u offsets))
@@ -162,6 +166,10 @@
   (match (get (field (get-unit h) sym-map) name)
     (Some [found] (cast i64 found))
     (None [] -1)))
+
+(defn sym-keep [(h i64) (sym i64)] (-> void)
+  (push! (mut (field (get-unit h) kept)) sym)
+  0)
 
 ;; A symbol's visibility, as ELF's STV values (0 default, 1 internal, 2 hidden,
 ;; 3 protected), written into the object (Mach-O keeps internal and hidden).
@@ -922,7 +930,7 @@
 (defn emit-object [(h i64) (path String) (functions bool) (data bool)] (-> bool)
   (let [u (get-unit h)]
     (if (or (.x64 u) (.arm-linux u))
-        (obj/emit-elf! (.ta u) (field u vis) (field u commons) path (.arm-linux u) functions data)
+        (obj/emit-elf! (.ta u) (field u vis) (field u commons) (field u kept) path (.arm-linux u) functions data)
         (obj/emit-macho! (.ta u) (field u vis) (field u commons) path))))
 
 (defn run-linker [(args (loom/List String))] (-> i64)

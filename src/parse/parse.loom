@@ -591,7 +591,7 @@ record AttrInfo {
 }
 
 fn empty_symbol_attrs() -> SymbolAttrs {
-  SymbolAttrs { call_error: "", alloc_size: None, access_sizes: List[AccessSize](), function_alignment: 0, entry_nops: -1, entry_before: 0, constructor_priority: -1, destructor_priority: -1, keep_indirect: false, keep_return: false, protect: 0, no_instrument: false, no_cf_check: false, no_coverage: false, regparm: -1, noreturn: false, section: "", target: "", weak: false, used: false, alias: "", ifunc: false, always_inline: false, noinline: false, pure: false }
+  SymbolAttrs { call_error: "", alloc_size: None, access_sizes: List[AccessSize](), function_alignment: 0, entry_nops: -1, entry_before: 0, constructor_priority: -1, destructor_priority: -1, keep_indirect: false, keep_return: false, protect: 0, no_instrument: false, no_cf_check: false, no_coverage: false, regparm: -1, noreturn: false, section: "", target: "", weak: false, used: false, retain: false, alias: "", ifunc: false, always_inline: false, noinline: false, pure: false }
 }
 
 // The machine that a declaration of function `name` says it is for: what the pragmas say where
@@ -610,7 +610,7 @@ fn note_target(p: Parser, name: Text, before: Text, specs: SymbolAttrs, own: Sym
 fn note_symbol_attrs(p: Parser, name: Text, a: SymbolAttrs) {
   if loom::same?(a, p.no_attrs.symbol) { return; }
   if let Some(shape) = a.alloc_size { p.env.allocation_sizes.put(name, shape); }
-  if a.call_error == "" and a.function_alignment == 0 and a.entry_nops < 0 and a.section == "" and not a.weak and not a.used and a.alias == "" and not a.always_inline and not a.noinline and not a.pure and not a.noreturn and a.regparm < 0 and not a.keep_indirect and not a.keep_return and a.protect == 0 and not a.no_instrument and not a.no_cf_check and not a.no_coverage and len(a.access_sizes) == 0 and not p.env.allocation_sizes.has?(name) { return; }
+  if a.call_error == "" and a.function_alignment == 0 and a.entry_nops < 0 and a.section == "" and not a.weak and not a.used and not a.retain and a.alias == "" and not a.always_inline and not a.noinline and not a.pure and not a.noreturn and a.regparm < 0 and not a.keep_indirect and not a.keep_return and a.protect == 0 and not a.no_instrument and not a.no_cf_check and not a.no_coverage and len(a.access_sizes) == 0 and not p.env.allocation_sizes.has?(name) { return; }
   let dest = if let Some(prev) = p.symbol_attrs.find(name) { prev } else {
     let fresh = empty_symbol_attrs();
     p.symbol_attrs.put(name, fresh);
@@ -643,6 +643,7 @@ fn note_symbol_attrs(p: Parser, name: Text, a: SymbolAttrs) {
   if a.constructor_priority >= 0 { dest.constructor_priority = a.constructor_priority; }
   if a.destructor_priority >= 0 { dest.destructor_priority = a.destructor_priority; }
   dest.used = dest.used or a.used;
+  dest.retain = dest.retain or a.retain;
   dest.always_inline = dest.always_inline or a.always_inline;
   dest.noinline = dest.noinline or a.noinline;
   if let Some(shape) = a.alloc_size { dest.alloc_size = Some(shape); }
@@ -909,6 +910,8 @@ fn parse_attrs(p: Parser, initial: AttrInfo, declaration: bool) -> AttrInfo {
             expect(p, ")");
           } else if nm == "weak" or nm == "__weak__" {
             a.symbol.weak = true;
+          } else if nm == "retain" or nm == "__retain__" {
+            a.symbol.retain = true;
           } else if nm == "used" or nm == "__used__" {
             a.symbol.used = true;
           } else if nm == "always_inline" or nm == "__always_inline__" {

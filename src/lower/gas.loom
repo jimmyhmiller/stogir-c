@@ -187,12 +187,21 @@ fn has_fragment?(u: i64, a: Assembly) -> bool {
   false
 }
 
-// The section of a definition that names none itself: `base`, or one of its own in that.
+// The section of a definition that names none itself: `base`, or one of its own in that. String literals stay together.
 fn section_for(env: TypeEnv, base: Text, name: Text, code: bool) -> Text {
+  if len(name) > 6 and loom::slice_text(name, 0, 6) == "L.str." { return base; }
   if if code { env.function_sections } else { env.data_sections } { "{base}.{name}" } else { base }
 }
 
+// `flags`, and that a linker is to keep the section if `name` says so and has one that is not everybody's.
+fn kept_flags(tu: TransUnit, name: Text, flags: Text, own: bool) -> Text {
+  if let Some(attr) = tu.symbol_attrs.find(name) { if attr.retain and (own or attr.section != "") { return "{flags}R"; } }
+  flags
+}
+
 fn needs_assembler(u: i64, tu: TransUnit, a: Assembly) -> bool {
+  // More sections than a symbol has room to say: the direct writer has no table for their numbers.
+  if (tu.env.is_x64 or tu.env.arm_linux) and (tu.env.function_sections or tu.env.data_sections) and be::symbol_count(u) > 32000 { return true; }
   if a.tls or ((tu.env.is_x64 or tu.env.arm_linux) and tu.env.function_alignment > 1) { return true; }
   if tu.env.cf_protection != 0 or tu.env.entry_nops > 0 or tu.env.branch_thunk != 0 or tu.env.return_thunk or tu.env.profiling != 0 { return true; }
   if tu.env.code_bits < 64 or len(tu.file_asm) != 0 or has_fragment?(u, a) { return true; }
@@ -447,7 +456,8 @@ fn render(u: i64, tu: TransUnit, a: Assembly) -> Text {
     var align = match aligns.find(name) { Some(n) => if n > 0 { n } else { 1 }, None => 16 };
     if sec == 0 { align = function_alignment(tu, name, align); }
     if sec == 6 { align = 8; }
-    loom::add_text(b, ".section {section},\"{flags}\",@{kind}\n.balign {align}\n");
+    let own = sec != 6 and (if sec == 0 { tu.env.function_sections } else { tu.env.data_sections });
+    loom::add_text(b, ".section {section},\"{kept_flags(tu, name, flags, own)}\",@{kind}\n.balign {align}\n");
     if sec == 0 { loom::add_text(b, patch_entry(tu, name, true)); }
     loom::add_text(b, ".type {name}, @{ty}\n{name}:\n");
     if sec == 0 {

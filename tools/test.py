@@ -1477,8 +1477,19 @@ def test_own_sections():
                     return False, f"FAIL sections {opt} {flags}: {r.stdout}{r.stderr}"
                 left = {line.split()[-1] for line in run_cmd(["nm", exe]).stdout.splitlines()}
                 both = flags[:2] == ["-ffunction-sections", "-fdata-sections"] and len(flags) < 4
+                if not {"kept_for_retain", "kept_function"} <= left:
+                    return False, f"FAIL sections {opt} {flags}: retain is dropped"
                 if both and left & {"unused", "only_unused", "dropped_data", "dropped_empty"}:
                     return False, f"FAIL sections {opt} {flags}: kept {sorted(left)}"
+    # In the kernel's code a jump table is named by its section, and its entries by the function's.
+    code = "int g(int); int f(int x) { switch (x) { case 0: return g(3); case 1: return g(9); case 2: return g(4); case 3: return 7; " \
+           "case 4: return g(1); case 5: return g(8); case 6: return x * x; case 7: return g(77); case 8: return g(5); } return 0; }\n"
+    with tempfile.TemporaryDirectory() as td:
+        obj = os.path.join(td, "table.o")
+        c = run_cmd([STOGIR_CC, "-O2", "-mcmodel=kernel", "-ffunction-sections", "-c", "-x", "c", "-", "-o", obj], input=code)
+        moved = run_cmd(["readelf", "-rW", obj]).stdout
+        if c.returncode or "stogir_" in moved or not re.search(r"R_X86_64_64\s+\S+\s+\.text\.f \+", moved):
+            return False, f"FAIL sections: a jump table in the kernel's code\n{moved}{c.stderr}"
     # A second writer, of assembly: what it says a variable is at a multiple of is what its address was used as.
     code = "static struct S { char c[16]; } s; long f(void) { long x; __builtin_memcpy(&x, &s, 8); return x; } void g(int i) { s.c[i] = i; }\n"
     for target in ([], ["--target=aarch64-linux-gnu"]):

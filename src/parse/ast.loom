@@ -334,6 +334,7 @@ record SymbolAttrs {
   target: Text, // what target("...") says, parted by commas
   weak: bool,
   used: bool,
+  retain: bool, // its section is to be kept, though nothing in the program uses it
   alias: Text,
   ifunc: bool,
   always_inline: bool,
