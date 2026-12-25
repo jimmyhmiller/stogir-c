@@ -176,16 +176,21 @@ fn cir_ty_of(t: CType) -> i64 {
 const INLINE_SMALL_SIZE: i64 = 5;
 const INLINE_SMALLEST: i64 = 0;
 const INLINE_SMALL: i64 = 25;
+// At -O1 compiling a copy must cost no more than compiling the call.
+const INLINE_SMALL_O1: i64 = 1;
 const INLINE_SMALL_O3: i64 = 60;
 // The same of a call in a loop, of a function called from few places: as many
 // as keep its copies to INLINE_ROUND_SPREAD together.
 const INLINE_ROUND: i64 = 60;
 const INLINE_ROUND_SPREAD: i64 = 300;
+// The most of a static function that is called from one place only.
+const INLINE_ONCE: i64 = 2000;
+const INLINE_ONCE_O1: i64 = 100;
 
 fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: bool, direct_symbols: bool, kernel_model: bool, no_sse: bool, obj_path: Text) -> bool {
   // At -O1 let the backend promote locals, fold constants and
-  // remove dead paths, by its light plan. Reserve automatic inlining, and all
-  // that is done to loops, for -O2.
+  // remove dead paths, by its light plan. Reserve all that is done to loops, and
+  // copies larger than the call they are instead of, for -O2.
   // It has the unit's functions as one module, so that it can inline them.
   let u = be::unit_new(x64, tu.env.arm_linux, if opt == 1 { 2 } else { opt }, tu.env.backend_inlines);
   if opt == 1 { be::light_plan(u); }
@@ -193,13 +198,14 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
   if opt == 0 and tu.env.debug_level != 0 { be::describe_frames(u); }
   if tu.env.backend_inlines {
     // More of it buys speed for size, which is what -O3 is for.
-    let small = if tu.env.smallest { INLINE_SMALLEST } else if tu.env.optimize_size { INLINE_SMALL_SIZE } else if opt >= 3 { INLINE_SMALL_O3 } else { INLINE_SMALL };
-    be::inline_limits(u, small, tu.env.inline_once);
+    let small = if tu.env.smallest { INLINE_SMALLEST } else if tu.env.optimize_size { INLINE_SMALL_SIZE } else if opt >= 3 { INLINE_SMALL_O3 } else if opt == 1 { INLINE_SMALL_O1 } else { INLINE_SMALL };
+    let once = if not tu.env.inline_once { 0 } else if opt == 1 { INLINE_ONCE_O1 } else { INLINE_ONCE };
+    be::inline_limits(u, small, once);
     if tu.env.optimize_size { be::code_size(u, if tu.env.smallest { 2 } else { 1 }); }
     // On AArch64 every instruction is as aligned as it needs; asking for that much keeps a
     // short loop to one line of the cache, which a loop across a 4 KiB boundary pays dearly for.
     if not tu.env.optimize_size { be::align_loops(u, if x64 { 16 } else { 4 }); }
-    if not tu.env.optimize_size { be::inline_round_limits(u, INLINE_ROUND, INLINE_ROUND_SPREAD); }
+    if opt > 1 and not tu.env.optimize_size { be::inline_round_limits(u, INLINE_ROUND, INLINE_ROUND_SPREAD); }
     if tu.env.rules != 0 { be::attach_rules(u, tu.env.rules, tu.env.profile_input); }
     if tu.env.debug_level != 0 { be::describe_module(u); }
     if not tu.env.zero_is_address { be::nothing_at_zero(u); }
@@ -551,7 +557,7 @@ fn stays_called(lo: Lowerer, f: FuncDef, has_asm: bool) -> bool {
     if a.noinline or a.weak or a.keep_indirect or a.call_error != "" { return true; }
     if a.noreturn and not (a.always_inline or f.is_inline or f.is_static) { return true; }
   }
-  (not lo.env.inline_functions or (lo.opt == 1 and not f.is_inline)) and not force_inline(lo.tu, f)
+  not lo.env.inline_functions and not force_inline(lo.tu, f)
 }
 
 fn intern_bytes_const(lo: Lowerer, bytes: List[i64], align: i64) -> i64 {

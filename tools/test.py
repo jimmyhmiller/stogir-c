@@ -323,6 +323,9 @@ def test_inlining(flags=()):
         separate = {"once", "forward", "set_bit", "lookup"}
         for options, no_inline, kept in (
                 (("-O0",), True, separate),
+                (("-O1",), False, set()),
+                (("-O1", "-fno-inline-functions"), False, separate),
+                (("-O1", "-fno-inline-functions-called-once"), False, {"once"}),
                 (("-O2",), False, set()),
                 (("-O2", "-fno-inline"), True, separate),
                 (("-O2", "-fno-inline-functions"), False, separate),

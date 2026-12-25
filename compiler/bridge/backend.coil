@@ -464,10 +464,10 @@
   0)
 
 ;; How much the module puts in place of calls for its size alone: functions of
-;; up to `small` instructions; and, if `once`, as large as the backend allows
-;; one to be that is called from one place only.
-(defn inline-limits [(h i64) (small i64) (once bool)] (-> void)
-  (nb/module-limits! (.module (get-unit h)) small (if once nb/ONCE-SIZE 0))
+;; up to `small` instructions; and up to `once` of one that is called from one
+;; place only.
+(defn inline-limits [(h i64) (small i64) (once i64)] (-> void)
+  (nb/module-limits! (.module (get-unit h)) small once)
   0)
 
 ;; The same of what is called from few places, where the call is in a loop: up to
