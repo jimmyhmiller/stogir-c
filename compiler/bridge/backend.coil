@@ -1322,6 +1322,31 @@
         (loom/push out s)))
     out))
 
+;;; Where the first of the bytes A, B and C is in TEXT, from AT on; its end if none is.
+(defn next-of [(text String) (at i64) (a u8) (b u8) (c u8)] (-> i64)
+  (let [n (len text) p (primitive/cast (ptr u8) (data text)) (mut i) at]
+    (block :found
+      ; Sixty-four at once while there are none.
+      (while (<= (+ i 64) n)
+        (let [(mut seen) (: 0 u8)]
+          (for [k (range 0 64)]
+            (let [x (load (primitive/index p (+ i k)))]
+              (set! seen (| seen (| (if (= x a) (: 1 u8) (: 0 u8))
+                                 (| (if (= x b) (: 1 u8) (: 0 u8)) (if (= x c) (: 1 u8) (: 0 u8))))))))
+          (when (!= seen (: 0 u8)) (break)))
+        (set! i (+ i 64)))
+      (while (< i n)
+        (let [x (load (primitive/index p i))]
+          (when (or (= x a) (or (= x b) (= x c))) (return-from :found (load i))))
+        (set! i (+ i 1)))
+      n)))
+
+;;; How many of TEXT's bytes from FROM to UPTO are X.
+(defn count-byte [(text String) (from i64) (upto i64) (x u8)] (-> i64)
+  (let [p (primitive/cast (ptr u8) (data text)) (mut count) 0]
+    (for [i (range from upto)] (when (= (load (primitive/index p i)) x) (set! count (+ count 1))))
+    (load count)))
+
 ;;; TEXT, copied to where this thread allocates.
 (defn keep-text [(text String)] (-> String) (loom/copy-text-into (loom/heap) text))
 

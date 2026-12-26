@@ -43,7 +43,8 @@
    (idle i64)
    (busy i64)                      ; how many threads beside the asking one are at a task
    (stopped bool)                  ; no task is begun any more,
-   (closing bool)])                ; and the threads are to go
+   (closing bool)                  ; and the threads are to go
+   (arenas (ArrayList i64))])      ; what those that went made, for the asking thread to keep
 
 (defn must! [T] [(done (Result T SyncError))] (-> void)
   (match done
@@ -81,6 +82,7 @@
     (set! (.threads c) (ArrayList::new [(ptr Thread)] a))
     (set! (.states c) (ArrayList::new [i64] a))
     (set! (.queue c) (ArrayList::new [i64] a))
+    (set! (.arenas c) (ArrayList::new [i64] a))
     (extend-zeroed! (mut (.states c)) tasks)
     (primitive/cast i64 c)))
 
@@ -178,6 +180,14 @@
     (while (> (.busy c) 0) (must! (Condition::wait! (field c finished) (field c lock))))
     (release! c)))
 
+;;; What a thread has made in ARENA, which it closed, is the asking thread's once it is
+;;; dismissed, and goes with the arena that thread then allocates from.
+(defn leave-arena [(h i64) (arena i64)] (-> void)
+  (let [c (get-crew h)]
+    (hold! c)
+    (push! (mut (.arenas c)) arena)
+    (release! c)))
+
 ;;; The threads of a crew that is stopped are to go: each thread's `work` goes on from its last `take`, and is
 ;;; waited for.
 (defn dismiss [(W Work)] [(h i64) (what W)] (-> void)
@@ -189,6 +199,8 @@
     (for [t (.threads c)]
       (unless (= (Thread::join t) (: 0 i32)) (panic "stogir-cc: a lowering thread could not be waited for"))
       (alloc/destroy [Thread] a t))
+    (for [arena (.arenas c)] (loom/heap-arena-adopt! arena))
+    (free! (mut (.arenas c)))
     (free! (mut (.threads c)))
     (free! (mut (.states c)))
     (free! (mut (.queue c)))

@@ -38,7 +38,8 @@
 ;;; pthread key, arena-slot), so the backend's worker threads print their
 ;;; partitions in arenas as the main thread prints a whole module.
 ;;; BEFORE: what this thread allocated from when the arena was opened.
-(defstruct HeapArena [(chunk (ptr u8)) (used i64) (cap i64) (chunks (ArrayList (ptr u8))) (sizes (ArrayList i64)) (owner i64)
+;;; HELD: other arenas, which go when it does (heap-arena-adopt!).
+(defstruct HeapArena [(held (ArrayList i64)) (chunk (ptr u8)) (used i64) (cap i64) (chunks (ArrayList (ptr u8))) (sizes (ArrayList i64)) (owner i64)
                       (before i64) (id i64) (limit i64)])
 ;; The pthread key functions are loom.region's, declared as pthread declares
 ;; them (region.coil: thread-key-forms).
@@ -206,7 +207,8 @@
 ;;; An arena, empty, this thread's.
 (defn new-heap-arena [] (-> (ptr HeapArena))
   (alloc/box! (malloc-allocator) HeapArena
-              (HeapArena :chunk (primitive/cast (ptr u8) 0) :used 0 :cap 0
+              (HeapArena :held (ArrayList::new [i64] (malloc-allocator))
+                         :chunk (primitive/cast (ptr u8) 0) :used 0 :cap 0
                          :chunks (ArrayList::new [(ptr u8)] (malloc-allocator))
                          :sizes (ArrayList::new [i64] (malloc-allocator))
                          :owner (thread/current-id)
@@ -215,7 +217,10 @@
 ;;; A emptied, its first chunk kept for what it is used for next.
 (defn heap-arena-empty! [(a (ptr HeapArena))] (-> void)
   (let [chunks (field a chunks)
-        sizes (field a sizes)]
+        sizes (field a sizes)
+        held (field a held)]
+    (for [i (range 0 (len held))] (heap-arena-free! (get held i)))
+    (set! (.len held) 0)
     (when (> (len chunks) 0)
       (for [i (range 1 (len chunks))] (loom.rt.c-munmap (get chunks i) (get sizes i)))
       (set! (.len chunks) 1)
@@ -295,6 +300,10 @@
             addr (if upper (+ start (get sizes i)) start)]
         (when (or (= i 0) (if upper (> addr bound) (< addr bound)))
           (set! bound addr))))
+    (for [i (range 0 (len (field arena held)))]
+      (let [addr (heap-arena-bound (get (field arena held) i) upper)]
+        (when (and (!= addr 0) (or (= bound 0) (if upper (> addr bound) (< addr bound))))
+          (set! bound addr))))
     bound))
 
 (defn text-in-range? [(s String) (lo i64) (hi i64)] (-> bool)
@@ -310,10 +319,19 @@
 (defn text-within? [(s String) (all String)] (-> bool)
   (let [from (primitive/cast i64 (data all))] (text-in-range? s from (+ from (len all)))))
 
+;;; The closed arena A is held by this thread's open arena from here on, and goes when that
+;;; does. It stays an arena, for what was made in it may still grow in it.
+(defn heap-arena-adopt! [(a i64)] (-> void)
+  (when (not (heap-arena?)) (panic "loom.rt: this thread has no arena open that could hold another"))
+  (push! (field (primitive/cast (ptr HeapArena) (arena-slot)) held) a)
+  (do))
+
 ;;; Everything the arena A held, let go.
 (defn heap-arena-free! [(a i64)] (-> void)
   (let [arena (primitive/cast (ptr HeapArena) a)
         chunks (field arena chunks)]
+    (for [i (range 0 (len (field arena held)))] (heap-arena-free! (get (field arena held) i)))
+    (ArrayList::free! (field arena held))
     (for [i (range 0 (len chunks))] (loom.rt.c-munmap (get chunks i) (get (field arena sizes) i)))
     (ArrayList::free! (field arena chunks))
     (ArrayList::free! (field arena sizes))
@@ -2260,11 +2278,7 @@
 
 (defn key-scratch [] (-> (ptr KeyScratch))
   (when (= (get KEY-SCRATCH) 0)
-    (let [arena (alloc/box! (malloc-allocator) HeapArena
-                            (HeapArena :chunk (primitive/cast (ptr u8) 0) :used 0 :cap 0
-                                       :chunks (ArrayList::new [(ptr u8)] (malloc-allocator))
-                                       :sizes (ArrayList::new [i64] (malloc-allocator))
-                                       :owner (thread/current-id) :before 0 :id 0 :limit 0))]
+    (let [arena (new-heap-arena)]
       (set KEY-SCRATCH (primitive/cast i64 (alloc/box! (malloc-allocator) KeyScratch
                                                        (KeyScratch :arena arena
                                                                    :frames (ArrayList::new [KeyFrame] (malloc-allocator))))))))

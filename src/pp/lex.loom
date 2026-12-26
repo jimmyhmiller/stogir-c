@@ -6,6 +6,7 @@
 // Plus literal decoding helpers (integer, floating, char, string escapes).
 
 use stogir_c.backend as be;
+use stogir_c.crew as crew;
 
 data TokKind {
   TkEof,
@@ -146,6 +147,9 @@ fn unchanged_end(src: Text, start: i64) -> i64 {
   let n = len(src);
   var i = start;
   while i < n {
+    // In most of a file there is none of the three.
+    i = be::next_of(src, i, '\r', '?', '\\');
+    if i == n { break; }
     let c = src[i];
     if c == '\r' { return i; }
     if c == '?' and i + 2 < n and src[i + 1] == '?' and trigraph(src[i + 2]) != 0 { return i; }
@@ -244,14 +248,154 @@ fn replacement(toks: List[Token], src: Text, at: i64, file: Text, line: i64, lim
 
 fn tokenize_source(raw: Text, file: Text, mode: LexMode, system: bool, errors: Option[List[Text]], defer: bool) -> List[Token] {
   let sp = phase2_splice(raw);
-  let src = sp.text;
+  let source = Source {
+    text: sp.text, splice_pos: sp.splice_pos, file: file, mode: mode, system: system, defer: defer,
+    says: match errors { Some(_) => true, None => false },
+  };
+  let n = len(source.text);
+  let threads = if n >= 4 * PIECE_MIN { crew::threads() } else { 1 };
+  let read = if threads > 1 { lex_apart(source, threads) } else { lex_from(source, 0, 1, 0, n) };
+  if let Some(out) = errors { for e in read.errors { out.push(e); } }
+  let line = read.line + len(source.splice_pos) - read.splices;
+  read.toks.push(mk_tok_h(TkEof, "", file, line, true, false, List[i64]()));
+  read.toks
+}
+
+// A file after phase 2, and how it is to be read.
+record Source {
+  text: Text,
+  splice_pos: List[i64],
+  file: Text,
+  mode: LexMode,
+  system: bool,
+  defer: bool,
+  says: bool,   // whether an unterminated comment is an error here
+}
+
+// What lex_from has read: up to `end`, which is on `line`, after so many of the splices.
+record Piece {
+  toks: List[Token],
+  errors: List[Text],
+  end: i64,
+  line: i64,
+  splices: i64,
+}
+
+// A large file is read in pieces, by several threads at once. Each begins at the start of a
+// line, as if that were in no comment, for a comment is all that goes on from one line to
+// the next. Whether that was so is seen where the piece before it ends: it ends at the
+// first line that starts where it was to end or later, outside a comment. If the next piece
+// began elsewhere, or on a line of another number, what it read is dropped and that part of
+// the file is read again.
+const PIECE_MIN: i64 = 131072;
+
+record Pieces {
+  source: Source,
+  starts: List[i64],   // of each piece, and the end of the text
+  lines: List[i64],
+  splices: List[i64],
+  done: List[Piece],
+}
+
+fn lex_apart(source: Source, threads: i64) -> Piece {
+  let src = source.text;
   let n = len(src);
-  let splice_pos = sp.splice_pos;
-  let sp_len = len(splice_pos);
-  var sp_idx = 0;
+  let most = n / PIECE_MIN;
+  let count = if 2 * threads < most { 2 * threads } else { most };
+  let all = Pieces { source: source, starts: [0], lines: [1], splices: [0], done: List[Piece]() };
   var line = 1;
+  var splices = 0;
+  for k in 1..count {
+    let before = all.starts[len(all.starts) - 1];
+    let at = line_start(src, k * (n / count));
+    if at <= before or at >= n { continue; }
+    line += be::count_byte(src, before, at, '\n');
+    while splices < len(source.splice_pos) and source.splice_pos[splices] < at { splices += 1; line += 1; }
+    all.starts.push(at);
+    all.lines.push(line);
+    all.splices.push(splices);
+  }
+  let pieces = len(all.starts);
+  all.starts.push(n);
+  let none = Piece { toks: List[Token](), errors: List[Text](), end: 0, line: 0, splices: 0 };
+  for _ in 0..pieces { all.done.push(none); }
+
+  let readers = crew::create(all, pieces, threads - 1);
+  for k in 0..pieces { crew::want(readers, k); }
+  for k in 0..pieces {
+    loop {
+      let state = crew::claim(readers, k);
+      if state == crew::DONE { break; }
+      let mine = if state == crew::TAKEN { k } else { state - crew::MORE };
+      lex_piece(all, mine);
+      crew::done(readers, mine);
+    }
+  }
+  crew::stop(readers);
+  crew::dismiss(readers, all);
+
+  let read = all.done[0];
+  loom::reserve(read.toks, len(read.toks) * pieces + n / 64);
+  for k in 1..pieces {
+    if read.end >= all.starts[k + 1] { continue; }
+    let as_begun = read.end == all.starts[k] and read.line == all.lines[k] and read.splices == all.splices[k];
+    let next = if as_begun { all.done[k] }
+               else { lex_from(source, read.end, read.line, read.splices, all.starts[k + 1]) };
+    for t in next.toks { read.toks.push(t); }
+    for e in next.errors { read.errors.push(e); }
+    read.end = next.end;
+    read.line = next.line;
+    read.splices = next.splices;
+  }
+  read
+}
+
+impl crew::Work for Pieces {
+  fn work(all: Pieces, readers: i64) {
+    let before = loom::heap_arena_open!();
+    var k = -1;
+    loop {
+      k = crew::take(readers, k);
+      if k < 0 { break; }
+      lex_piece(all, k);
+      crew::done(readers, k);
+    }
+    crew::leave_arena(readers, loom::heap_arena_close!(before));
+  }
+}
+
+fn lex_piece(all: Pieces, k: i64) {
+  all.done[k] = lex_from(all.source, all.starts[k], all.lines[k], all.splices[k], all.starts[k + 1]);
+}
+
+// Where a line starts, past `from`: after the end of a function if one is near, as that is
+// hardly ever in a comment.
+fn line_start(src: Text, from: i64) -> i64 {
+  let n = len(src);
+  let limit = if from + PIECE_MIN / 2 < n - 2 { from + PIECE_MIN / 2 } else { n - 2 };
+  for i in from..limit {
+    if src[i] == '\n' and src[i + 1] == '}' and src[i + 2] == '\n' { return i + 3; }
+  }
+  for i in from..n { if src[i] == '\n' { return i + 1; } }
+  n
+}
+
+// The tokens from `start`, the start of a line that is in no comment, to the first such
+// at `upto` or later.
+fn lex_from(source: Source, start: i64, first_line: i64, first_splice: i64, upto: i64) -> Piece {
+  let src = source.text;
+  let n = len(src);
+  let file = source.file;
+  let mode = source.mode;
+  let system = source.system;
+  let defer = source.defer;
+  let splice_pos = source.splice_pos;
+  let sp_len = len(splice_pos);
+  let errors = List[Text]();
+  var sp_idx = first_splice;
+  var line = first_line;
   let toks = List[Token]();
-  if len(raw) > 128 { loom::reserve(toks, len(raw) / 7); }
+  if upto - start > 128 { loom::reserve(toks, (upto - start) / 7); }
   // Token kinds carry no per-occurrence state except the two synthetic
   // pragma variants. Reuse the ordinary variants for the whole source.
   let k_ident = TkIdent;
@@ -262,7 +406,7 @@ fn tokenize_source(raw: Text, file: Text, mode: LexMode, system: bool, errors: O
   let empty_hide = List[i64]();
   var name_at = -1;
   var params_at = -1;
-  var i = 0;
+  var i = start;
   var bol = true;
   var has_space = false;
 
@@ -285,6 +429,7 @@ fn tokenize_source(raw: Text, file: Text, mode: LexMode, system: bool, errors: O
       bol = true;
       has_space = false;
       i += 1;
+      if i >= upto { break; }
       continue;
     }
     // Line comment
@@ -304,7 +449,7 @@ fn tokenize_source(raw: Text, file: Text, mode: LexMode, system: bool, errors: O
         i += 1;
       }
       if i + 1 < n { i += 2; } else {
-        if let Some(out) = errors { out.push("{file}:{start_line}: error: unterminated comment"); }
+        if source.says { errors.push("{file}:{start_line}: error: unterminated comment"); }
         i = n;
       }
       continue;
@@ -505,12 +650,7 @@ fn tokenize_source(raw: Text, file: Text, mode: LexMode, system: bool, errors: O
     has_space = false;
   }
 
-  while sp_idx < sp_len {
-    line += 1;
-    sp_idx += 1;
-  }
-  toks.push(mk_tok_h(TkEof, "", file, line, true, false, empty_hide));
-  toks
+  Piece { toks: toks, errors: errors, end: i, line: line, splices: sp_idx }
 }
 
 // ============================================================================

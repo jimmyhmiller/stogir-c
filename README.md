@@ -23,7 +23,7 @@ controls and host profiles.
 All C compiler logic lives in declarative sources under `src/` (zero `.coil` files in `src/`):
 
 - **`src/spec/c11.cspec` (`.cspec`)**: Declarative C11/C17 + GNU keyword role tables, binary operator precedence/opcode table, LP64 target models, and predefined macros (`arm64-apple-darwin`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-gnu`).
-- **`src/pp/lex.loom` & `src/pp/pp.loom`**: Translation phases 1–4 — trigraphs, CRLF, backslash-newline splicing, comments, pp-numbers, wide/UTF-8 string/char literals, digraphs, object/function/variadic macros, Prosser hide-set recursion prevention, `#` stringification, `##` pasting, `#include`/`#include_next` (+ macOS `.framework/Headers`), `#pragma once`/`#pragma pack`, `_Pragma`, `#if`/`#elif` 64-bit signed/unsigned constant evaluator (`defined`, `__has_include*`, `__has_builtin`, `__has_attribute`, `__has_feature`).
+- **`src/pp/lex.loom` & `src/pp/pp.loom`**: Translation phases 1–4 — trigraphs, CRLF, backslash-newline splicing, comments, pp-numbers, wide/UTF-8 string/char literals, digraphs, object/function/variadic macros, Prosser hide-set recursion prevention, `#` stringification, `##` pasting, `#include`/`#include_next` (+ macOS `.framework/Headers`), `#pragma once`/`#pragma pack`, `_Pragma`, `#if`/`#elif` 64-bit signed/unsigned constant evaluator (`defined`, `__has_include*`, `__has_builtin`, `__has_attribute`, `__has_feature`). With several threads, a source of half a megabyte or more is lexed in pieces cut at the starts of lines, as only a comment goes on from one line to the next; a piece that turns out to have begun in a comment is lexed again.
 - **`src/check/types.loom`**: C11 type system, qualifiers, tag table (`struct`/`union`/`enum`).
 - **`src/check/conv.logic` (`.logic`)**: Declarative relations for C11 integer conversion ranks, integer promotions, usual arithmetic conversions, array/function decay, and type compatibility.
 - **`src/check/abi.logic` (`.logic`)**: Declarative Apple AAPCS64 (HFA, Word, Pair, Indirect, Wide) & System V AMD64 (eightbyte INTEGER/SSE merging, Memory/byval) ABI classification.
@@ -41,7 +41,7 @@ All C compiler logic lives in declarative sources under `src/` (zero `.coil` fil
 Under `compiler/`:
 - `compiler/dsls/`: Self-contained declarative DSL readers (`langkit`, `expr`, `loom`, `logic`, `cspec`).
 - `compiler/boot/main.coil`: 3-line Coil entry point delegating to `c.driver::run`.
-- `compiler/bridge/crew.coil`: The threads that lower functions, and which function each does next.
+- `compiler/bridge/crew.coil`: The threads that lower functions or lex pieces of a source, and which each does next.
 - `compiler/bridge/backend.coil` & `compiler/bridge/obj.coil`: Thin FFI bridge to `coil-stogir-declarative` plus Mach-O arm64 and ELF64 arm64 and x86-64 object file emitters.
 
 Under `include/`:
