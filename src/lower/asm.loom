@@ -1,0 +1,241 @@
+// GNU extended asm as the backend has it, which is as LLVM has it
+// (adapter/inline-asm.coil there): `$0` where GNU writes `%0`, and one line
+// that says of every operand what it may be. What a constraint's letters let
+// an operand be, the backend's table for the machine says, so nothing here is
+// of any machine.
+//
+// The operands have the numbers that GNU gives them: the outputs, the inputs,
+// one more input for each output that is also read (`+`), and the labels.
+use c.ast *;
+use c.types *;
+use c.conv *;
+use c.const as k;
+use stogir_c.backend as be;
+use native.cir-ops *;
+
+// An input of the backend's: the value of argument `arg`, or its address.
+record Given { arg: i64, far: bool, kind: i64, number: i64 }
+
+record Spoken {
+  template: Text,
+  constraints: Text,
+  given: List[Given],
+  far: List[bool],     // by output: whether the assembly writes it in memory itself
+  problem: Text,
+}
+
+fn wrong(s: Spoken, what: Text) { if s.problem == "" { s.problem = what; } }
+
+// What the program gives of a value of type `ty`: its type in CIR, or T_VOID
+// if it is not in one register. Records and the like are their bytes.
+fn held(env: TypeEnv, ty: CType) -> i64 {
+  let n = type_size(env, ty);
+  if is_x87_ty(env, ty) { return T_VOID; }
+  match unqual(ty) {
+    TyFloat | TyFloat32 | TyDecimal(4) => T_F32
+    TyDouble | TyFloat64 | TyFloat32x | TyLDouble | TyFloat64x | TyDecimal(8) => T_F64
+    TyVector(_, 8) => T_F64
+    TyVector(_, 16) | TyFloat128 => T_V128
+    TyI128 | TyU128 => T_I128
+    _ => if n == 1 or n == 2 or n == 4 or n == 8 { T_I64 } else if n == 16 { T_V128 } else { T_VOID }
+  }
+}
+
+// Whether a value of type `ty` goes to and from a register as the bytes it
+// has in memory, not as what lowering has for a value of that type.
+fn as_bytes(ty: CType) -> bool {
+  if is_record_ty(ty) or is_complex_ty(ty) { return true; }
+  match unqual(ty) { TyHalf(_, _) => true, _ => false }
+}
+
+fn digit(c: u8) -> bool { c >= '0' and c <= '9' }
+
+// The first of a constraint's alternatives, without the marks that say how
+// an operand is used and those that only advise.
+fn letters(c: Text) -> Text {
+  let b = loom::text_builder();
+  for i in 0..len(c) {
+    if c[i] == ',' or c[i] == '#' { break; }
+    if c[i] == '=' or c[i] == '+' or c[i] == '&' or c[i] == '%' or c[i] == '?' or c[i] == '!' or c[i] == '*' or c[i] == ' ' { continue; }
+    loom::add_byte(b, if c[i] == 'p' { 'r' } else { c[i] });
+  }
+  loom::finish_text(b)
+}
+
+fn has(c: Text, x: u8) -> bool {
+  for i in 0..len(c) { if c[i] == x { return true; } }
+  false
+}
+
+record Allowed { kinds: i64, said: Text }
+
+// What letters `c` let an operand be, of all kinds together, and how LLVM
+// spells them: a constraint of several letters says how many it has.
+fn allowed(s: Spoken, u: i64, c: Text) -> Allowed {
+  let out = Allowed { kinds: 0, said: "" };
+  let b = loom::text_builder();
+  var i = 0;
+  while i < len(c) {
+    var n = 3;
+    loop {
+      if i + n <= len(c) {
+        let kinds = be::constraint_kinds(u, loom::slice_text(c, i, i + n));
+        if kinds != 0 { out.kinds = out.kinds | kinds; break; }
+      }
+      n -= 1;
+      if n == 0 { wrong(s, "unknown constraint '{c}'"); return out; }
+    }
+    if n == 2 { loom::add_byte(b, '^'); } else if n == 3 { loom::add_text(b, "@3"); }
+    loom::add_text(b, loom::slice_text(c, i, i + n));
+    i += n;
+  }
+  out.said = loom::finish_text(b);
+  if out.said == "" { wrong(s, "empty constraint"); }
+  out
+}
+
+// The register that the program itself put variable `e` in.
+fn register_of(e: Expr) -> Text {
+  match e {
+    EVar(name, _, _, _, _, _, _) if len(name) > 1 and name[0] == '%' => loom::slice_text(name, 1, len(name))
+    _ => ""
+  }
+}
+
+// Whether `e` is a variable that has its register throughout the program.
+fn global_register(e: Expr) -> bool {
+  match e { EVar(_, _, is_global, _, _, _, _) => is_global and register_of(e) != "", _ => false }
+}
+
+// Whether its text defines a label that other assembly could name: any but a
+// number, or one that is another in each copy.
+fn labelled(a: InlineAsm) -> bool {
+  let t = a.template;
+  for i in 0..len(t) {
+    if t[i] != ':' { continue; }
+    var from = i;
+    while from > 0 and (t[from-1] == '_' or t[from-1] == '.' or t[from-1] == '$' or digit(t[from-1])
+        or (t[from-1] >= 'a' and t[from-1] <= 'z') or (t[from-1] >= 'A' and t[from-1] <= 'Z')) { from -= 1; }
+    // (A segment's register is before a colon too.)
+    if from < i and not digit(t[from]) and (from == 0 or t[from-1] != '%') { return true; }
+  }
+  false
+}
+
+fn output_named(a: InlineAsm, c: Text) -> i64 {
+  if c[0] == '[' {
+    let name = loom::slice_text(c, 1, len(c) - 1);
+    for j in 0..a.outputs { if a.names[j] == name { return j; } }
+    return -1;
+  }
+  var n = 0;
+  for j in 0..len(c) {
+    if not digit(c[j]) or n > a.outputs { break; }
+    n = 10 * n + (c[j] as i64) - 48;
+  }
+  if n < a.outputs { n } else { -1 }
+}
+
+// `values` has what is known of each argument when the program is compiled.
+fn speak(env: TypeEnv, u: i64, a: InlineAsm, values: List[k::ConstVal]) -> Spoken {
+  let s = Spoken { template: "", constraints: "", given: List[Given](), far: List[bool](), problem: "" };
+  let b = loom::text_builder();
+  let again = List[Text]();
+  let read = List[i64]();
+  for i in 0..len(a.args) {
+    let e = a.args[i];
+    let raw = a.constraints[i];
+    let c = letters(raw);
+    let out = i < a.outputs;
+    if i > 0 { loom::add_byte(b, ','); }
+    if out { loom::add_byte(b, '='); if has(raw, '&') { loom::add_byte(b, '&'); } }
+    if out and len(c) > 3 and loom::slice_text(c, 0, 3) == "@cc" {
+      loom::add_text(b, "\{{c}}");
+      s.far.push(false);
+      continue;
+    }
+    if not out and len(c) > 0 and (digit(c[0]) or c[0] == '[') {
+      let k = output_named(a, c);
+      if k < 0 { wrong(s, "bad matching constraint '{raw}'"); return s; }
+      if s.far[k] { wrong(s, "matching constraint '{raw}' names an operand in memory"); return s; }
+      if held(env, decay(expr_ty(e))) == T_VOID { wrong(s, "operand {i} does not fit a register"); return s; }
+      loom::add_int(b, k);
+      s.given.push(Given { arg: i, far: false, kind: be::ASM_VALUE, number: 0 });
+      continue;
+    }
+    let may = allowed(s, u, c);
+    if s.problem != "" { return s; }
+    let ty = if out { expr_ty(e) } else { decay(expr_ty(e)) };
+    let v = values[i];
+    let known = not out and v.ok and not v.is_float and not k::cv_is_str(v);
+    let kind = if known and not v.is_addr and (may.kinds & be::MAY_BE_NUMBER) != 0 { be::ASM_NUMBER }
+               else if known and v.is_addr and (may.kinds & be::MAY_BE_SYMBOL) != 0 { be::ASM_SYMBOL }
+               else { be::ASM_VALUE };
+    let register = (may.kinds & be::MAY_BE_REGISTER) != 0 and held(env, ty) != T_VOID;
+    let far = kind == be::ASM_VALUE and not register and (may.kinds & be::MAY_BE_MEMORY) != 0;
+    if kind == be::ASM_VALUE and held(env, ty) == T_VOID and not far { wrong(s, "operand {i} does not fit a register"); return s; }
+    let own = register_of(e);
+    let said = if own != "" and register { "\{{own}}" } else { may.said };
+    if far { loom::add_byte(b, '*'); }
+    loom::add_text(b, said);
+    if out { s.far.push(far); }
+    if far or not out {
+      s.given.push(Given { arg: i, far: far, kind: kind, number: if kind == be::ASM_SYMBOL { v.addend } else if kind == be::ASM_NUMBER { v.iv } else { 0 } });
+    }
+    if out and has(raw, '+') { again.push(if far { "*{said}" } else { "{i}" }); read.push(i); }
+  }
+  for j in 0..len(again) {
+    loom::add_text(b, ",{again[j]}");
+    s.given.push(Given { arg: read[j], far: s.far[read[j]], kind: be::ASM_VALUE, number: 0 });
+  }
+  var first = len(a.args) == 0;
+  for _ in 0..len(a.labels) { loom::add_text(b, if first { "!i" } else { ",!i" }); first = false; }
+  for name in a.clobbers {
+    if name == "" { continue; }
+    let bare = if name[0] == '%' { loom::slice_text(name, 1, len(name)) } else { name };
+    loom::add_text(b, if first { "~\{{bare}}" } else { ",~\{{bare}}" });
+    first = false;
+  }
+  s.constraints = loom::finish_text(b);
+  s.template = template(s, a, len(a.args) + len(again), env.is_x64);
+  s
+}
+
+// `variants`: whether braces have the text of each of the machine's dialects.
+fn template(s: Spoken, a: InlineAsm, labels: i64, variants: bool) -> Text {
+  let t = a.template;
+  let b = loom::text_builder();
+  var choosing = false;
+  var i = 0;
+  while i < len(t) {
+    let c = t[i];
+    i += 1;
+    if c == '$' { loom::add_text(b, "$$"); continue; }
+    if not a.basic and variants and (c == '\{' or (choosing and (c == '|' or c == '}'))) {
+      loom::add_text(b, if c == '\{' { "$(" } else if c == '|' { "$|" } else { "$)" });
+      choosing = c != '}';
+      continue;
+    }
+    if a.basic or c != '%' { loom::add_byte(b, c); continue; }
+    if i == len(t) { wrong(s, "trailing '%'"); break; }
+    if t[i] == '%' or t[i] == '\{' or t[i] == '}' or t[i] == '|' { loom::add_byte(b, t[i]); i += 1; continue; }
+    if t[i] == '=' { loom::add_text(b, "$\{:uid}"); i += 1; continue; }
+    var how = "";
+    if (t[i] >= 'a' and t[i] <= 'z') or (t[i] >= 'A' and t[i] <= 'Z') { how = loom::slice_text(t, i, i + 1); i += 1; }
+    var n = -1;
+    if i < len(t) and t[i] == '[' {
+      let start = i + 1;
+      while i < len(t) and t[i] != ']' { i += 1; }
+      let name = loom::slice_text(t, start, i);
+      i += 1;
+      if how == "l" { for j in 0..len(a.labels) { if name == a.label_names[j] { n = labels + j; } } }
+      else { for j in 0..len(a.names) { if name == a.names[j] { n = j; } } }
+      if n < 0 { wrong(s, "unknown operand '{name}'"); break; }
+    } else {
+      while i < len(t) and digit(t[i]) and n < 1000 { n = (if n < 0 { 0 } else { n * 10 }) + (t[i] as i64) - 48; i += 1; }
+      if n < 0 { wrong(s, "'%' before no operand"); break; }
+    }
+    loom::add_text(b, if how == "" { "$\{{n}}" } else { "$\{{n}:{how}}" });
+  }
+  loom::finish_text(b)
+}

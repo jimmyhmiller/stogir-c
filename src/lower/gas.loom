@@ -19,10 +19,11 @@ record Assembly {
   statements: i64,   // asm statements lowered so far; one may define labels, so none is copied
   failed: bool,
   tls: bool,
+  native: bool,      // whether the backend may assemble what asm it can, with nothing written as text for its own sake
 }
 
 fn new_assembly() -> Assembly {
-  Assembly { debug: dwarf::new_info(), literals: Map[Text, i64](), diagnostics: Map[i64, Text](), refs: List[Text](), fragments: Map[i64, Text](), aligns: Map[Text, i64](), literal_count: 0, count: 0, statements: 0, tls: false, failed: false }
+  Assembly { debug: dwarf::new_info(), literals: Map[Text, i64](), diagnostics: Map[i64, Text](), refs: List[Text](), fragments: Map[i64, Text](), aligns: Map[Text, i64](), literal_count: 0, count: 0, statements: 0, tls: false, native: false, failed: false }
 }
 
 // Repeated lowering of the same string literal, including the copies of
@@ -570,7 +571,7 @@ fn emit(u: i64, tu: TransUnit, a: Assembly, path: Text, text_only: bool) -> bool
   if a.failed { return false; }
   if not text_only and tu.env.debug_level == 0 and not needs_assembler(u, tu, a) { return be::emit_object(u, path, tu.env.function_sections, tu.env.data_sections); }
   if not tu.env.is_x64 and not tu.env.arm_linux {
-    be::write_stderr("stogir-cc: GNU assembly output requires x86-64");
+    be::write_stderr("stogir-cc: this needs assembly written as text, which macOS objects cannot have here: -S, file-scope asm, or a section, alias, constructor or destructor attribute");
     return false;
   }
   let source = render(u, tu, a);

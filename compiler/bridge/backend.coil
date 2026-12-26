@@ -23,6 +23,9 @@
 (import "native.asm" :as asm)
 (import "native-backend.cir" :as nb)
 (import "native-backend.target" :as target)
+(import "native-backend.inline-asm" :as inline-asm)
+(import "native-backend.rt.inline-asm" :as asm-plan)
+(import "lang.asm-table" :as asm-table)
 (import "native-backend.folded" :as folded)
 (import "native-backend.rt.policy" :as policy)
 (import "native-backend.policy-read" :as rules)
@@ -1143,6 +1146,81 @@
 
 (defn call-result [(h i64) (call-val i64) (idx i64)] (-> i64)
   (cast i64 (cir/call-result (.func (get-unit h)) (cast u32 call-val) idx)))
+
+;;; ---- inline assembly ------------------------------------------------------------------
+;;; An `asm` of the program's, as src/lower/asm.loom spells it. What its operands are is
+;;; said first, and planned; then, if there is nothing wrong with it, their values are.
+(const ASM-VALUE asm-plan/VALUE)
+(const ASM-NUMBER asm-plan/NUMBER)
+(const ASM-SYMBOL asm-plan/SYMBOL)
+(const MAY-BE-REGISTER 1)
+(const MAY-BE-MEMORY 2)
+(const MAY-BE-NUMBER 4)
+(const MAY-BE-SYMBOL 8)
+
+(defstruct Assembly
+  [(template String) (constraints String)
+   (inputs (ArrayList asm-plan/Input)) (widths (ArrayList i64)) (outputs (ArrayList asm-plan/Output))
+   (plan asm-plan/Plan) (names (ArrayList String))
+   (values (ArrayList u32)) (symbols (ArrayList u32)) (results (ArrayList u32))])
+(defn assembly-of [(q i64)] (-> (ptr Assembly)) (primitive/cast (ptr Assembly) q))
+
+;; What the machine's constraint NAME lets an operand be, or 0 if it has none of that name.
+(defn constraint-kinds [(h i64) (name String)] (-> i64)
+  (let [(mut kinds) 0]
+    (for [k (.constraints (inline-asm/table (arch-name (.x64 (get-unit h)))))]
+      (when (= (.name k) name)
+        (set! kinds (| kinds (cond (= (.kind k) asm-table/IN-REGISTER) MAY-BE-REGISTER (= (.kind k) asm-table/IN-MEMORY) MAY-BE-MEMORY
+                                   (= (.kind k) asm-table/IN-SYMBOL) MAY-BE-SYMBOL :else MAY-BE-NUMBER)))))
+    kinds))
+
+(defn asm-new [(template String) (constraints String)] (-> i64)
+  (let [a (loom/heap)]
+    (primitive/cast i64
+      (box! a Assembly
+        (Assembly :template template :constraints constraints
+                  :inputs (ArrayList::new [asm-plan/Input] a) :widths (ArrayList::new [i64] a) :outputs (ArrayList::new [asm-plan/Output] a)
+                  :plan (asm-plan/Plan :code (ArrayList::new [u8] a) :references (ArrayList::new [asm-plan/Reference] a)
+                                       :inputs (ArrayList::new [asm-plan/Placed] a) :results (ArrayList::new [asm-plan/Placed] a)
+                                       :written (: 0 u64) :ways 0 :problem "" :line 0)
+                  :names (ArrayList::new [String] a)
+                  :values (ArrayList::new [u32] a) :symbols (ArrayList::new [u32] a) :results (ArrayList::new [u32] a))))))
+(defn asm-input [(q i64) (kind i64) (ty i64) (bits i64) (number i64)] (-> void)
+  (push! (mut (field (assembly-of q) inputs)) (asm-plan/Input :kind kind :ty ty :bits bits :number number))
+  (push! (mut (field (assembly-of q) widths)) bits)
+  0)
+(defn asm-output [(q i64) (ty i64) (bits i64)] (-> void)
+  (push! (mut (field (assembly-of q) outputs)) (asm-plan/Output :ty ty :bits bits))
+  0)
+
+(defn asm-format [(u (ptr Unit))] (-> String) (if (or (.x64 u) (.arm-linux u)) "elf" "macho"))
+;; What is wrong with it, or "". In which line of its text, `asm-line` says.
+(defn asm-plan [(h i64) (q i64)] (-> String)
+  (let [u (get-unit h) x (assembly-of q) a (loom/heap)]
+    (set! (.plan x)
+      (asm-plan/plan! a (inline-asm/table (arch-name (.x64 u)))
+        (asm-plan/Request :template (.template x) :constraints (.constraints x) :intel false :format (asm-format u)
+                          :inputs (slice (.inputs x)) :outputs (slice (.outputs x)))))
+    (when (= (.problem (.plan x)) "") (set! (.names x) (inline-asm/names (.plan x) a)))
+    (.problem (.plan x))))
+(defn asm-line [(q i64)] (-> i64) (.line (.plan (assembly-of q))))
+;; The symbols that its text names, for which the program is to say `asm-symbol` in this order.
+(defn asm-name-count [(q i64)] (-> i64) (len (.names (assembly-of q))))
+(defn asm-name [(q i64) (i i64)] (-> String) (get (.names (assembly-of q)) i))
+(defn asm-symbol [(q i64) (sym i64)] (-> void) (push! (mut (field (assembly-of q) symbols)) (cast u32 sym)) 0)
+(defn asm-value [(q i64) (v i64)] (-> void) (push! (mut (field (assembly-of q) values)) (cast u32 v)) 0)
+
+;; Puts it at the end of the current block. Its results are the outputs, and last, if it has
+;; labels, which way it went: 0 to what follows it.
+(defn asm-put [(h i64) (q i64)] (-> void)
+  (let [u (get-unit h) x (assembly-of q) f (.func u)]
+    (set! (.results x)
+      (inline-asm/put! f (loom/heap) (.plan x)
+        (inline-asm/Asm :arch (arch-name (.x64 u)) :template (.template x) :constraints (.constraints x) :intel false :format (asm-format u)
+                        :widths (slice (.widths x)) :outputs (slice (.outputs x)) :throws false)
+        (slice (.values x)) (slice (.symbols x))))
+    0))
+(defn asm-result [(q i64) (i i64)] (-> i64) (cast i64 (get (.results (assembly-of q)) i)))
 
 ;; Terminators
 (defn br [(h i64) (target i64)] (-> void)

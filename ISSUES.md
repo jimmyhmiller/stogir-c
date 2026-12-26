@@ -20,9 +20,13 @@ The first three are ignored on Linux too; the last two were tried on the Mac onl
 
 Also reported on 2026-12-23 [old]: `-mlong-double-64/-128`, `-Xarch_ARCH`, `-mmacosx-version-min=`, `-emit-llvm`, `-mbig-endian`, `-mabi=ms`, `-mios-version-min=`, `-fno-leading-underscore`, `-idirafter`, `-iwithprefix`, joined `-isystemDIR` and `-iquoteDIR`, `-mcmodel=large`, `-fsplit-stack`, `-fno-asynchronous-unwind-tables`, `-fuse-ld=`; and `-e`, `-u`, `-T`, `-z`, `-exported_symbols_list`, `-order_file`, `-sectcreate`, `@file` taken for input files.
 
+## Failing tests [ran]
+
+- `test_x86_kernel_flags`, on Linux: at -O2 `clamp` of `tests/coverage/kernel_bounds.c` still calls `invalid`, which no optimized check should. Its cause has not been looked for.
+
 ## Missing on macOS arm64 [ran]
 
-- Inline assembly (even an empty template with operands), `constructor`, `section` and `alias` attributes stop with "GNU assembly output requires x86-64". All work on Linux x86-64.
+- File-scope `asm`, `-S`, and `constructor`, `section` and `alias` attributes stop with "this needs assembly written as text". All work on Linux x86-64. In inline `asm`, a value of 128 bits in general registers and variables in `sp` are refused too.
 - `-g` is accepted and writes no debug information.
 - `-fstack-protector*` is refused.
 - `arm_neon.h` has almost nothing: `vdupq_n_s32`, `vmulq_s32` and `vaddvq_s32` are undeclared.

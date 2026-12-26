@@ -1330,6 +1330,35 @@ def test_arm_bit_branches():
     return True, "PASS AArch64 test-bit branches across inline assembly"
 
 
+def test_inline_assembly():
+    """Constraints, modifiers and operands of asm at every level, and what is said of one that is wrong."""
+    if platform.machine() not in ("arm64", "aarch64"):
+        return True, "SKIP AArch64 inline assembly (another machine)"
+    src = os.path.join(TESTS_DIR, "arm64", "inline-asm.c")
+    wrong = [
+        ('__asm__("nop\\nfrobnicate %0" : : "r"(x));', "a.c:2: error: asm: "),
+        ('__asm__("nop" : : "I"(5000));', "a.c:1: error: asm: "),
+        ('__asm__("mov %0, %1" : "=r"(x));', "a.c:1: error: asm: "),
+        ('__asm__("mov %[y], #1" : [x] "=r"(x));', "unknown operand 'y'"),
+        ('__asm__("nop" : : : "x99");', "x99"),
+    ]
+    with tempfile.TemporaryDirectory() as td:
+        exe = os.path.join(td, "asm")
+        for level in ("-O0", "-O1", "-O2", "-O3", "-Os"):
+            r = run_cmd([STOGIR_CC, level, src, "-o", exe])
+            rr = run_cmd([exe]) if r.returncode == 0 else r
+            if rr.returncode != 0 or rr.stdout != "ok\n":
+                return False, f"FAIL inline assembly at {level}\n{rr.stdout}{rr.stderr}"
+        for text, said in wrong if sys.platform == "darwin" else ():
+            bad = os.path.join(td, "a.c")
+            with open(bad, "w") as f:
+                f.write(f"long f(long x) {{ {text} return x; }}\n")
+            r = run_cmd([STOGIR_CC, "-c", bad, "-o", os.path.join(td, "a.o")])
+            if r.returncode == 0 or said not in r.stderr:
+                return False, f"FAIL wrong inline assembly: {text}\n{r.stderr}"
+    return True, "PASS AArch64 inline assembly at five levels, and its errors"
+
+
 def test_temporary_files():
     """Assembly and link intermediates respect TMPDIR and are removed on errors too."""
     adir = os.path.join(TESTS_DIR, "asm")
@@ -3307,7 +3336,7 @@ def main():
             test_conditional_directives, test_preprocessor_diagnostics, test_builtin_flags, test_own_memory, test_record_registers,
             test_macro_dumps, test_header_macros, test_physical_lines,
             test_large_macros, test_translation_limits,
-            test_source_locations, test_asm_preprocessor, test_assembly, test_arm_bit_branches, test_temporary_files,
+            test_source_locations, test_asm_preprocessor, test_assembly, test_arm_bit_branches, test_inline_assembly, test_temporary_files,
             test_link_order, test_visibility, test_own_sections, test_inline_attributes, test_private_addresses,
             test_x64_elf_cross, test_ifunc, test_elf_tls, test_segments, test_qualified_members, test_inlining, test_opt_levels, test_float_macros, test_loop_flags, test_rules,
             test_gnu_functions, test_i386, test_i386_hosted,

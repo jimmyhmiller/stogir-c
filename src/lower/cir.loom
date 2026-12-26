@@ -6,6 +6,7 @@ use c.limits as limits;
 use c.bounds as bounds;
 use c.ia32 as i386;
 use c.inline_asm as ia;
+use c.asm as spell;
 use c.arm_asm as arm_asm;
 use c.gas as gas;
 use c.dwarf as dwarf;
@@ -376,6 +377,9 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
   // place of its calls only if it has it by then. So what a function names is
   // lowered too (`offered`), before anything is compiled, but is in the object
   // only if a relocation still names it afterwards.
+  // The kernel looks for its own in the sections and symbols that its assembly makes.
+  lo.assembly.native = tu.env.code_bits == 64 and not text_only and tu.env.debug_level == 0 and not kernel_model
+      and not no_sse and tu.env.fixed_registers == 0;
   let offer = Offer { names: List[Text](), seen: Map[Text, bool](), symbols: Map[i64, bool](), in_data: Map[Text, bool](), asm: gas::new_assembly() };
   let made = Map[Text, bool]();
   gather_team(lo);
@@ -7932,7 +7936,6 @@ fn lower_asm(lo: Lowerer, a: InlineAsm, fallthrough: Text) {
   let state = lo.assembly;
   let id = state.count;
   state.count += 1;
-  state.statements += 1;
   let constants = List[kconst::ConstVal]();
   for i in 0..len(a.args) {
     let arg = substitute_args(lo, a.args[i]);
@@ -7957,17 +7960,14 @@ fn lower_asm(lo: Lowerer, a: InlineAsm, fallthrough: Text) {
       _ => {}
     }
   }
+  if lower_native_asm(lo, a, constants) { return; }
+  state.statements += 1;
   let p = if lo.env.arm_linux { arm_asm::plan(lo.env, a, id, constants) }
           else { ia::plan(lo.env, a, id, constants, lo.direct_symbols) };
   let frag = if p.invalid { "" } else if p.arm { arm_asm::fragment(p, fallthrough) }
              else { ia::fragment(p, fallthrough) };
   if p.invalid {
-    // Constraint solving happens after dead-code elimination in GCC.
-    // Keep the diagnostic attached to its site until we know it survives.
-    let sym = be::sym_fresh_local(u, ".Lstogir_invalid{id}");
-    state.diagnostics.put(sym, p.diagnostic);
-    be::keep_branches(u);
-    be::call(u, sym, -1, List[i64](), List[i64](), [T_I64], false);
+    invalid_asm(lo, p.diagnostic);
     return;
   }
   let args = List[i64]();
@@ -8035,17 +8035,110 @@ fn lower_asm(lo: Lowerer, a: InlineAsm, fallthrough: Text) {
     }
   }
   if p.size > 0 { lo.asm_depth -= 1; }
-  if len(a.labels) > 0 {
-    let fall = be::new_block(u);
-    let values = List[i64]();
-    let edges = List[i64]();
-    for j in 0..len(a.labels) { values.push(j + 1); edges.push(be::new_block(u)); }
-    be::switch_br(u, result, fall, values, edges);
-    for j in 0..len(a.labels) {
-      be::set_block(u, edges[j]);
-      vla_unwind(lo, label_vla_depth(lo, a.labels[j]));
-      be::br(u, get_label_block(lo, a.labels[j]));
-    }
-    be::set_block(u, fall);
+  asm_ways(lo, a, result);
+}
+
+// Where an asm with labels goes, by the number it left: 0 to what follows it.
+fn asm_ways(lo: Lowerer, a: InlineAsm, way: i64) {
+  if len(a.labels) == 0 { return; }
+  let u = lo.u;
+  let fall = be::new_block(u);
+  let values = List[i64]();
+  let edges = List[i64]();
+  for j in 0..len(a.labels) { values.push(j + 1); edges.push(be::new_block(u)); }
+  be::switch_br(u, way, fall, values, edges);
+  for j in 0..len(a.labels) {
+    be::set_block(u, edges[j]);
+    vla_unwind(lo, label_vla_depth(lo, a.labels[j]));
+    be::br(u, get_label_block(lo, a.labels[j]));
   }
+  be::set_block(u, fall);
+}
+
+// Constraint solving happens after dead-code elimination in GCC. Keep the
+// diagnostic attached to its site until we know it survives.
+fn invalid_asm(lo: Lowerer, diagnostic: Text) {
+  let u = lo.u;
+  let sym = be::sym_fresh_local(u, ".Lstogir_invalid{lo.assembly.count}");
+  lo.assembly.diagnostics.put(sym, diagnostic);
+  be::keep_branches(u);
+  be::call(u, sym, -1, List[i64](), List[i64](), [T_I64], false);
+}
+
+// An asm as the backend's own instructions (src/lower/asm.loom): each value in
+// the register its constraint asks for, and the text assembled by the backend.
+// Where the system's assembler can have it instead, false says that it is to:
+// if the backend cannot do it, or it has to do with other assembly by a name.
+fn lower_native_asm(lo: Lowerer, a: InlineAsm, constants: List[kconst::ConstVal]) -> bool {
+  let u = lo.u;
+  // The symbols it names are the unit's, which a part has not.
+  if be::part?(u) { be::give_up(u); return true; }
+  let written = lo.env.is_x64 or lo.env.arm_linux;
+  if written and (not lo.assembly.native or spell::labelled(a)) { return false; }
+  if written { for e in a.args { if segment_of(expr_ty(e)) != 0 or spell::global_register(e) { return false; } } }
+  let s = spell::speak(lo.env, u, a, constants);
+  let q = be::asm_new(s.template, s.constraints);
+  if s.problem == "" {
+    for g in s.given {
+      let ty = decay(expr_ty(a.args[g.arg]));
+      if g.far or g.kind == be::ASM_SYMBOL { be::asm_input(q, g.kind, T_I64, 64, g.number); }
+      else { be::asm_input(q, g.kind, spell::held(lo.env, ty), type_size(lo.env, ty) * 8, g.number); }
+    }
+    for i in 0..a.outputs {
+      let ty = expr_ty(a.args[i]);
+      if not s.far[i] { be::asm_output(q, spell::held(lo.env, ty), type_size(lo.env, ty) * 8); }
+    }
+    s.problem = be::asm_plan(u, q);
+  }
+  if written {
+    if s.problem != "" or be::asm_name_count(q) > 0 { return false; }
+    for g in s.given { if g.kind == be::ASM_SYMBOL { return false; } }
+  }
+  if s.problem != "" {
+    let line = a.line + (if be::asm_line(q) > 0 { be::asm_line(q) - 1 } else { 0 });
+    invalid_asm(lo, "{a.file}:{line}: error: asm: {s.problem}");
+    return true;
+  }
+  let places = List[i64]();
+  for i in 0..a.outputs { places.push(lower_lval_addr(lo, a.args[i])); }
+  for g in s.given {
+    let e = a.args[g.arg];
+    let v = constants[g.arg];
+    let place = if g.arg < a.outputs { places[g.arg] } else { -1 };
+    be::asm_value(q,
+      if g.far { if place != -1 { place } else { lower_lval_addr(lo, e) } }
+      else if g.kind == be::ASM_SYMBOL { be::sym_addr(u, be::sym_intern(u, v.sym, -1), v.addend) }
+      else if g.kind == be::ASM_NUMBER { be::iconst(u, v.iv) }
+      else { asm_operand(lo, e, place) });
+  }
+  for i in 0..be::asm_name_count(q) { be::asm_symbol(q, be::sym_intern(u, be::asm_name(q, i), -1)); }
+  be::asm_put(u, q);
+  var next = 0;
+  for i in 0..a.outputs {
+    if s.far[i] { continue; }
+    let ty = expr_ty(a.args[i]);
+    let v = be::asm_result(q, next);
+    next += 1;
+    if spell::as_bytes(ty) { be::store_mem(u, places[i], v, 0, type_size(lo.env, ty), is_volatile_ty(ty)); }
+    else { store_scalar(lo, places[i], ty, v); }
+  }
+  if len(a.labels) > 0 { asm_ways(lo, a, be::asm_result(q, next)); }
+  true
+}
+
+// The value of operand `e`, that is at `place` if this is not -1.
+fn asm_operand(lo: Lowerer, e: Expr, place: i64) -> i64 {
+  let u = lo.u;
+  let ty = expr_ty(e);
+  if not spell::as_bytes(ty) { return if place != -1 { load_scalar(lo, place, ty) } else { lower_expr(lo, e) }; }
+  let n = type_size(lo.env, ty);
+  var from = place;
+  if from == -1 {
+    let v = lower_expr(lo, e);
+    if is_record_ty(ty) { from = v; } else {
+      from = be::alloca(u, n, type_align(lo.env, ty));
+      store_scalar(lo, from, unqual(ty), v);
+    }
+  }
+  be::load_mem(u, spell::held(lo.env, ty), from, 0, n, false, is_volatile_ty(ty))
 }
