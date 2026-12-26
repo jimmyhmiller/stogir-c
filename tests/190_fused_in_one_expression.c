@@ -1,5 +1,7 @@
 // A product and the sum it is in are rounded once where one expression has both, and nowhere
-// else: bit for bit as Clang does it at -O0, and so at every level.
+// else: bit for bit as Clang does it at -O0, and so at every level. Only a sum that runs through
+// a loop may have its products made ahead, several at once, and rounded by themselves, as Clang
+// does it too: of those it is asked that they are no farther off than the roundings can make them.
 #include <stdio.h>
 #include <string.h>
 
@@ -11,6 +13,20 @@ static double bits(double x) {
     printf("%016llx ", x == x ? u : 1ull);
     return x;
 }
+
+// Whether `got` is `s` and the products of x and y, added (or taken away) one after another.
+#define NEAR(T, name, eps)                                                                          \
+    static __attribute__((noinline)) void name##_near(T got, const T *x, const T *y, int n, T s, int sign, int some) { \
+        volatile double sum = s, size = s < 0 ? -s : s;                                             \
+        for (int i = 0; i < n; i++) if (!some || x[i] > y[i]) {                                     \
+            volatile double p = (double)x[i] * y[i];                                                \
+            sum = sum + sign * p; size = size + (p < 0 ? -p : p);                                   \
+        }                                                                                           \
+        double off = got - sum;                                                                     \
+        printf("%d ", (off < 0 ? -off : off) <= 2 * (n + 1) * eps * size);                          \
+    }
+NEAR(double, wide, 0x1p-53)
+NEAR(float, narrow, 0x1p-24)
 
 #define SHAPES(T, name)                                                                             \
     static __attribute__((noinline)) void name##_shapes(T a, T b, T c, T d) {                       \
@@ -56,8 +72,10 @@ static double bits(double x) {
         for (int i = 0; i < MANY; i++) { x[i] = next(); y[i] = next(); z[i] = next(); }             \
         for (int i = 0; i + 3 < MANY; i += 4) name##_shapes(x[i], y[i], z[i], x[i + 1]);            \
         for (int n = 0; n <= MANY; n += 1 + n / 3) {                                                \
-            bits(name##_dot(x, y, n, z[0])); bits(name##_less(x, y, n, z[1]));                      \
-            bits(name##_some(x, y, n, z[2])); bits(name##_apart(x, y, n, z[3]));                    \
+            name##_near(name##_dot(x, y, n, z[0]), x, y, n, z[0], 1, 0);                            \
+            name##_near(name##_less(x, y, n, z[1]), x, y, n, z[1], -1, 0);                          \
+            name##_near(name##_some(x, y, n, z[2]), x, y, n, z[2], 1, 1);                           \
+            bits(name##_apart(x, y, n, z[3]));                                                      \
             bits(name##_paired(x, y, n, z[4]));                                                     \
         }                                                                                           \
         name##_each(z, x, y, MANY, x[5]); name##_four(z, x, y);                                     \

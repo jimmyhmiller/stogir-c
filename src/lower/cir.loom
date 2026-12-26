@@ -5844,7 +5844,8 @@ fn fused_sum(lo: Lowerer, op: i64, left: Term, right: Term, ty: CType) -> i64 {
     let a = be::operand_of(u, product, 0);
     let b = be::operand_of(u, product, 1);
     let c = if side == 1 { left.value } else if op == BIN_SUB { be::op1(u, OP_FNEG, cty, right.value, 0, 0) } else { right.value };
-    return be::op3(u, OP_FMA, cty, if opposite { be::op1(u, OP_FNEG, cty, a, 0, 0) } else { a }, b, c, 0, 0);
+    // C lets the two be rounded once, and does not ask for it: they may be apart where that is sooner.
+    return be::op3(u, OP_FMA, cty, if opposite { be::op1(u, OP_FNEG, cty, a, 0, 0) } else { a }, b, c, 1, 0);
   }
   -1
 }
