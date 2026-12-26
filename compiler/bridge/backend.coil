@@ -47,6 +47,8 @@
    ;; put in place of calls, its definition being another object's.
    (never bool)
    (always bool)
+   ;; Its source says `inline`: it may come to more than another and still be put there.
+   (hinted bool)
    (private bool)
    ;; The unit's functions together, if they are to be compiled as one module of
    ;; the backend's, which puts calls in place and knows what each callee does;
@@ -225,6 +227,7 @@
     (set! (.has-func u) true)
     (set! (.never u) (.never p))
     (set! (.always u) (.always p))
+    (set! (.hinted u) (.hinted p))
     (set! (.private u) (.private p))
     (set! (.lent u) true)
     0))
@@ -300,7 +303,7 @@
                       :func dummy-f
                       :has-func false
                       :never false
-                      :always false
+                      :always false :hinted false
                       :private false
                       :plan (primitive/cast (ptr app/Plan) 0)
                       :sealed false
@@ -538,6 +541,7 @@
       (set! (.has-func u) true)
       (set! (.never u) false)
       (set! (.always u) false)
+      (set! (.hinted u) false)
       (set! (.private u) false)
       0)))
 
@@ -568,9 +572,10 @@
     (set! (.no-rounding (.func u)) rounding)
     (set! (.has-fma (.func u)) fma)))
 
-(defn func-mark-inline [(h i64) (never bool) (always bool) (private bool)] (-> void)
+(defn func-mark-inline [(h i64) (never bool) (always bool) (private bool) (hinted bool)] (-> void)
   (let [u (get-unit h)]
     (set! (.private u) private)
+    (set! (.hinted u) hinted)
     (set! (.never u) never)
     (set! (.always u) always)
     0))
@@ -602,6 +607,7 @@
     (if (adding? u)
         (do (note-mentions! u f)
             (nb/module-add! (.module u) f (cast u32 sym) (.never u) (.always u) (.private u))
+            (when (.hinted u) (nb/module-hint! (.module u) (cast u32 sym) true false))
             (while (<= (len (field u waiting)) sym)
               (push! (mut (field u waiting)) false)
               (push! (mut (field u added)) (primitive/cast (ptr cir/Func) 0)))

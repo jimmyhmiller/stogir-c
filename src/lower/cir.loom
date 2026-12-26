@@ -1916,7 +1916,7 @@ fn build_func(lo: Lowerer, f: FuncDef) -> i64 {
   if not f.is_static and preemptible(lo.tu, f.name) { be::sym_replaceable(u, fsym); }
   // An inline definition (C11 §6.7.4p7) is here only for its calls in this unit.
   be::func_mark_inline(u, stays_called(lo, f, lo.assembly.statements != statements),
-                       force_inline(lo.tu, f), only_called(f) or f.inline_only);
+                       force_inline(lo.tu, f), only_called(f) or f.inline_only, f.is_inline);
   // What it calls by its own name is the definition that another unit has.
   if f.inline_only { be::func_mark_elsewhere(u); }
   let start = gas::function_alignment(lo.tu, f.name, 1);
@@ -5758,11 +5758,12 @@ fn lower_bin(lo: Lowerer, op: i64, lhs: Expr, rhs: Expr, ty: CType) -> i64 {
     let diff = be::op2(u, OP_SUB, T_I64, lv, rv, 0, 0);
     let pt = pointee_of(lt);
     if has_runtime_size(lo.env, pt) {
-      return be::op2(u, OP_SDIV, T_I64, diff, lower_runtime_size(lo, pt), 0, 0);
+      return be::op2(u, OP_SDIV, T_I64, diff, lower_runtime_size(lo, pt), 1, 0);
     }
+    // Both are of one array, so that nothing is left over: the division is exact.
     let sc = type_size(lo.env, pt);
     if sc <= 1 { return diff; }
-    return be::op2(u, OP_SDIV, T_I64, diff, be::iconst(u, sc), 0, 0);
+    return be::op2(u, OP_SDIV, T_I64, diff, be::iconst(u, sc), 1, 0);
   }
   if op == BIN_SUB and is_ptr_ty(lt) {
     let off = scaled_offset(lo, rv, pointee_of(lt));
