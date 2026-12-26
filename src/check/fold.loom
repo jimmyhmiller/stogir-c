@@ -134,6 +134,7 @@ fn subst(f: Frame, e: Expr) -> Expr {
     }
     EBuiltin(op, args, t, l) if op == BI_FFS or op == BI_POPCNT or op == BI_CTZ or op == BI_CLZ or op == BI_BSWAP =>
       EBuiltin(op, [subst(f, args[0])], t, l)
+    EBuiltin(op, args, t, l) if op == BI_EXPECT => EBuiltin(op, [subst(f, args[0]), args[1]], t, l)
     EBuiltin(19, args, ty, line) => {
       let v = k::eval_const(f.env, subst(f, args[0]));
       if v.ok and (not v.is_addr or k::cv_is_str(v)) { EInt(1, ty, line) } else { e }

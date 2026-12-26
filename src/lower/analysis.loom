@@ -1053,6 +1053,7 @@ fn substitute(env: TypeEnv, bindings: Map[i64, Expr], queries: bool, e: Expr) ->
       if not cv.ok and env.code_bits < 64 { return EBuiltin(BI_CONSTANT, [x], TyInt, l); }
       EInt(if cv.ok and (not cv.is_addr or kconst::cv_is_str(cv)) { 1 } else { 0 }, TyInt, l)
     }
+    EBuiltin(op, args, t, l) if op == BI_EXPECT => EBuiltin(op, [substitute(env, bindings, queries, args[0]), args[1]], t, l)
     EBuiltin(op, args, t, l) if op == BI_FFS or op == BI_POPCNT or op == BI_CTZ or op == BI_CLZ or op == BI_BSWAP =>
       EBuiltin(op, [substitute(env, bindings, queries, args[0])], t, l)
     ECast(x, t, l) => ECast(substitute(env, bindings, queries, x), t, l)

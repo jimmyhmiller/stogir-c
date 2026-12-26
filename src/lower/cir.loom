@@ -107,6 +107,7 @@ record Lowerer {
   taken: List[bool],
   written: List[bool],
   str_counter: i64,
+  said: i64,   // whether the && or || lowered next is said to be true, 1, or false, 0; else -1
   tls_helper_sym: i64,
   // Per-function state
   cur_fn: FuncDef,
@@ -307,6 +308,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
     taken: List[bool](),
     written: List[bool](),
     str_counter: 0,
+    said: -1,
     tls_helper_sym: -1,
     cur_fn: FuncDef {
       apply_id: -1, pack_start: -1,
@@ -2195,6 +2197,50 @@ fn to_bool_cond(lo: Lowerer, e: Expr) -> i64 {
   }
 }
 
+// What is said of a condition by __builtin_expect, in it or in what it tests: 1 if
+// that it is true, 0 if that it is not, and -1 if nothing is.
+fn said_truth(lo: Lowerer, e: Expr) -> i64 {
+  match e {
+    EBuiltin(op, args, _, _) if op == BI_EXPECT => match args[1] { EInt(0, _, _) => 0, _ => 1 }
+    ECast(x, _, _) => said_truth(lo, x)
+    EUnary(op, x, _, _) if op == UN_NOT => opposite(said_truth(lo, x))
+    EBin(op, EBuiltin(e, args, _, _), EInt(n, _, _), _, _) if (op == BIN_EQ or op == BIN_NE) and e == BI_EXPECT => {
+      let same = match args[1] { EInt(m, _, _) => m == n, _ => return -1 };
+      if same == (op == BIN_EQ) { 1 } else { 0 }
+    }
+    EBin(op, x, y, _, _) if op == BIN_LAND or op == BIN_LOR => {
+      let a = said_truth(lo, x);
+      let b = said_truth(lo, y);
+      let ends = if op == BIN_LAND { 0 } else { 1 };
+      if a == ends or b == ends { ends } else if a == b { a } else { -1 }
+    }
+    _ => -1
+  }
+}
+fn opposite(said: i64) -> i64 { if said < 0 { -1 } else { 1 - said } }
+
+// Says of `x`, which is lowered next, that it is true or not: only what is && or || goes by it.
+fn say(lo: Lowerer, x: Expr, said: i64) {
+  match x {
+    ECast(y, _, _) => say(lo, y, said)
+    EUnary(op, y, _, _) if op == UN_NOT => say(lo, y, opposite(said))
+    EBin(op, _, _, _, _) if op == BIN_LAND or op == BIN_LOR => { lo.said = said; }
+    _ => { lo.said = -1; }
+  }
+}
+
+// How many times a branch goes the way it is said to for each that it does not.
+const EXPECTED: i64 = 2000;
+
+// To `yes` or `no` by `test`, which is `cond` lowered.
+fn branch_on(lo: Lowerer, cond: Expr, test: i64, yes: i64, no: i64) {
+  branch_said(lo, said_truth(lo, cond), test, yes, no);
+}
+fn branch_said(lo: Lowerer, said: i64, test: i64, yes: i64, no: i64) {
+  if said < 0 or lo.opt < 2 { be::condbr(lo.u, test, yes, no); }
+  else { be::condbr_by(lo.u, test, yes, no, if said == 1 { EXPECTED } else { 1 }, if said == 1 { 1 } else { EXPECTED }); }
+}
+
 // ============================================================================
 // Statements Lowering
 // ============================================================================
@@ -2645,6 +2691,7 @@ fn direct_condition(lo: Lowerer, cond: Expr) -> i64 {
       let left = direct_condition(lo, x);
       if (op == BIN_LAND and left == 0) or (op == BIN_LOR and left == 1) { left } else { -1 }
     }
+    EBuiltin(op, args, _, _) if op == BI_EXPECT => direct_condition(lo, args[0])
     EBuiltin(19, args, _, _) => {
       let cv = kconst::eval_const(lo.env, substitute_args(lo, args[0]));
       if cv.ok and (not cv.is_addr or kconst::cv_is_str(cv)) { 1 } else { 0 }
@@ -2879,7 +2926,7 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
       match no {
         Some(no_s) => {
           let b_else = be::new_block(u);
-          be::condbr(u, c, b_then, b_else);
+          branch_on(lo, cond, c, b_then, b_else);
           be::set_block(u, b_then);
           lower_stmt(lo, yes);
           if not be::terminated?(u) { be::br(u, b_end); }
@@ -2888,7 +2935,7 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
           if not be::terminated?(u) { be::br(u, b_end); }
         }
         None => {
-          be::condbr(u, c, b_then, b_end);
+          branch_on(lo, cond, c, b_then, b_end);
           be::set_block(u, b_then);
           lower_stmt(lo, yes);
           if not be::terminated?(u) { be::br(u, b_end); }
@@ -2905,7 +2952,7 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
       be::br(u, b_head);
       be::set_block(u, b_head);
       let c = to_bool_cond(lo, cond);
-      be::condbr(u, c, b_body, b_exit);
+      branch_on(lo, cond, c, b_body, b_exit);
       lo.break_stack.push(b_exit);
       lo.cont_stack.push(b_head);
       lo.break_vla.push(len(lo.vla_saves));
@@ -2939,7 +2986,7 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
       lo.cont_vla.pop();
       be::set_block(u, b_cond);
       let c = to_bool_cond(lo, cond);
-      be::condbr(u, c, b_body, b_exit);
+      branch_on(lo, cond, c, b_body, b_exit);
       be::set_block(u, b_exit);
     }
     SFor(init, cond, step, body, _) => {
@@ -2960,7 +3007,7 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
       match cond {
         Some(ce) => {
           let c = to_bool_cond(lo, ce);
-          be::condbr(u, c, b_body, b_exit);
+          branch_on(lo, ce, c, b_body, b_exit);
         }
         None => be::br(u, b_body)
       }
@@ -4136,7 +4183,7 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
       let b_n = be::new_block(u);
       let b_e = be::new_block(u);
       if is_void_ty(ty) {
-        be::condbr(u, c, b_y, b_n);
+        branch_on(lo, cond, c, b_y, b_n);
         be::set_block(u, b_y);
         lower_expr(lo, yes);
         if not be::terminated?(u) { be::br(u, b_e); }
@@ -4152,7 +4199,7 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
       // A long double is the address of its value.
       let cty = if is_x87_ty(lo.env, ty) { T_I64 } else { cir_ty_of(ty) };
       let res_v = be::new_var(u, cty);
-      be::condbr(u, c, b_y, b_n);
+      branch_on(lo, cond, c, b_y, b_n);
       be::set_block(u, b_y);
       let yv = lower_expr(lo, yes);
       be::def_var(u, res_v, yv);
@@ -5696,16 +5743,21 @@ fn lower_bin(lo: Lowerer, op: i64, lhs: Expr, rhs: Expr, ty: CType) -> i64 {
     let b_rhs = be::new_block(u);
     let b_short = be::new_block(u);
     let b_end = be::new_block(u);
+    // Said to be true, all that && joins is; said not to be, all that || does is not.
+    let said = if (op == BIN_LAND) == (lo.said == 1) { lo.said } else { -1 };
+    say(lo, lhs, said);
     let lc = to_bool_cond(lo, lhs);
+    let of_lhs = if said >= 0 { said } else { said_truth(lo, lhs) };
     if op == BIN_LAND {
-      be::condbr(u, lc, b_rhs, b_short);
+      branch_said(lo, of_lhs, lc, b_rhs, b_short);
     } else {
-      be::condbr(u, lc, b_short, b_rhs);
+      branch_said(lo, of_lhs, lc, b_short, b_rhs);
     }
     be::set_block(u, b_short);
     be::def_var(u, res, be::iconst(u, if op == BIN_LAND { 0 } else { 1 }));
     be::br(u, b_end);
     be::set_block(u, b_rhs);
+    say(lo, rhs, said);
     let rc = to_bool_cond(lo, rhs);
     be::def_var(u, res, rc);
     if not be::terminated?(u) { be::br(u, b_end); }
@@ -7656,6 +7708,12 @@ fn floating_bits(lo: Lowerer, op: i64, args: List[Expr]) -> i64 {
 }
 
 fn lower_builtin(lo: Lowerer, op: i64, args: List[Expr], ty: CType) -> i64 {
+  if op == BI_EXPECT {
+    say(lo, args[0], match args[1] { EInt(0, _, _) => 0, _ => 1 });
+    let x = lower_expr(lo, args[0]);
+    lo.said = -1;
+    return x;
+  }
   if op == BI_ARG_PACK_LEN { return be::iconst(lo.u, len(lo.cur_fn.params) - lo.cur_fn.pack_start); }
   if op == BI_FIELD_VALUE {
     let bits = match args[1] { EInt(w, _, _) => w, _ => 64 };

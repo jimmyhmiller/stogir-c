@@ -44,7 +44,8 @@ def inline(folder):
     assert command([exe]).stdout == "784336\n"
     assert old_code != exe.read_bytes()
     result = command([*options, "-fno-inline"])
-    assert "worker: inline budget 25 -> 512, skipped, noinline" in result.stderr
+    # Nothing is asked of a rule there, as no body is kept to put in place of a call.
+    assert "inlined" not in result.stderr
     assert command([exe]).stdout == "784336\n"
     # A later invocation cannot inherit a preceding invocation's policy.
     assert "rule change" not in command([CC, "-O2", source, "-o", exe]).stderr

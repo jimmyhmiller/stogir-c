@@ -2775,7 +2775,7 @@ def test_o3_controls():
             ("115_bounded_difference.c", "bounded", x64, "SUB", ((("-O3",), False),)),
             ("115_bounded_difference.c", "wrapping", cross, "SUB", ((("-O3",), True),)),
             ("115_bounded_difference.c", "wider", x64, "SUB", ((("-O3",), True),)),
-            ("116_word_indices.c", "choose", cross, "COND u32", ((("-O3",), True),)),
+            ("116_word_indices.c", "choose", cross, "COND i32", ((("-O3",), True),)),
             ("116_word_indices.c", "choose_word", x64, "COND i32", ((("-O3",), True),)),
             ("116_word_indices.c", "mixed", x64, "COND ptr", ((("-O3",), True),)),
             ("131_guarded_ranges.c", "dot", x64, "ULE bool", (

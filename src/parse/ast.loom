@@ -102,6 +102,7 @@ const BI_PSHUFD: i64 = 49;
 const BI_PMULUDQ: i64 = 50;
 const BI_PSLLQI: i64 = 51;
 const BI_PSRLQI: i64 = 52;
+const BI_EXPECT: i64 = 53;   // its first argument, which is said to be its second, a number
 
 // Storage class / linkage flags
 const SC_NONE: i64 = 0;

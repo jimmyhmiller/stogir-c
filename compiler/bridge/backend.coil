@@ -1237,6 +1237,13 @@
   (cir/condbr! (.func (get-unit h)) (cast u32 c) (cast u32 t) (cast u32 e))
   0)
 
+;;; The same, where of `yes` and `no` times together it goes the first way `yes`.
+(defn condbr-by [(h i64) (c i64) (t i64) (e i64) (yes i64) (no i64)] (-> void)
+  (let [f (.func (get-unit h))]
+    (cir/condbr! f (cast u32 c) (cast u32 t) (cast u32 e))
+    (cir/branch-profile! f (cast u32 (- (cir/value-count f) 1)) (: 1 u64) (cast u64 yes) (cast u64 no) (: 0 u64) (: 0 u64)))
+  0)
+
 (defn switch-br [(h i64) (v i64) (def-blk i64) (vals (loom/List i64)) (targets (loom/List i64))] (-> void)
   (let [(mut vs) (ArrayList::new [u64] (malloc-allocator))
         (mut ts) (ArrayList::new [u32] (malloc-allocator))]

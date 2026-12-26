@@ -1068,6 +1068,7 @@ fn eval_const(env: TypeEnv, e: Expr) -> ConstVal {
       let x = trunc_to_ty(env, v.iv, ty);
       cv_int(trunc_to_ty(env, if x < 0 { -x } else { x }, ty))
     }
+    EBuiltin(op, args, _, _) if op == BI_EXPECT => eval_const(env, args[0])
     EBuiltin(19, _, _, _) => if env.lowering { cv_fail() } else { cv_int(0) }
     EBuiltin(op, args, _, _) if (op >= BI_SIGNBIT and op <= BI_COPYSIGN) or op == BI_ISSIGNALING or op == BI_FABS => fp_class(env, op, args)
     EBuiltin(op, args, _, _) if op == BI_UNORDERED or op == BI_LESSGREATER or op == BI_ISGREATER or op == BI_ISGREATEREQUAL => {

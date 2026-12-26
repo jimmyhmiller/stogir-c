@@ -5625,9 +5625,13 @@ fn try_parse_builtin(p: Parser) -> Option[Expr] {
     expect(p, ",");
     let hint = parse_assign_expr(p);
     expect(p, ")");
-    // The prediction itself can be ignored, but its operand is still
-    // evaluated. Avoid introducing a comma for the usual constant hint.
-    if kconst::eval_const(p.env, hint).ok { return Some(x); }
+    // The usual hint is a constant, and says which way a branch on it goes.
+    // Any other is still evaluated.
+    let said = kconst::eval_const(p.env, hint);
+    if said.ok and not said.is_addr and not said.is_float and p.env.code_bits == 64 {
+      return Some(EBuiltin(BI_EXPECT, [x, EInt(said.iv, TyLong, ln)], TyLong, ln));
+    }
+    if said.ok { return Some(x); }
     return Some(EComma(hint, x, TyLong, ln));
   }
   if w == "__builtin_constant_p" {
