@@ -33,6 +33,17 @@ fn intern_literal(a: Assembly, u: i64, bytes: List[i64], align: i64) -> i64 {
   loom::add_byte(key, align as u8);
   for byte in bytes { loom::add_byte(key, (byte & 255) as u8); }
   let k = loom::finish_text(key);
+  if be::part?(u) {
+    if let Some(sym) = a.literals.find(k) { return sym; }
+    let sym = be::part_literal(u, k, bytes, align);
+    a.literals.put(k, sym);
+    return sym;
+  }
+  keep_literal(a, u, k, bytes, align)
+}
+
+// The unit's symbol for the literal whose key is `k`.
+fn keep_literal(a: Assembly, u: i64, k: Text, bytes: List[i64], align: i64) -> i64 {
   if let Some(sym) = a.literals.find(k) { return sym; }
   let sym = be::sym_fresh_local(u, "L.str.{a.literal_count}");
   a.literal_count += 1;

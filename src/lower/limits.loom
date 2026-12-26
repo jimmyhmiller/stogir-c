@@ -31,6 +31,11 @@ fn program(tu: TransUnit, defs: Map[Text, FuncDef]) -> Program {
   }
 }
 
+// What bounds a parameter is looked for only so deep and not in circles, so what is found
+// depends on where the search began. Each function that is made begins with none, and has
+// what it would have by itself, whatever was made before it.
+fn begin_function(p: Program) { p.bounds = Map[Text, Map[i64, i64]](); }
+
 fn scope(p: Program) -> Scope {
   Scope { program: p, locals: Map[i64, i64]() }
 }

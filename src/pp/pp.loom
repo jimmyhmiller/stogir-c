@@ -1309,9 +1309,7 @@ fn keep_text(keep: Keep, s: Text) -> Text {
   if len(s) == 0 { return ""; }
   if not loom::text_in_range?(s, keep.lo, keep.hi) { return s; }
   if let Some(x) = keep.strings.find(s) { return x; }
-  let b = loom::text_builder();
-  loom::add_text(b, s);
-  let x = loom::finish_text(b);
+  let x = be::keep_text(s);
   keep.strings.put(x, x);
   x
 }
@@ -2942,24 +2940,6 @@ record Preprocessed {
   arena: i64,
 }
 
-// What `tokens` spell is put one after another in a text of the caller's.
-fn move_spellings(keep: Keep, tokens: List[Token]) {
-  let b = loom::text_builder();
-  for t in tokens { if loom::text_in_range?(t.text, keep.lo, keep.hi) { loom::add_text(b, t.text); } }
-  let all = loom::finish_text(b);
-  var at = 0;
-  for t in tokens {
-    if loom::text_in_range?(t.text, keep.lo, keep.hi) {
-      let end = at + len(t.text);
-      t.text = loom::slice_text(all, at, end);
-      at = end;
-    } else if loom::text_within?(t.text, all) {
-      // One that comes again has been moved, and has its place here too.
-      at += len(t.text);
-    }
-  }
-}
-
 // None after errors, which it has written.
 fn preprocess_apart(cfg: PpConfig, path: Text) -> Option[Preprocessed] {
   let before = loom::heap_arena_open!();
@@ -2971,8 +2951,10 @@ fn preprocess_apart(cfg: PpConfig, path: Text) -> Option[Preprocessed] {
     return None;
   }
   let keep = new_keep(loom::heap_arena_bound(arena, false), loom::heap_arena_bound(arena, true));
-  move_spellings(keep, pr.tokens);
   for t in pr.tokens {
+    // Each spelling follows the one before it, as the parser reads them. (One token in two
+    // places was moved at the first; at worst it is copied again.)
+    if loom::text_in_range?(t.text, keep.lo, keep.hi) { t.text = be::keep_text(t.text); }
     t.file = keep_file(keep, t.file);
     match t.kind {
       TkIdent => {}

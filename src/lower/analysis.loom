@@ -785,6 +785,15 @@ const INLINE_HINT_LIMIT: i64 = 100;
 const INLINE_FREQUENT_LIMIT: i64 = 32;
 const INLINE_PUBLIC_LIMIT: i64 = 16;
 
+// What a body in a circle of calls is said to cost depends on where in the circle it was
+// first asked. Ask in the unit's order, of all that may be put in place of a call as it is
+// lowered (can_inline_func), before the first is: then it depends on nothing else.
+fn settle_costs(tu: TransUnit) {
+  for f in tu.funcs {
+    if f.has_body and (f.per_call or force_inline(tu, f)) { inline_cost(tu, f); }
+  }
+}
+
 fn inline_cost(tu: TransUnit, f: FuncDef) -> i64 {
   if f.inline_cost < 0 {
     // Encountering the same body while costing it implies recursion.

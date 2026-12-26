@@ -79,7 +79,204 @@
    (frame-at (ArrayList i64))
    ;; Optimized variable locations (backend/locate.pass) and recovery steps.
    (said (ArrayList i64))
-   (said-steps (ArrayList i64))])
+   (said-steps (ArrayList i64))
+   ;; Of a function made beside its unit, what it says to the unit; else null.
+   (part (ptr Part))
+   ;; Whether the function being made is a part's, which frees it, and those that no part does.
+   (lent bool)
+   (own (ArrayList (ptr cir/Func)))])
+
+;;; ---- a function made beside its unit ----------------------------------------------
+;;; A function can be made on a thread of its own, in a Unit that has nothing but that
+;;; function and its Part. There the symbols it names have numbers of its own, 0 on, and
+;;; whatever else it would do to the unit is written down. In the function's turn that is
+;;; done to the unit in the order it was written (`part-replay`), which gives each symbol
+;;; the number it would have had, and the function goes by those (`part-settle`).
+(defstruct Part
+  [(numbers (HashMap String u32))
+   (last (ArrayList i64))          ; by symbol: the binding it was last named with, or LITERAL-SYMBOL
+   (real (ArrayList u32))          ; by symbol: its number in the unit, once replayed
+   (log (ArrayList Said))
+   (literals (ArrayList (loom/List i64)))
+   (naming (ArrayList u32))        ; the function's values that name a symbol
+   (named (ArrayList bool))        ; by symbol: whether the function still names it
+   (gave-up bool)])
+;;; Something to do to the unit: `kind` of it, to symbol `sym` of the part.
+(defstruct Said [(kind i64) (sym i64) (a i64) (b i64) (name String)])
+(const SAID-NAME 0)      ; named `name` with binding `a`
+(const SAID-LITERAL 1)   ; the literal number `a` of `literals`, aligned to `b`; `name` is its key
+(const SAID-DATA 2)      ; the object `name` was read or written: see describe_table
+(const SAID-WEAK 3)
+(const SAID-INTERPOSABLE 4)
+(const SAID-REPLACEABLE 5)
+(const SAID-VISIBILITY 6)
+(const SAID-ALIGNED 7)
+(const SAID-GIVES 8)
+(const SAID-HALF 9)
+(const SAID-REPEATS 10)
+(const SAID-ALLOCATES 11)
+(const SAID-RELEASES 12)
+(const SAID-SOLE 13)
+(const SAID-CERTIFIED 14)
+(const UNBOUND -1)
+(const LITERAL-SYMBOL -2)
+
+;;; A unit, asked for what a part has none of.
+(defn whole [(h i64)] (-> (ptr Unit))
+  (when (part? h) (panic "stogir-cc: internal error: a function made apart asked for what only its unit has"))
+  (get-unit h))
+(defn part? [(h i64)] (-> bool) (in-part? (get-unit h)))
+(defn in-part? :inline (Always) [(u (ptr Unit))] (-> bool) (!= (primitive/cast i64 (.part u)) 0))
+
+(defn part-new [(h i64)] (-> i64)
+  (let [of (get-unit h) a (malloc-allocator)
+        u (box! a Unit (zeroed Unit))]
+    (set! (.x64 u) (.x64 of))
+    (set! (.arm-linux u) (.arm-linux of))
+    (set! (.opt u) (.opt of))
+    (set! (.plan u) (.plan of))
+    (set! (.part u) (box! a Part
+      (Part :numbers (HashMap::new [String u32] a) :last (ArrayList::new [i64] a) :real (ArrayList::new [u32] a)
+            :log (ArrayList::new [Said] a) :literals (ArrayList::new [(loom/List i64)] a)
+            :naming (ArrayList::new [u32] a) :named (ArrayList::new [bool] a) :gave-up false)))
+    (primitive/cast i64 u)))
+
+;;; With the function, if it was finished: the unit it is for is freed first.
+(defn part-free [(h i64)] (-> void)
+  (let [u (get-unit h) p (.part u) a (malloc-allocator)]
+    (drop-func! u)
+    (free! (field p numbers))
+    (free! (field p last))
+    (free! (field p real))
+    (free! (field p log))
+    (free! (field p literals))
+    (free! (field p naming))
+    (free! (field p named))
+    (alloc/destroy [Part] a p)
+    (alloc/destroy [Unit] a u)
+    0))
+
+;;; The function needs what only its unit can give (a symbol without a name, code that is
+;;; assembled as text). What is made of it from here on is of no use: it is made again, in
+;;; the unit and in its turn.
+(defn give-up [(h i64)] (-> void) (set! (.gave-up (.part (get-unit h))) true) 0)
+(defn given-up? [(h i64)] (-> bool)
+  (let [u (get-unit h)] (and (in-part? u) (.gave-up (.part u)))))
+
+(defn say! [(u (ptr Unit)) (kind i64) (sym i64) (a i64) (b i64) (name String)] (-> void)
+  (push! (mut (.log (.part u))) (Said :kind kind :sym sym :a a :b b :name name))
+  0)
+
+(defn part-symbol! [(p (ptr Part)) (binding i64)] (-> i64)
+  (push! (mut (.last p)) binding)
+  (- (len (.last p)) 1))
+
+(defn part-intern! [(u (ptr Unit)) (name String) (binding i64)] (-> i64)
+  (let [p (.part u)]
+    (match (get (field p numbers) name)
+      (Some [found]
+        (let [sym (cast i64 found)]
+          (when (and (>= binding 0) (!= (get (.last p) sym) binding))
+            (set! (mut (.last p)) sym binding)
+            (say! u SAID-NAME sym binding 0 name))
+          sym))
+      (None []
+        (let [sym (part-symbol! p (if (< binding 0) UNBOUND binding))]
+          (insert! (mut (field p numbers)) name (cast u32 sym))
+          (say! u SAID-NAME sym binding 0 name)
+          sym)))))
+
+;;; The symbol of a literal, which the unit has once for all its functions.
+(defn part-literal [(h i64) (key String) (bytes (loom/List i64)) (align i64)] (-> i64)
+  (let [u (get-unit h) p (.part u) sym (part-symbol! p LITERAL-SYMBOL)]
+    (push! (mut (.literals p)) bytes)
+    (say! u SAID-LITERAL sym (- (len (.literals p)) 1) align key)
+    sym))
+(defn part-data [(h i64) (sym i64) (name String)] (-> void) (say! (get-unit h) SAID-DATA sym 0 0 name))
+
+;;; What the part says, in order.
+(defn part-count [(h i64)] (-> i64) (len (.log (.part (get-unit h)))))
+(defn part-said [(h i64) (i i64)] (-> (ptr Said)) (elem (mut (.log (.part (get-unit h)))) i))
+(defn part-kind [(h i64) (i i64)] (-> i64) (.kind (part-said h i)))
+(defn part-name [(h i64) (i i64)] (-> String) (.name (part-said h i)))
+(defn part-align [(h i64) (i i64)] (-> i64) (.b (part-said h i)))
+(defn part-bytes [(h i64) (i i64)] (-> (loom/List i64)) (get (.literals (.part (get-unit h))) (.a (part-said h i))))
+;;; Whether what was said is a name the function still goes by.
+(defn part-named? [(h i64) (i i64)] (-> bool)
+  (let [said (part-said h i)] (and (= (.kind said) SAID-NAME) (get (.named (.part (get-unit h))) (.sym said)))))
+
+;;; The number in the unit of the symbol said, once it has one; and it is `real`.
+(defn part-real [(h i64) (i i64)] (-> i64) (cast i64 (get (.real (.part (get-unit h))) (.sym (part-said h i)))))
+(defn part-known [(h i64) (i i64) (real i64)] (-> void)
+  (let [p (.part (get-unit h))]
+    (while (< (len (.real p)) (len (.last p))) (push! (mut (.real p)) (: 0 u32)))
+    (set! (mut (.real p)) (.sym (part-said h i)) (cast u32 real))
+    0))
+
+;;; Unit `h` goes on with the function that `from` made, which has to outlive the unit. Its
+;;; symbols are still the part's.
+(defn func-adopt [(h i64) (from i64)] (-> void)
+  (let [u (get-unit h) p (get-unit from)]
+    (drop-func! u)
+    (set! (.func u) (.func p))
+    (set! (.has-func u) true)
+    (set! (.never u) (.never p))
+    (set! (.always u) (.always p))
+    (set! (.private u) (.private p))
+    (set! (.lent u) true)
+    0))
+
+;;; Does to unit `h` what `from` said, but for what the front end has to do itself.
+(defn part-replay [(h i64) (from i64) (i i64)] (-> void)
+  (let [said (part-said from i) kind (.kind said)]
+    (if (= kind SAID-NAME)
+        (part-known from i (sym-intern h (.name said) (.a said)))
+        (let [sym (part-real from i)
+              real (.real (.part (get-unit from)))]
+          (cond (= kind SAID-WEAK) (sym-weak h sym)
+                (= kind SAID-INTERPOSABLE) (sym-interposable h sym)
+                (= kind SAID-REPLACEABLE) (sym-replaceable h sym)
+                (= kind SAID-VISIBILITY) (sym-set-visibility h sym (.a said))
+                (= kind SAID-ALIGNED) (aligned-object h sym (.a said))
+                (= kind SAID-GIVES) (gives h sym)
+                (= kind SAID-HALF) (gives-half h sym (cast i64 (get real (.a said))) (.b said))
+                (= kind SAID-REPEATS) (repeats h sym)
+                (= kind SAID-ALLOCATES) (allocates h sym)
+                (= kind SAID-RELEASES) (releases h sym)
+                (= kind SAID-SOLE) (sole-argument h sym (.a said))
+                (= kind SAID-CERTIFIED) (certify-builtin h (.a said) (.name said))
+                :else (panic "stogir-cc: a function made apart said what nothing is done about: {}" kind))))
+    0))
+
+(defn names-symbol? [(op i64)] (-> bool) (or (= op cop/OP-SYM) (= op cop/OP-CALL) (= op cop/OP-TAILCALL)))
+(defn holds-symbol? [(op i64)] (-> bool)
+  (or (names-symbol? op) (= op cop/OP-SHIMCALL) (= op cop/OP-TLSADDR)))
+
+(defn note-naming! [(p (ptr Part)) (f (ptr cir/Func))] (-> void)
+  (extend-zeroed! (mut (.named p)) (len (.last p)))
+  (for [v (range 0 (cast i64 (cir/value-count f)))]
+    (let [x (cir/val f (cast u32 v)) op (cast i64 (.op x))]
+      (when (and (holds-symbol? op) (>= (.imm x) 0))
+        (push! (mut (.naming p)) (cast u32 v))
+        (when (names-symbol? op) (set! (mut (.named p)) (.imm x) true))))))
+
+;;; The function that unit `h` took over from `from`, all of which is replayed, goes by the
+;;; unit's symbols.
+(defn part-settle [(h i64) (from i64)] (-> void)
+  (let [f (.func (get-unit h)) p (.part (get-unit from))]
+    (for [v (.naming p)]
+      (let [x (cir/val f v)] (set! (.imm x) (cast i64 (get (.real p) (.imm x))))))
+    (when (!= (.trace-pc f) 0)
+      (set! (.trace-pc f) (+ (cast i64 (get (.real p) (- (.trace-pc f) 1))) 1)))
+    0))
+
+(defn free-func! [(f (ptr cir/Func))] (-> void)
+  (cir/func-free! f)
+  (alloc/destroy [cir/Func] (malloc-allocator) f))
+(defn drop-func! [(u (ptr Unit))] (-> void)
+  (when (and (.has-func u) (not (.lent u))) (free-func! (.func u)))
+  (set! (.has-func u) false)
+  (set! (.lent u) false))
 
 (defn get-unit [(h i64)] (-> (ptr Unit))
   (primitive/cast (ptr Unit) h))
@@ -120,6 +317,9 @@
                       :frame-at (ArrayList::new [i64] (malloc-allocator))
                       :said (ArrayList::new [i64] (malloc-allocator))
                       :said-steps (ArrayList::new [i64] (malloc-allocator))
+                      :part (primitive/cast (ptr Part) 0)
+                      :lent false
+                      :own (ArrayList::new [(ptr cir/Func)] (malloc-allocator))
                       :vis (ArrayList::new [u8] (malloc-allocator))
                       :kept (ArrayList::new [i64] (malloc-allocator))
                       :commons (ArrayList::new [i64] (malloc-allocator))))]
@@ -128,10 +328,7 @@
 
 (defn unit-free [(h i64)] (-> void)
   (let [u (get-unit h)]
-    (when (.has-func u)
-      (cir/func-free! (.func u))
-      (alloc/destroy [cir/Func] (malloc-allocator) (.func u))
-      (set! (.has-func u) false))
+    (drop-func! u)
     (free-module! u)
     (nb/work-free! (.work u))
     (asm/asm-free! (.ta u))
@@ -153,25 +350,27 @@
 ;; Symbols: binding 0=local, 1=global, 2=weak, -1=lookup existing or create extern undef
 (defn sym-intern [(h i64) (name String) (binding i64)] (-> i64)
   (let [u (get-unit h)]
-    (match (get (field u sym-map) name)
-      (Some [found]
-        (when (>= binding 0)
-          (let [sp (asm/sym-at (.ta u) found)]
-            (when (< (.sect sp) 0)
-              (when (and (or (.arm-linux u) (.x64 u)) (= binding 0)) (set! (.local-address sp) true))
-              (set! (.binding sp) (cast u8 binding)))))
-        (cast i64 found))
-      (None []
-        (let [eff-bind (if (< binding 0) (: 1 u8) (cast u8 binding))
-              sid (asm/sym-add-undef! (.ta u) name eff-bind)]
-          (when (and (or (.arm-linux u) (.x64 u)) (= binding 0))
-            (set! (.local-address (asm/sym-at (.ta u) sid)) true))
-          (insert! (mut (field u sym-map)) name sid)
-          (cast i64 sid))))))
+    (if (in-part? u) (part-intern! u name binding) (unit-intern! u name binding))))
+(defn unit-intern! [(u (ptr Unit)) (name String) (binding i64)] (-> i64)
+  (match (get (field u sym-map) name)
+    (Some [found]
+      (when (>= binding 0)
+        (let [sp (asm/sym-at (.ta u) found)]
+          (when (< (.sect sp) 0)
+            (when (and (or (.arm-linux u) (.x64 u)) (= binding 0)) (set! (.local-address sp) true))
+            (set! (.binding sp) (cast u8 binding)))))
+      (cast i64 found))
+    (None []
+      (let [eff-bind (if (< binding 0) (: 1 u8) (cast u8 binding))
+            sid (asm/sym-add-undef! (.ta u) name eff-bind)]
+        (when (and (or (.arm-linux u) (.x64 u)) (= binding 0))
+          (set! (.local-address (asm/sym-at (.ta u) sid)) true))
+        (insert! (mut (field u sym-map)) name sid)
+        (cast i64 sid)))))
 
 ;; The number of a symbol already named in this unit, or -1.
 (defn sym-lookup [(h i64) (name String)] (-> i64)
-  (match (get (field (get-unit h) sym-map) name)
+  (match (get (field (whole h) sym-map) name)
     (Some [found] (cast i64 found))
     (None [] -1)))
 
@@ -182,23 +381,25 @@
 ;; A symbol's visibility, as ELF's STV values (0 default, 1 internal, 2 hidden,
 ;; 3 protected), written into the object (Mach-O keeps internal and hidden).
 (defn sym-set-visibility [(h i64) (sym i64) (v i64)] (-> void)
-  (let [u (get-unit h)]
-    (while (<= (len (field u vis)) sym)
-      (push! (mut (field u vis)) (: 0 u8)))
-    (set! (mut (field u vis)) sym (cast u8 v))
-    (when (.arm-linux u)
-      (set! (.local-address (asm/sym-at (.ta u) (cast u32 sym))) (or (= v 1) (= v 2))))
-    0))
+  (if (part? h)
+      (say! (get-unit h) SAID-VISIBILITY sym v 0 "")
+      (let [u (get-unit h)]
+        (while (<= (len (field u vis)) sym)
+          (push! (mut (field u vis)) (: 0 u8)))
+        (set! (mut (field u vis)) sym (cast u8 v))
+        (when (.arm-linux u)
+          (set! (.local-address (asm/sym-at (.ta u) (cast u32 sym))) (or (= v 1) (= v 2))))
+        0)))
 
 ;; Always creates a fresh unique local symbol (for string literals, static locals, etc.)
 (defn sym-fresh-local [(h i64) (name String)] (-> i64)
-  (let [u (get-unit h)
-        sid (asm/sym-add-undef! (.ta u) name (: 0 u8))]
-    (cast i64 sid)))
+  (if (part? h)
+      (do (give-up h) 0)
+      (cast i64 (asm/sym-add-undef! (.ta (get-unit h)) name (: 0 u8)))))
 
 ;; Global data emission: sect 1=CONST, 2=CSTRING, 3=DATA, 4=DATA_CONST, 5=BSS
 (defn define-data [(h i64) (sym i64) (sect i64) (bytes (loom/List i64)) (align i64)] (-> i64)
-  (let [u (get-unit h)
+  (let [u (whole h)
         al (if (< align 1) 1 align)
         n (len bytes)]
     (if (= sect asm/SEC-BSS)
@@ -221,40 +422,52 @@
 
 ;; The address of `sym` is a multiple of `bytes`.
 (defn aligned-object [(h i64) (sym i64) (bytes i64)] (-> void)
-  (let [u (get-unit h)]
-    (if (adding? u)
-        (nb/module-aligned! (.module u) (cast u32 sym) bytes)
-        (nb/aligned! (.work u) (cast u32 sym) bytes))))
+  (if (part? h)
+      (say! (get-unit h) SAID-ALIGNED sym bytes 0 "")
+      (let [u (get-unit h)]
+        (if (adding? u)
+            (nb/module-aligned! (.module u) (cast u32 sym) bytes)
+            (nb/aligned! (.work u) (cast u32 sym) bytes)))))
 
 (defn unique-object [(h i64) (sym i64) (size i64)] (-> void)
-  (let [u (get-unit h)]
+  (let [u (whole h)]
     (if (adding? u)
         (nb/module-unique! (.module u) (cast u32 sym) size)
         (nb/unique-object! (.work u) (cast u32 sym) size))))
 
 ;; A call of it is a value: it reads and writes no memory and always comes back.
 (defn gives [(h i64) (sym i64)] (-> void)
-  (let [u (get-unit h)]
-    (when (adding? u) (nb/module-gives! (.module u) (cast u32 sym)))))
+  (if (part? h)
+      (say! (get-unit h) SAID-GIVES sym 0 0 "")
+      (let [u (get-unit h)]
+        (when (adding? u) (nb/module-gives! (.module u) (cast u32 sym))))))
 
 ;; The same, but that it may set errno.
 (defn repeats [(h i64) (sym i64)] (-> void)
-  (let [u (get-unit h)]
-    (when (adding? u) (nb/module-repeats! (.module u) (cast u32 sym)))))
+  (if (part? h)
+      (say! (get-unit h) SAID-REPEATS sym 0 0 "")
+      (let [u (get-unit h)]
+        (when (adding? u) (nb/module-repeats! (.module u) (cast u32 sym))))))
 
 ;; A call of it gives the address of memory that is nobody else's, and writes none; and
 ;; a call of this one takes such memory back.
 (defn allocates [(h i64) (sym i64)] (-> void)
-  (let [u (get-unit h)]
-    (when (adding? u) (nb/module-allocates! (.module u) (cast u32 sym)))))
+  (if (part? h)
+      (say! (get-unit h) SAID-ALLOCATES sym 0 0 "")
+      (let [u (get-unit h)]
+        (when (adding? u) (nb/module-allocates! (.module u) (cast u32 sym))))))
 (defn releases [(h i64) (sym i64)] (-> void)
-  (let [u (get-unit h)]
-    (when (adding? u) (nb/module-releases! (.module u) (cast u32 sym)))))
+  (if (part? h)
+      (say! (get-unit h) SAID-RELEASES sym 0 0 "")
+      (let [u (get-unit h)]
+        (when (adding? u) (nb/module-releases! (.module u) (cast u32 sym))))))
 
 ;; The same as `gives`, and `both` gives what it gives first, or if `second` is not 0 second, of two.
 (defn gives-half [(h i64) (sym i64) (both i64) (second i64)] (-> void)
-  (let [u (get-unit h)]
-    (when (adding? u) (nb/module-gives-half! (.module u) (cast u32 sym) (cast u32 both) (!= second 0)))))
+  (if (part? h)
+      (say! (get-unit h) SAID-HALF sym both second "")
+      (let [u (get-unit h)]
+        (when (adding? u) (nb/module-gives-half! (.module u) (cast u32 sym) (cast u32 both) (!= second 0))))))
 
 ;; An object of the unit's own that no data holds the address of and no assembly names.
 (defn own-object [(h i64) (sym i64)] (-> void)
@@ -269,14 +482,14 @@
         (for [i (range 0 (len bytes))] (push! data (cast u8 (get bytes i))))))))
 
 (defn immutable-data [(h i64) (sym i64) (bytes (loom/List i64))] (-> void)
-  (let [u (get-unit h)
+  (let [u (whole h)
         data (if (adding? u)
                  (nb/module-immutable! (.module u) (cast u32 sym) (len bytes))
                  (nb/immutable-data! (.work u) (cast u32 sym) (len bytes)))]
     (for [i (range 0 (len bytes))] (push! data (cast u8 (get bytes i))))))
 
 (defn define-bss [(h i64) (sym i64) (size i64) (align i64)] (-> i64)
-  (let [u (get-unit h)
+  (let [u (whole h)
         al (if (< align 1) 1 align)
         sz (if (< size 1) 1 size)
         off (asm/bss-reserve! (.ta u) sz al)]
@@ -293,7 +506,7 @@
     (set! (mut (field u commons)) (+ (* sym 2) 1) (if (< align 1) 1 align))))
 
 (defn define-cstring [(h i64) (sym i64) (text String)] (-> i64)
-  (let [u (get-unit h)
+  (let [u (whole h)
         bs (cast (slice u8) text)
         (mut tmp) (buf/Buf::new)
         tp (primitive/cast (ptr buf/Buf) (mut tmp))]
@@ -305,7 +518,7 @@
       off)))
 
 (defn add-data-reloc [(h i64) (sect i64) (off i64) (target-sym i64) (addend i64)] (-> void)
-  (let [u (get-unit h)]
+  (let [u (whole h)]
     (asm/reloc! (.ta u) sect off (cast u32 target-sym) asm/R-ABS64 addend)
     0))
 
@@ -315,9 +528,7 @@
 
 (defn func-begin [(h i64) (name String)] (-> void)
   (let [u (get-unit h)]
-    (when (.has-func u)
-      (cir/func-free! (.func u))
-      (alloc/destroy [cir/Func] (malloc-allocator) (.func u)))
+    (drop-func! u)
     (let [f (box! (malloc-allocator) cir/Func (cir/Func::new))]
       (set! (.name f) name)
       (set! (.func u) f)
@@ -372,10 +583,18 @@
     (set! (.frame-escapes (.func u)) true)
     0))
 
+;; The function is all there. One that was given up may not be, and is not looked at.
+(defn func-finish [(h i64)] (-> void)
+  (let [u (get-unit h)]
+    (unless (given-up? h)
+      (cir/finish! (.func u))
+      (when (in-part? u) (note-naming! (.part u) (.func u))))
+    0))
+
+;; Compiles the finished function, or has the module do it with the rest.
 (defn func-compile [(h i64) (sym i64)] (-> void)
   (let [u (get-unit h)
         f (.func u)]
-    (cir/finish! f)
     (clear! (mut (field u mentions)))
     (if (adding? u)
         (do (note-mentions! u f)
@@ -384,18 +603,19 @@
               (push! (mut (field u waiting)) false)
               (push! (mut (field u added)) (primitive/cast (ptr cir/Func) 0)))
             (set! (mut (field u added)) sym f)
+            (unless (.lent u) (push! (mut (field u own)) f))
             (set! (mut (field u waiting)) sym true))
         (do (nb/compile! f (.ta u) (cast u32 sym) (.opt u) (.work u))
-            (cir/func-free! f)
-            (alloc/destroy [cir/Func] (malloc-allocator) f)))
+            (drop-func! u)))
     (set! (.has-func u) false)
+    (set! (.lent u) false)
     0))
 
 (defn note-mentions! [(u (ptr Unit)) (f (ptr cir/Func))] (-> void)
   (for [v (range 0 (cast i64 (cir/value-count f)))]
     (let [x (cir/val f (cast u32 v))
           op (cast i64 (.op x))]
-      (when (and (or (= op cop/OP-SYM) (= op cop/OP-CALL) (= op cop/OP-TAILCALL)) (>= (.imm x) 0))
+      (when (and (names-symbol? op) (>= (.imm x) 0))
         (push! (mut (field u mentions)) (cast u32 (.imm x)))))))
 
 ;; The symbols named by the function last compiled, if the module has it: what it
@@ -406,7 +626,7 @@
 ;; The function `sym` names must be in the object. One the module does not have
 ;; was compiled when it was made.
 (defn reach [(h i64) (sym i64)] (-> void)
-  (let [u (get-unit h)]
+  (let [u (whole h)]
     (when (and (< sym (len (field u waiting))) (get (field u waiting) sym))
       (set! (mut (field u waiting)) sym false)
       (push! (mut (field u pending)) (cast u32 sym)))
@@ -462,9 +682,12 @@
   0)
 
 (defn certify-builtin [(h i64) (v i64) (name String)] (-> void)
-  (let [u (get-unit h) sym (sym-lookup h (.name (.func u)))]
-    (when (and (app/enabled? (.plan u)) (>= sym 0))
-      (app/certify! (.plan u) sym v name)))
+  (let [u (get-unit h)]
+    (when (app/enabled? (.plan u))
+      (if (part? h)
+          (say! u SAID-CERTIFIED 0 v 0 name)
+          (let [sym (sym-lookup h (.name (.func u)))]
+            (when (>= sym 0) (app/certify! (.plan u) sym v name))))))
   0)
 
 (defn finish-profile [(h i64)] (-> void)
@@ -622,7 +845,6 @@
         (mut objects) (ArrayList::new [i64] a)
         (mut locs) (ArrayList::new [u64] a)
         (mut track) (ArrayList::new [u32] a)]
-    (cir/finish! f)
     (clear! (mut (field u rows)))
     (forget-frame! u)
     (nb/compile-debug! f (.ta u) (cast u32 sym) (.opt u)
@@ -634,9 +856,7 @@
     (free! (mut objects))
     (free! (mut locs))
     (free! (mut track))
-    (cir/func-free! f)
-    (alloc/destroy [cir/Func] a f)
-    (set! (.has-func u) false)
+    (drop-func! u)
     0))
 
 (defn debug-row-count [(h i64)] (-> i64)
@@ -666,10 +886,8 @@
     (nb/module-free! (.module u))
     (alloc/destroy [nb/Module] (malloc-allocator) (.module u))
     (set! (.module u) (primitive/cast (ptr nb/Module) 0)))
-  (for [f (field u added)]
-    (when (!= (primitive/cast u64 f) 0)
-      (cir/func-free! f)
-      (alloc/destroy [cir/Func] (malloc-allocator) f)))
+  (for [f (field u own)] (free-func! f))
+  (free! (mut (field u own)))
   (free! (mut (field u added)))
   (free! (mut (field u waiting)))
   (free! (mut (field u pending)))
@@ -717,9 +935,11 @@
   (cast i64 (cir/arg-flagged! (.func (get-unit h)) ty sret (cast u32 flags))))
 
 (defn sole-argument [(h i64) (sym i64) (v i64)] (-> void)
-  (let [u (get-unit h)]
-    (when (adding? u)
-      (nb/module-sole-argument! (.module u) (cast u32 sym) (.func u) (cast u32 v)))))
+  (if (part? h)
+      (say! (get-unit h) SAID-SOLE sym v 0 "")
+      (let [u (get-unit h)]
+        (when (adding? u)
+          (nb/module-sole-argument! (.module u) (cast u32 sym) (.func u) (cast u32 v))))))
 
 (defn arg-flags-byval [(size i64) (align i64)] (-> i64)
   (cast i64 (cir/af-byval size align)))
@@ -1102,6 +1322,9 @@
         (loom/push out s)))
     out))
 
+;;; TEXT, copied to where this thread allocates.
+(defn keep-text [(text String)] (-> String) (loom/copy-text-into (loom/heap) text))
+
 (defn file-exists [(path String)] (-> bool)
   (let [c (str/to-cstr (malloc-allocator) path)
         r (access c (: 0 i32))]
@@ -1118,15 +1341,21 @@
 ;; Another object's definition may be the one the program goes by: the address
 ;; is read from the global offset table, though this object defines it too.
 (defn sym-replaceable [(h i64) (id i64)] (-> void)
-  (set! (.replaceable (asm/sym-at (.ta (get-unit h)) (cast u32 id))) true))
+  (if (part? h)
+      (say! (get-unit h) SAID-REPLACEABLE id 0 0 "")
+      (set! (.replaceable (asm/sym-at (.ta (get-unit h)) (cast u32 id))) true)))
 
 (defn sym-interposable [(h i64) (id i64)] (-> void)
-  (set! (.interposable (asm/sym-at (.ta (get-unit h)) (cast u32 id))) true))
+  (if (part? h)
+      (say! (get-unit h) SAID-INTERPOSABLE id 0 0 "")
+      (set! (.interposable (asm/sym-at (.ta (get-unit h)) (cast u32 id))) true)))
 
 (defn sym-weak [(h i64) (id i64)] (-> void)
-  (let [s (asm/sym-at (.ta (get-unit h)) (cast u32 id))]
-    (set! (.binding s) (: 2 u8))
-    0))
+  (if (part? h)
+      (do (set! (mut (.last (.part (get-unit h)))) id UNBOUND) (say! (get-unit h) SAID-WEAK id 0 0 ""))
+      (let [s (asm/sym-at (.ta (get-unit h)) (cast u32 id))]
+        (set! (.binding s) (: 2 u8))
+        0)))
 
 (defn read-file [(path String)] (-> String)
   (match (loom/read-file-whole path)
@@ -1254,9 +1483,11 @@
     (and (= (.sect s) asm/SEC-TEXT) (= (.size s) 0) (= (len (.name s)) 0))))
 
 (defn keep-branches [(h i64)] (-> void)
-  (when (.arm-linux (get-unit h)) (no-jump-tables h))
-  (set! (.keep-local-rel32 (.ta (get-unit h))) true)
-  0)
+  (if (part? h)
+      (give-up h)
+      (do (when (.arm-linux (get-unit h)) (no-jump-tables h))
+          (set! (.keep-local-rel32 (.ta (get-unit h))) true)
+          0)))
 
 (defn keep-control [(h i64)] (-> void)
   (keep-branches h)
@@ -1267,7 +1498,9 @@
   (cast i64 (asm/sym-count (.ta (get-unit h)))))
 
 (defn symbol-name [(h i64) (id i64)] (-> String)
-  (obj/sym-display-name (.ta (get-unit h)) id ""))
+  (if (part? h)
+      (do (give-up h) "")
+      (obj/sym-display-name (.ta (get-unit h)) id "")))
 
 (defn symbol-section [(h i64) (id i64)] (-> i64)
   (.sect (asm/sym-at (.ta (get-unit h)) (cast u32 id))))

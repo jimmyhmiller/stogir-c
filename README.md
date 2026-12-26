@@ -30,12 +30,18 @@ All C compiler logic lives in declarative sources under `src/` (zero `.coil` fil
 - **`src/check/layout.loom` & `src/check/const.loom`**: Struct/union/bitfield layout (`#pragma pack`, `packed`, `aligned`, `_Alignas`, anonymous structs/unions, flexible array members) and compile-time integer/floating/address constant evaluator.
 - **`src/parse/ast.loom` & `src/parse/parse.loom`**: Typedef-aware C11/C17 + GNU parser & semantic analyzer (nested & K&R declarators, designated & brace-elided initializers, compound literals, `_Generic`, `_Static_assert`, `_Alignof`/`_Alignas`, `_Atomic`, `_Thread_local`/`__thread`, VLAs, GNU `&&label`/`goto *`, `typeof`, statement expressions, `__attribute__`, `__asm__` symbol labels, C11/GNU/legacy atomics & builtins).
 - **`src/lower/cir.loom`**: Lowering to `native.cir` + `native.asm` (scalars, IEEE-754 floats, `__int128`, bitfields, structs/unions, C ABI calls/returns/variadics, `switch`, computed gotos, thread-local storage, atomics, builtins, static data & relocations).
+  With `DECLARATIVE_THREADS=N` (as the backend, one thread unless told) functions are lowered on several threads, and the object is the same byte for byte:
+  - Declarations are parsed and data is laid out in order, on one thread. A function's body is then lowered by whichever thread is free, as a *part*: a function whose symbols have numbers of its own, with a list of what it does to the unit (names a symbol, uses a string or a table, promises something of an argument).
+  - The first thread takes the parts in the order it always lowered the functions in, does what each one's list says and renumbers its symbols. So numbers are given out in the source's order, whoever lowered what. A function no other thread has begun it lowers itself; while one is unfinished, it lowers others.
+  - While bodies are lowered nothing shared changes. What did (memoized costs and bounds, the tables made of local arrays) is per function or settled before.
+  - A body that needs more from the unit than a part can say, such as inline assembly, is given up by the part and lowered in its turn by the first thread. i386 is lowered on one thread.
 - **`src/lower/gas.loom` & `src/lower/ia32.loom`** handle GNU assembly, including inline assembly, symbolic relocations, i386, and the real-mode boot code. The compiler selects instructions and the system assembler resolves assembly syntax and layout.
 - **`src/driver/driver.loom`**: Autoconf/Makefile-compatible CLI driver (`-c`, `-E`, `-o`, `-O0..-O3`, `-I`, `-isystem`, `-isysroot`, `-D`, `-U`, `-include`, `-target`, `-fvisibility=`, `-MD`/`-MF`/`-MT`/`-MP`, `-bundle`, `-dynamiclib`, `-framework`, `-Wl,`, etc.).
 
 Under `compiler/`:
 - `compiler/dsls/`: Self-contained declarative DSL readers (`langkit`, `expr`, `loom`, `logic`, `cspec`).
 - `compiler/boot/main.coil`: 3-line Coil entry point delegating to `c.driver::run`.
+- `compiler/bridge/crew.coil`: The threads that lower functions, and which function each does next.
 - `compiler/bridge/backend.coil` & `compiler/bridge/obj.coil`: Thin FFI bridge to `coil-stogir-declarative` plus Mach-O arm64 and ELF64 arm64 and x86-64 object file emitters.
 
 Under `include/`:

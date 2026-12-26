@@ -1,0 +1,202 @@
+;;; Threads that lower a unit's functions beside the thread that puts them in the unit.
+;;;
+;;; A task is a function, by number. It is asked for once somebody names it (`want`), and
+;;; begun by whichever thread is free. The asking thread takes the tasks in the order it
+;;; needs them (`claim`): one nobody has begun it does itself, and while it waits for one
+;;; that somebody has, it does another. So what the others do changes when a function is
+;;; lowered, and never the order in which they are put together.
+(module stogir_c.crew)
+(import "coil.alloc" :as alloc :use [malloc-allocator box!])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.atomic" :as atomic)
+(import "coil.cc" :as cc)
+(import "coil.libc" :as libc)
+(import "coil.primitive" :as primitive)
+(import "coil.string" :as str)
+(import "coil.sync" :use [Mutex Condition SyncError])
+(import "coil.thread" :use [Thread ThreadConfig])
+(import "loom.region" :as region)
+(import "loom.rt" :as loom)
+
+;;; What each thread but the asking one runs, until `take` gives it no more.
+(deftrait Work [Self] (work [(what Self) (crew i64)] (-> void)))
+
+;;; An expression is lowered by as many calls as it is deep: as the main thread has.
+(const STACK 268435456)
+(const MOST-THREADS 64)
+;;; Fewer tasks than this that nobody has begun are not worth starting a thread for.
+(const WORTHWHILE 4)
+
+(const UNKNOWN 0) (const WANTED 1) (const TAKEN 2) (const DONE 3)
+
+(defstruct Crew
+  [(lock Mutex)
+   (wanted Condition)              ; there is something to begin, or no more will be
+   (finished Condition)            ; a task is done
+   (run (fnptr (cc/NativeCc::C) [(ptr i8)] (ptr i8)))
+   (what (ptr i8))
+   (most i64)                      ; how many threads there may be beside the asking one
+   (threads (ArrayList (ptr Thread)))
+   (states (ArrayList i64))        ; by task
+   (queue (ArrayList i64))         ; the tasks wanted, in the order they were,
+   (next i64)                      ; and the first of them nobody has looked at
+   (idle i64)
+   (busy i64)                      ; how many threads beside the asking one are at a task
+   (stopped bool)                  ; no task is begun any more,
+   (closing bool)])                ; and the threads are to go
+
+(defn must! [T] [(done (Result T SyncError))] (-> void)
+  (match done
+    (Ok [_] (do))
+    (Err [e] (panic "stogir-cc: lowering threads: {}" e))))
+
+(defn get-crew [(h i64)] (-> (ptr Crew)) (primitive/cast (ptr Crew) h))
+(defn hold! [(c (ptr Crew))] (-> void) (must! (Mutex::lock! (field c lock))))
+(defn release! [(c (ptr Crew))] (-> void) (must! (Mutex::unlock! (field c lock))))
+
+(extern getenv :cc (cc/NativeCc::C) [(ptr i8)] (-> (ptr i8)))
+;;; How many threads a unit is compiled on: as many as the backend is told to, else one.
+(defn threads [] (-> i64)
+  (let [text (getenv c"DECLARATIVE_THREADS")]
+    (if (= (primitive/cast i64 text) 0) 1
+        (match (parse-int (str/from-cstr text))
+          (Some [n] (cond (< n 1) 1 (> n MOST-THREADS) MOST-THREADS :else n))
+          (None [] (panic "stogir-cc: DECLARATIVE_THREADS is not a number"))))))
+
+(defn entry :cc (cc/NativeCc::C) [(W Work)] [(crew (ptr i8))] (-> (ptr i8))
+  (let [c (primitive/cast (ptr Crew) crew)]
+    (work (load (primitive/cast (ptr W) (.what c))) (primitive/cast i64 c))
+    crew))
+
+;;; A crew for `tasks` tasks, of `most` threads beside the asking one, which do `what`.
+(defn create [(W Work)] [(what W) (tasks i64) (most i64)] (-> i64)
+  (let [a (malloc-allocator)
+        c (box! a Crew (zeroed Crew))]
+    (must! (Mutex::init (field c lock)))
+    (must! (Condition::init (field c wanted)))
+    (must! (Condition::init (field c finished)))
+    (set! (.run c) (primitive/fnptr-of entry [W]))
+    (set! (.what c) (primitive/cast (ptr i8) (box! a W what)))
+    (set! (.most c) most)
+    (set! (.threads c) (ArrayList::new [(ptr Thread)] a))
+    (set! (.states c) (ArrayList::new [i64] a))
+    (set! (.queue c) (ArrayList::new [i64] a))
+    (extend-zeroed! (mut (.states c)) tasks)
+    (primitive/cast i64 c)))
+
+(defn state-at [(c (ptr Crew)) (task i64)] (-> (ptr i64)) (elem (mut (.states c)) task))
+
+;;; The next task that is wanted and nobody has begun, begun; -1 if there is none.
+(defn next! [(c (ptr Crew))] (-> i64)
+  (block :found
+    (while (and (< (.next c) (len (.queue c))) (not (.stopped c)))
+      (let [task (get (.queue c) (.next c))]
+        (set! (.next c) (+ (.next c) 1))
+        (when (= (load (state-at c task)) WANTED)
+          (atomic/store (state-at c task) TAKEN)
+          (return-from :found task))))
+    -1))
+
+;;; One more thread, if there may be and there is enough for it. One that cannot be started
+;;; is only one fewer.
+(defn another! [(c (ptr Crew))] (-> void)
+  (when (and (< (len (.threads c)) (.most c)) (= (.idle c) 0) (not (.stopped c))
+             (>= (- (len (.queue c)) (.next c)) WORTHWHILE))
+    (let [t (box! (malloc-allocator) Thread (zeroed Thread))]
+      (if (= (Thread::spawn-configured t (.run c) (primitive/cast (ptr i8) c) (ThreadConfig::new STACK -1)) (: 0 i32))
+          (push! (mut (.threads c)) t)
+          (do (alloc/destroy [Thread] (malloc-allocator) t)
+              (set! (.most c) (len (.threads c))))))))
+
+;;; `task` will be needed.
+(defn want [(h i64) (task i64)] (-> void)
+  (let [c (get-crew h)]
+    (when (= (atomic/read (state-at c task)) UNKNOWN)
+      (hold! c)
+      (when (= (load (state-at c task)) UNKNOWN)
+        (atomic/store (state-at c task) WANTED)
+        (push! (mut (.queue c)) task)
+        (if (> (.idle c) 0)
+            (must! (Condition::notify-one! (field c wanted)))
+            (another! c)))
+      (release! c))))
+
+;;; For the threads beside the asking one, which are through with their task `before` (-1 for
+;;; none): another to do, or -1 once there will be no more.
+(defn take [(h i64) (before i64)] (-> i64)
+  (let [c (get-crew h)]
+    (hold! c)
+    (when (>= before 0)
+      (set! (.busy c) (- (.busy c) 1))
+      (when (.stopped c) (must! (Condition::notify-all! (field c finished)))))
+    (let [(mut task) (next! c)]
+      (while (and (< (load task) 0) (not (.closing c)))
+        (set! (.idle c) (+ (.idle c) 1))
+        (must! (Condition::wait! (field c wanted) (field c lock)))
+        (set! (.idle c) (- (.idle c) 1))
+        (set! task (next! c)))
+      (when (>= (load task) 0) (set! (.busy c) (+ (.busy c) 1)))
+      (another! c)
+      (release! c)
+      (load task))))
+
+(defn done [(h i64) (task i64)] (-> void)
+  (let [c (get-crew h)]
+    (hold! c)
+    (atomic/store (state-at c task) DONE)
+    (must! (Condition::notify-all! (field c finished)))
+    (release! c)))
+
+;;; For the asking thread, which needs `task` now: DONE; or TAKEN if it was not begun and is
+;;; the asking thread's own to do; or, if another thread has yet to finish it, MORE and a
+;;; task to do meanwhile.
+(const MORE 4)
+(defn claim [(h i64) (task i64)] (-> i64)
+  (let [c (get-crew h) at (state-at c task)]
+    (if (= (atomic/read at) DONE)
+        DONE
+        (do
+          (hold! c)
+          (let [(mut answer) -1]
+            (while (< (load answer) 0)
+              (let [now (load at)]
+                (cond (= now DONE) (set! answer DONE)
+                      (!= now TAKEN) (do (atomic/store at TAKEN) (set! answer TAKEN))
+                      :else
+                        (let [other (next! c)]
+                          (if (>= other 0)
+                              (set! answer (+ MORE other))
+                              (must! (Condition::wait! (field c finished) (field c lock))))))))
+            (release! c)
+            (load answer))))))
+
+;;; No task is begun from here on, wanted or not, and none is still being done.
+(defn stop [(h i64)] (-> void)
+  (let [c (get-crew h)]
+    (hold! c)
+    (set! (.stopped c) true)
+    (while (> (.busy c) 0) (must! (Condition::wait! (field c finished) (field c lock))))
+    (release! c)))
+
+;;; The threads of a crew that is stopped are to go: each thread's `work` goes on from its last `take`, and is
+;;; waited for.
+(defn dismiss [(W Work)] [(h i64) (what W)] (-> void)
+  (let [c (get-crew h) a (malloc-allocator)]
+    (hold! c)
+    (set! (.closing c) true)
+    (must! (Condition::notify-all! (field c wanted)))
+    (release! c)
+    (for [t (.threads c)]
+      (unless (= (Thread::join t) (: 0 i32)) (panic "stogir-cc: a lowering thread could not be waited for"))
+      (alloc/destroy [Thread] a t))
+    (free! (mut (.threads c)))
+    (free! (mut (.states c)))
+    (free! (mut (.queue c)))
+    (must! (Condition::destroy! (field c wanted)))
+    (must! (Condition::destroy! (field c finished)))
+    (must! (Mutex::destroy! (field c lock)))
+    (alloc/destroy [W] a (primitive/cast (ptr W) (.what c)))
+    (alloc/destroy [Crew] a c)))
+
+;;; A record like X, for a thread to change as its own.
+(defn own [(T region/Headed)] [(x (ptr T))] (-> (ptr T)) (loom/box (load x)))

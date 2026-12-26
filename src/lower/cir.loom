@@ -10,6 +10,7 @@ use c.arm_asm as arm_asm;
 use c.gas as gas;
 use c.dwarf as dwarf;
 use c.unswitch as unswitch;
+use stogir_c.crew as crew;
 use c.fold as fold;
 // Declarative Lowering from Typed C11/C17 AST + ABI Classification -> CIR + native.asm
 //
@@ -98,6 +99,7 @@ record Lowerer {
   // of the function being lowered, which are not to be initialized.
   tables: Map[Text, GlobalVar],
   table_slots: Map[i64, GlobalVar],
+  known_tables: Option[Map[Text, Map[i64, List[InitItem]]]],   // see find_tables
   nonnull: Map[i64, bool],
   ranges: limits::Scope,
   float_facts: Option[bounds::LocalBits],
@@ -147,6 +149,7 @@ record Lowerer {
   inline_ret_blk: i64, // -1 when returning directly to the original caller
   members: Map[i64, access::Member],
   member_in: Map[i64, i64], // for the address of a member, how far into its object that is
+  team: Option[Team],       // the threads that lower functions beside this one, if there are any
 }
 
 // The number of a local whose address nobody takes, or -1.
@@ -240,6 +243,11 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
 
   limits::other_references(tu, fn_defs);
   inherit_guards(tu, fn_defs);
+  if tu.env.code_bits == 64 {
+    tu.env.lowering = true;
+    settle_costs(tu);
+    tu.env.lowering = false;
+  }
 
   // Data, code and embedded assembly can all reach one another. Defer
   // static definitions until referenced, including local statics of unused
@@ -291,6 +299,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
     inline_args: Map[i64, Expr](),
     tables: Map[Text, GlobalVar](),
     table_slots: Map[i64, GlobalVar](),
+    known_tables: None,
     nonnull: Map[i64, bool](),
     ranges: limits::scope(limits::program(tu, fn_defs)),
     float_facts: None,
@@ -337,6 +346,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
     inline_ret_blk: -1,
     members: access::index(tu.env),
     member_in: Map[i64, i64](),
+    team: None,
   };
 
   // Pre-intern only defined globals and live defined functions (externs intern lazily on actual use)
@@ -368,6 +378,8 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
   // only if a relocation still names it afterwards.
   let offer = Offer { names: List[Text](), seen: Map[Text, bool](), symbols: Map[i64, bool](), in_data: Map[Text, bool](), asm: gas::new_assembly() };
   let made = Map[Text, bool]();
+  gather_team(lo);
+  for name in work { will_need(lo, name, false); }
   var offered = 0;
   var told_own = false;
   var next = 0;
@@ -379,6 +391,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
       if not live_fns.has?(name) and (fn_defs.has?(name) or static_data.has?(name)) {
         live_fns.put(name, true);
         work.push(name);
+        will_need(lo, name, false);
       }
       ref_idx += 1;
     }
@@ -386,7 +399,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
       let id = be::reloc_info(u, seen, 2);
       if let Some(message) = lo.assembly.diagnostics.find(id) {
         be::write_stderr(message);
-        be::unit_free(u);
+        free_unit(lo);
         return false;
       }
       // Only an emitted asm site keeps the names in its operands
@@ -399,6 +412,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
       if not live_fns.has?(name) and (fn_defs.has?(name) or static_data.has?(name)) {
         live_fns.put(name, true);
         work.push(name);
+        will_need(lo, name, false);
       }
       seen += 1;
     }
@@ -414,7 +428,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
         } else {
           if not made.has?(name) {
             made.put(name, true);
-            compile_func(lo, f);
+            make_func(lo, f);
             offer_mentions(lo, offer);
           }
           be::reach(u, be::sym_lookup(u, name));
@@ -432,7 +446,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
         if made.has?(name) or f.pack_start >= 0 { continue; }
         made.put(name, true);
         lo.env.lowering = true;
-        compile_func(lo, f);
+        make_func(lo, f);
         lo.env.lowering = false;
         offer_mentions(lo, offer);
       } else if let Some(g) = static_data.find(name) { offer_items(lo, offer, g.items); }
@@ -440,7 +454,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
     }
     if not told_own { told_own = true; tell_own_objects(lo, offer); }
     let count = be::compile_reached(u);
-    if count < 0 { be::unit_free(u); return false; }
+    if count < 0 { free_unit(lo); return false; }
     if count == 0 { break; }
     for i in 0..count {
       let id = be::place_reached(u, i);
@@ -473,8 +487,186 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
   }
   if tu.env.rules != 0 { be::finish_profile(u); }
   let ok = gas::emit(u, tu, lo.assembly, obj_path, text_only);
-  be::unit_free(u);
+  free_unit(lo);
   ok
+}
+
+// ---- Lowering on several threads -----------------------------------------------------
+//
+// The unit's functions are put in it by one thread, in an order that depends on nothing
+// but the source: a function's place, and the numbers of the symbols, strings and data it
+// names, are given as it is put there. Its body is lowered before that by whichever thread
+// is free, as a part (compiler/bridge/backend.coil): a function whose symbols have numbers
+// of their own, and a list of what it does to the unit. In the function's turn `join` does
+// what the list says, and the unit is what it would be had the function been lowered then.
+//
+// So while others lower, nothing they look at may change: the tree, its types, the maps of
+// the unit's functions and data. What lowering does change belongs to one thread (`worker`)
+// or to one function (build_func), or is settled before the first is lowered (settle_costs,
+// find_tables). A body that needs more, such as inline assembly, whose text names its
+// place in the unit, is given up by the part and lowered by the first thread in its turn.
+record Team {
+  crew: i64,
+  lo: Lowerer,             // what each worker's is made from, which nobody changes
+  funcs: List[FuncDef],
+  numbers: Map[Text, i64], // the task that each function is
+  parts: List[Part],       // by task, once it is done
+  helper: Option[Lowerer], // what the first thread lowers parts with, as it waits,
+  helped: List[i64],       // and those parts' units
+}
+
+record Part {
+  unit: i64,
+  refs: List[Text],
+  slots: List[i64],
+  tls: bool,
+  tls_helper: i64,
+}
+
+// Fewer functions than this are lowered sooner than a thread is started.
+const TEAM_MIN: i64 = 8;
+
+fn gather_team(lo: Lowerer) {
+  let threads = crew::threads();
+  if threads < 2 or lo.env.code_bits != 64 { return; }
+  let funcs = List[FuncDef]();
+  let numbers = Map[Text, i64]();
+  let parts = List[Part]();
+  let none = Part { unit: 0, refs: List[Text](), slots: List[i64](), tls: false, tls_helper: -1 };
+  for f in lo.tu.funcs {
+    if not f.has_body or f.pack_start >= 0 or relabels(f) { continue; }
+    numbers.put(f.name, len(funcs));
+    funcs.push(f);
+    parts.push(none);
+  }
+  if len(funcs) < TEAM_MIN { return; }
+  if lo.opt >= 2 { find_tables(lo); }
+  let team = Team { crew: 0, lo: worker(lo), funcs: funcs, numbers: numbers, parts: parts, helper: None, helped: List[i64]() };
+  team.crew = crew::create(team, len(team.funcs), threads - 1);
+  lo.team = Some(team);
+}
+
+// Each copy of its body gives the labels in the tree new numbers (inline_labels), so only
+// the first thread lowers it or puts it in place of a call.
+fn relabels(f: FuncDef) -> bool { len(f.addr_labels) > 0 and f.is_inline }
+
+// The first thread will come to lower the function `name`: from here on another may.
+// `copied` if it is wanted to be put in place of its calls, though not for itself.
+fn will_need(lo: Lowerer, name: Text, copied: bool) {
+  if let Some(team) = lo.team { want(team, name, copied); }
+}
+fn want(team: Team, name: Text, copied: bool) {
+  if let Some(task) = team.numbers.find(name) {
+    if copied or not team.funcs[task].inline_only { crew::want(team.crew, task); }
+  }
+}
+
+impl crew::Work for Team {
+  fn work(team: Team, threads: i64) {
+    let before = loom::heap_arena_open!();
+    let own = worker(team.lo);
+    let mine = List[i64]();
+    var task = -1;
+    loop {
+      task = crew::take(threads, task);
+      if task < 0 { break; }
+      mine.push(lower_apart(team, own, task));
+    }
+    // The unit is done with what was made here.
+    for part in mine { be::part_free(part); }
+    loom::heap_arena_free!(loom::heap_arena_close!(before));
+  }
+}
+
+// The threads look at the unit for as long as they lower, and it at the functions they made
+// for as long as it is there.
+fn free_unit(lo: Lowerer) {
+  if let Some(team) = lo.team { crew::stop(team.crew); }
+  be::unit_free(lo.u);
+  if let Some(team) = lo.team {
+    crew::dismiss(team.crew, team);
+    for part in team.helped { be::part_free(part); }
+  }
+}
+
+// A Lowerer with everything of its own that lowering a function changes and build_func
+// does not make anew.
+fn worker(of: Lowerer) -> Lowerer {
+  let lo = crew::own(of);
+  lo.env = crew::own(of.env);
+  lo.env.lowering = true;
+  lo.env.record_words = Map[i64, i64]();
+  lo.tu = crew::own(of.tu);
+  lo.tu.env = lo.env;
+  lo.assembly = gas::new_assembly();
+  lo.ranges = limits::scope(limits::program(lo.tu, of.fn_defs));
+  lo.cleanups = List[Expr]();
+  lo.described = Map[i64, Described]();
+  lo.team = None;
+  lo
+}
+
+// Lowers the function that `task` is as a part, whose unit this is.
+fn lower_apart(team: Team, lo: Lowerer, task: i64) -> i64 {
+  let u = be::part_new(team.lo.u);
+  lo.u = u;
+  lo.assembly.refs = List[Text]();
+  lo.assembly.literals = Map[Text, i64]();
+  lo.assembly.tls = false;
+  lo.described_data = Map[Text, bool]();
+  lo.tls_helper_sym = -1;
+  build_func(lo, team.funcs[task]);
+  team.parts[task] = Part {
+    unit: u, refs: lo.assembly.refs, slots: lo.local_slots, tls: lo.assembly.tls, tls_helper: lo.tls_helper_sym,
+  };
+  if not be::given_up?(u) {
+    for i in 0..be::part_count(u) {
+      if be::part_named?(u, i) { want(team, be::part_name(u, i), lo.env.backend_inlines); }
+    }
+  }
+  crew::done(team.crew, task);
+  u
+}
+
+// Puts the function in the unit, from its part if it has one.
+fn make_func(lo: Lowerer, f: FuncDef) {
+  if let Some(team) = lo.team {
+    if let Some(task) = team.numbers.find(f.name) {
+      loop {
+        let state = crew::claim(team.crew, task);
+        if state == crew::TAKEN { break; }
+        if state == crew::DONE {
+          let part = team.parts[task];
+          if be::given_up?(part.unit) { break; }
+          join(lo, f, part);
+          return;
+        }
+        let own = match team.helper { Some(w) => w, None => { let w = worker(team.lo); team.helper = Some(w); w } };
+        team.helped.push(lower_apart(team, own, state - crew::MORE));
+      }
+    }
+  }
+  compile_func(lo, f);
+}
+
+fn join(lo: Lowerer, f: FuncDef, part: Part) {
+  let u = lo.u;
+  be::func_adopt(u, part.unit);
+  for i in 0..be::part_count(part.unit) {
+    let kind = be::part_kind(part.unit, i);
+    if kind == be::SAID_LITERAL {
+      be::part_known(part.unit, i, gas::keep_literal(lo.assembly, u, be::part_name(part.unit, i),
+                                                     be::part_bytes(part.unit, i), be::part_align(part.unit, i)));
+    } else if kind == be::SAID_DATA {
+      describe_table(lo, be::part_real(part.unit, i), be::part_name(part.unit, i));
+    } else { be::part_replay(u, part.unit, i); }
+  }
+  be::part_settle(u, part.unit);
+  for name in part.refs { lo.assembly.refs.push(name); }
+  if part.tls { lo.assembly.tls = true; }
+  if part.tls_helper >= 0 and lo.tls_helper_sym < 0 { lo.tls_helper_sym = be::sym_lookup(u, TLS_HELPER); }
+  // The first thing a function names is itself.
+  add_func(lo, f, be::part_real(part.unit, 0), part.slots);
 }
 
 // What a debugger is told of a function once the backend has compiled it.
@@ -496,7 +688,7 @@ fn offer_name(lo: Lowerer, o: Offer, name: Text) {
   if o.seen.has?(name) { return; }
   o.seen.put(name, true);
   let body = match lo.fn_defs.find(name) { Some(f) => f.has_body, None => lo.static_data.has?(name) };
-  if body { o.names.push(name); }
+  if body { o.names.push(name); will_need(lo, name, true); }
 }
 
 fn offer_mentions(lo: Lowerer, o: Offer) {
@@ -683,10 +875,11 @@ fn emit_anon_global(lo: Lowerer, ty: CType, sz0: i64, items: List[InitItem]) -> 
   sym
 }
 
+const TLS_HELPER: Text = "__stogir_tls_get";
 fn emit_tls_helper(lo: Lowerer) {
   let u = lo.u;
   let fsym = lo.tls_helper_sym;
-  be::func_begin(u, "__stogir_tls_get");
+  be::func_begin(u, TLS_HELPER);
 
   let b_entry = be::new_block(u);
   let b_init = be::new_block(u);
@@ -768,6 +961,7 @@ fn emit_tls_helper(lo: Lowerer) {
   let res = be::load_mem(u, T_I64, res_slot, 0, 8, false, false);
   be::ret1(u, res);
 
+  be::func_finish(u);
   be::func_compile(u, fsym);
 }
 
@@ -1018,8 +1212,16 @@ fn large_local(lo: Lowerer, size: i64, align: i64) -> i64 {
 // The address of the static object local `lv` of `f` may be, or -1 if it must have its own.
 fn table_slot(lo: Lowerer, f: FuncDef, lv: LocalVar, found: Map[i64, List[InitItem]]) -> i64 {
   let items = match found.find(lv.id) { Some(x) => x, None => return -1 };
+  let g = own_table(lo, f, lv, items);
+  let slot = lower_lval_addr(lo, EVar(g.sym_name, -1, true, false, false, lv.ty, 0));
+  lo.table_slots.put(slot, g);
+  slot
+}
+
+fn own_table(lo: Lowerer, f: FuncDef, lv: LocalVar, items: List[InitItem]) -> GlobalVar {
   let key = "{f.name}.{lv.id}";
-  if not lo.tables.has?(key) {
+  if let Some(g) = lo.tables.find(key) { return g; }
+  {
     let name = "__stogir_table_{f.name}_{lv.name}_{lv.id}";
     let g = GlobalVar {
       name: name, sym_name: name, ty: lv.ty, align: lv.align, is_static: true, is_extern: false, is_tls: false,
@@ -1028,13 +1230,35 @@ fn table_slot(lo: Lowerer, f: FuncDef, lv: LocalVar, found: Map[i64, List[InitIt
     lo.tables.put(key, g);
     lo.static_data.put(name, g);
     lo.readonly_data.put(name, g);
+    g
   }
-  if let Some(g) = lo.tables.find(key) {
-    let slot = lower_lval_addr(lo, EVar(g.sym_name, -1, true, false, false, lv.ty, 0));
-    lo.table_slots.put(slot, g);
-    return slot;
+}
+
+// What tables_of finds in each function, and the objects made of that, so that the maps of
+// the unit's data are complete before functions are lowered on several threads.
+fn find_tables(lo: Lowerer) {
+  let all = Map[Text, Map[i64, List[InitItem]]]();
+  lo.env.lowering = true;
+  for f in lo.tu.funcs {
+    if not f.has_body { continue; }
+    let found = local_tables(lo.env, f);
+    var any = false;
+    for lv in f.locals {
+      if let Some(items) = found.find(lv.id) { own_table(lo, f, lv, items); any = true; }
+    }
+    if any { all.put(f.name, found); }
   }
-  -1
+  lo.env.lowering = false;
+  lo.known_tables = Some(all);
+}
+
+// The local arrays of `f` that may be static, and what each starts out as.
+fn tables_of(lo: Lowerer, f: FuncDef) -> Map[i64, List[InitItem]] {
+  if lo.opt < 2 { return Map[i64, List[InitItem]](); }
+  match lo.known_tables {
+    Some(all) => match all.find(f.name) { Some(found) => found, None => Map[i64, List[InitItem]]() }
+    None => local_tables(lo.env, f)
+  }
 }
 
 fn unused_array(lv: LocalVar) -> bool {
@@ -1325,7 +1549,25 @@ fn store_param(lo: Lowerer, pv: LocalVar, slot: i64, raw: i64, stored: i64, off:
 }
 
 fn compile_func(lo: Lowerer, f: FuncDef) {
-  retain_local_statics(lo, f);
+  let fsym = build_func(lo, f);
+  add_func(lo, f, fsym, lo.local_slots);
+}
+
+// The function made last is `f`, which `fsym` names: the backend is to compile it.
+fn add_func(lo: Lowerer, f: FuncDef, fsym: i64, slots: List[i64]) {
+  let u = lo.u;
+  if lo.env.debug_level != 0 and not lo.env.backend_inlines {
+    be::func_debug_compile(u, fsym);
+    dwarf::capture(lo.assembly.debug, lo.env, u, f, fsym, slots);
+  } else {
+    if lo.env.debug_level != 0 { lo.described.put(fsym, Described { def: f, slots: slots }); }
+    be::func_compile(u, fsym);
+  }
+}
+
+// Makes the function, which its symbol, the result, names. All the state that lowering a
+// body goes by is made anew here, so that nothing it does depends on what was lowered before.
+fn build_func(lo: Lowerer, f: FuncDef) -> i64 {
   let u = lo.u;
   lo.cur_fn = f;
   lo.local_slots = List[i64]();
@@ -1357,8 +1599,10 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
   lo.inline_ret_blk = -1;
   lo.member_in = Map[i64, i64]();
 
+  // (A part's first symbol, by which `join` finds it.)
   let bind = if f.is_static { 0 } else { 1 };
   let fsym = be::sym_intern(u, f.name, bind);
+  retain_local_statics(lo, f);
   let weak = match lo.tu.symbol_attrs.find(f.name) { Some(a) => a.weak, None => false };
   let statements = lo.assembly.statements;
   be::func_begin(u, f.name);
@@ -1392,6 +1636,7 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
   for _ in 0..len(f.locals) { taken.push(f.returns_twice); lo.written.push(false); }
   mark_addr_stmt(f.body, taken, lo.written);
   lo.taken = taken;
+  limits::begin_function(lo.ranges.program);
   lo.ranges = limits::scope(lo.ranges.program);
   lo.float_facts = None;
 
@@ -1403,7 +1648,7 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
   let group_slot = Map[i64, i64]();
   // Leave room for spills, temporaries and the incoming arguments. x86-64
   // has signed 32-bit displacements and AArch64 uses 12-bit page counts.
-  let found = if lo.opt >= 2 { local_tables(lo.env, f) } else { Map[i64, List[InitItem]]() };
+  let found = tables_of(lo, f);
   lo.table_slots = Map[i64, GlobalVar]();
   let fixed_limit = if lo.env.is_x64 { 1073741824 } else { 8388608 };
   var fixed_bytes = 0;
@@ -1672,13 +1917,8 @@ fn compile_func(lo: Lowerer, f: FuncDef) {
   if f.inline_only { be::func_mark_elsewhere(u); }
   let start = gas::function_alignment(lo.tu, f.name, 1);
   if start > 1 { be::aligned_object(u, fsym, start); }
-  if lo.env.debug_level != 0 and not lo.env.backend_inlines {
-    be::func_debug_compile(u, fsym);
-    dwarf::capture(lo.assembly.debug, lo.env, u, f, fsym, lo.local_slots);
-  } else {
-    if lo.env.debug_level != 0 { lo.described.put(fsym, Described { def: f, slots: lo.local_slots }); }
-    be::func_compile(u, fsym);
-  }
+  be::func_finish(u);
+  fsym
 }
 
 fn store_partial_word(u: i64, base: i64, off: i64, value: i64, sz: i64) {
@@ -1979,7 +2219,7 @@ fn label_vla_depth(lo: Lowerer, name: Text) -> i64 {
   match lo.cur_fn.label_vla_depth.find(name) {
     Some(d) => lo.vla_base + d
     None => {
-      internal_error("label '{name}' of function '{lo.cur_fn.name}' has no recorded scope depth");
+      internal_error(lo.u, "label '{name}' of function '{lo.cur_fn.name}' has no recorded scope depth");
       0
     }
   }
@@ -2510,6 +2750,7 @@ fn switch_pairs(lo: Lowerer, sv: i64, cases: List[CaseEntry], def_blk: i64) {
 
 fn lower_stmt(lo: Lowerer, s: Stmt) {
   let u = lo.u;
+  if be::given_up?(u) { return; }
   if lo.env.debug_level != 0 and len(lo.inline_stack) == 1 {
     be::set_location(u, dwarf::line(s));
   }
@@ -3402,6 +3643,7 @@ fn store_field(lo: Lowerer, addr: i64, ty: CType, bit: i64, width: i64, rev: boo
 fn describe_table(lo: Lowerer, sym: i64, name: Text) {
   if lo.described_data.has?(name) { return; }
   lo.described_data.put(name, true);
+  if be::part?(lo.u) { be::part_data(lo.u, sym, name); return; }
   // Publish storage identity for local definitions, even if they are
   // mutable. Aliases name another object's storage and must stay opaque.
   if let Some(def) = lo.static_data.find(name) {
@@ -3474,7 +3716,7 @@ fn lower_lval_addr(lo: Lowerer, e: Expr) -> i64 {
         }
         let desc = be::sym_addr(u, sym, 0);
         if lo.tls_helper_sym == -1 {
-          lo.tls_helper_sym = be::sym_intern(u, "__stogir_tls_get", 0);
+          lo.tls_helper_sym = be::sym_intern(u, TLS_HELPER, 0);
         }
         be::call(u, lo.tls_helper_sym, -1, [desc], [0], [T_I64], false)
       } else if is_global or is_func {
@@ -3923,7 +4165,7 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
     }
     EVaStart(ap, _, _, _) if lo.env.arm_linux => {
       let tag = lower_lval_addr(lo, ap);
-      if lo.va_save_val < 0 { internal_error("va_start outside a variadic function"); }
+      if lo.va_save_val < 0 { internal_error(lo.u, "va_start outside a variadic function"); }
       be::store_mem(u, tag, lo.va_overflow_val, 0, 8, false);
       be::store_mem(u, tag, be::addi(u, lo.va_save_val, 64), 8, 8, false);
       let vr = if lo.va_fp_used == 8 { be::iconst(u, 0) } else { be::addi(u, lo.va_save_val, 192) };
@@ -3935,7 +4177,7 @@ fn lower_expr(lo: Lowerer, e: Expr) -> i64 {
     EVaStart(ap, _, _, _) if lo.env.is_x64 => {
       // The va_list is an array of one __va_list_tag: its value is the tag's address.
       let tag = lower_expr(lo, ap);
-      if lo.va_save_val < 0 { internal_error("va_start outside a variadic function"); }
+      if lo.va_save_val < 0 { internal_error(lo.u, "va_start outside a variadic function"); }
       be::store_mem(u, tag, be::iconst(u, lo.va_gp_used * 8), 0, 4, false);
       be::store_mem(u, tag, be::iconst(u, 48 + lo.va_fp_used * 16), 4, 4, false);
       be::store_mem(u, tag, lo.va_overflow_val, 8, 8, false);
@@ -4529,7 +4771,7 @@ fn x64_va_arg(lo: Lowerer, ap: Expr, ty: CType) -> i64 {
         }
         gather
       }
-      _ => { internal_error("va_arg: a class passed in registers without a rule"); 0 }
+      _ => { internal_error(lo.u, "va_arg: a class passed in registers without a rule"); 0 }
     };
     if need[0] > 0 { be::store_mem(u, tag, be::op2(u, OP_ADD, T_I64, gp, be::iconst(u, 8 * need[0]), 0, 0), 0, 4, false); }
     if need[1] > 0 { be::store_mem(u, tag, be::op2(u, OP_ADD, T_I64, fp, be::iconst(u, 16 * need[1]), 0, 0), 4, 4, false); }
@@ -4680,12 +4922,12 @@ fn x87_binary(lo: Lowerer, what: i64, a: i64, b: i64) -> i64 {
   d
 }
 
-fn x87_arith(op: i64) -> i64 {
+fn x87_arith(u: i64, op: i64) -> i64 {
   if op == BIN_ADD { return X87_ADD; }
   if op == BIN_SUB { return X87_SUB; }
   if op == BIN_MUL { return X87_MUL; }
   if op == BIN_DIV { return X87_DIV; }
-  internal_error("operator {op} applied to long double");
+  internal_error(u, "operator {op} applied to long double");
   0
 }
 
@@ -4730,7 +4972,7 @@ fn x87_compare(lo: Lowerer, op: i64, a: i64, b: i64) -> i64 {
   if op == BIN_GT or op == BI_ISGREATER { return gt; }
   if op == BIN_LE { return be::op2(u, OP_OR, T_I64, lt, eq, 0, 0); }
   if op == BIN_GE or op == BI_ISGREATEREQUAL { return be::op2(u, OP_OR, T_I64, gt, eq, 0, 0); }
-  internal_error("comparison {op} on long double");
+  internal_error(lo.u, "comparison {op} on long double");
   0
 }
 
@@ -5140,7 +5382,9 @@ fn try_lower_rotate(lo: Lowerer, lhs: Expr, rhs: Expr, ty: CType) -> i64 {
 }
 
 // A compiler invariant broke: stop rather than emit wrong code.
-fn internal_error(msg: Text) {
+// (A part is given up: the first thread comes to it in the function's turn, and says so.)
+fn internal_error(u: i64, msg: Text) {
+  if be::part?(u) { be::give_up(u); return; }
   be::write_stderr("stogir-cc: internal error: {msg}");
   be::exit_code(70);
 }
@@ -5157,7 +5401,7 @@ fn lower_runtime_size(lo: Lowerer, ty: CType) -> i64 {
       let esz = lower_runtime_size(lo, el);
       if is_vla {
         if len_var < 0 {
-          internal_error("variable length array of unspecified size reached code generation");
+          internal_error(lo.u, "variable length array of unspecified size reached code generation");
         }
         let n = lower_expr(lo, EVar("", len_var, false, false, false, TyULong, 0));
         be::op2(u, OP_MUL, T_I64, n, esz, 0, 0)
@@ -5795,7 +6039,7 @@ fn apply_bin_val(lo: Lowerer, op: i64, lv: i64, rv: i64, ty: CType) -> i64 {
     let name = match op { 14 => "__addtf3", 15 => "__subtf3", 16 => "__multf3", _ => "__divtf3" };
     return be::call(u, be::sym_intern(u, name, -1), -1, [lv, rv], [0, 0], [T_V128], false);
   }
-  if is_x87_ty(lo.env, ty) { return x87_binary(lo, x87_arith(op), lv, rv); }
+  if is_x87_ty(lo.env, ty) { return x87_binary(lo, x87_arith(lo.u, op), lv, rv); }
   if let TyHalf(bf, _) = unqual(ty) {
     let wide = apply_bin_val(lo, op, extend_half(lo, lv, bf), extend_half(lo, rv, bf), TyFloat);
     return truncate_half(lo, wide, TyFloat, bf);
@@ -6158,6 +6402,7 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType, p
     }
     None => return -1
   };
+  if be::part?(lo.u) and relabels(f) { be::give_up(lo.u); return -1; }
   let trivial = trivial_call(lo, f, args);
   let unfused = lo.env.unfused.has?(f.name);
   if trivial != -1 {
@@ -6248,7 +6493,7 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType, p
   lo.local_slots = List[i64]();
   lo.local_is_vla = List[bool]();
   lo.local_integer = List[i64]();
-  let found = if lo.opt >= 2 { local_tables(lo.env, f) } else { Map[i64, List[InitItem]]() };
+  let found = tables_of(lo, f);
   for lv in f.locals {
     if lv.is_param and aggregate_storage(lv.ty) {
       lo.local_slots.push(arg_vals[lv.param_idx]);
@@ -7209,7 +7454,7 @@ fn lower_atomic(lo: Lowerer, encoded: i64, args: List[Expr], elem_ty: CType) -> 
     14 => UPDATE_NAND
     _ => -1
   };
-  if bin == -1 { internal_error("an atomic builtin the lowering does not know"); }
+  if bin == -1 { internal_error(lo.u, "an atomic builtin the lowering does not know"); }
   if atomic_in_one(n) and op != AT_FETCH_NAND {
     // Pointer deltas already count bytes. Compute the updated value from
     // the returned bits so a racing store cannot change the result.
@@ -7674,7 +7919,7 @@ fn lower_builtin(lo: Lowerer, op: i64, args: List[Expr], ty: CType) -> i64 {
     4 => extend_int_val(lo, be::op1(u, OP_BSWAP, T_I64, a, w, 0), ty)
     11 => be::op1(u, OP_FABS, cir_ty_of(ty), a, 0, 0)
     12 => fp_convert(lo, OP_FSQRT, cir_ty_of(ty), cir_ty_of(ty), a, 0)
-    _ => { internal_error("builtin {op} reached lowering without a rule"); 0 }
+    _ => { internal_error(lo.u, "builtin {op} reached lowering without a rule"); 0 }
   }
 }
 

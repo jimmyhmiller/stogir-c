@@ -389,11 +389,13 @@
         (box v)
         (let [cell (primitive/index (primitive/cast (ptr (BareCell T)) (primitive/alloc-static (array (BareCell T) 128))) variant)
               at (field cell value)]
-          (when (= (load (field cell evacuator)) 0)
-            (store! (field cell id) (region/next-identity))
+          ;; Threads that make its first at once give it one identity, and whoever finds
+          ;; it made (its evacuator, stored last) finds all of it.
+          (when (= (atomic/read (field cell evacuator)) 0)
+            (atomic/cas (field cell id) 0 (region/next-identity))
             (region/set-count! (primitive/cast i64 at) (region/permanent))
             (store! at v)
-            (store! (field cell evacuator) (region/cell-evacuator v)))
+            (atomic/store (field cell evacuator) (region/cell-evacuator v)))
           at))))
 
 ;;; A Coil value of a library's (a backend's module, an assembler) that a
