@@ -92,6 +92,17 @@ target "arm64-apple-darwin" {
   define __ARM_64BIT_STATE "1";
   define __ARM_ARCH "8";
   define __ARM_ARCH_ISA_A64 "1";
+  define __AARCH64EL__ "1";
+  define __ARM_ARCH_PROFILE "'A'";
+  define __ARM_ALIGN_MAX_STACK_PWR "4";
+  define __ARM_SIZEOF_WCHAR_T "4";
+  define __ARM_SIZEOF_MINIMAL_ENUM "4";
+  define __ARM_FEATURE_UNALIGNED "1";
+  define __ARM_FEATURE_CLZ "1";
+  define __ARM_FEATURE_IDIV "1";
+  define __ARM_FEATURE_FMA "1";
+  define __ARM_FP "14";
+  define __ARM_PCS_AAPCS64 "1";
   define __APPLE__ "1";
   define __APPLE_CC__ "6000";
   define __MACH__ "1";
