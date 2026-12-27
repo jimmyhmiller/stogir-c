@@ -2743,7 +2743,7 @@ def test_o3_controls():
             ("93_reductions.c", "indexed", x64, "v128", (
                 (("-O3",), True),
                 (("-O3", "-fno-vectorize"), False))),
-            ("100_bounds.c", "indexed", x64, "ULT bool", (
+            ("100_bounds.c", "indexed", x64, "ULE bool", (
                 (("-O2",), True),
                 (("-O3",), True))),
             ("100_bounds.c", "retry", cross, "AND bool", (

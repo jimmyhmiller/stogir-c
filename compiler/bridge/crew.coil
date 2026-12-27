@@ -51,7 +51,7 @@
     (Ok [_] (do))
     (Err [e] (panic "stogir-cc: lowering threads: {}" e))))
 
-(defn get-crew [(h i64)] (-> (ptr Crew)) (primitive/cast (ptr Crew) h))
+(defn get-crew [(h i64)] (-> (ptr Crew)) (primitive/claim (ptr Crew) h))
 (defn hold! [(c (ptr Crew))] (-> void) (must! (Mutex::lock! (field c lock))))
 (defn release! [(c (ptr Crew))] (-> void) (must! (Mutex::unlock! (field c lock))))
 
@@ -207,7 +207,7 @@
     (must! (Condition::destroy! (field c wanted)))
     (must! (Condition::destroy! (field c finished)))
     (must! (Mutex::destroy! (field c lock)))
-    (alloc/destroy [W] a (primitive/cast (ptr W) (.what c)))
+    (alloc/destroy [W] a (primitive/claim (ptr W) (.what c)))
     (alloc/destroy [Crew] a c)))
 
 ;;; A record like X, for a thread to change as its own.

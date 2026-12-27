@@ -285,7 +285,7 @@
   (set! (.lent u) false))
 
 (defn get-unit [(h i64)] (-> (ptr Unit))
-  (primitive/cast (ptr Unit) h))
+  (primitive/claim (ptr Unit) h))
 
 ;;; The machine a unit is for, by the name a triple begins with.
 (defn arch-name [(x64 bool)] (-> String) (if x64 "x86_64" "aarch64"))
@@ -671,14 +671,14 @@
       (primitive/cast i64 (box! a app/Session (app/Session :program program :database db :output output))))))
 
 (defn rule-dependencies [(handle i64) (deps (loom/List String))] (-> void)
-  (let [session (primitive/cast (ptr app/Session) handle)]
+  (let [session (primitive/claim (ptr app/Session) handle)]
     (for [name (.files (.program session))]
       (when (starts-with? name "/") (loom/push deps name)))
     (for [name (.paths (.database session))] (loom/push deps name)))
   0)
 
 (defn uses-profile? [(handle i64)] (-> bool)
-  (let [s (primitive/cast (ptr app/Session) handle)]
+  (let [s (primitive/claim (ptr app/Session) handle)]
     (or (!= (.output s) "") (> (len (.paths (.database s))) 0))))
 
 (defn input-key [(before i64) (token String)] (-> i64)
@@ -686,7 +686,7 @@
 
 (defn attach-rules [(h i64) (handle i64) (source i64)] (-> void)
   (let [u (get-unit h)]
-    (set! (.plan u) (app/create (loom/heap) (primitive/cast (ptr app/Session) handle) (arch-name (.x64 u))))
+    (set! (.plan u) (app/create (loom/heap) (primitive/claim (ptr app/Session) handle) (arch-name (.x64 u))))
     (set! (.source (.plan u)) source))
   0)
 
@@ -1169,7 +1169,7 @@
    (inputs (ArrayList asm-plan/Input)) (widths (ArrayList i64)) (outputs (ArrayList asm-plan/Output))
    (plan asm-plan/Plan) (names (ArrayList String))
    (values (ArrayList u32)) (symbols (ArrayList u32)) (results (ArrayList u32))])
-(defn assembly-of [(q i64)] (-> (ptr Assembly)) (primitive/cast (ptr Assembly) q))
+(defn assembly-of [(q i64)] (-> (ptr Assembly)) (primitive/claim (ptr Assembly) q))
 
 ;; What the machine's constraint NAME lets an operand be, or 0 if it has none of that name.
 (defn constraint-kinds [(h i64) (name String)] (-> i64)

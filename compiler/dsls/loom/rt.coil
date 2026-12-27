@@ -92,8 +92,8 @@
 
 (defn heap [] (-> (dyn Allocator))
   (let [a (arena-slot)]
-    (if (and (!= a 0) (= (.owner (load (primitive/cast (ptr HeapArena) a))) (thread/current-id)))
-        (primitive/make-dyn alloc/Allocator (primitive/cast (ptr HeapArena) a))
+    (if (and (!= a 0) (= (.owner (load (primitive/claim (ptr HeapArena) a))) (thread/current-id)))
+        (primitive/make-dyn alloc/Allocator (primitive/claim (ptr HeapArena) a))
         (malloc-allocator))))
 
 (defn arena-more! :inline (Never) [(a (ptr HeapArena)) (bytes i64) (al i64)] (-> (ptr i8))
@@ -198,11 +198,11 @@
 ;;; Whether this thread allocates from an arena now.
 (defn heap-arena? [] (-> bool)
   (let [a (arena-slot)]
-    (and (!= a 0) (= (.owner (load (primitive/cast (ptr HeapArena) a))) (thread/current-id)))))
+    (and (!= a 0) (= (.owner (load (primitive/claim (ptr HeapArena) a))) (thread/current-id)))))
 
 ;;; BYTES aligned to ALIGN from the thread's arena (heap-arena? must hold).
 (defn heap-arena-take [(bytes i64) (align i64)] (-> (ptr i8))
-  (arena-take! (primitive/cast (ptr HeapArena) (arena-slot)) bytes align))
+  (arena-take! (primitive/claim (ptr HeapArena) (arena-slot)) bytes align))
 
 ;;; An arena, empty, this thread's.
 (defn new-heap-arena [] (-> (ptr HeapArena))
@@ -259,7 +259,7 @@
 ;;; What was before it, for heap-arena-close! to put back.
 (defn heap-arena-reopen! [(a i64)] (-> i64)
   (let [before (arena-slot)
-        arena (primitive/cast (ptr HeapArena) a)]
+        arena (primitive/claim (ptr HeapArena) a)]
     (heap-arena-empty! arena)
     (store! (field arena before) before)
     (store! (field arena owner) (thread/current-id))
@@ -272,7 +272,7 @@
 (defn heap-arena-leave! [] (-> i64)
   (if (heap-arena?)
       (let [a (arena-slot)]
-        (set-arena-slot! (.before (load (primitive/cast (ptr HeapArena) a))))
+        (set-arena-slot! (.before (load (primitive/claim (ptr HeapArena) a))))
         a)
       0))
 
@@ -291,7 +291,7 @@
 ;;; Bounds of the mappings of a closed arena. The interval can include
 ;;; gaps. Text outside it remains valid when the arena is released.
 (defn heap-arena-bound [(a i64) (upper bool)] (-> i64)
-  (let [arena (primitive/cast (ptr HeapArena) a)
+  (let [arena (primitive/claim (ptr HeapArena) a)
         chunks (field arena chunks)
         sizes (field arena sizes)
         (mut bound) 0]
@@ -323,12 +323,12 @@
 ;;; does. It stays an arena, for what was made in it may still grow in it.
 (defn heap-arena-adopt! [(a i64)] (-> void)
   (when (not (heap-arena?)) (panic "loom.rt: this thread has no arena open that could hold another"))
-  (push! (field (primitive/cast (ptr HeapArena) (arena-slot)) held) a)
+  (push! (field (primitive/claim (ptr HeapArena) (arena-slot)) held) a)
   (do))
 
 ;;; Everything the arena A held, let go.
 (defn heap-arena-free! [(a i64)] (-> void)
-  (let [arena (primitive/cast (ptr HeapArena) a)
+  (let [arena (primitive/claim (ptr HeapArena) a)
         chunks (field arena chunks)]
     (for [i (range 0 (len (field arena held)))] (heap-arena-free! (get (field arena held) i)))
     (ArrayList::free! (field arena held))
@@ -347,12 +347,12 @@
 (defn value-arena [] (-> i64)
   (if (region/making?) 0
       (let [a (arena-slot)]
-        (if (and (!= a 0) (= (.owner (load (primitive/cast (ptr HeapArena) a))) (thread/current-id))) a 0))))
+        (if (and (!= a 0) (= (.owner (load (primitive/claim (ptr HeapArena) a))) (thread/current-id))) a 0))))
 
 (defn value-bytes [(bytes i64) (align i64)] (-> i64)
   (let [a (value-arena)]
     (if (= a 0) (region/allocate bytes align)
-        (primitive/cast i64 (arena-take! (primitive/cast (ptr HeapArena) a) bytes align)))))
+        (primitive/cast i64 (arena-take! (primitive/claim (ptr HeapArena) a) bytes align)))))
 
 ;;; What allocates where values are made now (a list's elements, a map's
 ;;; table, text being built).
@@ -367,7 +367,7 @@
 (defn arena-identity [(a i64)] (-> i64)
   (if (= a 0)
       (region/next-identity)
-      (let [arena (primitive/cast (ptr HeapArena) a)
+      (let [arena (primitive/claim (ptr HeapArena) a)
             id (load (field arena id))]
         (if (< id (load (field arena limit)))
             (do (store! (field arena id) (+ id 1)) (+ id 1))
@@ -383,17 +383,17 @@
 (defn box [(T Headed)] [(v T)] (-> (ptr T))
   (let [a (value-arena)
         bytes (+ (primitive/sizeof T) (region/header-bytes))
-        start (if (= a 0) (region/allocate bytes 8) (primitive/cast i64 (arena-take! (primitive/cast (ptr HeapArena) a) bytes 8)))
+        start (if (= a 0) (region/allocate bytes 8) (primitive/cast i64 (arena-take! (primitive/claim (ptr HeapArena) a) bytes 8)))
         p (+ start (region/header-bytes))
         id (arena-identity a)]
     (store! (primitive/cast (ptr i64) (- p 16)) id)
     (store! (primitive/cast (ptr i64) (- p 8)) (region/cell-evacuator (primitive/zeroed T)))
     (if (region/counting?) (region/first-count-now! p (heap-arena?)) (region/set-count! p (region/permanent)))
-    (store! (primitive/cast (ptr T) p) v)
-    (when (!= a 0) (arena-give-back! (primitive/cast (ptr HeapArena) a) (- (primitive/sizeof T) (region/filled-bytes v))))
+    (store! (primitive/claim (ptr T) p) v)
+    (when (!= a 0) (arena-give-back! (primitive/claim (ptr HeapArena) a) (- (primitive/sizeof T) (region/filled-bytes v))))
     (region/made! (region/fields-evacuator (primitive/zeroed T)) p)
     (region/made-counted! (region/cell-evacuator (primitive/zeroed T)) p)
-    (primitive/cast (ptr T) p)))
+    (primitive/claim (ptr T) p)))
 
 ;;; A variant with no fields. An arena's values need no cell each for one: it
 ;;; is a cell of the process's, the same whenever it is made, as nothing in it
@@ -516,7 +516,7 @@
 (defn gone-nodes [] (-> (List (ptr Sexp))) (nodes-at (primitive/field (blocks/carried) gone-nodes)))
 (defn nodes-at [(xs (ptr (ArrayList i64)))] (-> (List (ptr Sexp)))
   (let [out (new-list [(ptr Sexp)])]
-    (for [i (range 0 (len (load xs)))] (push out (primitive/cast (ptr Sexp) (get (load xs) i))))
+    (for [i (range 0 (len (load xs)))] (push out (primitive/claim (ptr Sexp) (get (load xs) i))))
     out))
 (defn mark-count [(m i64)] (-> i64) (blocks/mark-holders m))
 ;;; Mark M carried by one more: an expansion made within it, which is known
@@ -543,7 +543,7 @@
 ;;; once, for the cell and every other holder alike. For a table the
 ;;; process keeps (memo-end!), and an address code compiled here embeds.
 (defn hold [(T Kept)] [(v T)] (-> i64)
-  (let [cell (primitive/cast (ptr T) (alloc/malloc (primitive/sizeof T)))]
+  (let [cell (primitive/claim (ptr T) (alloc/malloc (primitive/sizeof T)))]
     ;; empty before it holds V: a counted slot lets go of what it held
     (store! cell (primitive/zeroed T))
     (region/verify-root! (primitive/cast i64 cell) (region/evacuator-for [T]))
@@ -610,14 +610,14 @@
 ;;; keeper, and with the list.
 (defstruct List [T] [(items* (ptr (ArrayList T)))])
 
-(defn list-body [T] [(xs (List T))] (-> (ptr (region/ListBody T))) (primitive/cast (ptr (region/ListBody T)) (.items* xs)))
+(defn list-body [T] [(xs (List T))] (-> (ptr (region/ListBody T))) (primitive/claim (ptr (region/ListBody T)) (.items* xs)))
 
 (defn new-list [(T Kept)] [] (-> (List T))
   ;; Small lists in a per-task arena can start with their first two
   ;; elements beside the header. ArrayList growth copies these elements to
   ;; a larger buffer. Arena deallocation only happens for entire chunks.
   (let [a (value-arena)
-        arena (primitive/cast (ptr HeapArena) a)
+        arena (primitive/claim (ptr HeapArena) a)
         bytes (+ (primitive/sizeof (region/ListBody T)) (region/header-bytes))
         inline (and (!= a 0) (and (<= (primitive/sizeof T) 16) (<= (primitive/alignof T) 8)))
         total (if inline (+ bytes (* 2 (primitive/sizeof T))) bytes)
@@ -633,9 +633,9 @@
                                   :element (region/evacuator-for [T])
                                   :size (primitive/sizeof T)))
     (when inline
-      (store! (field (field body items) data) (primitive/cast (ptr T) (+ start bytes)))
+      (store! (field (field body items) data) (primitive/claim (ptr T) (+ start bytes)))
       (store! (field (field body items) cap) 2))
-    (List :items* (primitive/cast (ptr (ArrayList T)) body))))
+    (List :items* (primitive/claim (ptr (ArrayList T)) body))))
 
 (defn reserve [T] [(xs (List T)) (n i64)] (-> void)
   (ArrayList::reserve! (.items* xs) n)
@@ -820,7 +820,7 @@
 (defn new-map-of [(K Eq Hash) (V Kept)] [(keys (HashMap K i64)) (text-keys bool) (syntax-keys bool)] (-> (Map K V))
   (let [p (+ (value-bytes (+ (primitive/sizeof (region/MapBody K V)) (region/header-bytes)) 8) (region/header-bytes))
         id (region/next-identity)
-        body (primitive/cast (ptr (region/MapBody K V)) p)
+        body (primitive/claim (ptr (region/MapBody K V)) p)
         values (new-list [V])]
     (store! (primitive/cast (ptr i64) (- p 16)) id)
     (store! (primitive/cast (ptr i64) (- p 8)) (region/map-evacuator))
@@ -892,10 +892,10 @@
 ;;; what was put in the layer.
 (defn own-keys [(K Eq Hash) V] [(m (Map K V))] (-> (ptr (HashMap K i64))) (field (.table m) keys))
 (defn own-values [(K Eq Hash) V] [(m (Map K V))] (-> (List V))
-  (List :items* (primitive/cast (ptr (ArrayList V)) (.values (load (.table m))))))
+  (List :items* (primitive/claim (ptr (ArrayList V)) (.values (load (.table m))))))
 (defn map-parent [(K Eq Hash) V] [(m (Map K V))] (-> i64) (.parent (load (.table m))))
 (defn parent-map [(K Eq Hash) V] [(m (Map K V))] (-> (Map K V))
-  (Map :table (primitive/cast (ptr (region/MapBody K V)) (.parent (load (.table m))))))
+  (Map :table (primitive/claim (ptr (region/MapBody K V)) (.parent (load (.table m))))))
 ;;; The keys table and values of M with every layer it is folded in: M's own.
 (defn map-keys-table [(K Eq Hash) V] [(m (Map K V))] (-> (ptr (HashMap K i64))) (flatten! m) (own-keys m))
 (defn map-values-list [(K Eq Hash) V] [(m (Map K V))] (-> (List V)) (flatten! m) (own-values m))
@@ -946,7 +946,7 @@
 
 ;;; The list whose elements are at ITEMS copied, as the word a list is.
 (defn copied-list-word [(T Kept)] [(items i64)] (-> i64)
-  (primitive/cast i64 (.items* (copy [T] (List :items* (primitive/cast (ptr (ArrayList T)) items))))))
+  (primitive/cast i64 (.items* (copy [T] (List :items* (primitive/claim (ptr (ArrayList T)) items))))))
 
 (defn has? [(K Eq Hash) V] [(m (Map K V)) (k K)] (-> bool)
   (match (get (load (own-keys m)) k)
@@ -1337,7 +1337,7 @@
 
 ;;; ---- text --------------------------------------------------------------------
 (defn text-builder [] (-> (ptr StringBuilder))
-  (let [p (primitive/cast (ptr StringBuilder) (if (counted-text?) (blocks/allocate (primitive/sizeof StringBuilder) (blocks/kind-text)) (value-bytes (primitive/sizeof StringBuilder) 8)))]
+  (let [p (primitive/claim (ptr StringBuilder) (if (counted-text?) (blocks/allocate (primitive/sizeof StringBuilder) (blocks/kind-text)) (value-bytes (primitive/sizeof StringBuilder) 8)))]
     (store! p (StringBuilder::new (value-heap)))
     p))
 
@@ -1829,7 +1829,7 @@
 
 (defn read-scratch-take! [] (-> (ptr HeapArena))
   (let [a (atomic/xchg (field (read-scratch) arena) 0)]
-    (if (= a 0) (new-heap-arena) (primitive/cast (ptr HeapArena) a))))
+    (if (= a 0) (new-heap-arena) (primitive/claim (ptr HeapArena) a))))
 
 (defn read-scratch-give! [(a (ptr HeapArena))] (-> void)
   (heap-arena-empty! a)
@@ -2113,7 +2113,7 @@
 
 (defn memo [] (-> (ptr Memo))
   (when (= (get MEMO) 0) (set MEMO (primitive/cast i64 (memo-tables))))
-  (primitive/cast (ptr Memo) (get MEMO)))
+  (primitive/claim (ptr Memo) (get MEMO)))
 
 ;;; Empty tables, the process's own: never in an arena open when they are
 ;;; made (a table made in one was gone with it, the next query reading freed
@@ -2141,7 +2141,7 @@
 ;;; The tables themselves are given back. What held the answers is not let
 ;;; go, since they may be an arena's.
 (defn memo-reset! [] (-> void)
-  (when (!= (get MEMO) 0) (free-memo! (primitive/cast (ptr Memo) (get MEMO)) false))
+  (when (!= (get MEMO) 0) (free-memo! (primitive/claim (ptr Memo) (get MEMO)) false))
   (set MEMO (primitive/cast i64 (memo-tables))))
 
 (defn free-memo! [(m (ptr Memo)) (let-go bool)] (-> void)
@@ -2161,7 +2161,7 @@
 ;;; answered (dsls/logic/relations.coil), and would have had none from then on.
 (defn forget-unanswered! [] (-> void)
   (when (!= (get MEMO) 0)
-    (let [m (primitive/cast (ptr Memo) (get MEMO))]
+    (let [m (primitive/claim (ptr Memo) (get MEMO))]
       (forget-unanswered-of! m)
       (for-entries [g x (field m generations)] (forget-unanswered-of! (load x)))))
   (do))
@@ -2282,7 +2282,7 @@
       (set KEY-SCRATCH (primitive/cast i64 (alloc/box! (malloc-allocator) KeyScratch
                                                        (KeyScratch :arena arena
                                                                    :frames (ArrayList::new [KeyFrame] (malloc-allocator))))))))
-  (primitive/cast (ptr KeyScratch) (get KEY-SCRATCH)))
+  (primitive/claim (ptr KeyScratch) (get KEY-SCRATCH)))
 
 ;;; A key is made from here on in the scratch: its frame's depth, or 0 when
 ;;; the scratch is another thread's, busy, and the key is made where

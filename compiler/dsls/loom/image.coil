@@ -254,9 +254,9 @@
         q (if (!= known 0)
               known
               (let [q (take! (primitive/sizeof Composite) 8)
-                    x (load (primitive/cast (ptr Composite) d))]
+                    x (load (primitive/claim (ptr Composite) d))]
                 (forward! d q)
-                (store! (primitive/cast (ptr Composite) q) x)
+                (store! (primitive/claim (ptr Composite) q) x)
                 (st! (+ q 8) (evacuator-word (.a x)))
                 (st! (+ q 16) (evacuator-word (.b x)))
                 q))]
@@ -345,7 +345,7 @@
         (= ev (text-evacuator)) (do (text-slot slot) 0)
         (= ev (diag-evacuator)) (do (text-slot (primitive/cast i64 (field (primitive/cast (ptr Diag) slot) msg))) 0)
         (= (& ev 1) 1)
-          (let [d (load (primitive/cast (ptr Composite) (- ev 1)))]
+          (let [d (load (primitive/claim (ptr Composite) (- ev 1)))]
             (if (= (.kind d) (region/composite-option))
                 (if (region/some? slot) (image-slot (.a d) (+ slot (.oa d))) 0)
                 (if (region/ok? slot) (image-slot (.a d) (+ slot (.oa d))) (image-slot (.b d) (+ slot (.ob d))))))
@@ -401,7 +401,7 @@
     (note-identity! (region/identity-of p))
     (cell-forward! p q)
     (fixed-slot! (- q 8) (region/list-evacuator))
-    (let [b (primitive/cast (ptr (ListBody u8)) q)
+    (let [b (primitive/claim (ptr (ListBody u8)) q)
           ev (.element (load b))
           size (.size (load b))
           n (.len (load (field b items)))]
@@ -439,7 +439,7 @@
     (note-identity! (region/identity-of p))
     (cell-forward! p q)
     (fixed-slot! (- q 8) (region/map-evacuator))
-    (let [from (primitive/cast (ptr (MapBody i64 u8)) p)
+    (let [from (primitive/claim (ptr (MapBody i64 u8)) p)
           (mut keys) (ArrayList::new [KeyEntry] (malloc-allocator))
           (mut values) (ArrayList::new [i64] (malloc-allocator))]
       (if (= (.facts (load from)) 0)
@@ -458,15 +458,15 @@
 ;;; The map at P, whose body's copy is Q: its KEYS, each to what is at its place in
 ;;; VALUES, which is DONE when that has image addresses already.
 (defn map-written! [(p i64) (q i64) (keys (ptr (ArrayList KeyEntry))) (values (ptr (ArrayList i64))) (done bool)] (-> void)
-  (let [text-keys (.text-keys (load (primitive/cast (ptr (MapBody i64 u8)) p)))
-        syntax-keys (.syntax-keys (load (primitive/cast (ptr (MapBody i64 u8)) p)))
-        top-values (.values (load (primitive/cast (ptr (MapBody i64 u8)) p)))
+  (let [text-keys (.text-keys (load (primitive/claim (ptr (MapBody i64 u8)) p)))
+        syntax-keys (.syntax-keys (load (primitive/claim (ptr (MapBody i64 u8)) p)))
+        top-values (.values (load (primitive/claim (ptr (MapBody i64 u8)) p)))
         ev (.element (load top-values))
         size (.size (load top-values))
         n (len (load keys))
         ;; the values, in a list body of their own
         vq (+ (take! (+ (region/list-body-bytes) (region/header-bytes)) 8) (region/header-bytes))
-        vb (primitive/cast (ptr (ListBody u8)) vq)
+        vb (primitive/claim (ptr (ListBody u8)) vq)
         buf (if (= n 0) 0 (take! (* n size) 8))]
     (loom.image.memcpy (primitive/cast (ptr u8) (- vq (region/header-bytes))) (primitive/cast (ptr u8) (- (primitive/cast i64 top-values) (region/header-bytes))) (+ (region/list-body-bytes) (region/header-bytes)))
     (region/set-count! vq (region/permanent))
@@ -488,9 +488,9 @@
               (when (!= (ld slot) 0) (data-slot! slot))
               (image-slot ev slot)))))
     ;; the body: its values that list, no layer under it, nothing to copy
-    (let [b (primitive/cast (ptr (MapBody i64 u8)) q)
+    (let [b (primitive/claim (ptr (MapBody i64 u8)) q)
           table (take! (* (if (= n 0) 1 n) (primitive/sizeof KeyEntry)) 8)]
-      (store! (field b values) (primitive/cast (ptr (ListBody u8)) vq))
+      (store! (field b values) (primitive/claim (ptr (ListBody u8)) vq))
       (data-slot! (primitive/cast i64 (field b values)))
       (store! (field b parent) 0)
       (store! (field b copier) 0)
@@ -547,7 +547,7 @@
         (mut before) 1
         (mut any) false]
     (while (!= at 0)
-      (let [b (primitive/cast (ptr (MapBody i64 u8)) (load at))
+      (let [b (primitive/claim (ptr (MapBody i64 u8)) (load at))
             vals (.values (load b))
             ev (.element (load vals))
             size (.size (load vals))
@@ -581,7 +581,7 @@
 (defn over? [(p i64) (at i64) (k i64)] (-> bool)
   (let [(mut up) p (mut has) false]
     (while (and (!= up at) (not has))
-      (let [b (primitive/cast (ptr (MapBody i64 u8)) (load up))]
+      (let [b (primitive/claim (ptr (MapBody i64 u8)) (load up))]
         (when (contains? (load (field b keys)) k) (set! has true))
         (set! up (.parent (load b)))))
     has))
@@ -641,7 +641,7 @@
 (defn table-header! [(h i64) (slots i64) (cap i64) (count i64)] (-> void)
   (let [m (primitive/cast (ptr (HashMap i64 i64)) h)]
     (loom.image.memset (primitive/cast (ptr u8) h) 0 (primitive/sizeof (HashMap i64 i64)))
-    (store! (field m slots) (primitive/cast (ptr (Entry i64 i64)) slots))
+    (store! (field m slots) (primitive/claim (ptr (Entry i64 i64)) slots))
     (store! (field m cap) cap)
     (store! (field m len) count)
     (store! (field m tombs) 0)
@@ -655,7 +655,7 @@
   (let [(mut seen) (HashMap::new [String i64] (malloc-allocator))
         (mut at) p]
     (while (!= (load at) 0)
-      (let [b (primitive/cast (ptr (MapBody String u8)) (load at))
+      (let [b (primitive/claim (ptr (MapBody String u8)) (load at))
             vals (.values (load b))]
         (region/room-for! (mut seen) (field b keys))
         (for-entries [k v (field b keys)]
@@ -672,7 +672,7 @@
   (let [(mut seen) (HashMap::new [i64 i64] (malloc-allocator))
         (mut at) p]
     (while (!= (load at) 0)
-      (let [b (primitive/cast (ptr (MapBody i64 u8)) (load at))
+      (let [b (primitive/claim (ptr (MapBody i64 u8)) (load at))
             vals (.values (load b))]
         (region/room-for! (mut seen) (field b keys))
         (for-entries [k v (field b keys)]
@@ -746,7 +746,7 @@
 ;;; The node copied to Q (one of its own, or an item of a list's storage):
 ;;; its text or items, and its hygiene module.
 (defn syntax-node! [(q i64)] (-> void)
-  (let [s (primitive/cast (ptr Sexp) q)
+  (let [s (primitive/claim (ptr Sexp) q)
         w (writer)]
     (when (> (.node-id (load s)) (.max-node (load w))) (store! (field w max-node) (.node-id (load s))))
     (when (> (.hyg (load s)) (.max-hyg (load w))) (store! (field w max-hyg) (.hyg (load s))))
@@ -778,11 +778,11 @@
             q (if (!= known 0)
                   known
                   (let [q (take! (primitive/sizeof (ArrayList Sexp)) 8)
-                        a (primitive/cast (ptr (ArrayList u8)) q)
-                        n (.len (load (primitive/cast (ptr (ArrayList Sexp)) p)))]
+                        a (primitive/claim (ptr (ArrayList u8)) q)
+                        n (.len (load (primitive/claim (ptr (ArrayList Sexp)) p)))]
                     (loom.image.memcpy (primitive/cast (ptr u8) q) (primitive/cast (ptr u8) p) (primitive/sizeof (ArrayList Sexp)))
                     (forward! p q)
-                    (let [old (primitive/cast i64 (.data (load (primitive/cast (ptr (ArrayList Sexp)) p))))]
+                    (let [old (primitive/cast i64 (.data (load (primitive/claim (ptr (ArrayList Sexp)) p))))]
                       (copy-elements! a n (primitive/sizeof Sexp))
                       (let [data (primitive/cast i64 (.data (load a)))]
                         (for [i (range 0 n)]
@@ -990,7 +990,7 @@
   (cond (= word 0) 0
         (= (& word 15) (descriptor-tag))
           (let [d (+ base (/ word 16))
-                x (load (primitive/cast (ptr Composite) d))]
+                x (load (primitive/claim (ptr Composite) d))]
             (region/composite (.kind x) (loaded-evacuator base (.a x)) (loaded-evacuator base (.b x)) (.oa x) (.ob x)))
         (= word (ev-pointer)) (region/pointer-evacuator)
         (= word (ev-text)) (text-evacuator)
@@ -1006,7 +1006,7 @@
 ;;; node's copy, by address, and its value's index), made its table: a
 ;;; node's address is the loading process's.
 (defn rebuild-keys! [(q i64)] (-> void)
-  (let [slot (primitive/cast i64 (field (primitive/cast (ptr (MapBody i64 u8)) q) keys))
+  (let [slot (primitive/cast i64 (field (primitive/claim (ptr (MapBody i64 u8)) q) keys))
         table (ld slot)
         n (ld (+ slot 8))
         (mut keys) (HashMap::new [i64 i64] (blocks/table-allocator))]
@@ -1014,7 +1014,7 @@
     (for [i (range 0 n)]
       (let [e (load (primitive/cast (ptr KeyEntry) (+ table (* i (primitive/sizeof KeyEntry)))))]
         (set! (mut keys) (.key e) (.index e))))
-    (store! (field (primitive/cast (ptr (MapBody i64 u8)) q) keys) keys)
+    (store! (field (primitive/claim (ptr (MapBody i64 u8)) q) keys) keys)
     (left! table (* n (primitive/sizeof KeyEntry))))
   (do))
 

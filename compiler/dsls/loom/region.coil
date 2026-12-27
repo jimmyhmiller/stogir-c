@@ -174,7 +174,7 @@
         base (.base (load s))]
     (if (or (= base 0) (or (< address base) (>= address (+ base (* (chunk-count) (chunk-bytes))))))
         (primitive/cast (ptr Region) 0)
-        (primitive/cast (ptr Region) (ld (+ (.table (load s)) (* (>> (- address base) (chunk-shift)) 8)))))))
+        (primitive/claim (ptr Region) (ld (+ (.table (load s)) (* (>> (- address base) (chunk-shift)) 8)))))))
 
 (defn depth-of [(address i64)] (-> i64)
   (let [r (region-of address)]
@@ -283,7 +283,7 @@
 
 (defn current [] (-> (ptr Region))
   (let [k (atomic/read (key-cell))]
-    (primitive/cast (ptr Region) (if (= k 0) 0 (getspecific (- k 1))))))
+    (primitive/claim (ptr Region) (if (= k 0) 0 (getspecific (- k 1))))))
 
 ;;; Whether values are made in this thread's innermost region now: there is
 ;;; one, and it is not suspended.
@@ -309,7 +309,7 @@
 ;;; The suspension TOKEN (suspend!) began, over.
 (defn resume! [(token i64)] (-> void)
   (when (!= token 0)
-    (let [r (primitive/cast (ptr Region) token)]
+    (let [r (primitive/claim (ptr Region) token)]
       (when (!= (primitive/cast i64 (current)) token)
         (panic "regions: resumed in another region than was suspended"))
       (store! (field r suspended) (- (.suspended (load r)) 1))))
@@ -606,18 +606,18 @@
   (and (!= p 0) (and (= (depth-of p) 0) (!= (count-word p) (permanent)))))
 
 (defn retain-cell! [(p i64)] (-> void)
-  (when (counted? p) (atomic/add (primitive/cast (ptr i64) (- p 24)) 1))
+  (when (counted? p) (atomic/add (primitive/claim (ptr i64) (- p 24)) 1))
   (do))
 
 (defn release-cell! [(p i64)] (-> void) (release-cell-as! p false))
 (defn release-cell-as! [(p i64) (quietly bool)] (-> void)
   (when (counted? p)
-    (let [was (atomic/add (primitive/cast (ptr i64) (- p 24)) -1)
+    (let [was (atomic/add (primitive/claim (ptr i64) (- p 24)) -1)
           n (& was (count-bits))]
       (when (<= n 0) (panic "loom: a {} released more often than it was retained" (cell-type-name p)))
       ;; nothing holds it now: looked at when the compiler is next left
       (when (and (= n 1) (= (& was (queued-bit)) 0))
-        (atomic/add (primitive/cast (ptr i64) (- p 24)) (queued-bit))
+        (atomic/add (primitive/claim (ptr i64) (- p 24)) (queued-bit))
         (queue-zero! p))
       ;; held still, but maybe by a ring it is in (cycles)
       (when (and (and (> n 1) (= (& was (| (emptied-bit) (noted-bit))) 0)) (not (or quietly (and (.quiet (load (loose))) (table? p)))))
@@ -1038,7 +1038,7 @@
 ;;; holds none but by what they are known of.
 (defn elements-of [(p i64)] (-> i64)
   (cond (= (evacuator-of p) (list-evacuator)) p
-        (= (.facts (load (primitive/cast (ptr (MapBody i64 u8)) p))) 0) (primitive/cast i64 (.values (load (primitive/cast (ptr (MapBody i64 u8)) p))))
+        (= (.facts (load (primitive/claim (ptr (MapBody i64 u8)) p))) 0) (primitive/cast i64 (.values (load (primitive/claim (ptr (MapBody i64 u8)) p))))
         :else 0))
 ;;; Something at P, or the block of W, is held: to be gone through itself, once,
 ;;; when it was made since.
@@ -1073,7 +1073,7 @@
   (do))
 (defn owned! [(p i64)] (-> void)
   (when (and (counted? p) (= (& (count-word p) (| (noted-bit) (owned-bit))) (noted-bit)))
-    (atomic/add (primitive/cast (ptr i64) (- p 24)) (owned-bit))
+    (atomic/add (primitive/claim (ptr i64) (- p 24)) (owned-bit))
     0)
   (do))
 ;;; Whether the cell at P can be in a ring, by its type.
@@ -1081,13 +1081,13 @@
   (let [ev (evacuator-of p)]
     (cond (= ev (list-evacuator)) (elements-in-ring? p)
           (= ev (map-evacuator))
-            (let [b (primitive/cast (ptr (MapBody i64 u8)) p)]
+            (let [b (primitive/claim (ptr (MapBody i64 u8)) p)]
               ;; a layer has what it is over
               (or (or (.syntax-keys (load b)) (elements-in-ring? (primitive/cast i64 (.values (load b)))))
                   (and (!= (.parent (load b)) 0) (in-ring? (.parent (load b))))))
           :else (type-in-ring? ev))))
 (defn elements-in-ring? [(list i64)] (-> bool)
-  (let [b (primitive/cast (ptr (ListBody u8)) list) ev (.element (load b)) n (.len (load (field b items))) data (primitive/cast i64 (.data (load (field b items))))]
+  (let [b (primitive/claim (ptr (ListBody u8)) list) ev (.element (load b)) n (.len (load (field b items))) data (primitive/cast i64 (.data (load (field b items))))]
     (cond (or (= ev 0) (= ev (address-of-fn (primitive/fnptr-of evacuate-text)))) false
           ;; references to cells, all of one type: as the first of them is
           (= ev (pointer-evacuator))
@@ -1105,7 +1105,7 @@
       (lock! (field l lock))
       (loose-ready!)
       (when (= (& (count-word p) (undeclared-bit)) 0)
-        (atomic/add (primitive/cast (ptr i64) (- p 24)) (undeclared-bit))
+        (atomic/add (primitive/claim (ptr i64) (- p 24)) (undeclared-bit))
         (store! (field l told) (+ (.told (load l)) 1))
         (store! (field l dropped) (+ (.dropped (load l)) 1)))
       (unlock! (field l lock)))
@@ -1122,7 +1122,7 @@
       (lock! (field l lock))
       (loose-ready!)
       (when (= (& (count-word p) (noted-bit)) 0)
-        (atomic/add (primitive/cast (ptr i64) (- p 24)) (noted-bit))
+        (atomic/add (primitive/claim (ptr i64) (- p 24)) (noted-bit))
         (push! (field l fewer-cells) p)
         0)
       (unlock! (field l lock))))
@@ -1209,7 +1209,7 @@
 ;;; refers to. The slot is one reference however it is come to: states share
 ;;; the tables they read through, and a host's hold on a state is it again.
 (defn suspect-element! [(cell i64) (index i64)] (-> void)
-  (let [b (primitive/cast (ptr (ListBody u8)) cell) slot (+ (primitive/cast i64 (.data (.items (load b)))) (* index (.size (load b)))) l (loose)]
+  (let [b (primitive/claim (ptr (ListBody u8)) cell) slot (+ (primitive/cast i64 (.data (.items (load b)))) (* index (.size (load b)))) l (loose)]
     (let [was (match (get (load (field l slots)) slot) (Some [n] n) (None [] 0)) now (if (.keeping (load l)) 2 1)]
       (when (= was (- now 1))
         (set! (field l slots) slot now)
@@ -1380,7 +1380,7 @@
         (if (= (count-word p) (gone-noted))
             (free-cell-memory! p)
             (let [owned (!= (& (count-word p) (owned-bit)) 0)]
-              (atomic/add (primitive/cast (ptr i64) (- p 24)) (- 0 (+ (noted-bit) (if owned (owned-bit) 0))))
+              (atomic/add (primitive/claim (ptr i64) (- p 24)) (- 0 (+ (noted-bit) (if owned (owned-bit) 0))))
               (when (and (and (not owned) (> (count-of p) 0)) (in-ring? p)) (push! (mut cells) p) 0)
               (do)))))
     (blocks/emptied! (field (loose) fewer-cells))
@@ -1469,7 +1469,7 @@
   (let [l (loose)]
     ;; said of all of them first: one let go of by another is no start of a trial
     (for [i (range 0 (len (load (field l gone-cells))))]
-      (atomic/add (primitive/cast (ptr i64) (- (get (load (field l gone-cells)) i) 24)) (emptied-bit)))
+      (atomic/add (primitive/claim (ptr i64) (- (get (load (field l gone-cells)) i) 24)) (emptied-bit)))
     (for [i (range 0 (len (load (field l gone-cells))))]
       (let [p (get (load (field l gone-cells)) i)]
         (call-evacuator (evacuator-of p) p (op-release))))
@@ -1583,7 +1583,7 @@
   (when (!= p 0)
     (let [w (count-word p)]
       (if (!= (& w (count-bits)) 0)
-          (do (atomic/add (primitive/cast (ptr i64) (- p 24)) (- 0 (queued-bit)))
+          (do (atomic/add (primitive/claim (ptr i64) (- p 24)) (- 0 (queued-bit)))
               (when (and (newborn? p) (and (!= (evacuator-of p) (load (state-cell))) (owner-type? (evacuator-of p)))) (loose-ready!) (set! (field (loose) owners) p 1) 0)
               (do))
           (give-back-cell! p))))
@@ -1600,7 +1600,7 @@
       (store! (field t seen) (HashMap::new [i64 i64] (malloc-allocator))))
     (when (= (.on (load t)) 2)
       (let [ev (evacuator-of p)
-            data (if (= ev (list-evacuator)) (primitive/cast i64 (.data (load (field (primitive/cast (ptr (ListBody u8)) p) items)))) 0)]
+            data (if (= ev (list-evacuator)) (primitive/cast i64 (.data (load (field (primitive/claim (ptr (ListBody u8)) p) items)))) 0)]
         (when (contains? (load (field t seen)) p) (panic "loom: a {} given back twice ({})" (cell-type-name p) p))
         (when (and (!= data 0) (contains? (load (field t seen)) data))
           (let [other (match (get (load (field t seen)) data) (Some [o] o) (None [] 0))]
@@ -1630,7 +1630,7 @@
     ;; given back is made again where a value still used would read it
     (when (not (.debug (load (space-ready))))
       (cond (= ev (list-evacuator))
-              (ArrayList::free! (field (primitive/cast (ptr (ListBody u8)) p) items))
+              (ArrayList::free! (field (primitive/claim (ptr (ListBody u8)) p) items))
             (= ev (map-evacuator))
               (free-map-keys! p)
             :else 0))
@@ -1656,11 +1656,11 @@
 ;;; body, a cell of its own). A text-keyed table owns its keys' bytes, and
 ;;; nothing else holds them (loom.rt: map-keys gives out copies).
 (defn free-map-keys! [(p i64)] (-> void)
-  (if (.text-keys (load (primitive/cast (ptr (MapBody String u8)) p)))
-      (let [t (field (primitive/cast (ptr (MapBody String u8)) p) keys)]
+  (if (.text-keys (load (primitive/claim (ptr (MapBody String u8)) p)))
+      (let [t (field (primitive/claim (ptr (MapBody String u8)) p) keys)]
         (free-kept-keys! true t)
         (HashMap::free! t))
-      (HashMap::free! (field (primitive/cast (ptr (MapBody i64 u8)) p) keys)))
+      (HashMap::free! (field (primitive/claim (ptr (MapBody i64 u8)) p) keys)))
   (do))
 
 ;;; Whether a slot at SLOT is counted: one in the process, which is no
@@ -1817,7 +1817,7 @@
       (lock! (field v lock))
       (for-entries [p t (field v cells)]
         (when (= (evacuator-of (load p)) (map-evacuator))
-          (let [b (primitive/cast (ptr (MapBody i64 u8)) (load p)) kind (.facts (load b))]
+          (let [b (primitive/claim (ptr (MapBody i64 u8)) (load p)) kind (.facts (load b))]
             (when (or (= kind 1) (= kind 2))
               (for-entries [k at (field b keys)]
                 (if (= kind 1)
@@ -1849,7 +1849,7 @@
       (set! (field x blocks) w 1)
       (push! (field x next-blocks) w)))
   (do))
-(defn facts-of [(p i64)] (-> i64) (if (= (evacuator-of p) (map-evacuator)) (.facts (load (primitive/cast (ptr (MapBody i64 u8)) p))) 0))
+(defn facts-of [(p i64)] (-> i64) (if (= (evacuator-of p) (map-evacuator)) (.facts (load (primitive/claim (ptr (MapBody i64 u8)) p))) 0))
 (defn reached-key? [(kind i64) (k i64)] (-> bool)
   (let [x (reaching) c (blocks/carried)]
     (cond (= kind 1) (or (<= k (.id-floor (load c))) (contains? (load (field x ids)) k))
@@ -1861,7 +1861,7 @@
       (match (pop! (field x next))
         (Some [p]
           (if (> (facts-of p) 0)
-              (let [b (primitive/cast (ptr (MapBody i64 u8)) p)]
+              (let [b (primitive/claim (ptr (MapBody i64 u8)) p)]
                 ;; its values are held by what its keys are of
                 (push! (field x tables) p)
                 (set! (field x cells) (primitive/cast i64 (.values (load b))) 1)
@@ -1884,8 +1884,8 @@
 (defn reach-facts! [] (-> bool)
   (let [x (reaching) (mut any) false]
     (for [i (range 0 (len (load (field x tables))))]
-      (let [b (primitive/cast (ptr (MapBody i64 u8)) (get (load (field x tables)) i)) kind (.facts (load b)) list (primitive/cast i64 (.values (load b)))
-            data (primitive/cast i64 (.data (.items (load (primitive/cast (ptr (ListBody u8)) list))))) size (.size (load (primitive/cast (ptr (ListBody u8)) list)))]
+      (let [b (primitive/claim (ptr (MapBody i64 u8)) (get (load (field x tables)) i)) kind (.facts (load b)) list (primitive/cast i64 (.values (load b)))
+            data (primitive/cast i64 (.data (.items (load (primitive/claim (ptr (ListBody u8)) list))))) size (.size (load (primitive/claim (ptr (ListBody u8)) list)))]
         (for-entries [k at (field b keys)]
           (when (>= (load at) 0)
             (let [slot (+ data (* (load at) size))]
@@ -1915,7 +1915,7 @@
       (store! (field (seeking) target) -2)
       ;; the values of a table of facts are no root, whoever made it
       (for [i (range 0 (len cells))]
-        (when (> (facts-of (get cells i)) 0) (set! (field x cells) (primitive/cast i64 (.values (load (primitive/cast (ptr (MapBody i64 u8)) (get cells i))))) 1)))
+        (when (> (facts-of (get cells i)) 0) (set! (field x cells) (primitive/cast i64 (.values (load (primitive/claim (ptr (MapBody i64 u8)) (get cells i))))) 1)))
       (for [i (range 0 (len cells))]
         (let [p (get cells i)]
           (when (or (= (count-word p) (permanent)) (> (count-of p) (match (get (load (field v cells)) p) (Some [n] n) (None [] 0)))) (reach-cell! p))))
@@ -2474,12 +2474,12 @@
         (mut found) 0]
     (when (= (.cap (load xs)) 0) (store! xs (ArrayList::new [i64] (malloc-allocator))))
     (for [i (range 0 (len (load xs)))]
-      (let [d (primitive/cast (ptr Composite) (get (load xs) i))]
+      (let [d (primitive/claim (ptr Composite) (get (load xs) i))]
         (when (and (= found 0) (= (.kind (load d)) kind) (= (.a (load d)) a) (= (.b (load d)) b)
                    (= (.oa (load d)) oa) (= (.ob (load d)) ob))
           (set! found (primitive/cast i64 d)))))
     (when (= found 0)
-      (let [d (primitive/cast (ptr Composite) (alloc/malloc (primitive/sizeof Composite)))]
+      (let [d (primitive/claim (ptr Composite) (alloc/malloc (primitive/sizeof Composite)))]
         (store! d (Composite :kind kind :a a :b b :oa oa :ob ob))
         (push! xs (primitive/cast i64 d))
         (set! found (primitive/cast i64 d))))
@@ -2568,7 +2568,7 @@
 (defn call-evacuator [(ev i64) (slot i64) (target i64)] (-> i64)
   (cond (= ev 0) 0
         (= target (image-target)) (image-slot ev slot)
-        (= (& ev 1) 1) (evacuate-composite (primitive/cast (ptr Composite) (- ev 1)) slot target)
+        (= (& ev 1) 1) (evacuate-composite (primitive/claim (ptr Composite) (- ev 1)) slot target)
         :else (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [i64 i64] i64) (primitive/cast (ptr i8) ev)) slot target)))
 
 ;;; A slot of type T: copied out as far as it lies deeper than TARGET.
@@ -2602,7 +2602,7 @@
 
 ;;; A record allocated where values are made now.
 (defn box [(T Headed)] [(v T)] (-> (ptr T))
-  (let [p (primitive/cast (ptr T) (new-cell (primitive/sizeof T) (cell-evacuator (primitive/zeroed T))))]
+  (let [p (primitive/claim (ptr T) (new-cell (primitive/sizeof T) (cell-evacuator (primitive/zeroed T))))]
     (store! p v)
     (made! (fields-evacuator (primitive/zeroed T)) (primitive/cast i64 p))
     (made-counted! (cell-evacuator (primitive/zeroed T)) (primitive/cast i64 p))
@@ -2703,13 +2703,13 @@
 ;;; always, an element while its list is that long.
 (defn entry-live? [(e Entry)] (-> bool)
   (or (= (.cell e) 0)
-      (< (.index e) (.len (load (field (primitive/cast (ptr (ListBody u8)) (.cell e)) items))))))
+      (< (.index e) (.len (load (field (primitive/claim (ptr (ListBody u8)) (.cell e)) items))))))
 
 ;;; Where an entry's value is now: its field, or its list's element.
 (defn entry-slot [(e Entry)] (-> i64)
   (if (= (.cell e) 0)
       (.slot e)
-      (let [b (primitive/cast (ptr (ListBody u8)) (.cell e))]
+      (let [b (primitive/claim (ptr (ListBody u8)) (.cell e))]
         (+ (primitive/cast i64 (.data (.items (load b)))) (* (.index e) (.size (load b)))))))
 
 ;;; Element INDEX of the list body CELL (a list's, or a map's values) set:
@@ -2719,7 +2719,7 @@
   (do))
 
 (defn remember-element! [(cell i64) (index i64)] (-> void)
-  (let [b (primitive/cast (ptr (ListBody u8)) cell)
+  (let [b (primitive/claim (ptr (ListBody u8)) cell)
         ev (.element (load b))]
     (when (and (!= ev 0) (!= (primitive/cast i64 (current)) 0))
       (let [slot (+ (primitive/cast i64 (.data (.items (load b)))) (* index (.size (load b))))
@@ -2815,13 +2815,13 @@
   (if (count-op? target)
       (do (body-elements-op p target) 0)
       (let [q (copy-cell p (list-body-bytes) target)
-            b (primitive/cast (ptr (ListBody u8)) q)]
+            b (primitive/claim (ptr (ListBody u8)) q)]
         (move-elements! q (field b items) (.size (load b)) (.element (load b)) target)
         q)))
 
 ;;; OP done to each node that is a key of the map body P.
 (defn each-node-key! [(p i64) (op i64)] (-> void)
-  (for-entries [k v (field (primitive/cast (ptr (MapBody i64 u8)) p) keys)] (node-key! (load k) op))
+  (for-entries [k v (field (primitive/claim (ptr (MapBody i64 u8)) p) keys)] (node-key! (load k) op))
   (do))
 (defn node-key! [(node i64) (op i64)] (-> void)
   (cond (= op (op-retain)) (blocks/retain-at! node)
@@ -2834,7 +2834,7 @@
 
 ;;; OP done to each element of the list body P.
 (defn body-elements-op [(p i64) (op i64)] (-> void)
-  (let [b (primitive/cast (ptr (ListBody u8)) p)
+  (let [b (primitive/claim (ptr (ListBody u8)) p)
         ev (.element (load b))
         size (.size (load b))
         n (.len (load (field b items)))
@@ -2844,7 +2844,7 @@
 
 ;;; Element INDEX of the list body CELL: OP done to it.
 (defn element-op! [(cell i64) (index i64) (op i64)] (-> void)
-  (let [b (primitive/cast (ptr (ListBody u8)) cell)
+  (let [b (primitive/claim (ptr (ListBody u8)) cell)
         ev (.element (load b))]
     (when (!= ev 0)
       (call-evacuator ev (+ (primitive/cast i64 (.data (.items (load b)))) (* index (.size (load b)))) op)))
@@ -2861,7 +2861,7 @@
 (defn evacuate-map-body [(p i64) (target i64)] (-> i64)
   (if (count-op? target)
       ;; its values' body and the body it is a layer over
-      (let [b (primitive/cast (ptr (MapBody i64 u8)) p)]
+      (let [b (primitive/claim (ptr (MapBody i64 u8)) p)]
         ;; A trial goes through what is known of something by that (suspect!),
         ;; not by the table it is filed in, which holds none of it: a table held
         ;; would hold every ring a fact closes. One that is gone lets go of
@@ -2878,14 +2878,14 @@
 (defn evacuate-map-body-to [(p i64) (target i64)] (-> i64)
   (let [q (copy-cell p (map-body-bytes) target)]
     (fresh-copy! (map-evacuator) q target)
-    (if (.text-keys (load (primitive/cast (ptr (MapBody String u8)) q)))
-        (let [b (primitive/cast (ptr (MapBody String u8)) q)]
+    (if (.text-keys (load (primitive/claim (ptr (MapBody String u8)) q)))
+        (let [b (primitive/claim (ptr (MapBody String u8)) q)]
           (store! (field b keys) (rebuilt-keys [String] (field b keys) target true)))
-        (let [b (primitive/cast (ptr (MapBody i64 u8)) q)]
+        (let [b (primitive/claim (ptr (MapBody i64 u8)) q)]
           (store! (field b keys) (rebuilt-keys [i64] (field b keys) target false))))
     ;; Its values are a list's body, the word after its keys either way, and
     ;; so is the parent it is a layer over, when it is one.
-    (let [b (primitive/cast (ptr (MapBody i64 u8)) q)
+    (let [b (primitive/claim (ptr (MapBody i64 u8)) q)
           slot (primitive/cast i64 (field b values))]
       (left! (evacuate-pointer slot target) slot 0 0 (pointer-evacuator) target)
       (when (!= (.parent (load b)) 0)
@@ -2934,7 +2934,7 @@
 
 ;;; ---- what the Loom compiler writes for each record and data type uses ---------
 (defn fn-address [(f (fnptr (cc/NativeCc::C) [i64 i64] i64))] (-> i64) (address-of-fn f))
-(defn record-at [T] [(p i64)] (-> (ptr T)) (primitive/cast (ptr T) p))
+(defn record-at [T] [(p i64)] (-> (ptr T)) (primitive/claim (ptr T) p))
 (defn copy-record [T] [(p i64) (target i64)] (-> i64) (copy-cell p (primitive/sizeof T) target))
 ;;; Where a variant's field of type T starts, the one before it ending at
 ;;; AT: aligned past a word, as a payload lays it out.
@@ -2943,4 +2943,4 @@
     (if (> a 8) (& (+ at (- a 1)) (- 0 a)) at)))
 ;;; The room a payload's field of type T takes: its size, rounded to a word.
 (defn field-bytes [T] [] (-> i64) (& (+ (primitive/sizeof T) 7) -8))
-(defn slot-at [T] [(p i64) (offset i64)] (-> (ptr T)) (primitive/cast (ptr T) (+ p offset)))
+(defn slot-at [T] [(p i64) (offset i64)] (-> (ptr T)) (primitive/claim (ptr T) (+ p offset)))
