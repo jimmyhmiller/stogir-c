@@ -104,6 +104,32 @@ ROWS(D)
 ROWS(float)
 ROWS(double)
 
+// Each store can have up to three inaccessible lanes after it.
+#ifndef DRIVER
+#define GAPS(T, K) \
+void gaps_##T##K(T *restrict d, const T *a, const T *b, N n) { \
+    for (N i = 0; i < n; ++i) d[K * i] = a[i] + b[i]; \
+}
+#else
+#define GAPS(T, K) \
+void gaps_##T##K(T *, const T *, const T *, N); \
+static int gaps_test_##T##K(T *dest, N n) { \
+    N length = n ? K * (n - 1) + 1 : 0; \
+    T *d = dest - length; \
+    T a[145], b[145]; \
+    for (N i = 0; i < n; ++i) { a[i] = (T)(17 * i); b[i] = (T)(21 - 3 * i); } \
+    for (N i = 0; i < length; ++i) d[i] = 99; \
+    gaps_##T##K(d, a, b, n); \
+    for (N i = 0; i < length; ++i) if (d[i] != (i % K ? 99 : (T)(a[i / K] + b[i / K]))) return 1; \
+    return 0; \
+}
+#endif
+#define ALL_GAPS(T) GAPS(T, 2) GAPS(T, 3) GAPS(T, 4)
+ALL_GAPS(B)
+ALL_GAPS(H)
+ALL_GAPS(W)
+ALL_GAPS(D)
+
 #ifdef DRIVER
 int main(void) {
     long page = sysconf(_SC_PAGESIZE);
@@ -124,6 +150,17 @@ int main(void) {
         ROW_CHECK(D, ~0ul, 99ul);
         ROW_CHECK(float, 1e30f, -1e30f);
         ROW_CHECK(double, 1e30, -1e30);
+#define GAP_CHECK(T) do { \
+            T *end = (T *)(p + 5 * page); \
+            if (gaps_test_##T##2(end, n) || gaps_test_##T##3(end, n) || gaps_test_##T##4(end, n)) { \
+                fprintf(stderr, "gaps_%s n=%lu\n", #T, n); \
+                return 13; \
+            } \
+        } while (0)
+        GAP_CHECK(B);
+        GAP_CHECK(H);
+        GAP_CHECK(W);
+        GAP_CHECK(D);
     }
     // Every 16-lane predicate, then short tails and inaccessible suffixes
     // on both sides of each supported vector and unrolled group length.

@@ -466,6 +466,13 @@ def check(compiler, clang, env):
             if not re.search(r"vperm[ti]2b\s+.*%zmm", code) or "vshufi64x2" not in code:
                 raise ValueError(f"expected full-width byte fields on VBMI targets\n{code}")
 
+            for kind, size in (("B", 8), ("H", 16), ("W", 32), ("D", 64)):
+                for step in (2, 3, 4):
+                    kernel = f"gaps_{kind}{step}"
+                    code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={kernel}", "vbmi.o")
+                    if not re.search(rf"vmovdqu{size}\s+%[zy]mm\d+,.*\{{%k\d+\}}", code):
+                        raise ValueError(f"expected predicated strided writes in {kernel}\n{code}")
+
             products = Path(guard).parents[1] / "208_widening_products.c"
             run(compiler, "-O3", "-march=haswell", "-c", str(products), "-o", "products.o")
             for kind, instruction in (("HH", "vpmovzxwq"), ("II", "vpmovsxwq"),
