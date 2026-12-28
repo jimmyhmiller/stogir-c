@@ -18,6 +18,10 @@ typedef int I;
     F(negative, I, a[i] >> 1, b[i] | 1) \
     F(limit, U, a[i] & 0xffffffu, (b[i] & 0xffffffu) | 1u) \
     F(above, U, a[i] & 0x1ffffffu, (b[i] & 0x1ffffffu) | 1u) \
+    F(zbyte, U, a[i] & 255u, (b[i] & 255u) | 1u) \
+    F(zhalf, U, a[i] & 65535u, (b[i] & 65535u) | 1u) \
+    F(mixed, U, a[i] & 65535u, (b[i] & 255u) | 1u) \
+    F(wide, U, a[i], (b[i] & 65535u) | 1u) \
     F(shared, U, a[i], k) \
     F(sshared, I, a[i], k)
 

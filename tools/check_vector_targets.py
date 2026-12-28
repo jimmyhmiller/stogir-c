@@ -332,6 +332,13 @@ def check_division(run, compiler, clang, arm):
             raise ValueError(f"expected ordered division in {kernel}\n{code}")
 
     run(compiler, "-O3", "-march=haswell", "-c", source, "-o", "division.o")
+    for name, size in (("byte", "b"), ("half", "w")):
+        for operation in ("quot", "rem"):
+            code = disassembly(f"{operation}_{name}")
+            # GNU objdump may omit the suffix on register operands.
+            operand = r"(?:[abcd]l|[sd]il|[bs]pl|r[0-9]+b)" if size == "b" else r"(?:[abcd]x|[sd]i|[bs]p|r[0-9]+w)"
+            if not re.search(rf"\bdiv{size}?\s+%{operand}\b", code):
+                raise ValueError(f"expected {size}-sized division in {name}\n{code}")
     for kernel in ("quot_shared", "rem_sshared"):
         code = disassembly(kernel)
         if "vpmuludq" not in code or "vdivp" in code:
