@@ -15,7 +15,8 @@ const BITALG: i64 = 32;
 const VPOPCNT: i64 = 64;
 const VNNI: i64 = 128;
 const VBMI: i64 = 256;
-const ALL_WIDE: i64 = 511;
+const VBMI2: i64 = 512;
+const ALL_WIDE: i64 = 1023;
 
 fn wide_feature(name: Text) -> i64 {
   match name {
@@ -26,6 +27,7 @@ fn wide_feature(name: Text) -> i64 {
     "avx512vl" => LENGTHS
     "avx512bitalg" | "avx512_bitalg" => BITALG
     "avx512vbmi" | "avx512_vbmi" => VBMI
+    "avx512vbmi2" | "avx512_vbmi2" => VBMI2
     "avx512vpopcntdq" | "avx512_vpopcntdq" => VPOPCNT
     "avx512vnni" | "avx512_vnni" => VNNI
     _ => 0
@@ -221,7 +223,7 @@ fn said_of(switches: List[Text], name: Text) -> i64 {
 fn used_unsaid() -> bool { true }
 
 record X64Allowed {
-  avx512: bool, bitalg: bool, vbmi: bool, gfni: bool, vpopcnt: bool, vnni: bool,
+  avx512: bool, bitalg: bool, vbmi: bool, vbmi2: bool, gfni: bool, vpopcnt: bool, vnni: bool,
   avx: i64,
   sse: i64,                           // for the macros of SSE, 0 where nothing asks for more than SSE2
   popcnt: bool, lzcnt: bool,          // for theirs
@@ -321,10 +323,10 @@ fn x64_options(named: Option[X64Machine], switches: List[Text], inherited: i64) 
     if avx < 2 or not fma or feature == -FOUNDATION { wide = 0; }
     else if feature < 0 {
       wide = wide & (-1 ^ (-feature));
-      if feature == -BYTES { wide = wide & (-1 ^ (BITALG | VBMI)); }
+      if feature == -BYTES { wide = wide & (-1 ^ (BITALG | VBMI | VBMI2)); }
     } else if feature > 0 {
       wide = wide | FOUNDATION | feature;
-      if feature == BITALG or feature == VBMI { wide = wide | BYTES; }
+      if feature == BITALG or feature == VBMI or feature == VBMI2 { wide = wide | BYTES; }
     }
     let most = sse_at_most(s);
     if most >= 0 and most < 5 { refused = true; }
@@ -338,7 +340,7 @@ fn x64_options(named: Option[X64Machine], switches: List[Text], inherited: i64) 
   let otherwise = not known and used_unsaid();
   X64Allowed {
     gfni: gfni_said == 1 or (gfni_said < 0 and base.gfni),
-    avx512: (wide & V4) == V4, bitalg: (wide & BITALG) != 0, vbmi: (wide & VBMI) != 0,
+    avx512: (wide & V4) == V4, bitalg: (wide & BITALG) != 0, vbmi: (wide & VBMI) != 0, vbmi2: (wide & VBMI2) != 0,
     vpopcnt: (wide & VPOPCNT) != 0, vnni: (wide & VNNI) != 0,
     avx: avx, sse: sse,
     popcnt: popcnt_said == 1 or (popcnt_said < 0 and base.popcnt),

@@ -572,7 +572,7 @@
     (set! (.no-rounding (.func u)) rounding)
     (set! (.has-fma (.func u)) fma)))
 
-(defn func-vectors [(h i64) (sse i64) (avx i64) (wide bool) (bitalg bool) (vbmi bool) (gfni bool) (vpopcnt bool) (vnni bool)] (-> void)
+(defn func-vectors [(h i64) (sse i64) (avx i64) (wide bool) (bitalg bool) (vbmi bool) (vbmi2 bool) (gfni bool) (vpopcnt bool) (vnni bool)] (-> void)
   (let [u (get-unit h)]
     (set! (.sse41 (.func u)) (>= sse 5))
     (set! (.avx (.func u)) (>= avx 1))
@@ -580,6 +580,7 @@
     (set! (.avx512 (.func u)) wide)
     (set! (.avx512bitalg (.func u)) (and wide bitalg))
     (set! (.avx512vbmi (.func u)) (and wide vbmi))
+    (set! (.avx512vbmi2 (.func u)) (and wide vbmi2))
     (set! (.gfni (.func u)) gfni)
     (set! (.avx512vpopcntdq (.func u)) (and wide vpopcnt))
     (set! (.avx512vnni (.func u)) (and wide vnni))))

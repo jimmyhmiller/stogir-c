@@ -51,6 +51,14 @@ int main(void) {
 WORDS = """
 typedef unsigned U;
 typedef unsigned char B;
+typedef unsigned short H;
+TARGET void ror(H *restrict d, const H *a, const H *b, unsigned long n) {
+    for (unsigned long i = 0; i < n; i++)
+        d[i] = (a[i] >> (b[i] & 15)) | ((U)a[i] << ((0u - b[i]) & 15));
+}
+TARGET void rol(H *restrict d, const H *a, unsigned long n) {
+    for (unsigned long i = 0; i < n; i++) d[i] = ((U)a[i] << 13) | (a[i] >> 3);
+}
 TARGET void expand(float *restrict d, const signed char *a, unsigned long n) {
     for (unsigned long i = 0; i < n; i++) d[i] = a[i];
 }
@@ -87,6 +95,9 @@ TARGET void add(U *restrict d, const U *a, const U *b, unsigned long n) {
 WORD_DRIVER = """
 typedef unsigned U;
 typedef unsigned char B;
+typedef unsigned short H;
+void ror(H *, const H *, const H *, unsigned long);
+void rol(H *, const H *, unsigned long);
 void expand(float *, const signed char *, unsigned long);
 void clip(int *, const long *, unsigned long);
 unsigned long distance(const B *, const B *, unsigned long);
@@ -98,12 +109,23 @@ void shift(U *, const U *, const U *, unsigned long);
 void add(U *, const U *, const U *, unsigned long);
 int main(void) {
     U a[513], b[513], d[513];
+    H x[513], y[513], z[513];
+    for (unsigned i = 0; i < 513; i++) { x[i] = 43093u * i; y[i] = 1777u * i; }
     float converted[513];
     int clamped[513];
     long wide[513];
     for (unsigned i = 0; i < 513; ++i) wide[i] = ((long)i - 257) * 11000000L;
     for (unsigned i = 0; i < 513; i++) { a[i] = 333333333u * i; b[i] = 7 * i + 11; }
     for (unsigned n = 0; n < 512; ++n) {
+        z[n] = 17;
+        ror(z, x, y, n);
+        for (unsigned i = 0; i < n; ++i)
+            if (z[i] != (H)((x[i] >> (y[i] & 15)) | ((U)x[i] << ((0u - y[i]) & 15)))) return 14;
+        if (z[n] != 17) return 15;
+        rol(z, x, n);
+        for (unsigned i = 0; i < n; ++i)
+            if (z[i] != (H)(((U)x[i] << 13) | (x[i] >> 3))) return 16;
+        if (z[n] != 17) return 17;
         d[n] = 123;
         shift(d, a, b, n);
         for (unsigned i = 0; i < n; i++) if (d[i] != (a[i] << (b[i] & 31))) return 1;
@@ -246,7 +268,7 @@ def x64_tests(run, clang):
     native = 2 if "__AVX2__" in macros else int("__AVX__" in macros)
     if all("__AVX512" + name + "__" in macros for name in ("F", "CD", "BW", "DQ", "VL")):
         native = 3
-    features = ("BITALG", "VPOPCNTDQ", "VNNI", "VBMI")
+    features = ("BITALG", "VPOPCNTDQ", "VNNI", "VBMI", "VBMI2")
     supported = {name for name in features if f"__AVX512{name}__" in macros}
     basic = [
         ("-march=native", "", native), ("-march=x86-64", "", 0),
@@ -262,11 +284,14 @@ def x64_tests(run, clang):
     wide = [
         ("-march=x86-64-v4", "", ()), ("-march=skylake-avx512", "", ()),
         ("-march=cascadelake", "", ("VNNI",)), ("-march=znver4", "", features),
-        ("-march=znver5 -mno-avx512vnni", "", ("BITALG", "VPOPCNTDQ", "VBMI")),
+        ("-march=znver5 -mno-avx512vnni", "", ("BITALG", "VPOPCNTDQ", "VBMI", "VBMI2")),
         ("-march=cannonlake", "", ("VBMI",)),
-        ("-march=znver4 -mno-avx512vbmi", "", features[:3]),
+        ("-march=znver4 -mno-avx512vbmi", "", ("BITALG", "VPOPCNTDQ", "VNNI", "VBMI2")),
+        ("-march=znver4 -mno-avx512vbmi2", "", features[:-1]),
+        ("-march=x86-64-v4 -mavx512vbmi2", "", ("VBMI2",)),
+        ("-march=znver4", "no-avx512vbmi2", features[:-1]),
         ("-march=znver4 -mno-avx512bitalg", "", features[1:]),
-        ("-march=znver4", "no-avx512vpopcntdq", ("BITALG", "VNNI", "VBMI")),
+        ("-march=znver4", "no-avx512vpopcntdq", ("BITALG", "VNNI", "VBMI", "VBMI2")),
         ("-march=x86-64-v4 -mavx512vpopcntdq", "", ("VPOPCNTDQ",)),
         ("-march=haswell", "arch=znver4", features),
         ("-mavx512f -mavx512bw -mavx512dq -mavx512cd -mavx512vl", "", ()),
@@ -333,12 +358,14 @@ def check(compiler, clang, env):
                         for op in ("vpmovsqd", "vpsadbw", "vpmovsxbd"):
                             if op not in code:
                                 raise ValueError(f"{flags} missing {op}\n{code}")
+                    if want[-1] and "vpshldw" not in code:
+                        raise ValueError(f"{flags} missing vpshldw\n{code}")
                     if want[2]:
                         expansion = run("objdump", "--no-show-raw-insn", "--disassemble=expand", "kernels.o")
                         if re.search(r"%[yz]mm", expansion) and re.search(r"^\s*[a-f0-9]+:\s+[a-uw-z]\w+\s+.*%xmm", expansion, re.M):
                             raise ValueError(f"{flags} mixed SSE with wide AVX\n{expansion}")
                     got = tuple(op in code for op in ("vpaddd", "vpsllvd", "vzeroupper", "%zmm",
-                                                       "vpopcntb", "vpopcntd", "vpdpbusd", "vpermt2b"))
+                                                       "vpopcntb", "vpopcntd", "vpdpbusd", "vpermt2b", "vpshrdvw"))
             if got != want:
                 raise ValueError(f"{flags} expected {want}, saw {got}\n{source}\n{code}")
             if execute:
