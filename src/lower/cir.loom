@@ -6890,6 +6890,9 @@ fn library_operation(lo: Lowerer, callee: Expr, args: List[Expr], ret: CType) ->
     EVar(name, id, true, true, false, _, _) => {
       if lo.fn_defs.has?(name) { return None; }
       if id != -2 and (not lo.env.library_builtins or lo.env.disabled_builtins.has?(name)) { return None; }
+      if name == "sprintf" or name == "__sprintf_chk" {
+        return integer_format(lo, callee, args, name == "__sprintf_chk");
+      }
       if name == "strcpy" or name == "__strcpy_chk" or name == "strcat" or name == "__strcat_chk" {
         let checked = name == "__strcpy_chk" or name == "__strcat_chk";
         if not string_copy_contract(lo, callee, checked) or len(args) != (if checked { 3 } else { 2 }) { return None; }
@@ -7002,6 +7005,115 @@ fn older_memory_call(lo: Lowerer, fills: bool, args: List[Expr]) -> Option[i64] 
   if fills { be::op3(lo.u, OP_MEMSETV, T_VOID, first, second, n, 0, 0); }
   else { be::op3(lo.u, OP_MEMMOVEV, T_VOID, second, first, n, 0, 0); }
   Some(first)
+}
+
+// Exact integer formats use no locale-dependent punctuation. The
+// destination holds the digits in reverse production order, so count
+// them first and write from the terminator toward the front.
+fn integer_digits(u: i64, value: i64, base: i64) -> i64 {
+  if base != 10 {
+    let bits = be::op2(u, OP_OR, T_I64, value, be::iconst(u, 1), 0, 0);
+    let zeros = be::op1(u, OP_CLZ, T_I64, bits, 32, 0);
+    let top = be::op2(u, OP_SUB, T_I64, be::iconst(u, 31), zeros, 0, 0);
+    let group = be::iconst(u, if base == 16 { 4 } else { 3 });
+    return be::addi(u, be::op2(u, OP_UDIV, T_I64, top, group, 0, 0), 1);
+  }
+  var digits = be::iconst(u, 1);
+  var limit = 10;
+  for i in 0..9 {
+    let more = be::op2(u, OP_ICMP, T_I64, value, be::iconst(u, limit), P_UGE, 0);
+    digits = be::op2(u, OP_ADD, T_I64, digits, more, 0, 0);
+    limit = limit * 10;
+  }
+  digits
+}
+
+fn put_integer(lo: Lowerer, dst: i64, arg: i64, signed: bool, base: i64, upper: bool) -> i64 {
+  let u = lo.u;
+  let zero = be::iconst(u, 0);
+  // Extend before negation so that INT_MIN has a positive magnitude.
+  let x = extend_int_val(lo, arg, if signed { TyInt } else { TyUInt });
+  var magnitude = x;
+  var sign = zero;
+  if signed {
+    sign = be::op2(u, OP_ICMP, T_I64, x, zero, P_SLT, 0);
+    let minus = be::op2(u, OP_SUB, T_I64, zero, x, 0, 0);
+    magnitude = be::op3(u, OP_SELECT, T_I64, sign, minus, x, 0, 0);
+    let put_sign = be::new_block(u);
+    let count = be::new_block(u);
+    be::condbr(u, sign, put_sign, count);
+    be::set_block(u, put_sign);
+    be::store_mem(u, dst, be::iconst(u, '-' as i64), 0, 1, false);
+    be::br(u, count);
+    be::set_block(u, count);
+  }
+  let digits = integer_digits(u, magnitude, base);
+  let size = be::op2(u, OP_ADD, T_I64, sign, digits, 0, 0);
+  let end = be::op2(u, OP_ADD, T_I64, dst, size, 0, 0);
+  be::store_mem(u, end, zero, 0, 1, false);
+  let left = be::new_var(u, T_I64);
+  let next = be::new_var(u, T_I64);
+  be::def_var(u, left, magnitude);
+  be::def_var(u, next, end);
+  let digit = be::new_block(u);
+  let done = be::new_block(u);
+  be::br(u, digit);
+  be::set_block(u, digit);
+  let v = be::use_var(u, left);
+  let ptr = be::addi(u, be::use_var(u, next), -1);
+  let radix = be::iconst(u, base);
+  let q = be::op2(u, OP_UDIV, T_I64, v, radix, 0, 0);
+  let d = be::op2(u, OP_SUB, T_I64, v, be::op2(u, OP_MUL, T_I64, q, radix, 0, 0), 0, 0);
+  var byte = be::addi(u, d, '0' as i64);
+  if base == 16 {
+    let letter = be::addi(u, d, (if upper { 'A' } else { 'a' }) as i64 - 10);
+    let number = be::op2(u, OP_ICMP, T_I64, d, be::iconst(u, 10), P_ULT, 0);
+    byte = be::op3(u, OP_SELECT, T_I64, number, byte, letter, 0, 0);
+  }
+  be::store_mem(u, ptr, byte, 0, 1, false);
+  be::def_var(u, left, q);
+  be::def_var(u, next, ptr);
+  be::condbr(u, be::op2(u, OP_ICMP, T_I64, q, zero, P_NE, 0), digit, done);
+  be::set_block(u, done);
+  size
+}
+
+fn integer_format(lo: Lowerer, callee: Expr, args: List[Expr], checked: bool) -> Option[i64] {
+  if lo.opt < 2 or lo.env.optimize_size or not library_symbol(lo, "sprintf") { return None; }
+  let fmt = if checked { 3 } else { 1 };
+  if len(args) != fmt + 2 { return None; }
+  match callee {
+    EVar(_, id, true, true, false, TyFunc(TyInt, ps, true, false, false), _) => {
+      if len(ps) != fmt + 1 or not library_pointer(ps[0].ty, true, false)
+          or not library_pointer(ps[fmt].ty, true, true) or (checked and id != -2) { return None; }
+    }
+    _ => return None
+  }
+  let format = kconst::eval_const(lo.env, substitute_args(lo, args[fmt]));
+  if not format.ok or not kconst::cv_is_str(format) or kconst::cv_elem_size(format) != 1
+      or fold::string_length(lo.env, lo.readonly_data, format) != 2 { return None; }
+  let bytes = kconst::cv_bytes(format);
+  if bytes[format.addend] != ('%' as i64) { return None; }
+  let conv = bytes[format.addend + 1] as u8;
+  let signed = conv == 'd' or conv == 'i';
+  let base = if conv == 'x' or conv == 'X' { 16 } else if conv == 'o' { 8 } else { 10 };
+  if base == 10 and not signed and conv != 'u' { return None; }
+  match unqual(expr_ty(args[fmt + 1])) {
+    TyInt | TyUInt => {}
+    _ => return None
+  }
+  if checked {
+    // Preserve the call unless both extra operands fold and the
+    // destination holds every value, including the sign and NUL.
+    let flag = kconst::eval_const(lo.env, substitute_args(lo, args[1]));
+    let room = kconst::eval_const(lo.env, substitute_args(lo, args[2]));
+    let need = if base == 16 { 9 } else if base == 8 or signed { 12 } else { 11 };
+    if not flag.ok or flag.is_addr or flag.is_float or not room.ok or room.is_addr or room.is_float
+        or (room.iv != -1 and room.iv < need) { return None; }
+  }
+  let dst = lower_expr(lo, args[0]);
+  let arg = lower_expr(lo, args[fmt + 1]);
+  Some(put_integer(lo, dst, arg, signed, base, conv == 'X'))
 }
 
 fn string_copy_contract(lo: Lowerer, callee: Expr, checked: bool) -> bool {

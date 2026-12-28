@@ -872,6 +872,39 @@ def test_literal_append():
     return True, "PASS literal append declarations, bounds checks and builtin permissions"
 
 
+def test_integer_format():
+    src = os.path.join(TESTS_DIR, "cmdline", "integer_format.c")
+    fallback = os.path.join(TESTS_DIR, "cmdline", "format_contract.c")
+    with tempfile.TemporaryDirectory() as td:
+        obj = os.path.join(td, "format.o")
+        exe = os.path.join(td, "format")
+        for level in ("-O2", "-O3"):
+            cc = run_cmd([STOGIR_CC, level, "-c", src, "-o", obj])
+            if cc.returncode:
+                return False, f"FAIL {level} integer format {cc.stderr}"
+            nm = run_cmd(["nm", "-u", obj])
+            if nm.returncode or "sprintf" in nm.stdout:
+                return False, f"FAIL {level} expected inline integer output {nm.stdout} {nm.stderr}"
+            cc = run_cmd([CLANG, "-O0", "-DDRIVER", src, obj, "-o", exe])
+            if cc.returncode:
+                return False, f"FAIL integer format driver {cc.stderr}"
+            r = run_cmd([exe])
+            if r.returncode:
+                return False, f"FAIL {level} integer output {r.stderr} exit {r.returncode}"
+        for flag in ("-DOTHER", "-DWEAK", "-DRENAME", "-DSMALL", "-DSIDE_EFFECT", "-DPAD", "-DLONG",
+                     "-DMORE", "-DVARIABLE", "-ffreestanding", "-fno-builtin", "-fno-builtin-sprintf", "-Os"):
+            cc = run_cmd([STOGIR_CC, "-O2", flag, "-w", "-c", fallback, "-o", obj])
+            if cc.returncode:
+                return False, f"FAIL format contract {flag} {cc.stderr}"
+            nm = run_cmd(["nm", "-u", obj])
+            names = {s.split()[-1].lstrip("_") for s in nm.stdout.splitlines() if s.strip()}
+            expected = ("other_format" if flag == "-DRENAME" else
+                        "sprintf_chk" if flag in ("-DSMALL", "-DSIDE_EFFECT") else "sprintf")
+            if nm.returncode or expected not in names:
+                return False, f"FAIL {flag} expected {expected}, got {names} {nm.stderr}"
+    return True, "PASS integer formatting, exact writes, checked bounds and library overrides"
+
+
 def test_own_memory():
     """A program's own memcpy, memmove, memset and bzero never come to call themselves."""
     src = os.path.join(TESTS_DIR, "cmdline", "own_memory.c")
@@ -3484,7 +3517,7 @@ def main():
         for extra in (
             test_abi_crosslink, test_array_abi, test_half_abi, test_vector_abi, test_members_abi, test_multi_tu, test_cmdline_macros, test_arch, test_dialects,
             test_target_aliases,
-            test_conditional_directives, test_preprocessor_diagnostics, test_builtin_flags, test_literal_append, test_own_memory, test_copy_loops, test_record_registers,
+            test_conditional_directives, test_preprocessor_diagnostics, test_builtin_flags, test_literal_append, test_integer_format, test_own_memory, test_copy_loops, test_record_registers,
             test_macro_dumps, test_header_macros, test_physical_lines,
             test_large_macros, test_translation_limits,
             test_source_locations, test_asm_preprocessor, test_assembly, test_arm_bit_branches, test_inline_assembly, test_temporary_files,
