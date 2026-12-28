@@ -572,6 +572,14 @@
     (set! (.no-rounding (.func u)) rounding)
     (set! (.has-fma (.func u)) fma)))
 
+;; Those it has beyond what every x86-64 does: SSE4.1, AVX (1) and AVX2 (2), and BMI2.
+(defn func-has [(h i64) (sse41 bool) (avx i64) (bmi2 bool)] (-> void)
+  (let [u (get-unit h)]
+    (set! (.sse41 (.func u)) sse41)
+    (set! (.avx (.func u)) (>= avx 1))
+    (set! (.avx2 (.func u)) (>= avx 2))
+    (set! (.bmi2 (.func u)) bmi2)))
+
 (defn func-mark-inline [(h i64) (never bool) (always bool) (private bool) (hinted bool)] (-> void)
   (let [u (get-unit h)]
     (set! (.private u) private)
