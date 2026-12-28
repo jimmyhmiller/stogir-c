@@ -184,6 +184,27 @@ def nine_pairs(source, target=(), levels=("-O0", "-O2")):
     return ""
 
 
+def test_vector_abi():
+    """Use both compilers at each end of the SysV register/stack boundary."""
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        return None, "SKIP wide SysV vector ABI (requires Linux x86-64)"
+    targets = ["-march=x86-64"]
+    try:
+        with open("/proc/cpuinfo") as cpu:
+            features = [line.split() for line in cpu if line.startswith("flags")]
+        for isa in ("avx", "avx2", "avx512f"):
+            if features and all(isa in row for row in features):
+                targets.append("-m" + isa)
+    except OSError:
+        pass
+    for target in targets:
+        for width in (32, 64):
+            wrong = nine_pairs("vectors.c", [target, f"-DWIDTH={width}"], ("-O0", "-O3"))
+            if wrong:
+                return False, f"FAIL SysV {width}-byte vectors {target} {wrong}"
+    return True, f"PASS SysV wide vectors in both directions ({', '.join(targets)})"
+
+
 def test_half_abi(target=()):
     if sys.platform != "linux" or platform.machine() != "x86_64":
         return None, "SKIP binary16 SysV ABI"
@@ -3374,7 +3395,7 @@ def main():
             report(result)
     if len(sys.argv) <= 1:
         for extra in (
-            test_abi_crosslink, test_array_abi, test_half_abi, test_members_abi, test_multi_tu, test_cmdline_macros, test_arch, test_dialects,
+            test_abi_crosslink, test_array_abi, test_half_abi, test_vector_abi, test_members_abi, test_multi_tu, test_cmdline_macros, test_arch, test_dialects,
             test_target_aliases,
             test_conditional_directives, test_preprocessor_diagnostics, test_builtin_flags, test_own_memory, test_record_registers,
             test_macro_dumps, test_header_macros, test_physical_lines,

@@ -213,6 +213,23 @@ relation a64_abi_class(env: TypeEnv, t: CType) -> AbiClass otherwise AbiIndirect
   yield AbiPair(sz) when aggregate_storage(t), sz = type_size(env, t), sz <= 16;
 }
 
+// A single SSE eightbyte followed only by SSEUP can also be a vector
+// wrapped in records, a one-element array or a union of such vectors.
+// In a struct, the size and offset tests rule out any additional data.
+relation x64_vector_register(env: TypeEnv, t: CType, n: i64) -> bool otherwise false {
+  yield w == n when TyVector(_, w) = unqual(t);
+  yield x64_vector_register(env, elem, n) when TyArray(elem, 1, true, _, _) = unqual(t);
+  yield x64_vector_fields(env, env.tags[id].fields, n) when TyStruct(id) = unqual(t), type_size(env, t) == n;
+  yield x64_vector_fields(env, env.tags[id].fields, n) when TyUnion(id) = unqual(t), type_size(env, t) == n;
+}
+
+relation x64_vector_fields(env: TypeEnv, fields: List[FieldInfo], n: i64) -> bool otherwise false {
+  yield true when f in fields, not f.is_bitfield, x64_vector_register(env, f.ty, n),
+                  every g in fields satisfies {
+                    counts_for_nothing(env, g) or (not g.is_bitfield and x64_vector_register(env, g.ty, n))
+                  };
+}
+
 // Top-level x86-64 (System V AMD64) classification
 relation x64_abi_class(env: TypeEnv, t: CType) -> AbiClass otherwise AbiIndirect(type_size(env, t), type_align(env, t)) {
   yield AbiVoid when TyVoid = unqual(t);

@@ -1530,7 +1530,7 @@ fn return_void(lo: Lowerer) { check_guard(lo); be::ret0(lo.u); }
 // Of an int, or anything narrower, a caller looks at 32 bits and no more.
 fn return_one(lo: Lowerer, v: i64) {
   check_guard(lo);
-  match return_class(lo.env, lo.cur_fn.ret_ty) {
+  match return_class(lo, lo.cur_fn.ret_ty) {
     AbiInt(bytes, _) if bytes <= 4 => be::ret1_half(lo.u, v)
     _ => be::ret1(lo.u, v)
   }
@@ -1542,6 +1542,10 @@ fn return_many(lo: Lowerer, vs: List[i64]) { check_guard(lo); be::ret_many(lo.u,
 // read-only / dead parameters, let backend/locate.pass track the value
 // (including DW_OP_entry_value for dead register parameters).
 fn store_home(lo: Lowerer, slot: i64, v: i64, off: i64, bytes: i64) {
+  if bytes > 16 {
+    store_fp_slot(lo.u, slot, v, off, bytes, false);
+    return;
+  }
   let at = be::store_mem(lo.u, slot, v, off, bytes, false);
   if lo.env.debug_level >= 2 and lo.opt > 0 { be::show_store(lo.u, at); }
 }
@@ -1623,7 +1627,7 @@ fn build_func(lo: Lowerer, f: FuncDef) -> i64 {
   let machine = x64_of(lo.env, f.name);
   be::func_lacks(u, machine.lacks_lzcnt, machine.lacks_tzcnt, machine.lacks_popcnt, machine.lacks_rounding, machine.fma);
   if lo.env.is_x64 and lo.env.code_bits == 64 and not lo.no_sse {
-    be::func_vectors(u, machine.sse, machine.avx, machine.bmi2, machine.avx512vl, machine.avx512, machine.bitalg, machine.vbmi, machine.vbmi2, machine.gfni, machine.vpopcnt, machine.vnni);
+    be::func_vectors(u, machine.sse, machine.avx, machine.bmi2, machine.avx512vl, machine.avx512f, machine.avx512, machine.bitalg, machine.vbmi, machine.vbmi2, machine.gfni, machine.vpopcnt, machine.vnni);
   }
   be::func_flags_unseen(u, not lo.env.strict_fp and not lo.asks_exceptions);
   // The unit may let any product and sum meet because its machine cannot make them one; this function's can.
@@ -1718,7 +1722,7 @@ fn build_func(lo: Lowerer, f: FuncDef) -> i64 {
   }
 
   // 2. Hidden sret parameter if return type is AbiIndirect
-  let ret_cls = return_class(lo.env, f.ret_ty);
+  let ret_cls = return_class(lo, f.ret_ty);
   match ret_cls {
     AbiIndirect(_, _) => {
       lo.sret_val = be::arg(u, T_I64, true, AF_SRET);
@@ -1729,7 +1733,8 @@ fn build_func(lo: Lowerer, f: FuncDef) -> i64 {
   // 3. Incoming parameters per Apple AAPCS64 / SysV AMD64
   for pv in f.params {
     let slot = lo.local_slots[pv.id];
-    let pcls = abi_class(lo.env, param_abi_ty(lo.env, pv.ty));
+    let t = param_abi_ty(lo.env, pv.ty);
+    let pcls = if f.is_variadic { abi_class(lo.env, t) } else { fixed_class(lo, t, false) };
     match pcls {
       AbiVoid => {}
       AbiInt(bytes, signed) => {
@@ -1762,7 +1767,7 @@ fn build_func(lo: Lowerer, f: FuncDef) -> i64 {
         store_home(lo, slot, v, 0, 16);
       }
       AbiHfa(cnt, eb) => {
-        let cty = if eb <= 4 { T_F32 } else if eb == 16 { T_V128 } else { T_F64 };
+        let cty = fp_register_type(eb);
         for i in 0..cnt {
           let fl = (if i == 0 { hfa_flags(lo.env, pv.ty, cnt) } else { 0 }) | float_size(eb);
           let v = be::arg(u, cty, false, fl);
@@ -1956,17 +1961,52 @@ fn load_partial_word(u: i64, base: i64, off: i64, sz: i64) -> i64 {
   be::load_mem(u, T_I64, tmp, 0, 8, false, false)
 }
 
+// SysV x86-64 classifies fixed arguments and results using the vector
+// width enabled for this function. LLVM puts every wide vector argument
+// of a variadic function on the stack, including the named ones (GCC
+// differs here). A plain vector wider than a register also goes there as
+// an argument, but Clang splits its result across consecutive registers.
+fn fixed_class(lo: Lowerer, ty: CType, result: bool) -> AbiClass {
+  let cls = abi_class(lo.env, ty);
+  if lo.env.is_x64 and lo.env.code_bits == 64 {
+    if let AbiIndirect(n, _) = cls {
+      if (n == 32 or n == 64) and x64_vector_register(lo.env, ty, n) {
+        let cpu = x64_of(lo.env, lo.cur_fn.name);
+        let width = if lo.no_sse or cpu.avx == 0 { 16 } else if cpu.avx512f { 64 } else { 32 };
+        if n <= width { return AbiHfa(1, n); }
+        if result and is_vector_ty(ty) { return AbiHfa(n / width, width); }
+      }
+    }
+  }
+  cls
+}
+
 // SysV COMPLEX_X87 arguments go on the stack but the caller receives
 // the real part in st(0) and the imaginary part in st(1).
-fn return_class(env: TypeEnv, ty: CType) -> AbiClass {
-  if has_runtime_size(env, ty) { return AbiIndirect(0, type_align(env, ty)); }
-  if is_complex_ty(ty) and is_x87_ty(env, real_type(ty)) { return AbiX87; }
-  abi_class(env, ty)
+fn return_class(lo: Lowerer, ty: CType) -> AbiClass {
+  if has_runtime_size(lo.env, ty) { return AbiIndirect(0, type_align(lo.env, ty)); }
+  if is_complex_ty(ty) and is_x87_ty(lo.env, real_type(ty)) { return AbiX87; }
+  fixed_class(lo, ty, true)
+}
+
+fn fp_register_type(bytes: i64) -> i64 {
+  if bytes <= 4 { T_F32 } else if bytes == 8 { T_F64 } else if bytes == 16 { T_V128 }
+  else if bytes == 32 { T_V256 } else { T_V512 }
+}
+
+fn zero_register(lo: Lowerer, bytes: i64) -> i64 {
+  if bytes <= 4 { return be::f32const(lo.u, 0.0); }
+  if bytes == 8 { return be::f64const(lo.u, 0.0); }
+  let v = vector_zero(lo);
+  if bytes == 16 { return v; }
+  let pair = be::op2(lo.u, OP_WJOIN, T_V256, v, v, 0, 0);
+  if bytes == 32 { return pair; }
+  be::op2(lo.u, OP_ZJOIN, T_V512, pair, pair, 0, 0)
 }
 
 fn emit_default_ret(lo: Lowerer) {
   let u = lo.u;
-  match return_class(lo.env, lo.cur_fn.ret_ty) {
+  match return_class(lo, lo.cur_fn.ret_ty) {
     AbiVoid | AbiIndirect(_, _) => return_void(lo)
     AbiX87 => {
       let zero = x87_const(lo, x80_zero(false));
@@ -1982,7 +2022,7 @@ fn emit_default_ret(lo: Lowerer) {
     AbiHfa(cnt, eb) => {
       let vs = List[i64]();
       for _ in 0..cnt {
-        vs.push(if eb <= 4 { be::f32const(u, 0.0) } else if eb == 16 { vector_zero(lo) } else { be::f64const(u, 0.0) });
+        vs.push(zero_register(lo, eb));
       }
       return_many(lo, vs);
     }
@@ -1998,7 +2038,7 @@ fn emit_default_ret(lo: Lowerer) {
 fn emit_return_val(lo: Lowerer, e: Expr) {
   let u = lo.u;
   let rty = lo.cur_fn.ret_ty;
-  let rcls = return_class(lo.env, rty);
+  let rcls = return_class(lo, rty);
   match rcls {
     AbiVoid => {
       lower_expr(lo, e);
@@ -2045,7 +2085,7 @@ fn emit_return_val(lo: Lowerer, e: Expr) {
     }
     AbiHfa(cnt, eb) => {
       let src = lower_lval_or_temp(lo, e);
-      let cty = if eb <= 4 { T_F32 } else if eb == 16 { T_V128 } else { T_F64 };
+      let cty = fp_register_type(eb);
       let vs = List[i64]();
       for i in 0..cnt {
         vs.push(load_fp_slot(u, cty, src, i * eb, eb, false));
@@ -3283,12 +3323,28 @@ fn register_move(lo: Lowerer, addr: i64, value: i64) -> i64 {
 // AAPCS64 ABIs. Carry the pattern in a CIR floating register so that
 // passing or copying it never rounds it or changes a NaN payload.
 fn load_fp_slot(u: i64, cty: i64, addr: i64, off: i64, n: i64, vol: bool) -> i64 {
+  if n > 16 {
+    let half = n / 2;
+    let part = fp_register_type(half);
+    let low = load_fp_slot(u, part, addr, off, half, vol);
+    let high = load_fp_slot(u, part, addr, off + half, half, vol);
+    return be::op2(u, if n == 64 { OP_ZJOIN } else { OP_WJOIN }, cty, low, high, 0, 0);
+  }
   if n != 2 { return be::load_mem(u, cty, addr, off, n, false, vol); }
   let raw = be::load_mem(u, T_I64, addr, off, 2, false, vol);
   be::op1(u, OP_BITCAST, T_F32, raw, 0, 0)
 }
 
 fn store_fp_slot(u: i64, addr: i64, value: i64, off: i64, n: i64, vol: bool) {
+  if n > 16 {
+    let half = n / 2;
+    let part = fp_register_type(half);
+    let low = be::op1(u, if n == 64 { OP_ZLOW } else { OP_WLOW }, part, value, 0, 0);
+    let high = be::op1(u, if n == 64 { OP_ZHIGH } else { OP_WHIGH }, part, value, 0, 0);
+    store_fp_slot(u, addr, low, off, half, vol);
+    store_fp_slot(u, addr, high, off + half, half, vol);
+    return;
+  }
   let v = if n == 2 { be::op1(u, OP_BITCAST, T_I64, value, 0, 0) } else { value };
   be::store_mem(u, addr, v, off, n, vol);
 }
@@ -4759,7 +4815,8 @@ fn x64_va_prologue(lo: Lowerer, f: FuncDef, ret_cls: AbiClass) {
     be::store_mem(u, save, be::addi(u, frame, 16), 176, 8, false);
   }
   for pv in f.params {
-    let cls = abi_class(lo.env, param_abi_ty(lo.env, pv.ty));
+    let t = param_abi_ty(lo.env, pv.ty);
+    let cls = if f.is_variadic { abi_class(lo.env, t) } else { fixed_class(lo, t, false) };
     let need = x64_regs_of(cls);
     if gp + need[0] <= 6 and fp + need[1] <= 8 {
       if capture {
@@ -6291,7 +6348,7 @@ fn lower_call_common(lo: Lowerer, callee_e: Expr, args_e: List[Expr], ret_ty: CT
     let aty = decay(expr_ty(ae));
     let is_unnamed = is_var and i >= n_fixed;
     let var_bit = if is_unnamed { AF_VARIADIC } else { 0 };
-    let acls = abi_class(lo.env, aty);
+    let acls = if is_var { abi_class(lo.env, aty) } else { fixed_class(lo, aty, false) };
     match acls {
       AbiVoid => { lower_expr(lo, ae); }
       AbiInt(bytes, signed) => {
@@ -6322,7 +6379,7 @@ fn lower_call_common(lo: Lowerer, callee_e: Expr, args_e: List[Expr], ret_ty: CT
           }
           continue;
         }
-        let cty = if eb <= 4 { T_F32 } else if eb == 16 { T_V128 } else { T_F64 };
+        let cty = fp_register_type(eb);
         for k in 0..cnt {
           let fl = (if k == 0 { hfa_flags(lo.env, aty, cnt) } else { 0 }) | var_bit | float_size(eb);
           c_args.push(load_fp_slot(u, cty, src, k * eb, eb, false));
@@ -6401,7 +6458,7 @@ fn lower_call_common(lo: Lowerer, callee_e: Expr, args_e: List[Expr], ret_ty: CT
   }
 
   let rtypes = List[i64]();
-  let rcls = return_class(lo.env, ret_ty);
+  let rcls = return_class(lo, ret_ty);
   match rcls {
     AbiVoid | AbiIndirect(_, _) | AbiX87 => {}
     AbiInt(_, _) | AbiWord(_) => { rtypes.push(T_I64); }
@@ -6411,7 +6468,7 @@ fn lower_call_common(lo: Lowerer, callee_e: Expr, args_e: List[Expr], ret_ty: CT
     AbiWide => { rtypes.push(T_I128); }
     AbiPair(_) => { rtypes.push(T_I64); rtypes.push(T_I64); }
     AbiHfa(cnt, eb) => {
-      let cty = if eb <= 4 { T_F32 } else if eb == 16 { T_V128 } else { T_F64 };
+      let cty = fp_register_type(eb);
       for _ in 0..cnt { rtypes.push(cty); }
     }
     AbiEightbytes(lo_c, hi_c, _) => {
@@ -7087,7 +7144,7 @@ fn lower_call_record(lo: Lowerer, e: Expr) -> i64 {
       let al = type_align(lo.env, ret_ty);
       let slot = if has_runtime_size(lo.env, ret_ty) { dynamic_local(lo, lower_runtime_size(lo, ret_ty), al) }
                  else { be::alloca(u, if sz < 1 { 1 } else { sz }, al) };
-      let rcls = return_class(lo.env, ret_ty);
+      let rcls = return_class(lo, ret_ty);
       match rcls {
         AbiIndirect(_, _) => {
           lower_call_common(lo, callee, args, ret_ty, slot);
@@ -8252,28 +8309,13 @@ fn lower_native_asm(lo: Lowerer, a: InlineAsm, constants: List[kconst::ConstVal]
     let v = be::asm_result(q, next);
     next += 1;
     let t = spell::held(lo.env, ty);
-    if t == T_V512 {
-      store_asm_pair(u, places[i], 0, be::op1(u, OP_ZLOW, T_V256, v, 0, 0), is_volatile_ty(ty));
-      store_asm_pair(u, places[i], 32, be::op1(u, OP_ZHIGH, T_V256, v, 0, 0), is_volatile_ty(ty));
-    } else if t == T_V256 { store_asm_pair(u, places[i], 0, v, is_volatile_ty(ty)); }
-    else if spell::as_bytes(ty) { be::store_mem(u, places[i], v, 0, type_size(lo.env, ty), is_volatile_ty(ty)); }
+    if t == T_V256 or t == T_V512 {
+      store_fp_slot(u, places[i], v, 0, type_size(lo.env, ty), is_volatile_ty(ty));
+    } else if spell::as_bytes(ty) { be::store_mem(u, places[i], v, 0, type_size(lo.env, ty), is_volatile_ty(ty)); }
     else { store_scalar(lo, places[i], ty, v); }
   }
   if len(a.labels) > 0 { asm_ways(lo, a, be::asm_result(q, next)); }
   true
-}
-
-// One register for an asm operand, in the same low-to-high order
-// as the consecutive 16-byte pieces in a C vector's backing storage.
-fn asm_pair(u: i64, addr: i64, at: i64) -> i64 {
-  let lo = be::load_mem(u, T_V128, addr, at, 16, false, false);
-  let hi = be::load_mem(u, T_V128, addr, at + 16, 16, false, false);
-  be::op2(u, OP_WJOIN, T_V256, lo, hi, 0, 0)
-}
-
-fn store_asm_pair(u: i64, addr: i64, at: i64, pair: i64, vol: bool) {
-  be::store_mem(u, addr, be::op1(u, OP_WLOW, T_V128, pair, 0, 0), at, 16, vol);
-  be::store_mem(u, addr, be::op1(u, OP_WHIGH, T_V128, pair, 0, 0), at + 16, 16, vol);
 }
 
 // The value of operand `e`, that is at `place` if this is not -1.
@@ -8283,8 +8325,7 @@ fn asm_operand(lo: Lowerer, e: Expr, place: i64) -> i64 {
   if not spell::as_bytes(ty) {
     let x = if place != -1 { load_scalar(lo, place, ty) } else { lower_expr(lo, e) };
     let t = spell::held(lo.env, ty);
-    if t == T_V256 { return asm_pair(u, x, 0); }
-    if t == T_V512 { return be::op2(u, OP_ZJOIN, T_V512, asm_pair(u, x, 0), asm_pair(u, x, 32), 0, 0); }
+    if t == T_V256 or t == T_V512 { return load_fp_slot(u, t, x, 0, type_size(lo.env, ty), false); }
     return x;
   }
   let n = type_size(lo.env, ty);
