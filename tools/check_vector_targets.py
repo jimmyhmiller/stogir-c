@@ -523,7 +523,13 @@ def check(compiler, clang, env):
             run(compiler, level, machine, "-c", guard, "-o", "guard.o")
             run(clang, "guard-driver.o", "guard.o", "-o", "guard", "-lm")
             run("./guard")
-        if not arm:
+        if arm:
+            code = run("otool", "-tvV", "guard.o")
+            for kernel, size in (("merge_H", "h"), ("range_D", "d")):
+                section = code.partition(f"_{kernel}:\n")[2].split("\n_", 1)[0]
+                if "csel" not in section or not re.search(rf"\bldr\s+{size}\d+,", section):
+                    raise ValueError(f"expected conditional lane addresses and single loads in {kernel}\n{section}")
+        else:
             run(compiler, "-O3", "-march=x86-64-v4", "-c", guard, "-o", "wide.o")
             code = run("objdump", "-d", "--no-show-raw-insn", "--disassemble=range_B", "wide.o")
             reads = re.findall(r"vpaddb\s+[^,]*\(%\w+,%\w+[^)]*\),.*%zmm", code)
