@@ -70,6 +70,40 @@ KERNELS(H)
 KERNELS(W)
 KERNELS(D)
 
+// Put the last field of the final row against the guard. Reassociation
+// would lose the small values between the two cancelling terms.
+#ifndef DRIVER
+#define ROWS(T) \
+void rows_##T(T *restrict d, const T *restrict a, N n) { \
+    for (N i = 0; i < n; ++i) { \
+        T s = 0; \
+        for (N j = 0; j < 7; ++j) s += a[7 * i + j]; \
+        d[i] = s; \
+    } \
+}
+#else
+#define ROWS(T) \
+void rows_##T(T *, const T *, N); \
+static int rows_test_##T(T *end, T *dest, N n, T big, T neg) { \
+    T *a = end - 7 * n, *d = dest - n; \
+    for (N i = 0; i < 7 * n; ++i) \
+        a[i] = i % 7 == 2 ? big : i % 7 == 4 ? neg : (T)(i * 11 + 7); \
+    rows_##T(d, a, n); \
+    for (N i = 0; i < n; ++i) { \
+        T s = 0; \
+        for (N j = 0; j < 7; ++j) s += a[7 * i + j]; \
+        if (s != d[i]) return 1; \
+    } \
+    return 0; \
+}
+#endif
+ROWS(B)
+ROWS(H)
+ROWS(W)
+ROWS(D)
+ROWS(float)
+ROWS(double)
+
 #ifdef DRIVER
 int main(void) {
     long page = sysconf(_SC_PAGESIZE);
@@ -77,6 +111,20 @@ int main(void) {
     B *p = mmap(0, 6 * page, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (p == MAP_FAILED || mprotect(p, 2 * page, PROT_READ | PROT_WRITE) ||
         mprotect(p + 3 * page, 2 * page, PROT_READ | PROT_WRITE)) return 11;
+    for (N n = 0; n <= 145; ++n) {
+#define ROW_CHECK(T, big, neg) do { \
+            if (rows_test_##T((T *)(p + 2 * page), (T *)(p + 5 * page), n, big, neg)) { \
+                fprintf(stderr, "rows_%s n=%lu\n", #T, n); \
+                return 12; \
+            } \
+        } while (0)
+        ROW_CHECK(B, 211, 57);
+        ROW_CHECK(H, 59921, 12309);
+        ROW_CHECK(W, 4294967295u, 97);
+        ROW_CHECK(D, ~0ul, 99ul);
+        ROW_CHECK(float, 1e30f, -1e30f);
+        ROW_CHECK(double, 1e30, -1e30);
+    }
     // Every 16-lane predicate, then short tails and inaccessible suffixes
     // on both sides of each supported vector and unrolled group length.
     for (unsigned i = 0; i < 65536 + 1042; ++i) {

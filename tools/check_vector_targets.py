@@ -457,6 +457,15 @@ def check(compiler, clang, env):
             if len(reads) < 2 or not masked:
                 raise ValueError(f"expected indexed range operands and displaced masked reads\n{code}")
 
+            for kind, lane in (("H", "w"), ("W", "d"), ("D", "q"), ("float", "d"), ("double", "q")):
+                code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble=rows_{kind}", "wide.o")
+                if not re.search(rf"vperm[ti]2{lane}\s+.*%zmm", code) or "vshufi64x2" not in code:
+                    raise ValueError(f"expected full-width field permutations in rows_{kind}\n{code}")
+            run(compiler, "-O3", "-march=znver4", "-c", guard, "-o", "vbmi.o")
+            code = run("objdump", "-d", "--no-show-raw-insn", "--disassemble=rows_B", "vbmi.o")
+            if not re.search(r"vperm[ti]2b\s+.*%zmm", code) or "vshufi64x2" not in code:
+                raise ValueError(f"expected full-width byte fields on VBMI targets\n{code}")
+
             products = Path(guard).parents[1] / "208_widening_products.c"
             run(compiler, "-O3", "-march=haswell", "-c", str(products), "-o", "products.o")
             for kind, instruction in (("HH", "vpmovzxwq"), ("II", "vpmovsxwq"),
