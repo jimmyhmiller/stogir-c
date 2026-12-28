@@ -423,6 +423,8 @@ def check_lane_conversions(run, compiler, clang, arm):
         macros = run(clang, "-march=native", "-dM", "-E", "-x", "c", "/dev/null")
         targets = [("-march=x86-64", True), ("-msse4.1", "__SSE4_1__" in macros),
                    ("-mavx2", "__AVX2__" in macros), ("-march=native", True)]
+        targets.append(("-march=x86-64-v4", all("__AVX512" + name + "__" in macros
+                                                for name in ("F", "CD", "BW", "DQ", "VL"))))
     for target, supported in targets:
         for mode in ([], ["-ftrapping-math"]):
             run(compiler, "-O3", target, *mode, "-c", source, "-o", "casts.o")
@@ -439,6 +441,17 @@ def check_lane_conversions(run, compiler, clang, arm):
                     code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={kernel}", "casts.o")
                     if not re.search(rf"\b{op}\s+.*%ymm", code):
                         raise ValueError(f"expected AVX2 conversion in {kernel}\n{code}")
+            if target == "-march=x86-64-v4" and not mode:
+                for kernel, op in (("word_float", "vcvtusi2ssl"), ("word_double", "vcvtusi2sdl"),
+                                   ("wide_float", "vcvtusi2ssq"), ("wide_double", "vcvtusi2sdq"),
+                                   ("float_word", "vcvttss2usi"), ("double_word", "vcvttsd2usi"),
+                                   ("float_unsigned64", "vcvttss2usi"), ("double_unsigned64", "vcvttsd2usi")):
+                    code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={kernel}", "casts.o")
+                    if not re.search(rf"\b{op}\s+.*\(", code):
+                        raise ValueError(f"expected unsigned conversion from memory in {kernel}\n{code}")
+                    # Cost of the scalar tail must not limit the main loop to a single conversion.
+                    if kernel == "wide_float" and len(re.findall(r"\bvcvtuqq2ps\s+.*%ymm", code)) < 4:
+                        raise ValueError(f"expected independent full-width conversions in {kernel}\n{code}")
 
 
 def check_division(run, compiler, clang, arm):
