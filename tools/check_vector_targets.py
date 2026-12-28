@@ -230,7 +230,8 @@ def byte_operations():
     # Every byte value, both fixed shift directions, signed fill,
     # and counts, including the first and last bits.
     cases = [("turn", "(x << 3) | (x >> 5)"), ("down", "(signed char)x >> 2"),
-             ("up", "x << 4"), ("ctz", "__builtin_ctz(x | 128u)"),
+             ("up", "x << 4"), ("remainder", "(signed char)x % 8"),
+             ("quotient", "(signed char)x / 16"), ("ctz", "__builtin_ctz(x | 128u)"),
              ("clz", "__builtin_clz(x | 1u)")]
     source = driver = ""
     calls = ""
