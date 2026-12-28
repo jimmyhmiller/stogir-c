@@ -761,6 +761,13 @@ def check(compiler, clang, env):
             if "kortest" not in code or "valignd" not in code:
                 raise ValueError(f"expected AVX-512 mask test and prefix shift in skip_W\n{code}")
 
+            for name in ("skip_D", "prefix_double"):
+                code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={name}", "masks.o")
+                if not re.search(r"\bkmov\w*\s+%k", code) or re.search(r"\b(pext|vpmovm2)", code):
+                    raise ValueError(f"expected the eight original comparison bits in {name}\n{code}")
+                if not re.search(r"\btest\w*\s+\$0x80,", code):
+                    raise ValueError(f"expected a direct test of the last flag in {name}\n{code}")
+
             # Read one complete record per successful lookup. Short
             # pairs only prove eight accessible bytes on each arm.
             for name, load, rows, add, columns in (

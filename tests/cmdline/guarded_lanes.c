@@ -434,6 +434,46 @@ ORDERED(D)
 ORDERED(float)
 ORDERED(double)
 
+// The destination starts immediately after a guard page. The first
+// flag and the entire suffix after valid are off. A skipped group
+// must not preserve the previous group's carry as a known value.
+#ifndef DRIVER
+#define PREFIX(T) \
+void prefix_##T(T *restrict d, const T *a, const T *b, N n) { \
+    for (long i = 0; i < (long)n; ++i) if (a[i] != 0) d[i] = d[i-1] + b[i]; \
+}
+#else
+#define PREFIX(T) \
+void prefix_##T(T *, const T *, const T *, N); \
+static int prefix_test_##T(T *end, T *d, T *limit) { \
+    T expected[57]; \
+    for (N m = 0; m < 256; ++m) { \
+        N n = 49 + m % 9; \
+        T *a = end - n; \
+        for (N valid = 0; valid <= n; valid += 1) { \
+            T *b = limit - valid; \
+            for (N i = 0; i < n; ++i) { \
+                int take = i && i < valid && (i < 16 || i >= 24) && (m & (1u << (i & 7))); \
+                a[i] = take ? (i & 1 ? __builtin_nan("") : -2) : -0.0; \
+                d[i] = expected[i] = (T)(2 * i + 7); \
+                if (take) { \
+                    b[i] = (T)(i % 4 == 0 ? 1e30 : i % 4 == 2 ? -1e30 : i); \
+                    expected[i] = expected[i-1] + b[i]; \
+                } \
+            } \
+            prefix_##T(d, a, b, n); \
+            for (N i = 0; i < n; ++i) if (d[i] != expected[i]) { \
+                fprintf(stderr, "prefix_%s mask=%lx valid=%lu n=%lu i=%lu\n", #T, m, valid, n, i); \
+                return 1; \
+            } \
+        } \
+    } \
+    return 0; \
+}
+#endif
+PREFIX(float)
+PREFIX(double)
+
 #ifdef DRIVER
 int main(int argc, char **argv) {
     long page = sysconf(_SC_PAGESIZE);
@@ -443,6 +483,8 @@ int main(int argc, char **argv) {
     B *p = mmap(0, 7 * page, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (p == MAP_FAILED || mprotect(p, 2 * page, PROT_READ | PROT_WRITE) ||
         mprotect(p + 3 * page, 3 * page, PROT_READ | PROT_WRITE)) return 11;
+    if (prefix_test_float((float *)(p + 2 * page), (float *)(p + 3 * page), (float *)(p + 6 * page)) ||
+        prefix_test_double((double *)(p + 2 * page), (double *)(p + 3 * page), (double *)(p + 6 * page))) return 19;
     int gathered = check_gathers(p + 3 * page, p + 2 * page, (float *)(p + 6 * page));
     if (gathered) {
         fprintf(stderr, "gathered fields check=%d\n", gathered);
