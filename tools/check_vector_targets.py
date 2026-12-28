@@ -303,6 +303,30 @@ void scaled(unsigned long *restrict d, unsigned long n, unsigned long k) {
     return source, driver
 
 
+def check_compare_stores(run, compiler, td):
+    # Either input can be the value being stored. The other read can
+    # take place in the comparison, before the first conditional write.
+    source = []
+    for tag, t in (("byte", "unsigned char"), ("word", "int")):
+        for src in ("a", "b"):
+            source.append(f"""
+void keep_{tag}_{src}({t} *restrict d, const {t} *a, const {t} *b, unsigned long n) {{
+    for (unsigned long i = 0; i < n; ++i)
+        if (a[i] < b[i]) d[i] = {src}[i];
+}}
+""")
+    Path(td, "compare-store.c").write_text("".join(source))
+    run(compiler, "-O3", "-march=x86-64-v4", "-c", "compare-store.c", "-o", "compare-store.o")
+    for tag in ("byte", "word"):
+        for src in ("a", "b"):
+            name = f"keep_{tag}_{src}"
+            code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={name}", "compare-store.o")
+            reads = re.findall(r"vpcmp\w+\s+.*\([^)]*\),%zmm\d+,(%k[1-7])", code)
+            writes = re.findall(r"vmovdqu\w+\s+%zmm\d+,.*\{(%k[1-7])\}", code)
+            if len(set(reads) & set(writes)) < 2:
+                raise ValueError(f"expected independent comparisons with memory operands in {name}\n{code}")
+
+
 def check_division(run, compiler, clang, arm):
     source = str(Path(__file__).resolve().parents[1] / "tests/cmdline/lane_division.c")
     run(clang, "-O0", "-DDRIVER", "-c", source, "-o", "oracle.o")
@@ -473,6 +497,7 @@ def check(compiler, clang, env):
                     if not re.search(rf"vmovdqu{size}\s+%[zy]mm\d+,.*\{{%k\d+\}}", code):
                         raise ValueError(f"expected predicated strided writes in {kernel}\n{code}")
 
+            check_compare_stores(run, compiler, td)
             products = Path(guard).parents[1] / "208_widening_products.c"
             run(compiler, "-O3", "-march=haswell", "-c", str(products), "-o", "products.o")
             for kind, instruction in (("HH", "vpmovzxwq"), ("II", "vpmovsxwq"),
