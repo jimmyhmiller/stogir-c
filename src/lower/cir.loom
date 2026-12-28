@@ -6891,6 +6891,8 @@ fn library_operation(lo: Lowerer, callee: Expr, args: List[Expr], ret: CType) ->
       if lo.fn_defs.has?(name) { return None; }
       if id != -2 and (not lo.env.library_builtins or lo.env.disabled_builtins.has?(name)) { return None; }
       if name == "strcpy" or name == "__strcpy_chk" or name == "strcat" or name == "__strcat_chk" {
+        let checked = name == "__strcpy_chk" or name == "__strcat_chk";
+        if not string_copy_contract(lo, callee, checked) or len(args) != (if checked { 3 } else { 2 }) { return None; }
         if let Some(v) = literal_copy(lo, args, name == "strcat" or name == "__strcat_chk") { return Some(v); }
       }
       let plain = unchecked_name(name);
@@ -7002,23 +7004,54 @@ fn older_memory_call(lo: Lowerer, fills: bool, args: List[Expr]) -> Option[i64] 
   Some(first)
 }
 
+fn string_copy_contract(lo: Lowerer, callee: Expr, checked: bool) -> bool {
+  match callee {
+    EVar(name, id, true, true, false, TyFunc(ret, ps, false, false, false), _) => {
+      if id != -2 and (checked or not library_symbol(lo, name)) { return false; }
+      len(ps) == (if checked { 3 } else { 2 }) and library_pointer(ret, true, false)
+        and library_pointer(ps[0].ty, true, false) and library_pointer(ps[1].ty, true, true)
+        and (not checked or types_compat(lo.env, unqual(ps[2].ty), size_type(lo.env)))
+    }
+    _ => false
+  }
+}
+
+// A caller appending a series of literals can keep a pointer to
+// the terminator. Only scan if there is already a string here.
+fn append_at(lo: Lowerer, dst: i64) -> i64 {
+  let u = lo.u;
+  let scan = lo.opt >= 2 and not lo.env.optimize_size and lo.env.debug_level == 0;
+  let res = if scan { be::new_var(u, T_I64) } else { -1 };
+  let done = if scan { be::new_block(u) } else { -1 };
+  if scan {
+    let slow = be::new_block(u);
+    be::def_var(u, res, dst);
+    be::condbr(u, be::load_mem(u, T_I64, dst, 0, 1, false, false), slow, done);
+    be::set_block(u, slow);
+  }
+  let end = be::call(u, be::sym_intern(u, "strlen", -1), -1, [dst], [0], [T_I64], false);
+  let at = be::op2(u, OP_ADD, T_I64, dst, end, 0, 0);
+  if not scan { return at; }
+  be::def_var(u, res, at);
+  be::br(u, done);
+  be::set_block(u, done);
+  be::use_var(u, res)
+}
+
 // A copy of a string whose length is known is one of so many bytes.
 fn literal_copy(lo: Lowerer, args: List[Expr], after: bool) -> Option[i64] {
-  if len(args) != 2 and len(args) != 3 { return None; }
+  if after and not library_symbol(lo, "strlen") { return None; }
   let n = fold::string_length(lo.env, lo.readonly_data, kconst::eval_const(lo.env, substitute_args(lo, args[1])));
   if n < 0 { return None; }
   if len(args) == 3 {
     // What the checked one would stop for, it still has to.
     let room = kconst::eval_const(lo.env, substitute_args(lo, args[2]));
-    if not room.ok or room.is_addr or (room.iv >= 0 and (after or room.iv <= n)) { return None; }
+    if not room.ok or room.is_addr or room.is_float or (room.iv != -1 and (after or room.iv <= n)) { return None; }
   }
   let dst = lower_expr(lo, args[0]);
   let src = lower_expr(lo, args[1]);
-  // What is put after a string goes where that ends.
-  let at = if after {
-    let end = be::call(lo.u, be::sym_intern(lo.u, "strlen", -1), -1, [dst], [0], [T_I64], false);
-    be::op2(lo.u, OP_ADD, T_I64, dst, end, 0, 0)
-  } else { dst };
+  if after and n == 0 { return Some(dst); }
+  let at = if after { append_at(lo, dst) } else { dst };
   be::op3(lo.u, OP_MEMCPYV, T_VOID, at, src, be::iconst(lo.u, n + 1), 0, 0);
   Some(dst)
 }

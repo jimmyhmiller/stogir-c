@@ -851,6 +851,27 @@ def test_builtin_flags():
     return True, "PASS library builtin flags and explicit intrinsics"
 
 
+def test_literal_append():
+    src = os.path.join(TESTS_DIR, "cmdline", "append_contract.c")
+    checks = (("", "strlen"), ("-DOTHER", "strcat"), ("-DRENAME", "my_append"),
+              ("-DWEAK", "strcat"), ("-DCHECKED", "strcat_chk"),
+              ("-ffreestanding", "strcat"), ("-fno-builtin", "strcat"),
+              ("-fno-builtin-strlen", "strcat"), ("-fno-builtin-strcat", "strcat"))
+    with tempfile.TemporaryDirectory() as td:
+        obj = os.path.join(td, "append.o")
+        for level in ("-O2", "-O3"):
+            for flag, expected in checks:
+                cc = run_cmd([STOGIR_CC, level, "-w", *([flag] if flag else []), "-c", src, "-o", obj])
+                if cc.returncode:
+                    return False, f"FAIL literal append {flag} {level} {cc.stderr}"
+                nm = run_cmd(["nm", "-u", obj])
+                names = {line.split()[-1].lstrip("_") for line in nm.stdout.splitlines() if line.strip()}
+                actual = names.intersection({sym for _, sym in checks})
+                if nm.returncode or actual != {expected}:
+                    return False, f"FAIL {level} {flag} expected {expected}, got {names} {nm.stderr}"
+    return True, "PASS literal append declarations, bounds checks and builtin permissions"
+
+
 def test_own_memory():
     """A program's own memcpy, memmove, memset and bzero never come to call themselves."""
     src = os.path.join(TESTS_DIR, "cmdline", "own_memory.c")
@@ -3463,7 +3484,7 @@ def main():
         for extra in (
             test_abi_crosslink, test_array_abi, test_half_abi, test_vector_abi, test_members_abi, test_multi_tu, test_cmdline_macros, test_arch, test_dialects,
             test_target_aliases,
-            test_conditional_directives, test_preprocessor_diagnostics, test_builtin_flags, test_own_memory, test_copy_loops, test_record_registers,
+            test_conditional_directives, test_preprocessor_diagnostics, test_builtin_flags, test_literal_append, test_own_memory, test_copy_loops, test_record_registers,
             test_macro_dumps, test_header_macros, test_physical_lines,
             test_large_macros, test_translation_limits,
             test_source_locations, test_asm_preprocessor, test_assembly, test_arm_bit_branches, test_inline_assembly, test_temporary_files,
