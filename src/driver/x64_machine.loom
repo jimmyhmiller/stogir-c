@@ -50,7 +50,7 @@ fn x64_cpu(name: Text) -> Option[X64Machine] {
 fn sse_at_least(switch: Text) -> i64 {
   if switch == "-msse" { 1 } else if switch == "-msse2" { 2 } else if switch == "-msse3" { 3 }
   else if switch == "-mssse3" { 4 } else if switch == "-msse4.1" { 5 }
-  // AVX machines also have SSE4.2. 256-bit vectors are not made here, nor said to be.
+  // AVX machines also have SSE4.2. 256-bit vectors are made of what the program does (avx_after), but no macro says that they are there.
   else if switch == "-msse4" or switch == "-msse4.2" or switch == "-mavx" or switch == "-mavx2" or switch == "-mfma" { 6 }
   else { -1 }
 }
@@ -219,6 +219,7 @@ fn x64_allowed(cpu: Text, switches: List[Text]) -> X64Allowed {
     fma: fma,
     sse41: sse >= 5,
     avx: avx,
-    bmi2: bmi2_said == 1 or (bmi2_said < 0 and base.bmi2),
+    // (The backend takes those of BMI1 to be there with it, as they are on every such machine.)
+    bmi2: (bmi2_said == 1 or (bmi2_said < 0 and base.bmi2)) and bmi_said != 0,
   }
 }

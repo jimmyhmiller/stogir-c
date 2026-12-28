@@ -580,6 +580,10 @@
     (set! (.avx2 (.func u)) (>= avx 2))
     (set! (.bmi2 (.func u)) bmi2)))
 
+;; Nothing looks at the exceptions that floating-point operations raise, so what raises others may do for them.
+(defn func-flags-unseen [(h i64) (unseen bool)] (-> void)
+  (let [u (get-unit h)] (set! (.flags-unseen (.func u)) unseen)))
+
 (defn func-mark-inline [(h i64) (never bool) (always bool) (private bool) (hinted bool)] (-> void)
   (let [u (get-unit h)]
     (set! (.private u) private)

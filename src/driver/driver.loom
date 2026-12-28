@@ -838,7 +838,7 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
       i += 1;
     }
     else if a == "-mpopcnt" or a == "-mno-popcnt" or a == "-mlzcnt" or a == "-mno-lzcnt"
-         or a == "-mno-fma" or a == "-mno-avx" or a == "-mbmi" or a == "-mno-bmi" or a == "-mabm" or a == "-mno-abm" { x64_switches.push(a); i += 1; }
+         or a == "-mno-fma" or a == "-mno-avx" or a == "-mno-avx2" or a == "-mbmi2" or a == "-mno-bmi2" or a == "-mbmi" or a == "-mno-bmi" or a == "-mabm" or a == "-mno-abm" { x64_switches.push(a); i += 1; }
     else if a == "-mmmx" or a == "-mno-mmx" { mmx = if a == "-mmmx" { 1 } else { 0 }; i += 1; }
     else if a == "-m16" or a == "-m32" or a == "-m64" {
       code_bits = if a == "-m16" { 16 } else if a == "-m32" { 32 } else { 64 };

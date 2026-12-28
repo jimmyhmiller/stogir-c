@@ -30,6 +30,11 @@ NOINLINE int pop_fields(uint64_t x) {
 }
 NOINLINE int pop_array(const uint64_t *a, int n) { int s = 0; for (int i = 0; i < n; i++) s += __builtin_popcountll(a[i]); return s; }
 
+// Whole vectors, a shift by a number that is not known, and the lowest bit taken off.
+NOINLINE void sums(float *restrict to, const float *a, const float *b, int n) { for (int i = 0; i < n; i++) to[i] = a[i] * 0.5f + b[i]; }
+NOINLINE uint64_t shifted(uint64_t x, int n) { return (x << (n & 63)) ^ (x >> (n & 31)); }
+NOINLINE uint64_t lowest_off(uint64_t x) { return x & (x - 1); }
+
 #define ROUNDINGS(X) X(floor, floorf) X(ceil, ceilf) X(trunc, truncf) X(round, roundf) X(rint, rintf) X(nearbyint, nearbyintf)
 #define EACH(f, single) NOINLINE double f##_d(double x) { return f(x); } NOINLINE float f##_f(float x) { return single(x); } \
     NOINLINE void f##_all(double *p, int n) { for (int i = 0; i < n; i++) p[i] = f(p[i]); }
@@ -52,6 +57,12 @@ int main(void) {
         printf("%d %d %d %d %d %d\n", pop8(x), pop32(x), pop64(x), parity(x), pop_loop(x), pop_fields(x));
     }
     printf("%d\n", pop_array(v, 200));
+    float a[203], b[203], to[203];
+    for (int i = 0; i < 203; i++) a[i] = (float)(i * 7 % 101), b[i] = (float)(i * 13 % 89) - 40;
+    sums(to, a, b, 203);
+    for (int i = 0; i < 203; i++) printf("%g ", to[i]);
+    for (int i = 0; i < 200; i++) printf("%llx %llx ", (unsigned long long)shifted(v[i], i), (unsigned long long)lowest_off(v[i]));
+    puts("");
     static const double at[] = {0, 0.25, 0.49999999999999994, 0.5, 0.75, 1, 1.5, 2.5, 3.5, 8388607.5, 8388608, 8388609,
         1e9 + 0.5, 4503599627370495.5, 4503599627370496, 4503599627370497, 9007199254740993, 1e300, 5e-324, INFINITY, NAN};
     enum { N = sizeof at / sizeof *at };

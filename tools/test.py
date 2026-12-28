@@ -2322,10 +2322,17 @@ def test_x64_switches():
     """-march and the -m switches of x86-64: only what they allow is in the code, which
     gives the same as Clang's, and the macros say what Clang's say."""
     target = ["-target", "x86_64-linux-gnu"]
-    later = {"lzcnt": r"\blzcnt", "bmi": r"\btzcnt|\brep bsf", "popcnt": r"\bpopcnt", "sse4.1": r"\brounds[sd]"}
+    later = {"lzcnt": r"\blzcnt", "bmi": r"\btzcnt|\brep bsf", "popcnt": r"\bpopcnt", "sse4.1": r"\bv?rounds[sd]"}
+    # What is only there where something says so, and at which levels it then is.
+    beyond = {"avx": (r"\bv[a-z0-9]+ .*%[xy]mm", ("-O1", "-O2", "-O3", "-Os", "-Oz")), "avx2": (r"%ymm", ("-O2", "-O3")),
+            "bmi2": (r"\b(shlx|shrx|blsr)", ("-O1", "-O2", "-O3"))}
+    newer = {"-march=x86-64-v3": set(beyond), "-mno-avx": {"bmi2"}, "-mno-avx2": {"avx", "bmi2"}, "-mno-bmi2": {"avx", "avx2"}, "-mno-bmi": {"avx", "avx2"},
+             "-mno-sse3": {"bmi2"}, "-march=sandybridge": {"avx"}, "-mavx2": {"avx", "avx2"}, "-mbmi2": {"bmi2"}}
     # The switches, and what may not be there with them.
     cases = [([], ()), (["-march=x86-64"], tuple(later)), (["-march=x86-64-v2"], ("lzcnt", "bmi")), (["-march=x86-64-v3"], ()),
              (["-march=x86-64", "-mpopcnt"], ("lzcnt", "bmi", "sse4.1")), (["-march=x86-64-v3", "-mno-sse3"], ("sse4.1",))]
+    cases += [(["-march=x86-64-v3", no], ()) for no in ("-mno-avx", "-mno-avx2", "-mno-bmi2", "-mno-bmi")]
+    cases += [([one], ()) for one in ("-march=sandybridge", "-mavx2", "-mbmi2")]
     cases += [([f"-mno-{name}"], (name,)) for name in later]
     macros = ("__SSE3__", "__SSSE3__", "__SSE4_1__", "__SSE4_2__", "__POPCNT__", "__LZCNT__")
     runs = sys.platform == "linux" and platform.machine() == "x86_64"
@@ -2358,6 +2365,12 @@ def test_x64_switches():
                 for name in absent:
                     if re.search(later[name], code):
                         return False, f"FAIL {label}: {name} is in the code"
+                there = newer.get(flags[-1], set()) if flags and (len(flags) == 2 or not flags[0].startswith("-mno")) else set()
+                for name, (looks, levels) in beyond.items():
+                    if name not in there and re.search(looks, code):
+                        return False, f"FAIL {label}: {name} is in the code"
+                    if name in there and level in levels and not re.search(looks, code):
+                        return False, f"FAIL {label}: {name} is not made use of"
                 if not flags and any(not re.search(later[name], code) for name in later if level != "-O0"):
                     return False, f"FAIL {label}: the disassembly does not show what it is searched for"
                 r = run_cmd([CLANG, obj, "-o", program, "-lm"])
