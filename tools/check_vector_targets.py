@@ -327,6 +327,33 @@ void keep_{tag}_{src}({t} *restrict d, const {t} *a, const {t} *b, unsigned long
                 raise ValueError(f"expected independent comparisons with memory operands in {name}\n{code}")
 
 
+def check_lane_shifts(run, compiler, clang, arm):
+    source = str(Path(__file__).resolve().parents[1] / "tests/cmdline/lane_shifts.c")
+    run(clang, "-O0", "-DDRIVER", "-c", source, "-o", "shift-driver.o")
+    variants = [("-mcpu=native", True)]
+    if not arm:
+        macros = run(clang, "-march=native", "-dM", "-E", "-x", "c", "/dev/null")
+        variants = [("-march=x86-64", True), ("-msse4.1", "__SSE4_1__" in macros),
+                    ("-mavx2", "__AVX2__" in macros), ("-march=native", True)]
+    for flag, supported in variants:
+        run(compiler, "-O3", flag, "-c", source, "-o", "shifts.o")
+        if supported:
+            run(clang, "shift-driver.o", "shifts.o", "-o", "shifts")
+            run("./shifts")
+        if flag == "-mavx2":
+            for kernel, op in (("right_byte", "vpshufb"), ("left_half", "vpsrlvd"),
+                               ("signed_half", "vpsravd"), ("signed_wide", "vpsrlvq")):
+                code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={kernel}", "shifts.o")
+                if not re.search(rf"\b{op}\s+.*%ymm", code):
+                    raise ValueError(f"expected packed AVX2 shifts in {kernel}\n{code}")
+    if not arm:
+        run(compiler, "-O3", "-march=x86-64-v4", "-c", source, "-o", "shifts.o")
+        for direction, op in (("right", "vprorvq"), ("left", "vprolvq")):
+            code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={direction}_wide", "shifts.o")
+            if not re.search(rf"\b{op}\s+.*%zmm", code):
+                raise ValueError(f"expected {op} in {direction}_wide\n{code}")
+
+
 def check_division(run, compiler, clang, arm):
     source = str(Path(__file__).resolve().parents[1] / "tests/cmdline/lane_division.c")
     run(clang, "-O0", "-DDRIVER", "-c", source, "-o", "oracle.o")
@@ -509,6 +536,7 @@ def check(compiler, clang, env):
                     raise ValueError(f"expected {instruction} in product_{kind}\n{code}")
 
         check_division(run, compiler, clang, arm)
+        check_lane_shifts(run, compiler, clang, arm)
         tests = arm_tests(run) if arm else x64_tests(run, clang)
         for source, driver, flags, want, execute in tests:
             Path(td, "kernels.c").write_text(source)
