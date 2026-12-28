@@ -652,6 +652,9 @@ def check(compiler, clang, env):
                         code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble=copy_{kind}", "lanes.o")
                         if not re.search(rf"\bvpmaskmov{op}\s+%ymm\d+,%ymm\d+,{addr}", code):
                             raise ValueError(f"expected indexed AVX2 write in copy_{kind}\n{code}")
+                    code = run("objdump", "-d", "--no-show-raw-insn", "--disassemble=alternating_D", "lanes.o")
+                    if not re.search(r"\bvpcmpgtq\s+.*%ymm", code) or not re.search(r"\bvpmaskmovq\s+%ymm", code):
+                        raise ValueError(f"expected full-width AVX2 comparison and strided stores\n{code}")
                     # Only the selected address may be read. Partial masks
                     # use a safe address per lane, even at a page boundary.
                     for kernel, op in (("range_B", "vpinsrb"), ("merge_H", "vpinsrw")):

@@ -256,6 +256,31 @@ UPDATE(D)
 UPDATE(float)
 UPDATE(double)
 
+// The read in each round must observe the previous store. The last
+// destination is immediately followed by an inaccessible page.
+#ifndef DRIVER
+#define ORDERED(T) \
+void ordered_##T(volatile T *d, const volatile T *a, N n) { \
+    for (N i = 0; i < n; ++i) d[i] = a[i]; \
+}
+#else
+#define ORDERED(T) \
+void ordered_##T(volatile T *, const volatile T *, N); \
+static int ordered_test_##T(T *end, N n) { \
+    T *a = end - n - 1; \
+    for (N i = 0; i <= n; ++i) a[i] = (T)(i+1); \
+    ordered_##T(a+1, a, n); \
+    for (N i = 0; i <= n; ++i) if (a[i] != 1) return 1; \
+    return 0; \
+}
+#endif
+ORDERED(B)
+ORDERED(H)
+ORDERED(W)
+ORDERED(D)
+ORDERED(float)
+ORDERED(double)
+
 #ifdef DRIVER
 int main(int argc, char **argv) {
     long page = sysconf(_SC_PAGESIZE);
@@ -314,6 +339,18 @@ int main(int argc, char **argv) {
         UPDATE_CHECK(D, ~37UL);
         UPDATE_CHECK(float, FLT_MAX);
         UPDATE_CHECK(double, DBL_MAX);
+#define ORDERED_CHECK(T) do { \
+            if (ordered_test_##T((T *)(p + 2 * page), n)) { \
+                fprintf(stderr, "ordered_%s n=%lu\n", #T, n); \
+                return 15; \
+            } \
+        } while (0)
+        ORDERED_CHECK(B);
+        ORDERED_CHECK(H);
+        ORDERED_CHECK(W);
+        ORDERED_CHECK(D);
+        ORDERED_CHECK(float);
+        ORDERED_CHECK(double);
     }
     // Every 16-lane predicate, then short tails and inaccessible suffixes
     // on both sides of each supported vector and unrolled group length.
