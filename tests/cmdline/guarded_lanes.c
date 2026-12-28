@@ -112,6 +112,100 @@ KERNELS(H)
 KERNELS(W)
 KERNELS(D)
 
+// Read selected records by field and put each field in its own column.
+typedef struct { float x, y, z, w; } Point;
+typedef struct { float x, y; } Pair;
+#ifndef DRIVER
+#define FOUR(field, off) do { \
+    d[off]   = a.field + t[0]; d[off+1] = b.field + t[1]; \
+    d[off+2] = c.field + t[2]; d[off+3] = e.field + t[3]; \
+} while (0)
+void gather_points(float *restrict d, const float *t, const int *index,
+                   const Point *p, const Point *fallback) {
+    Point base = *fallback;
+    Point a = index[0] ? p[index[0]-1] : base;
+    Point b = index[1] ? p[index[1]-1] : base;
+    Point c = index[2] ? p[index[2]-1] : base;
+    Point e = index[3] ? p[index[3]-1] : base;
+    FOUR(x,0); FOUR(y,4); FOUR(z,8); FOUR(w,12);
+    d[16] = b.z;
+}
+void gather_pairs(float *restrict d, const float *t, const int *index, const Pair *p) {
+    Pair base = { 4.5f, -7.25f };
+    Pair a = index[0] ? p[index[0]-1] : base;
+    Pair b = index[1] ? p[index[1]-1] : base;
+    Pair c = index[2] ? p[index[2]-1] : base;
+    Pair e = index[3] ? p[index[3]-1] : base;
+    FOUR(x,0); FOUR(y,4);
+}
+#define CHOOSE(dst, i) do { \
+    if (index[i]) { \
+        const Pair *s = p + index[i] - 1; \
+        dst.x = s->x; \
+        *where = 400 + i; \
+        dst.y = s->y; \
+    } else dst = (Pair){ 4.5f, -7.25f }; \
+} while (0)
+void gather_updates(float *restrict d, const float *t, const int *index,
+                    const Pair *p, float *where) {
+    Pair a, b, c, e;
+    CHOOSE(a,0); CHOOSE(b,1); CHOOSE(c,2); CHOOSE(e,3);
+    FOUR(x,0); FOUR(y,4);
+}
+#undef CHOOSE
+#undef FOUR
+#else
+void gather_points(float *, const float *, const int *, const Point *, const Point *);
+void gather_pairs(float *, const float *, const int *, const Pair *);
+void gather_updates(float *, const float *, const int *, const Pair *, float *);
+
+// Try the input against either guard. The zero index selects the
+// default and the ordinary address before the array must not be read.
+static int check_gathers(B *first, B *end, float *out) {
+    Point fallback = {13.5f, -62.5f, -4.5f, 33.25f};
+    float t[4] = {1.5f, -3.25f, 0.25f, 8.0f};
+    int k[4];
+    for (int at_end = 0; at_end < 2; ++at_end) {
+        for (unsigned mask = 0; mask != 16; ++mask) {
+            Point *a = at_end ? (Point *)end - 4 : (Point *)first;
+            for (int j = 0; j < 4; ++j) {
+                a[j] = (Point){j+1.0f, j+7.25f, j+25.5f, j-17.5f};
+                k[j] = mask & (1u << j) ? 4-j : 0;
+            }
+            float *d = out-17;
+            gather_points(d,t,k,a,&fallback);
+            for (int j = 0; j < 4; ++j) {
+                Point x = k[j] ? a[k[j]-1] : fallback;
+                if (d[j] != x.x+t[j] || d[j+4] != x.y+t[j] ||
+                    d[j+8] != x.z+t[j] || d[j+12] != x.w+t[j] ||
+                    (j == 1 && d[16] != x.z)) return 1;
+            }
+            Pair *p = at_end ? (Pair *)end - 4 : (Pair *)first;
+            d = out-8;
+            // The intervening store can alias either field of any row.
+            for (int alias = -1; alias < 8; ++alias) {
+                Pair ref[4];
+                for (int j = 0; j < 4; ++j) ref[j] = p[j] = (Pair){ j+5.75f, j-2.0f };
+                if (alias < 0) gather_pairs(d,t,k,p);
+                else gather_updates(d,t,k,p,alias & 1 ? &p[alias/2].y : &p[alias/2].x);
+                for (int j = 0; j < 4; ++j) {
+                    float x = k[j] ? ref[k[j]-1].x : 4.5f;
+                    if (alias >= 0 && k[j]) {
+                        if (alias & 1) ref[alias/2].y = 400+j;
+                        else ref[alias/2].x = 400+j;
+                    }
+                    float y = k[j] ? ref[k[j]-1].y : -7.25f;
+                    if (d[j] != x+t[j] || d[j+4] != y+t[j]) return 2;
+                }
+                for (int j = 0; j < 4; ++j)
+                    if (p[j].x != ref[j].x || p[j].y != ref[j].y) return 3;
+            }
+        }
+    }
+    return 0;
+}
+#endif
+
 // Put the last field of the final row against the guard. Reassociation
 // would lose the small values between the two cancelling terms.
 #ifndef DRIVER
@@ -290,6 +384,11 @@ int main(int argc, char **argv) {
     B *p = mmap(0, 7 * page, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (p == MAP_FAILED || mprotect(p, 2 * page, PROT_READ | PROT_WRITE) ||
         mprotect(p + 3 * page, 3 * page, PROT_READ | PROT_WRITE)) return 11;
+    int gathered = check_gathers(p + 3 * page, p + 2 * page, (float *)(p + 6 * page));
+    if (gathered) {
+        fprintf(stderr, "gathered fields check=%d\n", gathered);
+        return 40 + gathered;
+    }
     for (N n = 0; n <= 145; ++n) {
 #define ROW_CHECK(T, big, neg) do { \
             if (rows_test_##T((T *)(p + 2 * page), (T *)(p + 6 * page), n, big, neg)) { \

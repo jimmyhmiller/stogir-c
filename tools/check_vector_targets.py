@@ -745,6 +745,13 @@ def check(compiler, clang, env):
             if "kortest" not in code or "valignd" not in code:
                 raise ValueError(f"expected AVX-512 mask test and prefix shift in skip_W\n{code}")
 
+            # Four independently selected records. Read exactly
+            # two floats for pairs, and four for points.
+            for name, load in (("gather_pairs", "vmovsd"), ("gather_points", "vmovups")):
+                code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={name}", "masks.o")
+                loads = re.findall(rf"\b{load}\s+[^\n]*\(%\w+,%\w+[^)]*\),\s*%xmm", code)
+                if len(loads) != 4 or "vaddps" not in code:
+                    raise ValueError(f"expected four row reads and packed sums in {name}\n{code}")
             check_compare_stores(run, compiler, td)
             products = Path(guard).parents[1] / "208_widening_products.c"
             run(compiler, "-O3", "-march=haswell", "-c", str(products), "-o", "products.o")
