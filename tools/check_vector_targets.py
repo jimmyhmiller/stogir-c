@@ -415,6 +415,16 @@ def check(compiler, clang, env):
             if len(reads) < 2 or not masked:
                 raise ValueError(f"expected indexed range operands and displaced masked reads\n{code}")
 
+            products = Path(guard).parents[1] / "208_widening_products.c"
+            run(compiler, "-O3", "-march=haswell", "-c", str(products), "-o", "products.o")
+            for kind, instruction in (("HH", "vpmovzxwq"), ("II", "vpmovsxwq"),
+                                      ("DD", "vpmuludq"), ("JJ", "vpmuldq")):
+                code = run("objdump", "-d", "--no-show-raw-insn",
+                           f"--disassemble=product_{kind}", "products.o")
+                operand = r"[^,]*\([^)]*\),\s*%ymm" if "mov" in instruction else r".*%ymm"
+                if not re.search(rf"{instruction}\s+{operand}", code):
+                    raise ValueError(f"expected {instruction} in product_{kind}\n{code}")
+
         tests = arm_tests(run) if arm else x64_tests(run, clang)
         for source, driver, flags, want, execute in tests:
             Path(td, "kernels.c").write_text(source)

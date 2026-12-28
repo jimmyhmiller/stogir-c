@@ -5,6 +5,10 @@
 typedef unsigned char U;
 typedef signed char S;
 typedef unsigned long long W;
+typedef unsigned short H;
+typedef signed short I;
+typedef unsigned int D;
+typedef signed int J;
 #define N ((1u << 23) + 131)
 static U a[N], b[N];
 
@@ -18,6 +22,12 @@ DOT(U, U)
 DOT(U, S)
 DOT(S, U)
 DOT(S, S)
+DOT(H, H)
+DOT(I, I)
+DOT(D, D)
+DOT(J, J)
+DOT(D, J)
+DOT(J, D)
 
 int main(void) {
     W start = ~(W)53;
@@ -38,6 +48,18 @@ int main(void) {
         printf("%llx %llx %llx %llx\n", product_UU(a, b, m, start),
                product_US(a, (S *)b, m, start), product_SU((S *)a, b, m, start),
                product_SS((S *)a, (S *)b, m, start));
+    }
+    H h[521];
+    D d[521];
+    for (unsigned i = 0; i < 521; ++i) {
+        h[i] = (H)(i * 27183u + 0x8000);
+        d[i] = i * 27943891u + 0x80000000u;
+    }
+    for (unsigned n = 0; n <= 520; ++n) {
+        printf("%llx %llx %llx %llx %llx %llx\n",
+               product_HH(h, h+1, n, start), product_II((I *)h, (I *)h+1, n, start),
+               product_DD(d, d+1, n, start), product_JJ((J *)d, (J *)d+1, n, start),
+               product_DJ(d, (J *)d+1, n, start), product_JD((J *)d, d+1, n, start));
     }
     return 0;
 }
