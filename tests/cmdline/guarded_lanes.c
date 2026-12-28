@@ -125,6 +125,56 @@ ROWS(D)
 ROWS(float)
 ROWS(double)
 
+// Record boundaries move relative to the lanes on every transfer.
+// The two-column sum may end one lane before the end of a triple.
+#ifndef DRIVER
+#define RECORDS(T) \
+void flip_##T(T *restrict d, const T *restrict a, N n) { \
+    for (N i = 0; i < n; ++i) { \
+        d[3*i] = a[3*i+2]; d[3*i+1] = a[3*i+1]; d[3*i+2] = a[3*i]; \
+    } \
+} \
+void triple_##T(T *restrict d, const T *restrict a, N n) { \
+    for (N i = 0; i < n; ++i) d[3*i] = d[3*i+1] = d[3*i+2] = a[i]; \
+} \
+void first_two_##T(T *restrict d, const T *restrict a, N n) { \
+    for (N i = 0; i < n; ++i) d[i] = a[3*i] + a[3*i+1]; \
+} \
+void pack_four_##T(T *restrict d, const T *restrict a, N n) { \
+    for (N i = 0; i < n; ++i) { \
+        d[4*i] = a[i]; d[4*i+1] = a[n+i]; d[4*i+2] = a[2*n+i]; d[4*i+3] = a[3*n+i]; \
+    } \
+}
+#else
+#define RECORDS(T) \
+void flip_##T(T *, const T *, N); \
+void triple_##T(T *, const T *, N); \
+void first_two_##T(T *, const T *, N); \
+void pack_four_##T(T *, const T *, N); \
+static int records_test_##T(T *end, T *dest, N n) { \
+    T *a = end - 4*n, *d = dest - 4*n; \
+    for (N i = 0; i < 4*n; ++i) a[i] = (T)(37*i + i/17 + 11); \
+    pack_four_##T(d, a, n); \
+    for (N i = 0; i < 4*n; ++i) if (d[i] != a[(i%4)*n + i/4]) return 1; \
+    a = end - 3*n; d = dest - 3*n; \
+    flip_##T(d, a, n); \
+    for (N i = 0; i < 3*n; ++i) if (d[i] != a[3*(i/3) + 2 - i%3]) return 2; \
+    a = end - n; \
+    triple_##T(d, a, n); \
+    for (N i = 0; i < 3*n; ++i) if (d[i] != a[i/3]) return 3; \
+    a = end - (n ? 3*n-1 : 0); d = dest - n; \
+    first_two_##T(d, a, n); \
+    for (N i = 0; i < n; ++i) if (d[i] != (T)(a[3*i] + a[3*i+1])) return 4; \
+    return 0; \
+}
+#endif
+RECORDS(B)
+RECORDS(H)
+RECORDS(W)
+RECORDS(D)
+RECORDS(float)
+RECORDS(double)
+
 // Each store can have up to three inaccessible lanes after it.
 #ifndef DRIVER
 #define GAPS(T, K) \
@@ -207,6 +257,19 @@ int main(int argc, char **argv) {
         ROW_CHECK(D, ~0ul, 99ul);
         ROW_CHECK(float, 1e30f, -1e30f);
         ROW_CHECK(double, 1e30, -1e30);
+#define RECORD_CHECK(T) do { \
+            int check = records_test_##T((T *)(p + 2 * page), (T *)(p + 6 * page), n); \
+            if (check) { \
+                fprintf(stderr, "records_%s n=%lu check=%d\n", #T, n, check); \
+                return 18; \
+            } \
+        } while (0)
+        RECORD_CHECK(B);
+        RECORD_CHECK(H);
+        RECORD_CHECK(W);
+        RECORD_CHECK(D);
+        RECORD_CHECK(float);
+        RECORD_CHECK(double);
 #define GAP_CHECK(T) do { \
             T *end = (T *)(p + 6 * page); \
             if (gaps_test_##T##2(end, n) || gaps_test_##T##3(end, n) || gaps_test_##T##4(end, n)) { \

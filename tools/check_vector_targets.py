@@ -553,6 +553,12 @@ def check(compiler, clang, env):
             for flag, feature in (("-msse4.1", "__SSE4_1__"), ("-mavx2", "__AVX2__")):
                 run(compiler, "-O3", flag, "-c", guard, "-o", "lanes.o")
                 prefix = "v" if flag == "-mavx2" else ""
+                if flag == "-mavx2":
+                    for kernel in ("flip_B", "flip_H", "flip_W", "flip_D", "triple_H", "triple_D",
+                                   "first_two_W", "pack_four_W", "pack_four_D"):
+                        code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={kernel}", "lanes.o")
+                        if not re.search(r"\bv(?:perm|pshuf|punpck)\w*\s+.*%ymm", code) or "%zmm" in code:
+                            raise ValueError(f"expected AVX2 field transfer in {kernel}\n{code}")
                 for kind, op in (("B", "b"), ("H", "w"), ("W", "d"), ("D", "q")):
                     kernel = f"gaps_{kind}3"
                     code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={kernel}", "lanes.o")
