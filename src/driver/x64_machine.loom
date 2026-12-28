@@ -225,13 +225,12 @@ fn used_unsaid() -> bool { true }
 
 record X64Allowed {
   bmi2: bool, avx512vl: bool,
-  avx512: bool, bitalg: bool, vbmi: bool, vbmi2: bool, gfni: bool, vpopcnt: bool, vnni: bool,
+  avx512f: bool, avx512: bool, bitalg: bool, vbmi: bool, vbmi2: bool, gfni: bool, vpopcnt: bool, vnni: bool,
   avx: i64,
   sse: i64,                           // for the macros of SSE, 0 where nothing asks for more than SSE2
   popcnt: bool, lzcnt: bool,          // for theirs
   lacks_lzcnt: bool, lacks_tzcnt: bool, lacks_popcnt: bool, lacks_rounding: bool,
-  // A product and a sum may be one instruction. No macro says so, as none says AVX: the
-  // functions that programs ask those macros about are not here.
+  // A product and a sum may be one instruction.
   fma: bool,
 }
 
@@ -346,7 +345,7 @@ fn x64_options(named: Option[X64Machine], switches: List[Text], inherited: i64) 
     bmi2: (bmi2_said == 1 or (bmi2_said < 0 and base.bmi2)) and bmi_said != 0,
     avx512vl: (wide & (FOUNDATION | LENGTHS)) == (FOUNDATION | LENGTHS),
     gfni: gfni_said == 1 or (gfni_said < 0 and base.gfni),
-    avx512: (wide & V4) == V4, bitalg: (wide & BITALG) != 0, vbmi: (wide & VBMI) != 0, vbmi2: (wide & VBMI2) != 0,
+    avx512f: (wide & FOUNDATION) != 0, avx512: (wide & V4) == V4, bitalg: (wide & BITALG) != 0, vbmi: (wide & VBMI) != 0, vbmi2: (wide & VBMI2) != 0,
     vpopcnt: (wide & VPOPCNT) != 0, vnni: (wide & VNNI) != 0,
     avx: avx, sse: sse,
     popcnt: popcnt_said == 1 or (popcnt_said < 0 and base.popcnt),
@@ -356,5 +355,87 @@ fn x64_options(named: Option[X64Machine], switches: List[Text], inherited: i64) 
     lacks_tzcnt: bmi_said == 0 or (bmi_said < 0 and not base.bmi and not otherwise),
     lacks_rounding: sse < 5 and (refused or not otherwise),
     fma: fma,
+  }
+}
+
+// Pure binary packed integer builtins. Byte widths describe the input
+// and output lanes. The selector is CIR's SIMD2 encoding with open
+// registers, using the 66 prefix in the 0F or 0F 38 opcode map.
+record Packed { code: i64, input: i64, output: i64 }
+
+fn instruction(code: i64, input: i64, output: i64) -> Option[Packed] {
+  Some(Packed { code: code, input: input, output: output })
+}
+
+fn has_packed(name: Text) -> bool {
+  match packed_operation(name) { Some(_) => true, None => false }
+}
+
+fn packed_operation(name: Text) -> Option[Packed] {
+  if len(name) < 20 or name[0] != '_' or name[1] != '_' { return None; }
+  match name {
+    "__builtin_ia32_punpcklbw128" => instruction(0x160, 1, 1)
+    "__builtin_ia32_punpcklwd128" => instruction(0x161, 2, 2)
+    "__builtin_ia32_punpckldq128" => instruction(0x162, 4, 4)
+    "__builtin_ia32_packsswb128" => instruction(0x163, 2, 1)
+    "__builtin_ia32_packuswb128" => instruction(0x167, 2, 1)
+    "__builtin_ia32_punpckhbw128" => instruction(0x168, 1, 1)
+    "__builtin_ia32_punpckhwd128" => instruction(0x169, 2, 2)
+    "__builtin_ia32_punpckhdq128" => instruction(0x16A, 4, 4)
+    "__builtin_ia32_packssdw128" => instruction(0x16B, 4, 2)
+    "__builtin_ia32_punpcklqdq128" => instruction(0x16C, 8, 8)
+    "__builtin_ia32_punpckhqdq128" => instruction(0x16D, 8, 8)
+    "__builtin_ia32_psrlw128" => instruction(0x1D1, 2, 2)
+    "__builtin_ia32_psrld128" => instruction(0x1D2, 4, 4)
+    "__builtin_ia32_psrlq128" => instruction(0x1D3, 8, 8)
+    "__builtin_ia32_psubusb128" => instruction(0x1D8, 1, 1)
+    "__builtin_ia32_psubusw128" => instruction(0x1D9, 2, 2)
+    "__builtin_ia32_pminub128" => instruction(0x1DA, 1, 1)
+    "__builtin_ia32_paddusb128" => instruction(0x1DC, 1, 1)
+    "__builtin_ia32_paddusw128" => instruction(0x1DD, 2, 2)
+    "__builtin_ia32_pmaxub128" => instruction(0x1DE, 1, 1)
+    "__builtin_ia32_pavgb128" => instruction(0x1E0, 1, 1)
+    "__builtin_ia32_psraw128" => instruction(0x1E1, 2, 2)
+    "__builtin_ia32_psrad128" => instruction(0x1E2, 4, 4)
+    "__builtin_ia32_pavgw128" => instruction(0x1E3, 2, 2)
+    "__builtin_ia32_pmulhuw128" => instruction(0x1E4, 2, 2)
+    "__builtin_ia32_pmulhw128" => instruction(0x1E5, 2, 2)
+    "__builtin_ia32_psubsb128" => instruction(0x1E8, 1, 1)
+    "__builtin_ia32_psubsw128" => instruction(0x1E9, 2, 2)
+    "__builtin_ia32_pminsw128" => instruction(0x1EA, 2, 2)
+    "__builtin_ia32_paddsb128" => instruction(0x1EC, 1, 1)
+    "__builtin_ia32_paddsw128" => instruction(0x1ED, 2, 2)
+    "__builtin_ia32_pmaxsw128" => instruction(0x1EE, 2, 2)
+    "__builtin_ia32_psllw128" => instruction(0x1F1, 2, 2)
+    "__builtin_ia32_pslld128" => instruction(0x1F2, 4, 4)
+    "__builtin_ia32_psllq128" => instruction(0x1F3, 8, 8)
+    "__builtin_ia32_pmaddwd128" => instruction(0x1F5, 2, 4)
+    "__builtin_ia32_psadbw128" => instruction(0x1F6, 1, 8)
+    "__builtin_ia32_pshufb128" => instruction(0x500, 1, 1)
+    "__builtin_ia32_phaddw128" => instruction(0x501, 2, 2)
+    "__builtin_ia32_phaddd128" => instruction(0x502, 4, 4)
+    "__builtin_ia32_phaddsw128" => instruction(0x503, 2, 2)
+    "__builtin_ia32_pmaddubsw128" => instruction(0x504, 1, 2)
+    "__builtin_ia32_phsubw128" => instruction(0x505, 2, 2)
+    "__builtin_ia32_phsubd128" => instruction(0x506, 4, 4)
+    "__builtin_ia32_phsubsw128" => instruction(0x507, 2, 2)
+    "__builtin_ia32_psignb128" => instruction(0x508, 1, 1)
+    "__builtin_ia32_psignw128" => instruction(0x509, 2, 2)
+    "__builtin_ia32_psignd128" => instruction(0x50A, 4, 4)
+    "__builtin_ia32_pmulhrsw128" => instruction(0x50B, 2, 2)
+    "__builtin_ia32_pmuldq128" => instruction(0x528, 4, 8)
+    "__builtin_ia32_pcmpeqq128" => instruction(0x529, 8, 8)
+    "__builtin_ia32_packusdw128" => instruction(0x52B, 4, 2)
+    "__builtin_ia32_pcmpgtq128" => instruction(0x537, 8, 8)
+    "__builtin_ia32_pminsb128" => instruction(0x538, 1, 1)
+    "__builtin_ia32_pminsd128" => instruction(0x539, 4, 4)
+    "__builtin_ia32_pminuw128" => instruction(0x53A, 2, 2)
+    "__builtin_ia32_pminud128" => instruction(0x53B, 4, 4)
+    "__builtin_ia32_pmaxsb128" => instruction(0x53C, 1, 1)
+    "__builtin_ia32_pmaxsd128" => instruction(0x53D, 4, 4)
+    "__builtin_ia32_pmaxuw128" => instruction(0x53E, 2, 2)
+    "__builtin_ia32_pmaxud128" => instruction(0x53F, 4, 4)
+    "__builtin_ia32_pmulld128" => instruction(0x540, 4, 4)
+    _ => None
   }
 }

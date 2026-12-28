@@ -1883,11 +1883,12 @@ def test_gnu_functions(flags=()):
 
 
 def test_sse(flags=()):
-    """Compare the 128-bit intrinsic headers on the host's supported ISA."""
+    """Compare the intrinsic headers on the host's supported ISA."""
     if sys.platform != "linux" or platform.machine() != "x86_64":
         return None, "SKIP x86 intrinsics (requires Linux x86-64)"
     src = os.path.join(TESTS_DIR, "64_x86_intrinsics.c")
     levels = ["-msse2"]
+    features = []
     try:
         with open("/proc/cpuinfo") as cpu:
             features = [line.split() for line in cpu if line.startswith("flags")]
@@ -1899,6 +1900,26 @@ def test_sse(flags=()):
         ok, msg = test_single(src, flags=[*flags, level])
         if not ok:
             return False, f"FAIL {level} {msg}"
+    if features and "-m32" not in flags and all("avx2" in row for row in features):
+        extra = ["-DTEST_PCLMUL"] if all("pclmulqdq" in row for row in features) else []
+        if all("bmi2" in row for row in features):
+            extra.append("-DTEST_BMI2")
+        src = os.path.join(TESTS_DIR, "gnu", "avx2.c")
+        ok, msg = test_single(src, flags=[*flags, "-mavx2", *extra])
+        if not ok:
+            return False, f"FAIL -mavx2 {msg}"
+        levels.append("-mavx2")
+    # The native x86-64 asm path and the textual one used with debug
+    # info must agree on the width, register names and clobbers.
+    if features and "-m32" not in flags:
+        for isa, width in (("avx", 32), ("avx2", 32), ("avx512f", 64)):
+            if not all(isa in row for row in features):
+                continue
+            src = os.path.join(TESTS_DIR, "gnu", "asm-vectors.c")
+            for debug in ([], ["-g"]):
+                ok, msg = test_single(src, flags=[*flags, f"-m{isa}", f"-DWIDTH={width}", *debug])
+                if not ok:
+                    return False, f"FAIL vector asm -m{isa} {debug} {msg}"
     return True, f"PASS x86 intrinsics ({', '.join(levels)})"
 
 

@@ -2,7 +2,7 @@
 #define _STOGIR_NMMINTRIN_H
 #include <smmintrin.h>
 
-__STOGIR_BIN(__m128i, _mm_cmpgt_epi64, "pcmpgtq")
+__STOGIR_PACKED(_mm_cmpgt_epi64, pcmpgtq, __m128i)
 __STOGIR_INTRIN unsigned _mm_crc32_u8(unsigned __x, unsigned char __y) {
     __asm__("crc32b %1,%0" : "+r"(__x) : "q"(__y));
     return __x;

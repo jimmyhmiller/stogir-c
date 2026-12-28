@@ -3398,6 +3398,22 @@ fn member_access(lo: Lowerer, e: Expr) -> Option[access::Member] {
   if lo.cur_fn.returns_twice { None } else { access::member(lo.env, lo.members, e) }
 }
 
+// Wide vectors live in private storage until the ABI or a vector
+// operation takes them apart. Keep each piece visible to store forwarding
+// and vector pairing. Only the C object's access can be volatile.
+fn copy_vector(lo: Lowerer, dst: i64, src: i64, bytes: i64, read_volatile: bool, write_volatile: bool) {
+  let u = lo.u;
+  if (lo.opt < 2 or lo.no_sse) and not read_volatile and not write_volatile {
+    be::op2(u, OP_MEMCPY, T_VOID, dst, src, bytes, 0);
+    return;
+  }
+  let t = if lo.no_sse { T_I128 } else { T_V128 };
+  for i in 0..bytes / 16 {
+    let x = be::load_mem(u, t, src, i * 16, 16, false, read_volatile);
+    be::store_mem(u, dst, x, i * 16, 16, write_volatile);
+  }
+}
+
 fn load_scalar(lo: Lowerer, addr: i64, ty: CType) -> i64 {
   load_at(lo, addr, ty, None)
 }
@@ -3431,7 +3447,7 @@ fn load_at(lo: Lowerer, addr: i64, ty: CType, member: Option[access::Member]) ->
     TyDouble | TyFloat64 | TyFloat32x | TyLDouble | TyFloat64x | TyDecimal(8) => access::note(u, be::load_kind(u, T_F64, addr, 0, 8, false, vol, kept_at(lo, addr, ty)), member)
     TyVector(_, n) if n > 16 => {
       let dst = be::alloca(u, n, n);
-      be::op2(u, OP_MEMCPY, T_VOID, dst, addr, n, 0);
+      copy_vector(lo, dst, addr, n, vol, false);
       dst
     }
     TyVector(_, 8) if not lo.no_sse => be::load_mem(u, T_F64, addr, 0, 8, false, vol)
@@ -3508,7 +3524,7 @@ fn store_at(lo: Lowerer, addr: i64, ty: CType, value: i64, member: Option[access
     TyHalf(_, _) => { store_fp_slot(u, addr, value, 0, 2, vol); value }
     TyFloat | TyFloat32 | TyDecimal(4) => { access::note(u, be::store_kind(u, addr, value, 0, 4, vol, kept_at(lo, addr, ty)), member); value }
     TyDouble | TyFloat64 | TyFloat32x | TyLDouble | TyFloat64x | TyDecimal(8) => { access::note(u, be::store_kind(u, addr, value, 0, 8, vol, kept_at(lo, addr, ty)), member); value }
-    TyVector(_, n) if n > 16 => { be::op2(u, OP_MEMCPY, T_VOID, addr, value, n, 0); value }
+    TyVector(_, n) if n > 16 => { copy_vector(lo, addr, value, n, false, vol); value }
     TyVector(_, 16) | TyFloat128 | TyI128 | TyU128 => { be::store_mem(u, addr, value, 0, 16, vol); value }
     _ => {
       let sz = type_size(lo.env, ut);
@@ -5968,6 +5984,12 @@ fn broadcast(lo: Lowerer, lane: i64, elem: CType, ty: CType) -> i64 {
   let u = lo.u;
   let n = type_size(lo.env, ty);
   let bytes = type_size(lo.env, elem);
+  if n > 16 and lo.opt >= 2 and not lo.no_sse and bytes <= 8 {
+    let piece = broadcast(lo, lane, elem, TyVector(elem, 16));
+    let out = be::alloca(u, n, n);
+    for i in 0..n / 16 { be::store_mem(u, out, piece, i * 16, 16, false); }
+    return out;
+  }
   if n == 16 and lo.opt >= 2 and not lo.no_sse and bytes <= 8 {
     let op = if bytes == 8 { OP_VSPLAT64 } else { OP_VSPLAT32 };
     if is_floating(elem) and (bytes == 4 or bytes == 8) {
@@ -5998,6 +6020,34 @@ fn zero_lanes(lo: Lowerer, t: CType) -> i64 {
   dst
 }
 
+// The packed operation on any consecutive 16 bytes, where there is one.
+fn packed_operation(op: i64, elem: CType, bytes: i64) -> i64 {
+  if is_floating(elem) and (bytes == 4 or bytes == 8) and op >= BIN_ADD and op <= BIN_DIV {
+    return if bytes == 4 {
+      match op { 14 => OP_VFADD32, 15 => OP_VFSUB32, 16 => OP_VFMUL32, _ => OP_VFDIV32 }
+    } else {
+      match op { 14 => OP_VFADD64, 15 => OP_VFSUB64, 16 => OP_VFMUL64, _ => OP_VFDIV64 }
+    };
+  }
+  if is_integer(elem) and bytes <= 8 {
+    return if op == BIN_BAND { OP_VAND }
+    else if op == BIN_BOR { OP_VOR }
+    else if op == BIN_BXOR { OP_VXOR }
+    else if op == BIN_ADD {
+      match bytes { 1 => OP_VADD8, 2 => OP_VADD16, 4 => OP_VADD32, _ => OP_VADD64 }
+    } else if op == BIN_SUB {
+      match bytes { 1 => OP_VSUB8, 2 => OP_VSUB16, 4 => OP_VSUB32, _ => OP_VSUB64 }
+    } else if op == BIN_MUL and bytes == 2 { OP_VMUL16 }
+    else if op == BIN_MUL and bytes == 4 { OP_VMUL32 }
+    else if op == BIN_EQ and bytes < 8 {
+      match bytes { 1 => OP_VCEQ8, 2 => OP_VCEQ16, _ => OP_VCEQ32 }
+    } else if (op == BIN_LT or op == BIN_GT) and bytes < 8 and not is_unsigned_int(unqual(elem)) {
+      match bytes { 1 => OP_VCGT8, 2 => OP_VCGT16, _ => OP_VCGT32 }
+    } else { -1 };
+  }
+  -1
+}
+
 // GNU vector arithmetic uses the element type, without promoting short
 // integer lanes. Use packed instructions where available. Scalar expansion
 // evaluates both operands just once and preserves lane wraparound.
@@ -6006,35 +6056,22 @@ fn vector_binary(lo: Lowerer, op: i64, lhs: i64, rhs: i64, t: CType) -> i64 {
   let elem = match unqual(t) { TyVector(e, _) => e, _ => return lhs };
   let bytes = type_size(lo.env, elem);
   let n = type_size(lo.env, t);
-  // (On AArch64 at every level: fused_vector finds the product by its operation.)
-  if n == 16 and (lo.opt >= 2 or not lo.env.is_x64 and is_floating(elem)) and not lo.no_sse {
-    if is_floating(elem) and (bytes == 4 or bytes == 8) and op >= BIN_ADD and op <= BIN_DIV {
-      let code = if bytes == 4 {
-        match op { 14 => OP_VFADD32, 15 => OP_VFSUB32, 16 => OP_VFMUL32, _ => OP_VFDIV32 }
-      } else {
-        match op { 14 => OP_VFADD64, 15 => OP_VFSUB64, 16 => OP_VFMUL64, _ => OP_VFDIV64 }
-      };
-      return be::op2(u, code, T_V128, lhs, rhs, 0, 0);
-    }
-    if is_integer(elem) and bytes <= 8 {
-      let code = if op == BIN_BAND { OP_VAND }
-      else if op == BIN_BOR { OP_VOR }
-      else if op == BIN_BXOR { OP_VXOR }
-      else if op == BIN_ADD {
-        match bytes { 1 => OP_VADD8, 2 => OP_VADD16, 4 => OP_VADD32, _ => OP_VADD64 }
-      } else if op == BIN_SUB {
-        match bytes { 1 => OP_VSUB8, 2 => OP_VSUB16, 4 => OP_VSUB32, _ => OP_VSUB64 }
-      } else if op == BIN_MUL and bytes == 2 { OP_VMUL16 }
-      else if op == BIN_MUL and bytes == 4 { OP_VMUL32 }
-      else if op == BIN_EQ and bytes < 8 {
-        match bytes { 1 => OP_VCEQ8, 2 => OP_VCEQ16, _ => OP_VCEQ32 }
-      } else if (op == BIN_LT or op == BIN_GT) and bytes < 8 and not is_unsigned_int(unqual(elem)) {
-        match bytes { 1 => OP_VCGT8, 2 => OP_VCGT16, _ => OP_VCGT32 }
-      } else { -1 };
-      if code >= 0 {
-        if op == BIN_LT { return be::op2(u, code, T_V128, rhs, lhs, 0, 0); }
-        return be::op2(u, code, T_V128, lhs, rhs, 0, 0);
+  // On AArch64 fused_vector finds a product by its operation even at -O0.
+  if n >= 16 and (lo.opt >= 2 or n == 16 and not lo.env.is_x64 and is_floating(elem)) and not lo.no_sse {
+    let code = packed_operation(op, elem, bytes);
+    if code >= 0 {
+      let swap = op == BIN_LT;
+      if n == 16 {
+        return be::op2(u, code, T_V128, if swap { rhs } else { lhs }, if swap { lhs } else { rhs }, 0, 0);
       }
+      let result = be::alloca(u, n, n);
+      for i in 0..n / 16 {
+        let a = be::load_mem(u, T_V128, lhs, i * 16, 16, false, false);
+        let b = be::load_mem(u, T_V128, rhs, i * 16, 16, false, false);
+        let value = be::op2(u, code, T_V128, if swap { b } else { a }, if swap { a } else { b }, 0, 0);
+        be::store_mem(u, result, value, i * 16, 16, false);
+      }
+      return result;
     }
   }
   let a = if n > 16 { lhs } else { be::alloca(u, n, n) };
@@ -7817,6 +7854,10 @@ fn lower_builtin(lo: Lowerer, op: i64, args: List[Expr], ty: CType) -> i64 {
     let mode = if op == BI_CVTSS2SI { 0 } else { 1 };
     return be::op1(u, OP_XCVTSS32, T_I64, lower_expr(lo, args[0]), mode, 0);
   }
+  if op == BI_X86_PACKED {
+    let code = kconst::eval_const(lo.env, args[2]).iv;
+    return be::op2(u, OP_SIMD2, T_V128, lower_expr(lo, args[0]), lower_expr(lo, args[1]), code, 0);
+  }
   if op == BI_PSHUFD {
     let lanes = kconst::eval_const(lo.env, args[1]).iv;
     return be::op1(u, OP_XPSHUFD, T_V128, lower_expr(lo, args[0]), lanes, 0);
@@ -8031,6 +8072,11 @@ fn lower_asm(lo: Lowerer, a: InlineAsm, fallthrough: Text) {
   state.statements += 1;
   let p = if lo.env.arm_linux { arm_asm::plan(lo.env, a, id, constants) }
           else { ia::plan(lo.env, a, id, constants, lo.direct_symbols) };
+  if not p.invalid and not p.arm and not p.i386 {
+    for i in 0..len(p.ops) {
+      if p.ops[i].reg >= 16 and p.ops[i].reg < 32 and not asm_width_allowed(lo, expr_ty(a.args[i])) { return; }
+    }
+  }
   let frag = if p.invalid { "" } else if p.arm { arm_asm::fragment(p, fallthrough) }
              else { ia::fragment(p, fallthrough) };
   if p.invalid {
@@ -8132,6 +8178,17 @@ fn invalid_asm(lo: Lowerer, diagnostic: Text) {
   be::call(u, sym, -1, List[i64](), List[i64](), [T_I64], false);
 }
 
+fn asm_width_allowed(lo: Lowerer, ty: CType) -> bool {
+  let t = spell::held(lo.env, ty);
+  if t != T_V256 and t != T_V512 { return true; }
+  let machine = x64_of(lo.env, lo.cur_fn.name);
+  if lo.no_sse or machine.avx == 0 or t == T_V512 and not machine.avx512f {
+    invalid_asm(lo, if t == T_V512 { "512-bit register operand requires AVX512F" } else { "256-bit register operand requires AVX" });
+    return false;
+  }
+  true
+}
+
 // An asm as the backend's own instructions (src/lower/asm.loom): each value in
 // the register its constraint asks for, and the text assembled by the backend.
 // Where the system's assembler can have it instead, false says that it is to:
@@ -8145,6 +8202,14 @@ fn lower_native_asm(lo: Lowerer, a: InlineAsm, constants: List[kconst::ConstVal]
   if written { for e in a.args { if segment_of(expr_ty(e)) != 0 or spell::global_register(e) { return false; } } }
   let s = spell::speak(lo.env, u, a, constants);
   let q = be::asm_new(s.template, s.constraints);
+  if s.problem == "" and lo.env.is_x64 and lo.env.code_bits == 64 {
+    for i in 0..a.outputs {
+      if not s.far[i] and not asm_width_allowed(lo, expr_ty(a.args[i])) { return true; }
+    }
+    for g in s.given {
+      if not g.far and not asm_width_allowed(lo, decay(expr_ty(a.args[g.arg]))) { return true; }
+    }
+  }
   if s.problem == "" {
     for g in s.given {
       let ty = decay(expr_ty(a.args[g.arg]));
@@ -8186,18 +8251,42 @@ fn lower_native_asm(lo: Lowerer, a: InlineAsm, constants: List[kconst::ConstVal]
     let ty = expr_ty(a.args[i]);
     let v = be::asm_result(q, next);
     next += 1;
-    if spell::as_bytes(ty) { be::store_mem(u, places[i], v, 0, type_size(lo.env, ty), is_volatile_ty(ty)); }
+    let t = spell::held(lo.env, ty);
+    if t == T_V512 {
+      store_asm_pair(u, places[i], 0, be::op1(u, OP_ZLOW, T_V256, v, 0, 0), is_volatile_ty(ty));
+      store_asm_pair(u, places[i], 32, be::op1(u, OP_ZHIGH, T_V256, v, 0, 0), is_volatile_ty(ty));
+    } else if t == T_V256 { store_asm_pair(u, places[i], 0, v, is_volatile_ty(ty)); }
+    else if spell::as_bytes(ty) { be::store_mem(u, places[i], v, 0, type_size(lo.env, ty), is_volatile_ty(ty)); }
     else { store_scalar(lo, places[i], ty, v); }
   }
   if len(a.labels) > 0 { asm_ways(lo, a, be::asm_result(q, next)); }
   true
 }
 
+// One register for an asm operand, in the same low-to-high order
+// as the consecutive 16-byte pieces in a C vector's backing storage.
+fn asm_pair(u: i64, addr: i64, at: i64) -> i64 {
+  let lo = be::load_mem(u, T_V128, addr, at, 16, false, false);
+  let hi = be::load_mem(u, T_V128, addr, at + 16, 16, false, false);
+  be::op2(u, OP_WJOIN, T_V256, lo, hi, 0, 0)
+}
+
+fn store_asm_pair(u: i64, addr: i64, at: i64, pair: i64, vol: bool) {
+  be::store_mem(u, addr, be::op1(u, OP_WLOW, T_V128, pair, 0, 0), at, 16, vol);
+  be::store_mem(u, addr, be::op1(u, OP_WHIGH, T_V128, pair, 0, 0), at + 16, 16, vol);
+}
+
 // The value of operand `e`, that is at `place` if this is not -1.
 fn asm_operand(lo: Lowerer, e: Expr, place: i64) -> i64 {
   let u = lo.u;
   let ty = expr_ty(e);
-  if not spell::as_bytes(ty) { return if place != -1 { load_scalar(lo, place, ty) } else { lower_expr(lo, e) }; }
+  if not spell::as_bytes(ty) {
+    let x = if place != -1 { load_scalar(lo, place, ty) } else { lower_expr(lo, e) };
+    let t = spell::held(lo.env, ty);
+    if t == T_V256 { return asm_pair(u, x, 0); }
+    if t == T_V512 { return be::op2(u, OP_ZJOIN, T_V512, asm_pair(u, x, 0), asm_pair(u, x, 32), 0, 0); }
+    return x;
+  }
   let n = type_size(lo.env, ty);
   var from = place;
   if from == -1 {

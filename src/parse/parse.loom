@@ -5030,6 +5030,10 @@ fn clear_padding(p: Parser, t: Token) -> Expr {
   EStmtExpr(out, None, TyVoid, ln)
 }
 
+fn packed_vector(bytes: i64) -> CType {
+  TyVector(match bytes { 1 => TySChar, 2 => TyShort, 4 => TyInt, _ => TyLLong }, 16)
+}
+
 fn parse_vector_builtin(p: Parser, t: Token) -> Expr {
   let ln = t.line;
   let convert = t.text == "__builtin_convertvector";
@@ -5662,6 +5666,17 @@ fn try_parse_builtin(p: Parser) -> Option[Expr] {
     }
     let op = if w == "__builtin_frame_address" { BI_FRAME_ADDR } else { BI_RETURN_ADDR };
     return Some(EBuiltin(op, [lvl], TyPtr(TyVoid), ln));
+  }
+  if p.env.is_x64 and p.env.code_bits == 64 {
+    if let Some(packed) = x64::packed_operation(w) {
+      if p.env.x86_sse < 2 { p_err(p, t, "integer vector operation requires SSE2"); }
+      adv(p); expect(p, "(");
+      let x = parse_assign_expr(p); expect(p, ",");
+      let y = parse_assign_expr(p); expect(p, ")");
+      let input = packed_vector(packed.input);
+      return Some(EBuiltin(BI_X86_PACKED, [convert_argument(p, t, x, input), convert_argument(p, t, y, input),
+                           EInt(packed.code, TyInt, ln)], packed_vector(packed.output), ln));
+    }
   }
   if p.env.is_x64 and p.env.code_bits == 64 and pp::sse2_builtin(w) {
     if p.env.x86_sse < 2 { p_err(p, t, "integer vector operation requires SSE2"); }

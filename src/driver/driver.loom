@@ -1333,6 +1333,8 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
     if sse_level > 4 { macros.push("#define __SSE4_1__ 1"); }
     if sse_level > 5 { macros.push("#define __SSE4_2__ 1"); }
     if mmx == 1 { macros.push("#define __MMX__ 1"); }
+    if code_bits == 64 and not no_sse and x64_allowed.avx >= 1 { macros.push("#define __AVX__ 1"); }
+    if code_bits == 64 and not no_sse and x64_allowed.avx >= 2 { macros.push("#define __AVX2__ 1"); }
     if x64_allowed.popcnt { macros.push("#define __POPCNT__ 1"); }
     if x64_allowed.lzcnt { macros.push("#define __LZCNT__ 1"); }
   }

@@ -49,7 +49,11 @@ fn contains(s: Text, c: u8) -> bool {
 // before being assigned to an operand. Neither rsp nor rbp is allocatable.
 fn reg_name(r: i64, width: i64) -> Text {
   if r >= 32 { return if r == 32 { "st" } else { "st({r - 32})" }; }
-  if r >= 16 { return "xmm{r - 16}"; }
+  if r >= 16 {
+    if width == 64 { return "zmm{r - 16}"; }
+    if width == 32 { return "ymm{r - 16}"; }
+    return "xmm{r - 16}";
+  }
   if r == 14 { return if width == 4 { "esp" } else { "rsp" }; }
   if r < 0 or r >= 14 { return ""; }
   if width == 1 { return match r { 0 => "al" 1 => "cl" 2 => "dl" 3 => "sil" 4 => "dil" 5 => "r8b" 6 => "r9b" 7 => "r10b" 8 => "r11b" 9 => "bl" 10 => "r12b" 11 => "r13b" 12 => "r14b" 13 => "r15b" _ => "" }; }
@@ -121,11 +125,11 @@ fn assign_group(p: Plan, o: Operand, words: i64) -> bool {
 // classes are only used by templates that request them.
 fn fp_register(p: Plan, o: Operand, c: Text) {
   if contains(c, 'x') or contains(c, 'v') or contains(c, 'Y') {
-    if o.width != 4 and o.width != 8 and o.width != 16 { error(p, "unsupported SIMD operand size"); return; }
+    if o.width != 4 and o.width != 8 and o.width != 16 and (p.i386 or o.width != 32 and o.width != 64) { error(p, "unsupported SIMD operand size"); return; }
     let limit = if p.i386 { 24 } else { 32 };
     for r in 16..limit {
       var used = false;
-      for cl in p.asm.clobbers { if cl == reg_name(r, 16) { used = true; } }
+      for cl in p.asm.clobbers { if cl == reg_name(r, 16) or cl == reg_name(r, 32) or cl == reg_name(r, 64) { used = true; } }
       for prev in p.ops { if prev.reg == r { used = true; } }
       if not used {
         o.reg = r;
@@ -310,7 +314,7 @@ fn plan(env: TypeEnv, a: InlineAsm, id: i64, constants: List[kconst::ConstVal], 
     }
     for o in p.ops {
       o.offset = p.size;
-      p.size += if not o.memory and o.width == 16 { 16 } else { 8 };
+      p.size += if not o.memory and o.width >= 16 { o.width } else { 8 };
     }
     p.saved_at = p.size;
     for k in 9..14 { if p.busy[k] { p.size += 8; } }
@@ -388,7 +392,8 @@ fn operand_text(p: Plan, i: i64, mod: u8) -> Text {
     if o.reg == 9 { return "%bh"; }
     error(p, "no high byte for selected register");
   }
-  let width = if mod == 'b' { 1 } else if mod == 'w' { 2 } else if mod == 'k' { 4 }
+  let width = if mod == 'x' { 16 } else if mod == 't' { 32 } else if mod == 'g' { 64 }
+    else if mod == 'b' { 1 } else if mod == 'w' { 2 } else if mod == 'k' { 4 }
     else if mod == 'q' { 8 } else if p.i386 and o.width >= 8 { 4 } else { o.width };
   "%{reg_name(o.reg, width)}"
 }
@@ -432,7 +437,8 @@ fn expand(p: Plan) -> Text {
 }
 
 fn xmm_move(width: i64) -> Text {
-  if width == 16 { "movdqu" } else if width == 8 { "movq" } else { "movd" }
+  if width == 64 { "vmovdqu64" } else if width == 32 { "vmovdqu" }
+  else if width == 16 { "movdqu" } else if width == 8 { "movq" } else { "movd" }
 }
 
 fn x87_suffix(width: i64) -> Text {
@@ -481,7 +487,7 @@ fn fragment(p: Plan, fallthrough: Text) -> Text {
       let o = p.ops[i];
       if o.reg == 14 or o.reg >= 32 { continue; }
       if o.reg >= 16 {
-        if o.read { loom::add_text(b, "{xmm_move(o.width)} {o.offset}(%{base}), %{reg_name(o.reg, 16)}\n"); }
+        if o.read { loom::add_text(b, "{xmm_move(o.width)} {o.offset}(%{base}), %{reg_name(o.reg, o.width)}\n"); }
         continue;
       }
       if o.imm == "" and (o.memory or (o.read and o.reg >= 0)) {
@@ -501,7 +507,7 @@ fn fragment(p: Plan, fallthrough: Text) -> Text {
     let o = p.ops[i];
     if o.reg == 14 or o.reg >= 32 { continue; }
     if o.reg >= 16 {
-      loom::add_text(out, "{xmm_move(o.width)} %{reg_name(o.reg, 16)}, {o.offset}(%{base})\n");
+      loom::add_text(out, "{xmm_move(o.width)} %{reg_name(o.reg, o.width)}, {o.offset}(%{base})\n");
     } else if o.cc != "" {
       loom::add_text(out, "movq $0, {o.offset}(%{base})\nset{o.cc} {o.offset}(%{base})\n");
     } else if not o.memory {

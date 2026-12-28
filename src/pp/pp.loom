@@ -9,6 +9,7 @@
 //   - #line, #error, #warning, #pragma pack(...), _Pragma("...")
 
 use c.spec as spec;
+use c.x64_machine as x64;
 use c.lex *;
 use stogir_c.backend as be;
 
@@ -2061,7 +2062,7 @@ fn query_result(st: PpState, kind: Text, name: Text) -> bool {
   if kind == "__has_builtin" and (name == "__builtin_ia32_cvtss2si" or name == "__builtin_ia32_cvttss2si") {
     return spec::target_x64(st.cfg.target) and st.cfg.code_bits == 64 and st.cfg.x86_sse >= 1;
   }
-  if kind == "__has_builtin" and sse2_builtin(name) {
+  if kind == "__has_builtin" and (sse2_builtin(name) or x64::has_packed(name)) {
     return spec::target_x64(st.cfg.target) and st.cfg.code_bits == 64 and st.cfg.x86_sse >= 2;
   }
   if kind == "__has_builtin" { supported_builtin(name) }

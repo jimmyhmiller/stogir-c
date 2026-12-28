@@ -21,6 +21,16 @@ typedef __STOGIR_VEC(unsigned long long, 16) __stogir_u64;
         __asm__(op " %1,%0" : "+x"(__a) : "x"(__b)); \
         return __a; \
     }
+// Keep pure packed arithmetic in the vector optimizer. A 32-bit
+// target still goes through the assembler for these instructions.
+#if __has_builtin(__builtin_ia32_paddsw128)
+#define __STOGIR_PACKED(name, op, T) \
+    __STOGIR_INTRIN __m128i name(__m128i __a, __m128i __b) { \
+        return (__m128i)__builtin_ia32_##op##128((T)__a, (T)__b); \
+    }
+#else
+#define __STOGIR_PACKED(name, op, T) __STOGIR_BIN(__m128i, name, #op)
+#endif
 #define __STOGIR_UNARY(T, name, op, U) \
     __STOGIR_INTRIN T name(U __a) { \
         T __r; \

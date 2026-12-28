@@ -36,6 +36,8 @@ fn held(env: TypeEnv, ty: CType) -> i64 {
     TyDouble | TyFloat64 | TyFloat32x | TyLDouble | TyFloat64x | TyDecimal(8) => T_F64
     TyVector(_, 8) => T_F64
     TyVector(_, 16) | TyFloat128 => T_V128
+    TyVector(_, 32) if env.is_x64 and env.code_bits == 64 => T_V256
+    TyVector(_, 64) if env.is_x64 and env.code_bits == 64 => T_V512
     TyI128 | TyU128 => T_I128
     _ => if n == 1 or n == 2 or n == 4 or n == 8 { T_I64 } else if n == 16 { T_V128 } else { T_VOID }
   }
