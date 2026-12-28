@@ -204,6 +204,43 @@ int main(void) {
 """
 
 
+def byte_operations():
+    # Every byte value, both fixed shift directions, signed fill,
+    # and counts, including the first and last bits.
+    cases = [("turn", "(x << 3) | (x >> 5)"), ("down", "(signed char)x >> 2"),
+             ("up", "x << 4"), ("ctz", "__builtin_ctz(x | 128u)"),
+             ("clz", "__builtin_clz(x | 1u)")]
+    source = driver = ""
+    calls = ""
+    for i, (name, expr) in enumerate(cases, 1):
+        args = "(unsigned char *restrict d, const unsigned char *restrict a, unsigned n)"
+        source += f"""TARGET void {name}{args} {{
+    for (unsigned i = 0; i < n; i++) {{
+        unsigned x = a[i];
+        d[i] = {expr};
+    }}
+}}
+"""
+        driver += f"void {name}{args};\n"
+        calls += f"""
+        d[n] = 23;
+        {name}(d, a, n);
+        if (d[n] != 23) return 6;
+        for (unsigned i = 0; i < n; i++) {{
+            unsigned x = a[i];
+            if (d[i] != (unsigned char)({expr})) return {i};
+        }}"""
+    return source, driver + """
+int main(void) {
+    unsigned char a[321], d[321];
+    for (unsigned i = 0; i < 321; i++) a[i] = i;
+    for (unsigned n = 256; n <= 320; n++) {""" + calls + """
+    }
+    return 0;
+}
+"""
+
+
 def x64_tests(run, clang):
     macros = run(clang, "-march=native", "-dM", "-E", "-x", "c", "/dev/null")
     native = 2 if "__AVX2__" in macros else int("__AVX__" in macros)
@@ -242,6 +279,24 @@ def x64_tests(run, clang):
         want = (level >= 1, level >= 2, level >= 2, level == 3, *(name in available for name in features))
         execute = level <= native and supported.issuperset(available)
         yield WORDS.replace("TARGET", attr), WORD_DRIVER, flags.split(), want, execute
+    source, driver = byte_operations()
+    for flags, override, level, reg in (
+        ("-march=x86-64 -mgfni", "", 0, "xmm"),
+        ("-march=haswell -mgfni", "", 2, "ymm"),
+        ("-march=alderlake", "", 2, "ymm"),
+        ("-march=x86-64-v4", "", 3, ""),
+        ("-march=x86-64-v4 -mgfni", "", 3, "zmm"),
+        ("-march=znver4 -mno-gfni", "", 3, ""),
+        ("-march=znver4", "no-gfni", 3, ""),
+        ("-march=haswell", "gfni", 2, "ymm"),
+        ("-march=native", "", native, ("zmm" if native == 3 else "ymm" if native == 2 else "xmm")
+         if "__GFNI__" in macros else ""),
+    ):
+        attr = f'__attribute__((target("{override}")))' if override else ""
+        execute = level <= native and (not reg or "__GFNI__" in macros)
+        if flags.startswith("-march=znver4"):
+            execute = execute and supported.issuperset(features)
+        yield source.replace("TARGET", attr), driver, flags.split(), ("gfni", reg), execute
     for level, cpu in ((2, "haswell"), (3, "x86-64-v4")):
         yield *pressure_test(), [f"-march={cpu}"], ("spill", "zmm" if level == 3 else "ymm"), level <= native
 
@@ -265,7 +320,10 @@ def check(compiler, clang, env):
                 want = (want[0], want[0], want[1])
             else:
                 code = run("objdump", "-d", "kernels.o")
-                if want[0] == "spill":
+                if want[0] == "gfni":
+                    regs = re.findall(r"gf2p8affineqb[^\n]*?%([xyz]mm)", code)
+                    got = ("gfni", max(regs, default=""))
+                elif want[0] == "spill":
                     reg = want[1]
                     written = re.search(rf"%{reg}\d+,.*\(%rsp\)", code)
                     read = re.search(rf"\(%rsp\),.*%{reg}\d+", code)
