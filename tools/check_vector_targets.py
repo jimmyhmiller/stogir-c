@@ -187,10 +187,10 @@ def arm_tests(run):
         yield DOTS, DOT_DRIVER, [option, f"-DDOT={int(d)}", f"-DI8MM={int(m)}"], (d, m), (not d or dot) and (not m or mixed)
 
 
-def pressure_test():
-    # A byte stream keeps the group at 16 elements. All 19 word
-    # vectors contribute twice, so they cannot all live in registers.
-    streams = range(19)
+def pressure_test(count):
+    # A byte stream keeps the group at 16 elements. Each word vector
+    # contributes twice, keeping the inputs live across the first sum.
+    streams = range(count)
     loads = "\n".join(f"        unsigned x{j} = a[{j} * 1056 + i] + {j};" for j in streams)
     total = " + ".join(f"x{j}" for j in streams)
     pairs = " + ".join(f"x{j} * x{(j + 1) % len(streams)}" for j in streams)
@@ -201,19 +201,19 @@ void pressured(unsigned *restrict d, const unsigned *restrict a, unsigned long n
         d[i] = ((const unsigned char *)a)[i] ^ ({total}) ^ ({pairs});
     }}
 }}
-""", """
+""", f"#define STREAMS {count}\n" + """
 void pressured(unsigned *, const unsigned *, unsigned long);
 int main(void) {
-    unsigned a[1056 * 19], d[1056];
-    for (unsigned i = 0; i < 1056 * 19; ++i) a[i] = i * 234567891u + 103;
+    unsigned a[1056 * STREAMS], d[1056];
+    for (unsigned i = 0; i < 1056 * STREAMS; ++i) a[i] = i * 234567891u + 103;
     for (unsigned n = 1024; n < 1056; ++n) {
         d[n] = 37;
         pressured(d, a, n);
         if (d[n] != 37) return 1;
         for (unsigned i = 0; i < n; ++i) {
             unsigned sum = 0, pairs = 0;
-            for (unsigned j = 0; j < 19; ++j) {
-                unsigned next = (j + 1) % 19;
+            for (unsigned j = 0; j < STREAMS; ++j) {
+                unsigned next = (j + 1) % STREAMS;
                 unsigned x = a[j * 1056 + i] + j;
                 sum += x;
                 pairs += x * (a[next * 1056 + i] + next);
@@ -322,8 +322,11 @@ def x64_tests(run, clang):
         if flags.startswith("-march=znver4"):
             execute = execute and supported.issuperset(features)
         yield source.replace("TARGET", attr), driver, flags.split(), ("gfni", reg), execute
-    for level, cpu in ((2, "haswell"), (3, "x86-64-v4")):
-        yield *pressure_test(), [f"-march={cpu}"], ("spill", "zmm" if level == 3 else "ymm"), level <= native
+    # With 19 streams AVX2 spills, while AVX-512 can use its upper bank.
+    # Exceed even 32 registers to test full-width spill slots there.
+    yield *pressure_test(19), ["-march=haswell"], ("spill", "ymm"), native >= 2
+    yield *pressure_test(19), ["-march=x86-64-v4"], ("upper", "zmm"), native >= 3
+    yield *pressure_test(35), ["-march=x86-64-v4"], ("spill", "zmm"), native >= 3
 
 
 def check(compiler, clang, env):
@@ -366,6 +369,9 @@ def check(compiler, clang, env):
                 if want[0] == "gfni":
                     regs = re.findall(r"gf2p8affineqb[^\n]*?%([xyz]mm)", code)
                     got = ("gfni", max(regs, default=""))
+                elif want[0] == "upper":
+                    upper = re.search(r"%zmm(?:1[6-9]|2[0-9]|3[01])\b", code)
+                    got = ("upper", "zmm" if upper else "")
                 elif want[0] == "spill":
                     reg = want[1]
                     written = re.search(rf"%{reg}\d+,.*\(%rsp\)", code)
