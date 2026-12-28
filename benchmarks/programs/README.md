@@ -1,5 +1,7 @@
 # Comparing O3 on complete C programs
 
+For Stogir at `-O2` against FTLC at `-O3`, see the [paired workloads and profiles](ftlc.md).
+
 The [final-build report](../final-o3-2026-12-16.md) covers all 276
 workload and target pairs, including the two full Clang comparisons
 for the 109-case suite. See the [per-case medians](../final-o3-2026-12-16.csv)
