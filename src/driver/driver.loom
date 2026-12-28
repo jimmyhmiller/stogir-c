@@ -133,17 +133,41 @@ fn ends_with(s: Text, suf: Text) -> bool {
   true
 }
 
-// The default Apple arm64 target has CRC and dot product instructions. For an
-// explicit CPU or architecture, require an explicit extension and honor +nocrc.
+// Resolve the CPU first, then apply extension switches from left to
+// right. Only an explicit native request can use the host capabilities.
+fn arm_base_feature(cpu: Text, name: Text) -> bool {
+  if cpu == "native" {
+    if name == "dotprod" { return be::arm_host_feature("hw.optional.arm.FEAT_DotProd"); }
+    if name == "i8mm" { return be::arm_host_feature("hw.optional.arm.FEAT_I8MM"); }
+    if name == "crc" { return be::arm_host_feature("hw.optional.armv8_crc32"); }
+    if name == "sha3" { return be::arm_host_feature("hw.optional.arm.FEAT_SHA3"); }
+    return false;
+  }
+  for m in ["apple-m1", "apple-m2", "apple-m3", "apple-m4", "apple-m5"] {
+    if cpu == m { return name != "i8mm" or m != "apple-m1"; }
+  }
+  // Mandatory extensions from the Arm A-profile revision.
+  if (starts_with(cpu, "armv8.") or starts_with(cpu, "armv9.")) and
+     len(cpu) == 9 and ends_with(cpu, "-a") and cpu[6] >= '0' and cpu[6] <= '9' {
+    let v8 = cpu[4] == '8';
+    if name == "crc" { return not v8 or cpu[6] >= '1'; }
+    if name == "dotprod" { return not v8 or cpu[6] >= '4'; }
+    if name == "i8mm" { return cpu[6] >= (if v8 { '6' } else { '1' }); }
+  }
+  cpu == "armv9-a" and (name == "dotprod" or name == "crc")
+}
+
 fn arm_extension(option: Text, name: Text, apple: bool) -> bool {
-  if option == "" { return apple; }
+  if option == "" { return apple and name != "i8mm"; }
+  let value = if starts_with(option, "-mcpu=") { 6 } else { 7 };
   var has = false;
-  var start = 0;
-  for i in 0..(len(option) + 1) {
+  var start = value;
+  for i in value..(len(option) + 1) {
     if i == len(option) or option[i] == '+' {
       let feature = loom::slice_text(option, start, i);
-      if feature == name { has = true; }
-      if feature == "no{name}" { has = false; }
+      if start == value { has = arm_base_feature(feature, name); }
+      else if feature == name { has = true; }
+      else if feature == "no{name}" { has = false; }
       start = i + 1;
     }
   }
@@ -838,7 +862,7 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
       i += 1;
     }
     else if a == "-mpopcnt" or a == "-mno-popcnt" or a == "-mlzcnt" or a == "-mno-lzcnt"
-         or a == "-mno-fma" or a == "-mno-avx" or a == "-mbmi" or a == "-mno-bmi" or a == "-mabm" or a == "-mno-abm" { x64_switches.push(a); i += 1; }
+         or a == "-mno-fma" or a == "-mno-avx" or a == "-mno-avx2" or a == "-mbmi" or a == "-mno-bmi" or a == "-mabm" or a == "-mno-abm" { x64_switches.push(a); i += 1; }
     else if a == "-mmmx" or a == "-mno-mmx" { mmx = if a == "-mmmx" { 1 } else { 0 }; i += 1; }
     else if a == "-m16" or a == "-m32" or a == "-m64" {
       code_bits = if a == "-m16" { 16 } else if a == "-m32" { 32 } else { 64 };
@@ -1240,11 +1264,12 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
     return 1;
   }
   if not spec::target_x64(target) or code_bits < 64 { x64_cpu = ""; }
-  if x64_cpu != "" and x64_cpu != "native" and x64::x64_cpu(x64_cpu) == None {
+  let x64_base = x64::x64_cpu(x64_cpu);
+  if x64_cpu != "" and x64_base == None {
     be::write_stderr("stogir-cc: unknown x86-64 processor '{x64_cpu}'");
     return 1;
   }
-  let x64_allowed = x64::x64_allowed(x64_cpu, x64_switches);
+  let x64_allowed = x64::x64_allowed(x64_base, x64_switches);
   var sse_level = x64_allowed.sse;
   if code_bits < 64 {
     if not spec::target_x64(target) { be::write_stderr("stogir-cc: an x86 target is required for -m{code_bits}"); return 1; }
@@ -1315,7 +1340,17 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
   }
   if not no_predefs { integer_macros(macros, spec::target_macos(target), code_bits, short_wchar); }
   var arm_fixed = 0;
-  let arm_crc = not spec::target_x64(target) and arm_extension(arm_target, "crc", spec::target_macos(target));
+  // Read the switches before arm_target becomes an assembler directive.
+  let arm = not spec::target_x64(target);
+  let apple = spec::target_macos(target);
+  let arm_crc = arm and arm_extension(arm_target, "crc", apple);
+  let arm_dot = arm and arm_extension(arm_target, "dotprod", apple);
+  let arm_i8mm = arm and arm_extension(arm_target, "i8mm", apple);
+  let arm_sha3 = arm and arm_extension(arm_target, "sha3", apple);
+  if arm and not no_predefs and not no_sse {
+    if arm_dot { macros.push("#define __ARM_FEATURE_DOTPROD 1"); }
+    if arm_i8mm { macros.push("#define __ARM_FEATURE_MATMUL_INT8 1"); }
+  }
   if arm_linux {
     for name in reserved_regs {
       let r = arm_asm::register(name);
@@ -1549,8 +1584,9 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
       env.code_bits = code_bits;
       env.arm_linux = arm_linux;
       env.arm_crc = arm_crc;
-      env.arm_dot = not spec::target_x64(target) and arm_extension(arm_target, "dotprod", spec::target_macos(target));
-      env.arm_sha3 = not spec::target_x64(target) and arm_extension(arm_target, "sha3", spec::target_macos(target));
+      env.arm_dot = arm_dot;
+      env.arm_i8mm = arm_i8mm;
+      env.arm_sha3 = arm_sha3;
       if debug_level != 0 and code_bits >= 32 and (is_x64 or arm_linux) {
         env.debug_level = debug_level;
         env.debug_source = inp;
@@ -1628,7 +1664,7 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
       env.omit_frame = code_bits == 64 and is_x64 and omit_frame and env.debug_level < 2 and not profile and not kernel_model and opt >= 2;
       env.x86_sse = sse_level;
       env.x64 = x64_allowed;
-      env.x64_cpu = x64_cpu;
+      env.x64_cpu = x64_base;
       env.x64_switches = x64_switches;
       env.i386_mmx = code_bits == 32 and mmx == 1;
       env.instrument_functions = instrument_functions;

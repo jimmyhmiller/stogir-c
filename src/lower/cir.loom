@@ -224,6 +224,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
   if tu.env.fp_contract { be::fp_contract(u); }
   if tu.env.arm_crc { be::arm_crc(u); }
   if tu.env.arm_dot { be::arm_dot(u); }
+  if tu.env.arm_i8mm { be::arm_i8mm(u); }
   if tu.env.arm_sha3 { be::arm_sha3(u); }
   if opt < 2 or not tu.env.vectorize_loops { be::no_loop_simd(u); }
   if not tu.env.vectorize_slp { be::no_slp(u); }
@@ -1619,6 +1620,9 @@ fn build_func(lo: Lowerer, f: FuncDef) -> i64 {
   if lo.env.unfused.has?(f.name) { be::func_no_contract(u); }
   let machine = x64_of(lo.env, f.name);
   be::func_lacks(u, machine.lacks_lzcnt, machine.lacks_tzcnt, machine.lacks_popcnt, machine.lacks_rounding, machine.fma);
+  if lo.env.is_x64 and lo.env.code_bits == 64 and not lo.no_sse {
+    be::func_vectors(u, machine.sse, machine.avx);
+  }
   // The unit may let any product and sum meet because its machine cannot make them one; this function's can.
   if machine.fma and not lo.env.x64.fma and not lo.env.fuses_fast { be::func_no_contract(u); }
 

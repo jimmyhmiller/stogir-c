@@ -14,6 +14,7 @@ import tempfile
 
 import check_rules
 import check_crc
+import check_vector_targets
 import check_interposition
 import check_sibling_calls
 
@@ -3029,6 +3030,14 @@ void g(void) { tent += big[99] * 4; s.l = tent * 3L; big[99]++; }
     return True, "PASS -fcommon"
 
 
+def test_vector_targets():
+    try:
+        check_vector_targets.check(STOGIR_CC, CLANG, ENV)
+    except (ValueError, subprocess.SubprocessError) as exc:
+        return False, f"FAIL vector target switches\n{exc}"
+    return True, "PASS vector target switches, disassembly and tail results"
+
+
 def test_table_crc():
     try:
         check_crc.check(STOGIR_CC, CLANG, ENV)
@@ -3342,7 +3351,7 @@ def main():
             test_gnu_functions, test_i386, test_i386_hosted,
             test_sse, test_object_limits, test_zero_storage, test_flexible_sizes, test_unsigned_streams,
             test_unsigned_division, test_integer_widths, test_member_access, test_narrow_arithmetic, test_rotates, test_membership,
-            test_x64_switches, test_x86_kernel_flags, test_kernel_masks, test_kernel_index, test_kernel_branches,
+            test_x64_switches, test_vector_targets, test_x86_kernel_flags, test_kernel_masks, test_kernel_index, test_kernel_branches,
             test_trace_pc, test_fortify, test_stdin_deps, test_make_deps, test_debug_info, test_fenv, test_last_calls, test_fp_contract, test_function_targets, test_immediates, test_o3_controls,
             test_table_crc, test_common, test_external_names, test_constexpr, test_errors,
         ):

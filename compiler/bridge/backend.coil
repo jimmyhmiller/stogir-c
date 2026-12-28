@@ -572,6 +572,12 @@
     (set! (.no-rounding (.func u)) rounding)
     (set! (.has-fma (.func u)) fma)))
 
+(defn func-vectors [(h i64) (sse i64) (avx i64)] (-> void)
+  (let [u (get-unit h)]
+    (set! (.sse41 (.func u)) (>= sse 5))
+    (set! (.avx (.func u)) (>= avx 1))
+    (set! (.avx2 (.func u)) (>= avx 2))))
+
 (defn func-mark-inline [(h i64) (never bool) (always bool) (private bool) (hinted bool)] (-> void)
   (let [u (get-unit h)]
     (set! (.private u) private)
@@ -1497,6 +1503,19 @@
 
 (defn host-target [] (-> String) (host-target-name))
 
+;;; Ask the running kernel only for an explicit native target. In particular
+;;; the Apple Arm64 baseline does not imply the integer matrix extension.
+(extern sysctlbyname :cc (cc/NativeCc::C) [(ptr i8) (ptr i32) (ptr u64) (ptr i8) u64] (-> i32))
+(defn arm-host-feature [(name String)] (-> bool)
+  (target/machine-pick
+    a64 (let [c (str/to-cstr (malloc-allocator) name)
+              (mut value) (: 0 i32)
+              (mut size) (: 4 u64)
+              ok (= (sysctlbyname c (mut value) (mut size) (primitive/cast (ptr i8) 0) (: 0 u64)) (: 0 i32))]
+          (primitive/free (primitive/cast (ptr i8) c))
+          (and ok (= (load size) (: 4 u64)) (!= (load value) (: 0 i32))))
+    x64 false))
+
 (defn working-directory [] (-> String)
   (match (os/current-dir (loom/heap))
     (Ok [s] s)
@@ -1560,6 +1579,10 @@
 
 (defn arm-dot [(h i64)] (-> void)
   (set! (.arm-dot (.ta (get-unit h))) true)
+  0)
+
+(defn arm-i8mm [(h i64)] (-> void)
+  (set! (.arm-i8mm (.ta (get-unit h))) true)
   0)
 
 (defn arm-sha3 [(h i64)] (-> void)

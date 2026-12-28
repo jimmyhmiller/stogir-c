@@ -1,32 +1,80 @@
 // Which instructions later than SSE2 a program for x86-64 may be made of, as -march,
 // -msse4.1, -mno-popcnt and their like say it.
 
+use stogir_c.backend as be;
+
 record X64Machine {
+  avx: i64,         // 0 none, 1 AVX, 2 AVX2
   sse: i64,         // 2 SSE2, 3 SSE3, 4 SSSE3, 5 SSE4.1, 6 SSE4.2 or later
   popcnt: bool, lzcnt: bool, bmi: bool, fma: bool,
 }
 
+// On Linux the kernel reports the features usable by user programs,
+// including the OS support for saving the upper halves of YMM registers.
+// Take the intersection across processors. Fall back to the x86-64
+// baseline for a cross target or when /proc is unavailable.
+fn x64_native() -> X64Machine {
+  let baseline = X64Machine { avx: 0, sse: 2, popcnt: false, lzcnt: false, bmi: false, fma: false };
+  if be::host_target() != "x86_64-unknown-linux-gnu" { return baseline; }
+  let cpuinfo = be::read_file("/proc/cpuinfo");
+  var common = X64Machine { avx: 2, sse: 6, popcnt: true, lzcnt: true, bmi: true, fma: true };
+  var found = false;
+  var line = 0;
+  for end in 0..(len(cpuinfo) + 1) {
+    if end < len(cpuinfo) and cpuinfo[end] != '\n' { continue; }
+    if end - line >= 6 and loom::slice_text(cpuinfo, line, line + 5) == "flags" {
+      var at = line + 5;
+      while at < end and (cpuinfo[at] == ' ' or cpuinfo[at] == '\t') { at += 1; }
+      if at == end or cpuinfo[at] != ':' { return baseline; }
+      let features = Map[Text, bool]();
+      var start = at + 1;
+      for i in start..(end + 1) {
+        if i < end and cpuinfo[i] != ' ' and cpuinfo[i] != '\t' { continue; }
+        if i > start { features.put(loom::slice_text(cpuinfo, start, i), true); }
+        start = i + 1;
+      }
+      found = true;
+      let sse = if features.has?("sse4_2") { 6 } else if features.has?("sse4_1") { 5 }
+                else if features.has?("ssse3") { 4 } else if features.has?("pni") { 3 } else { 2 };
+      let avx = if not features.has?("avx") or sse < 6 { 0 } else if features.has?("avx2") { 2 } else { 1 };
+      if sse < common.sse { common.sse = sse; }
+      if avx < common.avx { common.avx = avx; }
+      common.popcnt = common.popcnt and features.has?("popcnt");
+      common.lzcnt = common.lzcnt and (features.has?("abm") or features.has?("lzcnt"));
+      common.bmi = common.bmi and features.has?("bmi1");
+      common.fma = common.fma and avx > 0 and features.has?("fma");
+    }
+    line = end + 1;
+  }
+  if found { common } else { baseline }
+}
+
 // The machine to be ready for, as -march names it.
 fn x64_cpu(name: Text) -> Option[X64Machine] {
+  if name == "" { return None; }
+  if name == "native" { return Some(x64_native()); }
   for n in ["x86-64", "k8", "opteron", "athlon64", "athlon-fx"] {
-    if name == n { return Some(X64Machine { sse: 2, popcnt: false, lzcnt: false, bmi: false, fma: false }); }
+    if name == n { return Some(X64Machine { avx: 0, sse: 2, popcnt: false, lzcnt: false, bmi: false, fma: false }); }
   }
   for n in ["nocona", "k8-sse3", "opteron-sse3", "athlon64-sse3"] {
-    if name == n { return Some(X64Machine { sse: 3, popcnt: false, lzcnt: false, bmi: false, fma: false }); }
+    if name == n { return Some(X64Machine { avx: 0, sse: 3, popcnt: false, lzcnt: false, bmi: false, fma: false }); }
   }
   for n in ["amdfam10", "barcelona"] {
-    if name == n { return Some(X64Machine { sse: 3, popcnt: true, lzcnt: true, bmi: false, fma: false }); }
+    if name == n { return Some(X64Machine { avx: 0, sse: 3, popcnt: true, lzcnt: true, bmi: false, fma: false }); }
   }
   for n in ["core2", "atom", "bonnell"] {
-    if name == n { return Some(X64Machine { sse: 4, popcnt: false, lzcnt: false, bmi: false, fma: false }); }
+    if name == n { return Some(X64Machine { avx: 0, sse: 4, popcnt: false, lzcnt: false, bmi: false, fma: false }); }
   }
-  if name == "btver1" { return Some(X64Machine { sse: 4, popcnt: true, lzcnt: true, bmi: false, fma: false }); }
-  if name == "penryn" { return Some(X64Machine { sse: 5, popcnt: false, lzcnt: false, bmi: false, fma: false }); }
-  for n in ["x86-64-v2", "nehalem", "corei7", "westmere", "sandybridge", "corei7-avx", "ivybridge", "core-avx-i",
+  if name == "btver1" { return Some(X64Machine { avx: 0, sse: 4, popcnt: true, lzcnt: true, bmi: false, fma: false }); }
+  if name == "penryn" { return Some(X64Machine { avx: 0, sse: 5, popcnt: false, lzcnt: false, bmi: false, fma: false }); }
+  for n in ["x86-64-v2", "nehalem", "corei7", "westmere",
             "silvermont", "slm", "goldmont", "goldmont-plus", "tremont"] {
-    if name == n { return Some(X64Machine { sse: 6, popcnt: true, lzcnt: false, bmi: false, fma: false }); }
+    if name == n { return Some(X64Machine { avx: 0, sse: 6, popcnt: true, lzcnt: false, bmi: false, fma: false }); }
   }
-  if name == "bdver1" { return Some(X64Machine { sse: 6, popcnt: true, lzcnt: true, bmi: false, fma: false }); }
+  for n in ["sandybridge", "corei7-avx", "ivybridge", "core-avx-i"] {
+    if name == n { return Some(X64Machine { avx: 1, sse: 6, popcnt: true, lzcnt: false, bmi: false, fma: false }); }
+  }
+  if name == "bdver1" { return Some(X64Machine { avx: 1, sse: 6, popcnt: true, lzcnt: true, bmi: false, fma: false }); }
   for n in ["x86-64-v3", "x86-64-v4", "haswell", "core-avx2", "broadwell", "skylake", "skylake-avx512", "skx", "cascadelake",
             "cooperlake", "cannonlake", "icelake-client", "icelake-server", "tigerlake", "rocketlake", "alderlake",
             "raptorlake", "meteorlake", "arrowlake", "arrowlake-s", "lunarlake", "pantherlake", "wildcatlake", "novalake",
@@ -34,7 +82,10 @@ fn x64_cpu(name: Text) -> Option[X64Machine] {
             "graniterapids", "graniterapids-d", "diamondrapids", "knl", "knm", "bdver2", "bdver3", "bdver4", "btver2",
             "znver1", "znver2", "znver3", "znver4", "znver5", "znver6",
             "c86-4g-m4", "c86-4g-m6", "c86-4g-m7", "c86-4g-m8"] {
-    if name == n { return Some(X64Machine { sse: 6, popcnt: true, lzcnt: true, bmi: true, fma: name != "btver2" }); }
+    if name == n {
+      let avx = if name == "btver2" or name == "bdver2" or name == "bdver3" { 1 } else { 2 };
+      return Some(X64Machine { avx: avx, sse: 6, popcnt: true, lzcnt: true, bmi: true, fma: name != "btver2" });
+    }
   }
   None
 }
@@ -43,7 +94,7 @@ fn x64_cpu(name: Text) -> Option[X64Machine] {
 fn sse_at_least(switch: Text) -> i64 {
   if switch == "-msse" { 1 } else if switch == "-msse2" { 2 } else if switch == "-msse3" { 3 }
   else if switch == "-mssse3" { 4 } else if switch == "-msse4.1" { 5 }
-  // AVX machines also have SSE4.2. 256-bit vectors are not made here, nor said to be.
+  // AVX machines also have SSE4.2.
   else if switch == "-msse4" or switch == "-msse4.2" or switch == "-mavx" or switch == "-mavx2" or switch == "-mfma" { 6 }
   else { -1 }
 }
@@ -60,6 +111,14 @@ fn sse_after(level: i64, switch: Text) -> i64 {
   if least > level { least } else if most >= 0 and most < level { most } else { level }
 }
 
+fn avx_after(level: i64, switch: Text) -> i64 {
+  if switch == "-mno-avx" or sse_at_most(switch) >= 0 { 0 }
+  else if switch == "-mavx2" { 2 }
+  else if switch == "-mno-avx2" and level == 2 { 1 }
+  else if (switch == "-mavx" or switch == "-mfma") and level == 0 { 1 }
+  else { level }
+}
+
 // Whether there is FMA after `switch`: it is there with AVX and all of SSE, or not.
 fn fma_after(fma: bool, switch: Text) -> bool {
   if switch == "-mfma" { true }
@@ -68,10 +127,10 @@ fn fma_after(fma: bool, switch: Text) -> bool {
 }
 
 // Whether a later switch is about the same instruction set as the one at `at`: then this one says nothing.
-fn said_again(switches: List[Text], at: i64) -> bool {
+fn said_again(switches: List[Text], at: i64, end: i64) -> bool {
   let s = switches[at];
   let name = if len(s) > 5 and loom::slice_text(s, 0, 5) == "-mno-" { loom::slice_text(s, 5, len(s)) } else { loom::slice_text(s, 2, len(s)) };
-  for i in (at + 1)..len(switches) {
+  for i in (at + 1)..end {
     if switches[i] == "-m{name}" or switches[i] == "-mno-{name}" { return true; }
   }
   false
@@ -87,11 +146,12 @@ fn said_of(switches: List[Text], name: Text) -> i64 {
 }
 
 // Whether code uses LZCNT, TZCNT, POPCNT and SSE4.1's rounding where nothing said whether
-// it may: without -march, or with -march=native, and with no switch about that one. Clang
+// it may: without -march and with no switch about that one. Clang
 // does not. No macro says that it is so.
 fn used_unsaid() -> bool { true }
 
 record X64Allowed {
+  avx: i64,
   sse: i64,                           // for the macros of SSE, 0 where nothing asks for more than SSE2
   popcnt: bool, lzcnt: bool,          // for theirs
   lacks_lzcnt: bool, lacks_tzcnt: bool, lacks_popcnt: bool, lacks_rounding: bool,
@@ -138,9 +198,10 @@ fn x64_said(before: Text, more: Text) -> Text {
 // pragmas before it say, parted by commas: "no-fma", "arch=haswell". They come after the
 // command line's. As GCC has it, a processor is all of what is said: nothing before it counts,
 // the command line's switches neither. One not known here gets the least that any x86-64 has.
-fn x64_function(cpu: Text, switches: List[Text], said: Text) -> X64Allowed {
+fn x64_function(cpu: Option[X64Machine], switches: List[Text], said: Text) -> X64Allowed {
   var named = cpu;
   var all = List[Text]();
+  var inherited = len(switches);
   for s in switches { all.push(s); }
   var start = 0;
   for i in 0..(len(said) + 1) {
@@ -152,35 +213,41 @@ fn x64_function(cpu: Text, switches: List[Text], said: Text) -> X64Allowed {
     let word = loom::slice_text(said, from, to);
     start = i + 1;
     if len(word) > 5 and loom::slice_text(word, 0, 5) == "arch=" {
-      named = loom::slice_text(word, 5, len(word));
-      if named != "native" and x64_cpu(named) == None { named = "x86-64"; }
+      named = x64_cpu(loom::slice_text(word, 5, len(word)));
+      if named == None { named = x64_cpu("x86-64"); }
       all = List[Text]();
+      inherited = 0;
     } else if word != "" {
       all.push("-m{word}"); // (tune= and fpmath= name no instruction set, and are passed over)
     }
   }
-  x64_allowed(named, all)
+  x64_options(named, all, inherited)
 }
 
-// `cpu` is what -march says, or "" for a 32-bit program, where it chooses nothing.
-fn x64_allowed(cpu: Text, switches: List[Text]) -> X64Allowed {
-  let named = if cpu == "" or cpu == "native" { None } else { x64_cpu(cpu) };
+// Resolve -march once per translation unit, even when functions have their own switches.
+fn x64_allowed(named: Option[X64Machine], switches: List[Text]) -> X64Allowed {
+  x64_options(named, switches, len(switches))
+}
+
+// Keep the last mention of a feature within each group. A function's
+// "no-avx2" removes AVX2 from the resolved command line machine. It still
+// has AVX if the command line requested -mavx2.
+fn x64_options(named: Option[X64Machine], switches: List[Text], inherited: i64) -> X64Allowed {
   let known = match named { Some(m) => true, None => false };
-  let base = match named { Some(m) => m, None => X64Machine { sse: 0, popcnt: false, lzcnt: false, bmi: false, fma: false } };
+  let base = match named { Some(m) => m, None => X64Machine { avx: 0, sse: 0, popcnt: false, lzcnt: false, bmi: false, fma: false } };
   var sse = base.sse;
+  var avx = base.avx;
+  var fma = base.fma;
   var refused = false;
   for i in 0..len(switches) {
-    if said_again(switches, i) { continue; }
+    if said_again(switches, i, if i < inherited { inherited } else { len(switches) }) { continue; }
     let s = switches[i];
     sse = sse_after(sse, s);
+    avx = avx_after(avx, s);
+    fma = fma_after(fma, s);
     let most = sse_at_most(s);
     if most >= 0 and most < 5 { refused = true; }
     if sse >= 5 { refused = false; }
-  }
-  var fma = base.fma;
-  for i in 0..len(switches) {
-    if said_again(switches, i) { continue; }
-    fma = fma_after(fma, switches[i]);
   }
   let abm = said_of(switches, "abm");
   let popcnt_said = if said_of(switches, "popcnt") >= 0 { said_of(switches, "popcnt") } else if sse >= 6 { 1 } else { abm };
@@ -188,7 +255,7 @@ fn x64_allowed(cpu: Text, switches: List[Text]) -> X64Allowed {
   let bmi_said = said_of(switches, "bmi");
   let otherwise = not known and used_unsaid();
   X64Allowed {
-    sse: sse,
+    avx: avx, sse: sse,
     popcnt: popcnt_said == 1 or (popcnt_said < 0 and base.popcnt),
     lzcnt: lzcnt_said == 1 or (lzcnt_said < 0 and base.lzcnt),
     lacks_popcnt: popcnt_said == 0 or (popcnt_said < 0 and not base.popcnt and not otherwise),
