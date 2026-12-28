@@ -263,6 +263,45 @@ int main(void) {
 """
 
 
+def broadcast_test():
+    source = ""
+    driver = "int main(void) {\n"
+    for bits, t in [(8, "unsigned char"), (16, "unsigned short"), (32, "unsigned"), (64, "unsigned long")]:
+        decl = f"void fill{bits}({t} *restrict d, const {t} *restrict a, unsigned long n, {t} k)"
+        source += decl + " { for (unsigned long i = 0; i < n; ++i) d[i] = a[i] ^ k; }\n"
+        driver += f"""
+    {{
+        {decl};
+        {t} a[521], d[521], k = ({t})0xf18c9aabbc1278e3UL;
+        for (int i = 0; i < 521; ++i) a[i] = 83 * i + 19;
+        for (int n = 0; n < 520; ++n) {{
+            d[n] = 42;
+            fill{bits}(d, a, n, k);
+            if (d[n] != 42) return 1;
+            for (int i = 0; i < n; ++i)
+                if (d[i] != (a[i] ^ k)) return {bits};
+        }}
+    }}
+"""
+    # Here the multiplicand is wider than a byte. Repeating its low
+    # byte would lose carries from the other bits.
+    source += """
+void scaled(unsigned long *restrict d, unsigned long n, unsigned long k) {
+    for (unsigned long i = 0; i < n; ++i) d[i] = k * 0x0101010101010101UL;
+}
+"""
+    driver += """
+    void scaled(unsigned long *, unsigned long, unsigned long);
+    unsigned long d[257], k = 0x47abUL;
+    scaled(d, 257, k);
+    for (int i = 0; i < 257; ++i)
+        if (d[i] != k * 0x0101010101010101UL) return 2;
+    return 0;
+}
+"""
+    return source, driver
+
+
 def x64_tests(run, clang):
     macros = run(clang, "-march=native", "-dM", "-E", "-x", "c", "/dev/null")
     native = 2 if "__AVX2__" in macros else int("__AVX__" in macros)
@@ -322,6 +361,8 @@ def x64_tests(run, clang):
         if flags.startswith("-march=znver4"):
             execute = execute and supported.issuperset(features)
         yield source.replace("TARGET", attr), driver, flags.split(), ("gfni", reg), execute
+    yield *broadcast_test(), ["-march=haswell"], ("broadcast", "ymm", "bwd"), native >= 2
+    yield *broadcast_test(), ["-march=x86-64-v4"], ("broadcast", "zmm", "bwdq"), native >= 3
     # With 19 streams AVX2 spills, while AVX-512 can use its upper bank.
     # Exceed even 32 registers to test full-width spill slots there.
     yield *pressure_test(19), ["-march=haswell"], ("spill", "ymm"), native >= 2
@@ -369,6 +410,11 @@ def check(compiler, clang, env):
                 if want[0] == "gfni":
                     regs = re.findall(r"gf2p8affineqb[^\n]*?%([xyz]mm)", code)
                     got = ("gfni", max(regs, default=""))
+                elif want[0] == "broadcast":
+                    _, reg, lanes = want
+                    src = r"%xmm\d+" if reg == "ymm" else r"%[er]\w+"
+                    found = "".join(c for c in lanes if re.search(rf"vpbroadcast{c}\s+{src},\s*%{reg}", code))
+                    got = ("broadcast", reg, found)
                 elif want[0] == "upper":
                     upper = re.search(r"%zmm(?:1[6-9]|2[0-9]|3[01])\b", code)
                     got = ("upper", "zmm" if upper else "")
