@@ -554,6 +554,14 @@ def check(compiler, clang, env):
                 run(compiler, "-O3", flag, "-c", guard, "-o", "lanes.o")
                 prefix = "v" if flag == "-mavx2" else ""
                 if flag == "-mavx2":
+                    for kind, op, scale in (("W", "d", 4), ("D", "q", 8)):
+                        addr = rf"0x20\(%\w+,%\w+,{scale}\)"
+                        code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble=range_{kind}", "lanes.o")
+                        if not (re.search(rf"\bvpcmpgt{op}\b", code) and re.search(rf"\bvpmaskmov{op}\s+{addr}", code)):
+                            raise ValueError(f"expected signed interval and indexed AVX2 read in range_{kind}\n{code}")
+                        code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble=copy_{kind}", "lanes.o")
+                        if not re.search(rf"\bvpmaskmov{op}\s+%ymm\d+,%ymm\d+,{addr}", code):
+                            raise ValueError(f"expected indexed AVX2 write in copy_{kind}\n{code}")
                     # Only the selected address may be read. Partial masks
                     # use a safe address per lane, even at a page boundary.
                     for kernel, op in (("range_B", "vpinsrb"), ("merge_H", "vpinsrw")):
