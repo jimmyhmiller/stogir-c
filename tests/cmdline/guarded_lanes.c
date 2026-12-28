@@ -20,6 +20,10 @@ void fill_##T(T *restrict d, const T *a, N n, T value) { \
 void copy_##T(T *restrict d, const T *a, const T *b, N n) { \
     for (N i = 0; i < n; ++i) if (a[i] < 81) d[i] = b[i]; \
 } \
+N filter_##T(T *d, const T *a, const T *b, N n, N cursor) { \
+    for (N i = 0; i < n; ++i) if (b[i] < a[i]) d[cursor++] = a[i]; \
+    return cursor; \
+} \
 void skip_##T(T *restrict d, const T *a, const T *b, N n) { \
     for (N i = 1; i < n; ++i) if (a[i] < 81) d[i] = d[i-1] + b[i]; \
 } \
@@ -47,6 +51,7 @@ void range_##T(T *, const T *, const T *, N); \
 void merge_##T(T *, const T *, const T *, N); \
 void fill_##T(T *, const T *, N, T); \
 void copy_##T(T *, const T *, const T *, N); \
+N filter_##T(T *, const T *, const T *, N, N); \
 void skip_##T(T *, const T *, const T *, N); \
 void alternating_##T(T *, const T *, const T *, N); \
 N last_##T(const T *, N, T); \
@@ -82,6 +87,22 @@ static int test_##T(T *end, T *dest, N n, N valid, unsigned mask) { \
         T want = !(i & 1) && a[i/2] < out[i/2] ? out[i/2] : 13; \
         if (d[i] != want) return 7; \
     } \
+    /* A filter may receive a destination exactly as long as the \
+       selected output, including zero. Check the untouched prefix \
+       and both orders of a transition between short and full groups. */ \
+    N start = 3, count = start; \
+    b = end - n; \
+    for (N i = 0; i < n; ++i) { \
+        a[i] = (T)(1 + (37*i + i/29) % 253); \
+        b[i] = mask & (1u << (i & 15)) ? 0 : a[i]; \
+        if (b[i] < a[i]) out[count++ - start] = a[i]; \
+    } \
+    d = dest - count; \
+    for (N i = 0; i < count; ++i) d[i] = 255; \
+    if (filter_##T(d, a, b, n, start) != count) return 8; \
+    for (N i = 0; i < count; ++i) if (d[i] != (i < start ? 255 : out[i-start])) return 9; \
+    if (filter_##T(a, a, b, n, 0) != count - start) return 10; \
+    for (N i = 0; i < count - start; ++i) if (a[i] != out[i]) return 11; \
     return 0; \
 }
 #endif

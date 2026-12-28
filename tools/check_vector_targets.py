@@ -574,6 +574,20 @@ def check(compiler, clang, env):
                     run(clang, "guard-driver.o", "strict.o", "-o", "strict", "-lm")
                     run("./strict", "strict")
 
+            # AVX2 and BMI2 can be enabled independently. Only the
+            # packed path uses PEXT, and it also needs POPCNT.
+            for extra in ((), ("-mno-bmi2",), ("-mno-popcnt",), ("-mno-avx2",)):
+                run(compiler, "-O3", "-mavx2", "-mbmi2", "-mpopcnt", *extra, "-c", guard, "-o", "pack.o")
+                for kind in ("B", "H", "W", "D"):
+                    code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble=filter_{kind}", "pack.o")
+                    if bool(re.search(r"\bpextq?\s+", code)) == bool(extra):
+                        raise ValueError(f"unexpected filter for {extra} in filter_{kind}\n{code}")
+                    if not extra and kind in ("W", "D") and "vpmaskmov" not in code:
+                        raise ValueError(f"expected exact AVX2 filter stores in filter_{kind}\n{code}")
+                if all(f"__{k}__" in macros for k in ("AVX2", "BMI2", "POPCNT")):
+                    run(clang, "guard-driver.o", "pack.o", "-o", "pack", "-lm")
+                    run("./pack")
+
             check_compare_stores(run, compiler, td)
             products = Path(guard).parents[1] / "208_widening_products.c"
             run(compiler, "-O3", "-march=haswell", "-c", str(products), "-o", "products.o")
