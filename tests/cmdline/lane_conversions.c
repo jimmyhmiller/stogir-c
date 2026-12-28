@@ -9,6 +9,15 @@ typedef unsigned long long U;
 typedef long long S;
 
 #define CASTS(F) \
+    F(byte_wide, B, U, i, x) \
+    F(sbyte_wide, signed char, S, i, x) \
+    F(signed_top, S, I, (S)wide(i), (S)((U)x + 0x80000000ull) >> 32) \
+    F(signed_bits, S, I, (S)wide(i), x >> 31) \
+    F(signed_more, S, I, (S)wide(i), x >> 33) \
+    F(sat_word, U, W, wide(i), x > 0xffffffffu ? 0xffffffffu : x) \
+    F(sat_int, S, I, (S)wide(i), x > 2147483647 ? 2147483647 : x < -2147483648ll ? -2147483648ll : x) \
+    F(sat_byte, W, B, word(i), x > 255 ? 255 : x) \
+    F(sat_half, W, H, word(i), x > 65535 ? 65535 : x) \
     F(word_float, W, float, word(i), x) \
     F(word_double, W, double, word(i), x) \
     F(wide_double, U, double, wide(i), x) \

@@ -369,7 +369,10 @@ def check_lane_conversions(run, compiler, clang, arm):
                 run(clang, "cast-driver.o", "casts.o", "-lm", "-o", "casts")
                 run("./casts", "all-rounding-modes")
             if target == "-mavx2" and not mode:
-                for kernel, op in (("word_float", "vcvtdq2ps"), ("wide_double", "vaddpd"),
+                for kernel, op in (("byte_wide", "vpmovzxbq"), ("sbyte_wide", "vpmovsxbq"),
+                                   ("signed_top", "vshufps"), ("sat_byte", "vpackuswb"),
+                                   ("sat_half", "vpackusdw"), ("sat_word", "vpcmpeqd"),
+                                   ("word_float", "vcvtdq2ps"), ("wide_double", "vaddpd"),
                                    ("wide_float", "vcvtpd2ps"), ("float_word", "vcvttps2dq"),
                                    ("double_unsigned64", "vpsrlvq"), ("double_word", "vcvttpd2dq")):
                     code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={kernel}", "casts.o")
