@@ -3230,6 +3230,33 @@ def test_immediates():
     return True, "PASS floating-point and sparse integer constants"
 
 
+def test_power_errno():
+    """Exceptional inputs use libm. Without observable errno the fast paths stand alone."""
+    src = os.path.join(TESTS_DIR, "fp", "power_errno.c")
+    with tempfile.TemporaryDirectory() as td:
+        exe = os.path.join(td, "power")
+        for level in ("-O0", "-O1", "-O2", "-O3", "-Os", "-Oz"):
+            cmd = [STOGIR_CC, level, "-fmath-errno", src, "-lm", "-o", exe]
+            r = run_cmd(cmd)
+            if r.returncode:
+                return False, f"FAIL math errno {level}\n{r.stderr}"
+            r = run_cmd([exe])
+            if r.returncode:
+                return False, f"FAIL math errno {level} exit {r.returncode}\n{r.stderr}"
+        symbols = {"sqrt", "sqrtf", "pow", "powf"}
+        for flags, expected in [(["-fmath-errno"], symbols), (["-fno-math-errno"], set()),
+                                (["-fno-math-errno", "-fno-builtin"], symbols)]:
+            obj = exe + ".o"
+            r = run_cmd([STOGIR_CC, "-O2", *flags, "-DOPERATIONS_ONLY", "-c", src, "-o", obj])
+            if r.returncode:
+                return False, f"FAIL simple powers {flags}\n{r.stderr}"
+            r = run_cmd(["nm", "-u", obj])
+            found = {line.split()[-1].lstrip("_") for line in r.stdout.splitlines() if line.strip()}
+            if r.returncode or found & symbols != expected:
+                return False, f"FAIL simple powers {flags} expected {expected}, got {found}"
+    return True, "PASS square roots and powers, signed zeros, exceptional inputs and errno"
+
+
 def test_sincos():
     """Check the target's combined libm ABI, both output orders and opt-outs."""
     src = os.path.join(TESTS_DIR, "fp", "sincos.c")
@@ -3527,7 +3554,7 @@ def main():
             test_sse, test_object_limits, test_zero_storage, test_flexible_sizes, test_unsigned_streams,
             test_unsigned_division, test_integer_widths, test_member_access, test_narrow_arithmetic, test_rotates, test_membership,
             test_x64_switches, test_vector_targets, test_x86_kernel_flags, test_kernel_masks, test_kernel_index, test_kernel_branches,
-            test_trace_pc, test_fortify, test_stdin_deps, test_make_deps, test_debug_info, test_fenv, test_last_calls, test_sincos, test_fp_contract, test_function_targets, test_immediates, test_o3_controls,
+            test_trace_pc, test_fortify, test_stdin_deps, test_make_deps, test_debug_info, test_fenv, test_last_calls, test_power_errno, test_sincos, test_fp_contract, test_function_targets, test_immediates, test_o3_controls,
             test_table_crc, test_common, test_external_names, test_constexpr, test_errors,
         ):
             report(done(extra.__name__, extra))

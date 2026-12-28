@@ -6881,6 +6881,81 @@ fn half_math(lo: Lowerer, stem: Text, args: List[Expr], ty: CType) -> i64 {
   if is_half(ty) { truncate_half(lo, result, TyDouble, false) } else { extend_int_val(lo, result, ty) }
 }
 
+// On systems with math errno, keep a call for domain, pole and range
+// errors. Branch before the arithmetic, since the library itself decides
+// which exception to raise in those cases. Evaluate the base only once.
+fn simple_power(lo: Lowerer, callee: Expr, arg: Expr, elem: CType, root: bool, power: f64) -> Option[i64] {
+  let u = lo.u;
+  let t = cir_ty_of(elem);
+  let half = power == 0.5;
+  let name = match callee {
+    EVar(n, _, true, true, false, TyFunc(ret, ps, false, false, false), _) => {
+      if len(ps) != (if root { 1 } else { 2 }) or not library_symbol(lo, n) { return None; }
+      for param in ps { if not types_compat(lo.env, unqual(param.ty), elem) { return None; } }
+      n
+    }
+    _ => return None
+  };
+  if power == 1.0 { return Some(lower_expr(lo, arg)); }
+  let nonnegative = half and match arg {
+    EFloat(v, _, _, _) => v >= 0.0
+    ECast(x, _, _) => is_integer(expr_ty(x)) and is_unsigned_int(unqual(expr_ty(x)))
+    _ => false
+  };
+  let guard = lo.env.math_errno and not nonnegative;
+  if (lo.env.math_errno and lo.env.strict_fp) or (guard and (lo.env.optimize_size or lo.opt < 2)) { return None; }
+  let x = lower_expr(lo, arg);
+  let result = if guard { be::new_var(u, t) } else { -1 };
+  let done = if guard { be::new_block(u) } else { -1 };
+  if guard {
+    let fast = be::new_block(u);
+    let slow = be::new_block(u);
+    let safe = if half {
+      fp_compare(lo, t, x, if t == T_F32 { be::f32const(u, 0.0) } else { be::f64const(u, 0.0) }, F_OGE)
+    } else {
+      // For both the square and the reciprocal use an interval strictly
+      // inside the normal range of the result. Unsigned subtraction also
+      // excludes zero and subnormals. Ignore the sign of the input.
+      let narrow = t == T_F32;
+      let bits = be::op1(u, OP_BITCAST, T_I64, x, 0, 0);
+      let above = be::op2(u, OP_LSHR, T_I64, bits, be::iconst(u, if narrow { 23 } else { 52 }), 0, 0);
+      let exponent = be::op2(u, OP_AND, T_I64, above, be::iconst(u, if narrow { 255 } else { 2047 }), 0, 0);
+      // Unbiased exponents [-63,62] for float, [-511,510] for double.
+      let offset = be::op2(u, OP_SUB, T_I64, exponent, be::iconst(u, if narrow { 64 } else { 512 }), 0, 0);
+      be::op2(u, OP_ICMP, T_I64, offset, be::iconst(u, if narrow { 126 } else { 1022 }), P_ULT, 0)
+    };
+    branch_said(lo, 1, safe, fast, slow);
+    be::set_block(u, slow);
+    let sym = be::sym_intern(u, name, -1);
+    let called = if root { be::call(u, sym, -1, [x], [0], [t], false) }
+                 else { be::call(u, sym, -1, [x, lower_expr(lo, EFloat(power, "", elem, 0))], [0, 0], [t], false) };
+    be::def_var(u, result, called);
+    be::br(u, done);
+    be::set_block(u, fast);
+  }
+  let value = if half {
+    let r = fp_convert(lo, OP_FSQRT, t, t, x, 0);
+    if root { r }
+    else {
+      // pow(-0, 0.5) is positive zero. For -infinity it gives
+      // +infinity, handled by libm when the guard is present.
+      let magnitude = be::op1(u, OP_FABS, t, r, 0, 0);
+      if guard or nonnegative { magnitude }
+      else {
+        let inf = lower_expr(lo, EFloat(1.0 / 0.0, "", elem, 0));
+        let neg = be::op1(u, OP_FNEG, t, inf, 0, 0);
+        be::op3(u, OP_SELECT, t, fp_compare(lo, t, x, neg, F_OEQ), inf, magnitude, 0, 0)
+      }
+    }
+  } else if power == 2.0 { fp_math(lo, OP_FMUL, t, x, x) }
+  else { fp_math(lo, OP_FDIV, t, lower_expr(lo, EFloat(1.0, "", elem, 0)), x) };
+  if not guard { return Some(value); }
+  be::def_var(u, result, value);
+  be::br(u, done);
+  be::set_block(u, done);
+  Some(be::use_var(u, result))
+}
+
 // A call of the C library for what is an instruction or two. The name alone
 // establishes neither the arguments nor the result, so all are looked at.
 fn library_operation(lo: Lowerer, callee: Expr, args: List[Expr], ret: CType) -> Option[i64] {
@@ -6941,25 +7016,11 @@ fn library_operation(lo: Lowerer, callee: Expr, args: List[Expr], ret: CType) ->
         return Some(observe(lo, t, be::op3(u, OP_FMA, t, observe(lo, t, x), y, z, 0, 0)));
       }
       if lo.env.strict_fp { return None; }
-      if stem == "pow" {
+      if stem == "pow" and len(args) == 2 {
         let v = kconst::eval_const(lo.env, substitute_args(lo, args[1]));
         if v.ok and v.is_float {
-          if v.fv == 1.0 { return Some(lower_expr(lo, args[0])); }
-          if v.fv == 2.0 {
-            let x = lower_expr(lo, args[0]);
-            return Some(fp_math(lo, OP_FMUL, t, x, x));
-          }
-          if v.fv == 0.5 {
-            // The root of less than no zero is none, and of what is less than all numbers is not one.
-            let x = lower_expr(lo, args[0]);
-            let root = be::op1(lo.u, OP_FABS, t, fp_convert(lo, OP_FSQRT, t, t, x, 0), 0, 0);
-            let endless = lower_expr(lo, EFloat(1.0 / 0.0, "", elem, 0));
-            let least = be::op1(lo.u, OP_FNEG, t, endless, 0, 0);
-            return Some(be::op3(lo.u, OP_SELECT, t, fp_compare(lo, t, x, least, F_OEQ), endless, root, 0, 0));
-          }
-          if v.fv + 1.0 == 0.0 {
-            let x = lower_expr(lo, args[0]);
-            return Some(fp_math(lo, OP_FDIV, t, lower_expr(lo, EFloat(1.0, "", elem, 0)), x));
+          if v.fv == 1.0 or v.fv == 2.0 or v.fv == 0.5 or v.fv + 1.0 == 0.0 {
+            return simple_power(lo, callee, args[0], elem, false, v.fv);
           }
         }
       }
@@ -7256,9 +7317,9 @@ fn lower_call_scalar(lo: Lowerer, e: Expr, pass_through: bool) -> i64 {
             let ty = if narrow { TyFloat } else { TyDouble };
             if types_compat(lo.env, ret_ty, ty) and types_compat(lo.env, expr_ty(args[0]), ty) {
               let ft = if narrow { T_F32 } else { T_F64 };
-              let v = lower_expr(lo, args[0]);
-              if name == "sqrt" or name == "sqrtf" { return fp_convert(lo, OP_FSQRT, ft, ft, v, 0); }
-              return be::op1(lo.u, OP_FABS, ft, v, 0, 0);
+              if name == "sqrt" or name == "sqrtf" {
+                if let Some(v) = simple_power(lo, callee, args[0], ty, true, 0.5) { return v; }
+              } else { return be::op1(lo.u, OP_FABS, ft, lower_expr(lo, args[0]), 0, 0); }
             }
           }
           _ => {}
