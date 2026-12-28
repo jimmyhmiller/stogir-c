@@ -187,6 +187,43 @@ def arm_tests(run):
         yield DOTS, DOT_DRIVER, [option, f"-DDOT={int(d)}", f"-DI8MM={int(m)}"], (d, m), (not d or dot) and (not m or mixed)
 
 
+def xmm_pressure(count):
+    # These offsets leave gaps between loads so none can be joined
+    # into a wider register. Two sums keep the inputs alive together.
+    loads = "\n".join(f"    v4 x{j} = a[7*{j} + k] + {j}u;" for j in range(count))
+    total = " + ".join(f"x{j}" for j in range(count))
+    pairs = " + ".join(f"x{j} * x{(j + 1) % count}" for j in range(count))
+    common = "typedef unsigned v4 __attribute__((vector_size(16)));\n"
+    return common + f"""
+void dot(v4 *restrict d, const v4 *restrict a, unsigned long k) {{
+{loads}
+    d[0] = {total};
+    d[k + 1] = {pairs};
+}}
+""", common + f"#define STREAMS {count}\n" + """
+void dot(v4 *, const v4 *, unsigned long);
+int main(void) {
+    v4 a[7*STREAMS], d[8];
+    for (unsigned i = 0; i < 7*STREAMS; ++i)
+        for (unsigned l = 0; l < 4; ++l) a[i][l] = (4*i+l)*234567891u + 103;
+    for (unsigned k = 0; k < 7; ++k) {
+        dot(d, a, k);
+        for (unsigned l = 0; l < 4; ++l) {
+            unsigned sum = 0, pairs = 0;
+            for (unsigned j = 0; j < STREAMS; ++j) {
+                unsigned next = (j + 1) % STREAMS;
+                unsigned x = a[j*7 + k][l] + j;
+                sum += x;
+                pairs += x * (a[next*7 + k][l] + next);
+            }
+            if (sum != d[0][l] || pairs != d[k + 1][l]) return 1;
+        }
+    }
+    return 0;
+}
+"""
+
+
 def pressure_test(count):
     # A byte stream keeps the group at 16 elements. Each word vector
     # contributes twice, keeping the inputs live across the first sum.
@@ -564,6 +601,9 @@ def x64_tests(run, clang):
         yield source.replace("TARGET", attr), driver, flags.split(), ("gfni", reg), execute
     yield *broadcast_test(), ["-march=haswell"], ("broadcast", "ymm", "bwd"), native >= 2
     yield *broadcast_test(), ["-march=x86-64-v4"], ("broadcast", "zmm", "bwdq"), native >= 3
+    yield *xmm_pressure(19), ["-march=x86-64-v4", "-mno-avx512vl"], ("spill", "xmm"), native >= 2
+    yield *xmm_pressure(19), ["-march=x86-64-v4"], ("upper", "xmm"), native >= 3
+    yield *xmm_pressure(35), ["-march=x86-64-v4"], ("spill", "xmm"), native >= 3
     # With 19 streams AVX2 spills, while AVX-512 can use its upper bank.
     # Exceed even 32 registers to test full-width spill slots there.
     yield *pressure_test(19), ["-march=haswell"], ("spill", "ymm"), native >= 2
@@ -741,8 +781,9 @@ def check(compiler, clang, env):
                     found = "".join(c for c in lanes if re.search(rf"vpbroadcast{c}\s+{src},\s*%{reg}", code))
                     got = ("broadcast", reg, found)
                 elif want[0] == "upper":
-                    upper = re.search(r"%zmm(?:1[6-9]|2[0-9]|3[01])\b", code)
-                    got = ("upper", "zmm" if upper else "")
+                    reg = want[1]
+                    upper = re.search(rf"%{reg}(?:1[6-9]|2[0-9]|3[01])\b", code)
+                    got = ("upper", reg if upper else "")
                 elif want[0] == "spill":
                     reg = want[1]
                     written = re.search(rf"%{reg}\d+,.*\(%rsp\)", code)
