@@ -873,6 +873,34 @@ def test_own_memory():
     return True, "PASS a program's own memcpy, memmove, memset and bzero"
 
 
+def test_copy_loops():
+    """Check both the decision to introduce memcpy and every byte the loop visits."""
+    src = os.path.join(TESTS_DIR, "cmdline", "copy_loops.c")
+    apple_arm = sys.platform == "darwin" and platform.machine() == "arm64"
+    options = ("", "-DWRAP", "-DSPARSE", "-DFIXED", "-DALIAS", "-DVOLATILE",
+               "-DRENAME", "-DOVERRIDE", "-ffreestanding", "-fno-builtin-memcpy", "-fno-builtin")
+    with tempfile.TemporaryDirectory() as td:
+        exe = os.path.join(td, "copy")
+        obj = exe + ".o"
+        for level in ("-O2", "-O3"):
+            for flag in options:
+                cmd = [STOGIR_CC, level, *([flag] if flag else []), src]
+                cc = run_cmd([*cmd, "-c", "-o", obj])
+                if cc.returncode:
+                    return False, f"FAIL copy loop {level} {flag} {cc.stderr}"
+                nm = run_cmd(["nm", "-u", obj])
+                names = {line.split()[-1].lstrip("_") for line in nm.stdout.splitlines() if line.strip()}
+                if nm.returncode or ("memcpy" in names) != (apple_arm and not flag) or "special_copy" in names:
+                    return False, f"FAIL copy loop symbols {level} {flag} {names} {nm.stderr}"
+                cc = run_cmd([*cmd, "-DRUN", "-o", exe])
+                if cc.returncode:
+                    return False, f"FAIL copy loop link {level} {flag} {cc.stderr}"
+                r = run_cmd([exe])
+                if r.returncode:
+                    return False, f"FAIL copy loop {level} {flag} exit {r.returncode} {r.stderr}"
+    return True, "PASS whole-loop copies, address steps, aliasing and library permissions"
+
+
 def test_record_registers():
     """Records of misaligned fields and of vectors go between our objects and those of the system's compiler."""
     src = os.path.join(TESTS_DIR, "cmdline", "misaligned_fields.c")
@@ -3435,7 +3463,7 @@ def main():
         for extra in (
             test_abi_crosslink, test_array_abi, test_half_abi, test_vector_abi, test_members_abi, test_multi_tu, test_cmdline_macros, test_arch, test_dialects,
             test_target_aliases,
-            test_conditional_directives, test_preprocessor_diagnostics, test_builtin_flags, test_own_memory, test_record_registers,
+            test_conditional_directives, test_preprocessor_diagnostics, test_builtin_flags, test_own_memory, test_copy_loops, test_record_registers,
             test_macro_dumps, test_header_macros, test_physical_lines,
             test_large_macros, test_translation_limits,
             test_source_locations, test_asm_preprocessor, test_assembly, test_arm_bit_branches, test_inline_assembly, test_temporary_files,

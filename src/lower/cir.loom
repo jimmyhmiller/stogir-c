@@ -89,6 +89,7 @@ record Lowerer {
   tu: TransUnit,
   opt: i64,
   fn_defs: Map[Text, FuncDef],
+  copy_loops: bool,                // a disjoint counted copy may call memcpy
   memory_routines: Map[Text, bool],  // see analysis::memory_routines
   asks_exceptions: bool,             // see analysis::asks_exceptions
   static_data: Map[Text, GlobalVar],
@@ -294,6 +295,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
     tu: tu,
     opt: opt,
     fn_defs: fn_defs,
+    copy_loops: false,
     memory_routines: memory_routines(tu, fn_defs),
     asks_exceptions: asks_exceptions(tu),
     static_data: static_data,
@@ -355,6 +357,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
     team: None,
   };
 
+  lo.copy_loops = library_symbol(lo, "memcpy");
   // Pre-intern only defined globals and live defined functions (externs intern lazily on actual use)
   for g in tu.globals {
     if g.is_extern and not g.has_init { continue; }
@@ -1625,6 +1628,7 @@ fn build_func(lo: Lowerer, f: FuncDef) -> i64 {
   if lo.env.debug_level != 0 { be::set_location(u, dwarf::line(f.body)); }
   if f.returns_twice { be::func_mark_returns_twice(u); }
   if not fills_with_memset(lo) { be::func_no_routines(u); }
+  if lo.copy_loops { be::func_copy_loops(u); }
   if lo.memory_routines.has?(f.name) { be::func_memory_routine(u); }
   if lo.env.unfused.has?(f.name) { be::func_no_contract(u); }
   let machine = x64_of(lo.env, f.name);
