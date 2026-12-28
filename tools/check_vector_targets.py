@@ -402,6 +402,12 @@ def check_avx2_arithmetic(run, compiler, directory):
         ("add_sat", "unsigned", "unsigned x = a[i]+b[i]; d[i] = x < a[i] ? ~0u : x;", ("vpminud", "vpaddd")),
         ("sub_sat", "unsigned", "d[i] = a[i] > b[i] ? a[i]-b[i] : 0;", ("vpmaxud", "vpsubd")),
         ("mul64", "unsigned long", "d[i] = a[i]*b[i];", ("vpmuludq", "vpaddq")),
+        ("ctz16", "unsigned short", "d[i] = __builtin_ctz(a[i] | (1u << 15));",
+         ("vpmulhrsw", "vpshufb", "vpmaddubsw", "vpsubw")),
+        ("ctz32", "unsigned", "d[i] = __builtin_ctz(a[i] | (1u << 31));",
+         ("vpmulhrsw", "vpshufb", "vpmaddubsw", "vpmaddwd", "vpsubd")),
+        ("ctz64", "unsigned long", "d[i] = __builtin_ctzll(a[i] | (1ull << 63));",
+         ("vpmulhrsw", "vpshufb", "vpsadbw")),
         ("parity", "unsigned long", "d[i] = __builtin_popcountl(a[i]) & 1;", ("vpshufb", "vpsadbw")),
         ("roll", "unsigned short", "d[i] = ((unsigned)a[i] << (k & 15)) | (a[i] >> (-k & 15));", ("vpsllw", "vpsrlw")),
     )
