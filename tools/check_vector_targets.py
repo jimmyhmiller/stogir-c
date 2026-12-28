@@ -398,6 +398,23 @@ def check(compiler, clang, env):
                 if got != expected:
                     raise ValueError(f"{triple} {options} expected {expected} for {features}, got {got}")
 
+        # Exhaust the 16-lane predicates, then place disabled accesses on a
+        # guard page. Include ordinary reads surrounding multiple masked ones.
+        guard = str(Path(__file__).resolve().parents[1] / "tests/cmdline/guarded_lanes.c")
+        machine = "-mcpu=native" if arm else "-march=native"
+        run(clang, "-O0", "-DDRIVER", "-c", guard, "-o", "guard-driver.o")
+        for level in ("-O2", "-O3"):
+            run(compiler, level, machine, "-c", guard, "-o", "guard.o")
+            run(clang, "guard-driver.o", "guard.o", "-o", "guard")
+            run("./guard")
+        if not arm:
+            run(compiler, "-O3", "-march=x86-64-v4", "-c", guard, "-o", "wide.o")
+            code = run("objdump", "-d", "--no-show-raw-insn", "--disassemble=range_B", "wide.o")
+            reads = re.findall(r"vpaddb\s+[^,]*\(%\w+,%\w+[^)]*\),.*%zmm", code)
+            masked = re.search(r"vmovdqu8\s+0x[1-9a-f]\w*\(.*%zmm.*\{%k\d+\}", code)
+            if len(reads) < 2 or not masked:
+                raise ValueError(f"expected indexed range operands and displaced masked reads\n{code}")
+
         tests = arm_tests(run) if arm else x64_tests(run, clang)
         for source, driver, flags, want, execute in tests:
             Path(td, "kernels.c").write_text(source)
