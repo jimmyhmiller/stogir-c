@@ -151,8 +151,42 @@ ALL_GAPS(H)
 ALL_GAPS(W)
 ALL_GAPS(D)
 
+// The last record has only one readable input. Its other fields can
+// contain anything, including a float whose addition would overflow.
+#ifndef DRIVER
+#define UPDATE(T) \
+void update_##T(T *restrict d, const T *restrict a, N n) { \
+    for (N i = 0; i < n; ++i) d[3*i+2] = d[3*i] + a[3*i]; \
+}
+#else
+#include <float.h>
+#include <fenv.h>
+#define UPDATE(T) \
+void update_##T(T *, const T *, N); \
+static int update_test_##T(T *input, T *output, N n, T gap, int strict) { \
+    N len = n ? 3*n - 2 : 0; \
+    T *a = input - len, *d = output - 3*n; \
+    for (N i = 0; i < len; ++i) a[i] = i % 3 ? gap : (T)(i + 17); \
+    for (N i = 0; i < 3*n; ++i) d[i] = i % 3 ? gap : (T)(11*i); \
+    if (strict) feclearexcept(FE_ALL_EXCEPT); \
+    update_##T(d, a, n); \
+    if (strict && fetestexcept(FE_INVALID | FE_OVERFLOW)) return 1; \
+    for (N i = 0; i < 3*n; i += 3) { \
+        T original = (T)(11*i); \
+        if (d[i] != original || d[i+1] != gap || d[i+2] != (T)(original + a[i])) return 1; \
+    } \
+    return 0; \
+}
+#endif
+UPDATE(B)
+UPDATE(H)
+UPDATE(W)
+UPDATE(D)
+UPDATE(float)
+UPDATE(double)
+
 #ifdef DRIVER
-int main(void) {
+int main(int argc, char **argv) {
     long page = sysconf(_SC_PAGESIZE);
     if (page < 4096) return 10;
     // Two readable pages for inputs and three for the strided output,
@@ -184,6 +218,18 @@ int main(void) {
         GAP_CHECK(H);
         GAP_CHECK(W);
         GAP_CHECK(D);
+#define UPDATE_CHECK(T, gap) do { \
+            if (update_test_##T((T *)(p + 2 * page), (T *)(p + 6 * page), n, gap, argc > 1)) { \
+                fprintf(stderr, "update_%s n=%lu\n", #T, n); \
+                return 14; \
+            } \
+        } while (0)
+        UPDATE_CHECK(B, 251);
+        UPDATE_CHECK(H, 65523);
+        UPDATE_CHECK(W, 4294967251U);
+        UPDATE_CHECK(D, ~37UL);
+        UPDATE_CHECK(float, FLT_MAX);
+        UPDATE_CHECK(double, DBL_MAX);
     }
     // Every 16-lane predicate, then short tails and inaccessible suffixes
     // on both sides of each supported vector and unrolled group length.

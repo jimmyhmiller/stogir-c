@@ -498,7 +498,7 @@ def check(compiler, clang, env):
         run(clang, "-O0", "-DDRIVER", "-c", guard, "-o", "guard-driver.o")
         for level in ("-O2", "-O3"):
             run(compiler, level, machine, "-c", guard, "-o", "guard.o")
-            run(clang, "guard-driver.o", "guard.o", "-o", "guard")
+            run(clang, "guard-driver.o", "guard.o", "-o", "guard", "-lm")
             run("./guard")
         if not arm:
             run(compiler, "-O3", "-march=x86-64-v4", "-c", guard, "-o", "wide.o")
@@ -523,6 +523,27 @@ def check(compiler, clang, env):
                     code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={kernel}", "vbmi.o")
                     if not re.search(rf"vmovdqu{size}\s+%[zy]mm\d+,.*\{{%k\d+\}}", code):
                         raise ValueError(f"expected predicated strided writes in {kernel}\n{code}")
+
+            # A sparse store must leave neighboring fields intact. For an
+            # aligned input stream, no deinterleave is needed on AVX2.
+            macros = run(clang, "-march=native", "-dM", "-E", "-x", "c", "/dev/null")
+            for flag, feature in (("-msse4.1", "__SSE4_1__"), ("-mavx2", "__AVX2__")):
+                run(compiler, "-O3", flag, "-c", guard, "-o", "lanes.o")
+                prefix = "v" if flag == "-mavx2" else ""
+                for kind, op in (("B", "b"), ("H", "w"), ("W", "d"), ("D", "q")):
+                    kernel = f"gaps_{kind}3"
+                    code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={kernel}", "lanes.o")
+                    if not re.search(rf"\b{prefix}pextr{op}\s+.*%xmm\d+,.*\(", code):
+                        raise ValueError(f"expected single-lane stores in {kernel}\n{code}")
+                code = run("objdump", "-d", "--no-show-raw-insn", "--disassemble=update_B", "lanes.o")
+                if "paddb" not in code or "pshufb" in code:
+                    raise ValueError(f"expected addition in record order for {flag}\n{code}")
+                if feature in macros:
+                    run(clang, "guard-driver.o", "lanes.o", "-o", "lanes", "-lm")
+                    run("./lanes")
+                    run(compiler, "-O3", flag, "-ftrapping-math", "-c", guard, "-o", "strict.o")
+                    run(clang, "guard-driver.o", "strict.o", "-o", "strict", "-lm")
+                    run("./strict", "strict")
 
             check_compare_stores(run, compiler, td)
             products = Path(guard).parents[1] / "208_widening_products.c"
