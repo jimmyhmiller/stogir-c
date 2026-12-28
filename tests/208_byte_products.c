@@ -1,0 +1,43 @@
+/* A short dot product fits a word. The sum of those words must be
+   widened before it wraps, even with several independent accumulators. */
+#include <stdio.h>
+
+typedef unsigned char U;
+typedef signed char S;
+typedef unsigned long long W;
+#define N ((1u << 23) + 131)
+static U a[N], b[N];
+
+#define DOT(A, B) \
+__attribute__((noinline)) W product_##A##B(const A *x, const B *y, W n, W sum) { \
+    for (W i = 0; i < n; ++i) sum += (W)x[i] * (W)y[i]; \
+    return sum; \
+}
+
+DOT(U, U)
+DOT(U, S)
+DOT(S, U)
+DOT(S, S)
+
+int main(void) {
+    W start = ~(W)53;
+    for (unsigned i = 0; i < N; ++i) {
+        a[i] = 255;
+        b[i] = 128;
+    }
+    if (product_UU(a, a, N, start) != start + (W)N * 255 * 255) return 1;
+    if (product_US(a, (S *)b, N, start) != start - (W)N * 255 * 128) return 2;
+    if (product_SU((S *)b, a, N, start) != start - (W)N * 255 * 128) return 3;
+    if (product_SS((S *)b, (S *)b, N, start) != start + (W)N * 128 * 128) return 4;
+    for (unsigned i = 0; i < 65536; ++i) {
+        a[i] = i >> 8;
+        b[i] = i;
+    }
+    for (unsigned n = 0; n <= 258; ++n) {
+        W m = n == 258 ? 65536 : n * 255;
+        printf("%llx %llx %llx %llx\n", product_UU(a, b, m, start),
+               product_US(a, (S *)b, m, start), product_SU((S *)a, b, m, start),
+               product_SS((S *)a, (S *)b, m, start));
+    }
+    return 0;
+}
