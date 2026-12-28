@@ -106,12 +106,12 @@ __stogir_neon_inline uint8x16_t vqtbx1q_u8(uint8x16_t base, uint8x16_t table,
 }
 
 #define __stogir_shift8(t, a, n, op) __extension__ ({ \
-    t __r; __asm__(op " %0.16b, %1.16b, #%2" : "=w"(__r) : "w"((t)(a)), "i"(n)); __r; })
+    t __r; __asm__(op " %0.16b, %1.16b, %2" : "=w"(__r) : "w"((t)(a)), "i"(n)); __r; })
 #define vshlq_n_u8(a, n) __stogir_shift8(uint8x16_t, a, n, "shl")
 #define vshrq_n_u8(a, n) __stogir_shift8(uint8x16_t, a, n, "ushr")
 #define vshrq_n_s8(a, n) __stogir_shift8(int8x16_t, a, n, "sshr")
 #define vextq_u64(a, b, n) __extension__ ({ \
-    uint64x2_t __r; __asm__("ext %0.16b, %1.16b, %2.16b, #%3" \
+    uint64x2_t __r; __asm__("ext %0.16b, %1.16b, %2.16b, %3" \
         : "=w"(__r) : "w"(a), "w"(b), "i"(8 * (n))); __r; })
 #define vgetq_lane_u64(a, n) ((uint64_t)(a)[n])
 #define vreinterpretq_u64_u8(a) ((uint64x2_t)(a))
@@ -142,6 +142,115 @@ __stogir_neon_inline uint64x2_t vreinterpretq_u64_p128(poly128_t a)
 {
     uint64x2_t r;
     __builtin_memcpy(&r, &a, sizeof r);
+    return r;
+}
+
+#define vreinterpretq_u8_s8(a) ((uint8x16_t)(a))
+#define vreinterpretq_s8_u8(a) ((int8x16_t)(a))
+#define vreinterpretq_u32_u8(a) ((uint32x4_t)(a))
+#define vreinterpretq_u8_u32(a) ((uint8x16_t)(a))
+#define vreinterpretq_p64_u8(a) ((poly64x2_t)(a))
+#define vreinterpretq_u8_p128(a) ((uint8x16_t)vreinterpretq_u64_p128(a))
+#define vgetq_lane_u32(a, n) ((uint32_t)(a)[n])
+#define vgetq_lane_p64(a, n) ((poly64_t)(a)[n])
+#define vsetq_lane_u32(x, a, n) __extension__ ({ \
+    uint32x4_t __r = (a); __r[n] = (x); __r; })
+#define vextq_u8(a, b, n) __extension__ ({ \
+    uint8x16_t __r; __asm__("ext %0.16b, %1.16b, %2.16b, %3" \
+        : "=w"(__r) : "w"(a), "w"(b), "i"(n)); __r; })
+#define vqshlq_n_u32(a, n) __extension__ ({ \
+    uint32x4_t __r; __asm__("uqshl %0.4s, %1.4s, %2" \
+        : "=w"(__r) : "w"(a), "i"(n)); __r; })
+
+#define __stogir_neon_dup(name, type, scalar, arrangement) \
+    __stogir_neon_inline type name(scalar x) \
+    { type r; __asm__("dup %0." arrangement ", %w1" : "=w"(r) : "r"(x)); return r; }
+__stogir_neon_dup(vdupq_n_s8, int8x16_t, int8_t, "16b")
+__stogir_neon_dup(vdupq_n_s16, int16x8_t, int16_t, "8h")
+__stogir_neon_dup(vdupq_n_u16, uint16x8_t, uint16_t, "8h")
+__stogir_neon_dup(vdupq_n_s32, int32x4_t, int32_t, "4s")
+__stogir_neon_dup(vdupq_n_u32, uint32x4_t, uint32_t, "4s")
+#undef __stogir_neon_dup
+
+__stogir_neon_inline uint8x8_t vget_low_u8(uint8x16_t x)
+{ return __builtin_shufflevector(x, x, 0, 1, 2, 3, 4, 5, 6, 7); }
+__stogir_neon_inline uint8x8_t vget_high_u8(uint8x16_t x)
+{ return __builtin_shufflevector(x, x, 8, 9, 10, 11, 12, 13, 14, 15); }
+__stogir_neon_inline uint16x4_t vget_low_u16(uint16x8_t x)
+{ return __builtin_shufflevector(x, x, 0, 1, 2, 3); }
+__stogir_neon_inline uint16x4_t vget_high_u16(uint16x8_t x)
+{ return __builtin_shufflevector(x, x, 4, 5, 6, 7); }
+__stogir_neon_inline uint32x2_t vget_low_u32(uint32x4_t x)
+{ return __builtin_shufflevector(x, x, 0, 1); }
+__stogir_neon_inline uint32x2_t vget_high_u32(uint32x4_t x)
+{ return __builtin_shufflevector(x, x, 2, 3); }
+__stogir_neon_inline uint32x4_t vaddq_u32(uint32x4_t a, uint32x4_t b)
+{ return a + b; }
+__stogir_neon_inline uint32x4_t vorrq_u32(uint32x4_t a, uint32x4_t b)
+{ return a | b; }
+__stogir_neon_inline uint32x4_t vminq_u32(uint32x4_t a, uint32x4_t b)
+{
+    uint32x4_t r;
+    __asm__("umin %0.4s, %1.4s, %2.4s" : "=w"(r) : "w"(a), "w"(b));
+    return r;
+}
+__stogir_neon_inline uint8x16_t vbslq_u8(uint8x16_t m, uint8x16_t a, uint8x16_t b)
+{
+    __asm__("bsl %0.16b, %1.16b, %2.16b" : "+w"(m) : "w"(a), "w"(b));
+    return m;
+}
+__stogir_neon_inline int16x8_t vqaddq_s16(int16x8_t a, int16x8_t b)
+{
+    int16x8_t r;
+    __asm__("sqadd %0.8h, %1.8h, %2.8h" : "=w"(r) : "w"(a), "w"(b));
+    return r;
+}
+__stogir_neon_inline uint32_t vaddvq_u32(uint32x4_t a)
+{
+    uint32_t r;
+    __asm__("addv %s0, %1.4s" : "=w"(r) : "w"(a));
+    return r;
+}
+__stogir_neon_inline uint32_t vminvq_u32(uint32x4_t a)
+{
+    uint32_t r;
+    __asm__("uminv %s0, %1.4s" : "=w"(r) : "w"(a));
+    return r;
+}
+
+#define __stogir_neon_widen(suffix, dst, full, half, wide, lo, both) \
+    __stogir_neon_inline dst vpaddlq_##suffix(full a) \
+    { dst r; __asm__("uaddlp %0." wide ", %1." both : "=w"(r) : "w"(a)); return r; } \
+    __stogir_neon_inline dst vpadalq_##suffix(dst x, full a) \
+    { __asm__("uadalp %0." wide ", %1." both : "+w"(x) : "w"(a)); return x; } \
+    __stogir_neon_inline dst vaddw_##suffix(dst x, half a) \
+    { dst r; __asm__("uaddw %0." wide ", %1." wide ", %2." lo : "=w"(r) : "w"(x), "w"(a)); return r; } \
+    __stogir_neon_inline dst vaddw_high_##suffix(dst x, full a) \
+    { dst r; __asm__("uaddw2 %0." wide ", %1." wide ", %2." both : "=w"(r) : "w"(x), "w"(a)); return r; } \
+    __stogir_neon_inline dst vmlal_##suffix(dst x, half a, half b) \
+    { __asm__("umlal %0." wide ", %1." lo ", %2." lo : "+w"(x) : "w"(a), "w"(b)); return x; } \
+    __stogir_neon_inline dst vmlal_high_##suffix(dst x, full a, full b) \
+    { __asm__("umlal2 %0." wide ", %1." both ", %2." both : "+w"(x) : "w"(a), "w"(b)); return x; }
+__stogir_neon_widen(u8, uint16x8_t, uint8x16_t, uint8x8_t, "8h", "8b", "16b")
+__stogir_neon_widen(u16, uint32x4_t, uint16x8_t, uint16x4_t, "4s", "4h", "8h")
+__stogir_neon_widen(u32, uint64x2_t, uint32x4_t, uint32x2_t, "2d", "2s", "4s")
+#undef __stogir_neon_widen
+
+__stogir_neon_inline uint32x4_t vdotq_u32(uint32x4_t x, uint8x16_t a, uint8x16_t b)
+{
+    __asm__(".arch_extension dotprod\nudot %0.4s, %1.16b, %2.16b" : "+w"(x) : "w"(a), "w"(b));
+    return x;
+}
+__stogir_neon_inline int32x4_t vdotq_s32(int32x4_t x, int8x16_t a, int8x16_t b)
+{
+    __asm__(".arch_extension dotprod\nsdot %0.4s, %1.16b, %2.16b" : "+w"(x) : "w"(a), "w"(b));
+    return x;
+}
+__stogir_neon_inline uint8x16_t veor3q_u8(uint8x16_t a, uint8x16_t b, uint8x16_t c)
+{
+    uint8x16_t r;
+    __asm__(".arch_extension sha3\neor3 %0.16b, %1.16b, %2.16b, %3.16b"
+            : "=w"(r) : "w"(a), "w"(b), "w"(c));
     return r;
 }
 #undef __stogir_neon_inline

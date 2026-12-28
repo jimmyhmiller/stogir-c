@@ -136,6 +136,7 @@ fn ends_with(s: Text, suf: Text) -> bool {
 // Resolve the CPU first, then apply extension switches from left to
 // right. Only an explicit native request can use the host capabilities.
 fn arm_base_feature(cpu: Text, name: Text) -> bool {
+  if name == "simd" { return true; }
   if cpu == "native" {
     if name == "dotprod" { return be::arm_host_feature("hw.optional.arm.FEAT_DotProd"); }
     if name == "i8mm" { return be::arm_host_feature("hw.optional.arm.FEAT_I8MM"); }
@@ -158,7 +159,7 @@ fn arm_base_feature(cpu: Text, name: Text) -> bool {
 }
 
 fn arm_extension(option: Text, name: Text, apple: bool) -> bool {
-  if option == "" { return apple and name != "i8mm"; }
+  if option == "" { return name == "simd" or (apple and name != "i8mm"); }
   let value = if starts_with(option, "-mcpu=") { 6 } else { 7 };
   var has = false;
   var start = value;
@@ -1349,10 +1350,19 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
   let arm = not spec::target_x64(target);
   let apple = spec::target_macos(target);
   let arm_crc = arm and arm_extension(arm_target, "crc", apple);
-  let arm_dot = arm and arm_extension(arm_target, "dotprod", apple);
-  let arm_i8mm = arm and arm_extension(arm_target, "i8mm", apple);
-  let arm_sha3 = arm and arm_extension(arm_target, "sha3", apple);
-  if arm and not no_predefs and not no_sse {
+  let simd = arm and not no_sse and arm_extension(arm_target, "simd", apple);
+  let arm_dot = simd and arm_extension(arm_target, "dotprod", apple);
+  let arm_i8mm = simd and arm_extension(arm_target, "i8mm", apple);
+  let arm_sha3 = simd and arm_extension(arm_target, "sha3", apple);
+  if arm and not simd {
+    macros.push("#undef __ARM_NEON");
+    if no_sse { for name in ["__ARM_FP", "__ARM_FEATURE_FMA"] { macros.push("#undef {name}"); } }
+    no_sse = true;
+  }
+  if arm_crc and not no_predefs { macros.push("#define __ARM_FEATURE_CRC32 1"); }
+  if simd and not no_predefs {
+    if apple { macros.push("#define __ARM_NEON 1"); }
+    if arm_sha3 { macros.push("#define __ARM_FEATURE_SHA3 1"); }
     if arm_dot { macros.push("#define __ARM_FEATURE_DOTPROD 1"); }
     if arm_i8mm { macros.push("#define __ARM_FEATURE_MATMUL_INT8 1"); }
   }
@@ -1361,9 +1371,6 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
       let r = arm_asm::register(name);
       if r < 0 { be::write_stderr("stogir-cc: unknown AArch64 register {name}"); return 1; }
       arm_fixed = arm_fixed | be::bit_shl(1, r);
-    }
-    if no_sse {
-      for name in ["__ARM_NEON", "__ARM_FP", "__ARM_FEATURE_FMA"] { macros.push("#undef {name}"); }
     }
     if arm_target != "" {
       let cpu = starts_with(arm_target, "-mcpu=");

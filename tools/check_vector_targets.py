@@ -335,6 +335,24 @@ def check(compiler, clang, env):
                 raise ValueError(f"{cmd} returned {result.returncode}\n{result.stderr}")
             return result.stdout
 
+        # Mac and ELF targets agree on optional Arm features, even
+        # when preprocessing on a machine of a different architecture.
+        Path(td, "macros.c").write_text("")
+        for triple in ("arm64-apple-darwin", "aarch64-unknown-linux-gnu"):
+            features = ("__ARM_NEON", "__ARM_FEATURE_DOTPROD", "__ARM_FEATURE_CRC32", "__ARM_FEATURE_SHA3")
+            for options, expected in [
+                (["-march=armv8-a"], (True, False, False, False)),
+                (["-march=armv8-a+crc+dotprod+sha3"], (True, True, True, True)),
+                (["-mcpu=apple-m2+nocrc+nosha3"], (True, True, False, False)),
+                (["-mcpu=apple-m2+nosimd"], (False, False, True, False)),
+                (["-march=armv8-a+nosimd+simd"], (True, False, False, False)),
+                (["-march=armv8-a+crc", "-mgeneral-regs-only"], (False, False, True, False)),
+            ]:
+                text = run(compiler, "--target=" + triple, *options, "-dM", "-E", "macros.c")
+                got = tuple(f"#define {key} 1" in text.splitlines() for key in features)
+                if got != expected:
+                    raise ValueError(f"{triple} {options} expected {expected} for {features}, got {got}")
+
         tests = arm_tests(run) if arm else x64_tests(run, clang)
         for source, driver, flags, want, execute in tests:
             Path(td, "kernels.c").write_text(source)
