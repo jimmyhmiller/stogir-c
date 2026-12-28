@@ -31,7 +31,7 @@ APPS = ("lua", "quickjs", "sqlite", "bzip2.compress", "bzip2.decompress", "zlib"
 COMPILERS = ("Stogir", "FTLC")
 LINUX = sys.platform == "linux"
 ALLOCATIONS = {"Shootout/ary3", "CoyoteBench/lpbench", "Stanford/Treesort",
-               "McGill/chomp", "Shootout/heapsort"}
+               "McGill/chomp", "Shootout/heapsort", "Shootout/hash"}
 
 
 def sha(data):
@@ -235,6 +235,13 @@ def controls(bench, args):
     if bench.name in ALLOCATIONS:
         variants = [("small-pages", ["-DBENCH_LARGE_PAGES=0"]),
                     ("large-pages", ["-DBENCH_LARGE_PAGES=1"])]
+        if not LINUX:
+            variants = [("shared-allocator", [])]
+        if bench.name == "Shootout/hash":
+            # The original quotes simple_hash.h relative to the source.
+            # Its duplicated keys must use the same heap as free.
+            flags = ["-DBENCH_COPY_KEYS=1", "-I" + str(bench.sources[0].parent)]
+            variants = [(mode, opts + flags) for mode, opts in variants]
         header = "pages.h"
     elif bench.name == "McGill/misr":
         variants = [("shared-generator", [])]
@@ -320,7 +327,7 @@ def compare(bench, args, commands, env):
     if not result["same"]:
         result["failure"] = ["checked output, stderr or exit status differs"]
     original = "/".join(bench.name.split("/")[:2])
-    if args.controls and original in ALLOCATIONS and result["same"]:
+    if LINUX and args.controls and original in ALLOCATIONS and result["same"]:
         result["pages"] = {key: page_sample(work / key, args, env) for key in commands}
     if original == "CoyoteBench/lpbench" and result["same"]:
         try:
@@ -342,7 +349,7 @@ def main():
     parser.add_argument("--clang", default="clang", help="for the shared QuickJS generator")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--controls", action="store_true",
-                        help="also run the shared allocator and random generator controls on Linux")
+                        help="also run the shared allocator and random generator controls")
     parser.add_argument("--cpu", type=int, default=0, help="Linux CPU number")
     parser.add_argument("--timeout", type=int, default=35, help="per execution in seconds")
     parser.add_argument("--runs", type=int, default=7)
@@ -350,8 +357,8 @@ def main():
     args = parser.parse_args()
     if (sys.platform, platform.machine()) not in (("linux", "x86_64"), ("darwin", "arm64")):
         parser.error("Expected Linux x86-64 or macOS arm64")
-    if args.controls and (not LINUX or not args.suite):
-        parser.error("--controls requires Linux and --suite")
+    if args.controls and not args.suite:
+        parser.error("--controls requires --suite")
     if args.runs < 1 or args.build < 1 or args.timeout < 1:
         parser.error("Expected positive --runs, --build and --timeout")
     for key in ("suite", "sources", "out"):

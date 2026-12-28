@@ -1,9 +1,15 @@
-/* Diagnostic control for the five single-threaded allocation benchmarks.
-   Keep placement and reuse identical while requesting small or large pages.
-   No realloc, no release to the OS before exit, 256 MiB maximum. */
+/* Shared arena for the single-threaded allocation benchmarks. The
+   Linux controls also vary the page policy. No realloc or release to
+   the OS before exit. The hash table needs space for 3.5 million keys. */
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+
+#ifdef BENCH_COPY_KEYS
+#define BENCH_CAPACITY (512ul << 20)
+#else
+#define BENCH_CAPACITY (256ul << 20)
+#endif
 
 struct bench_header {
     size_t units;
@@ -15,15 +21,17 @@ static size_t bench_taken;
 
 static void *bench_alloc(size_t n) {
     const size_t page = 2ul << 20;
-    const size_t capacity = 256ul << 20;
+    const size_t capacity = BENCH_CAPACITY;
     const size_t unit = sizeof(struct bench_header);
     if (!bench_arena) {
         void *raw = mmap(NULL, capacity + page, PROT_READ | PROT_WRITE,
                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (raw == MAP_FAILED) exit(81);
         bench_arena = (unsigned char *)(((unsigned long)raw + page - 1) & ~(page - 1));
+#ifdef BENCH_LARGE_PAGES
         int policy = BENCH_LARGE_PAGES ? MADV_HUGEPAGE : MADV_NOHUGEPAGE;
         if (madvise(bench_arena, capacity, policy)) exit(82);
+#endif
     }
     if (n > capacity) exit(83);
     size_t units = 1 + (n + unit - 1) / unit;
@@ -50,10 +58,17 @@ static void bench_release(void *ptr) {
 }
 
 static void *bench_zero(size_t n, size_t width) {
-    if (width && n > (256ul << 20) / width) exit(85);
+    if (width && n > BENCH_CAPACITY / width) exit(85);
     return memset(bench_alloc(n * width), 0, n * width);
 }
 
+#ifdef BENCH_COPY_KEYS
+static char *bench_duplicate(const char *text) {
+    size_t n = strlen(text) + 1;
+    return memcpy(bench_alloc(n), text, n);
+}
+#define strdup bench_duplicate
+#endif
 #define malloc bench_alloc
 #define free bench_release
 #define calloc bench_zero

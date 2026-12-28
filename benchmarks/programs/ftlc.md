@@ -56,10 +56,12 @@ wrapper declares the SDK's `sig_t` type for the one source file requiring
 it. Input files stay untouched. Source paths and digests identify the
 actual translations.
 
-On Linux add `--controls` to the SingleSource run to isolate two library
-effects. For five allocation-heavy programs both compilers receive the
-same small arena allocator, first with `MADV_NOHUGEPAGE` and separately with
-`MADV_HUGEPAGE`. A separate untimed run samples anonymous huge pages from
+Add `--controls` to the SingleSource run to isolate two library effects.
+For six allocation-heavy programs both compilers receive the same arena
+allocator. The hash test also allocates duplicated keys in that arena.
+The Mac uses the default page policy. Linux runs once with
+`MADV_NOHUGEPAGE` and separately with `MADV_HUGEPAGE`.
+A separate untimed Linux run samples anonymous huge pages from
 the process memory map. Check the recorded high-water marks before
 drawing conclusions about page sizes. Advice alone cannot guarantee huge
 pages. For misr both compilers receive the same 48-bit generator. The

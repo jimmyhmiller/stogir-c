@@ -105,6 +105,20 @@ class PairedPrograms(unittest.TestCase):
         result = self.run_pair(nonzero)
         self.assertEqual(result["failure"], ["FTLC exited with 17", "Stogir exited with 17"])
 
+    def test_control_variants(self):
+        bench = Benchmark("Shootout/hash", [self.source], ["-std=gnu17"])
+        for linux, modes in ((True, ["small-pages", "large-pages"]), (False, ["shared-allocator"])):
+            with patch.object(runner, "LINUX", linux):
+                controls = list(runner.controls(bench, self.args))
+                self.assertEqual([name for name, _ in controls], modes)
+                for _, case in controls:
+                    self.assertIn("-DBENCH_COPY_KEYS=1", case.flags)
+                    self.assertIn("-I" + str(self.source.parent), case.flags)
+                    self.assertIn("#define strdup bench_duplicate", case.sources[0].read_text())
+                    self.assertEqual(any("BENCH_LARGE_PAGES" in f for f in case.flags), linux)
+                misr = Benchmark("McGill/misr", [self.source], [])
+                self.assertEqual([name for name, _ in runner.controls(misr, self.args)], ["shared-generator"])
+
     def test_controls_must_agree_with_original(self):
         original = self.run_pair()
         control = self.run_pair()
