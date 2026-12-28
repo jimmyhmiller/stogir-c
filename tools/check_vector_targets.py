@@ -354,6 +354,35 @@ def check_lane_shifts(run, compiler, clang, arm):
                 raise ValueError(f"expected {op} in {direction}_wide\n{code}")
 
 
+def check_indexed_packing(run, compiler, directory):
+    # The byte sum is promoted in scalar IR. A narrow store still
+    # needs byte vectors and no four-byte widening loads.
+    Path(directory, "indirect.c").write_text("""
+typedef unsigned char B;
+typedef unsigned short H;
+typedef unsigned W;
+typedef unsigned long N;
+void stencil(B *restrict d, const B *restrict a, N n) {
+    for (N i=0; i<n; i++) d[i] = a[i]+a[i+1]+a[i+2];
+}
+void gather(W *restrict d, const W *restrict a, const W *restrict b, N n) {
+    for (N i=0; i<n; i++) d[i] = a[b[i]&255];
+}
+void scatter(H *restrict d, const H *restrict a, const W *restrict b, N n) {
+    for (N i=0; i<n; i++) d[b[i]&255] = a[i];
+}
+void backwards(W *restrict d, const W *restrict a, const W *restrict b, N n) {
+    for (N i=0; i<n; i++) d[i] = a[n-i-1] + b[i];
+}
+""")
+    run(compiler, "-O3", "-march=x86-64-v3", "-c", "indirect.c", "-o", "indirect.o")
+    for kernel, instruction in (("gather", "vpinsrd"), ("scatter", "vpextrw"),
+                                ("stencil", "vpaddb"), ("backwards", "vpermd")):
+        code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={kernel}", "indirect.o")
+        if instruction not in code or (kernel == "stencil" and "%ymm" not in code):
+            raise ValueError(f"expected AVX2 {instruction} in {kernel}\n{code}")
+
+
 def check_lane_conversions(run, compiler, clang, arm):
     source = str(Path(__file__).resolve().parents[1] / "tests/cmdline/lane_conversions.c")
     run(clang, "-O0", "-DDRIVER", "-c", source, "-o", "cast-driver.o")
@@ -629,6 +658,8 @@ def check(compiler, clang, env):
                 if not re.search(rf"{instruction}\s+{operand}", code):
                     raise ValueError(f"expected {instruction} in product_{kind}\n{code}")
 
+        if not arm:
+            check_indexed_packing(run, compiler, td)
         check_division(run, compiler, clang, arm)
         check_lane_shifts(run, compiler, clang, arm)
         check_lane_conversions(run, compiler, clang, arm)
