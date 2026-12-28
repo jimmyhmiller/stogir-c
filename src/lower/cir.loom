@@ -4624,8 +4624,12 @@ fn cast_val(lo: Lowerer, v: i64, from_raw: CType, to_raw: CType) -> i64 {
     return be::call(u, be::sym_intern(u, name, -1), -1, [v], [0], [tc], false);
   }
   if ff and not tf {
-    let bits = if type_size(lo.env, to) <= 4 { 32 } else { 64 };
-    let r = if is_unsigned_int(to) {
+    // Every defined conversion directly to a byte or short fits
+    // in a signed word. Keep an explicit cast through unsigned int
+    // unsigned even if a later conversion discards its high bits.
+    let size = type_size(lo.env, to);
+    let bits = if size <= 4 { 32 } else { 64 };
+    let r = if size >= 4 and is_unsigned_int(to) {
       fp_convert(lo, OP_FPTOUI, cir_ty_of(from), T_I64, v, bits)
     } else {
       fp_convert(lo, OP_FPTOSI, cir_ty_of(from), T_I64, v, bits)

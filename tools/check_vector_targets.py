@@ -354,6 +354,29 @@ def check_lane_shifts(run, compiler, clang, arm):
                 raise ValueError(f"expected {op} in {direction}_wide\n{code}")
 
 
+def check_lane_conversions(run, compiler, clang, arm):
+    source = str(Path(__file__).resolve().parents[1] / "tests/cmdline/lane_conversions.c")
+    run(clang, "-O0", "-DDRIVER", "-c", source, "-o", "cast-driver.o")
+    targets = [("-mcpu=native", True)]
+    if not arm:
+        macros = run(clang, "-march=native", "-dM", "-E", "-x", "c", "/dev/null")
+        targets = [("-march=x86-64", True), ("-msse4.1", "__SSE4_1__" in macros),
+                   ("-mavx2", "__AVX2__" in macros), ("-march=native", True)]
+    for target, supported in targets:
+        for mode in ([], ["-ftrapping-math"]):
+            run(compiler, "-O3", target, *mode, "-c", source, "-o", "casts.o")
+            if supported:
+                run(clang, "cast-driver.o", "casts.o", "-lm", "-o", "casts")
+                run("./casts", "all-rounding-modes")
+            if target == "-mavx2" and not mode:
+                for kernel, op in (("word_float", "vcvtdq2ps"), ("wide_double", "vaddpd"),
+                                   ("wide_float", "vcvtpd2ps"), ("float_word", "vcvttps2dq"),
+                                   ("double_unsigned64", "vpsrlvq"), ("double_word", "vcvttpd2dq")):
+                    code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={kernel}", "casts.o")
+                    if not re.search(rf"\b{op}\s+.*%ymm", code):
+                        raise ValueError(f"expected AVX2 conversion in {kernel}\n{code}")
+
+
 def check_division(run, compiler, clang, arm):
     source = str(Path(__file__).resolve().parents[1] / "tests/cmdline/lane_division.c")
     run(clang, "-O0", "-DDRIVER", "-c", source, "-o", "oracle.o")
@@ -558,6 +581,7 @@ def check(compiler, clang, env):
 
         check_division(run, compiler, clang, arm)
         check_lane_shifts(run, compiler, clang, arm)
+        check_lane_conversions(run, compiler, clang, arm)
         tests = arm_tests(run) if arm else x64_tests(run, clang)
         for source, driver, flags, want, execute in tests:
             Path(td, "kernels.c").write_text(source)
