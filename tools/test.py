@@ -3148,6 +3148,38 @@ def test_immediates():
     return True, "PASS floating-point and sparse integer constants"
 
 
+def test_sincos():
+    """Check the target's combined libm ABI, both output orders and opt-outs."""
+    src = os.path.join(TESTS_DIR, "fp", "sincos.c")
+    darwin = sys.platform == "darwin"
+    paired = {"___sincos_stret", "___sincosf_stret"} if darwin else {"sincos", "sincosf"}
+    singles = {("_" if darwin else "") + op for op in ("sin", "cos", "sinf", "cosf")}
+    options = [([], paired), (["-fmath-errno"], singles), (["-fno-builtin"], singles),
+               (["-ffp-model=strict"], singles)]
+    if not darwin:
+        options.extend([(["-DLOCAL_PAIR"], singles),
+                        (["-fno-builtin-sincos"], {"sin", "cos", "sincosf"})])
+    with tempfile.TemporaryDirectory() as td:
+        exe = os.path.join(td, "sincos")
+        for flags, expected in options:
+            compile_cmd = [STOGIR_CC, "-O2", "-fno-math-errno", *flags, src]
+            obj = exe + ".o"
+            r = run_cmd([*compile_cmd, "-DPAIRS_ONLY", "-c", "-o", obj])
+            if r.returncode:
+                return False, f"FAIL sincos {flags}\n{r.stderr}"
+            r = run_cmd(["nm", "-u", obj])
+            found = {line.split()[-1] for line in r.stdout.splitlines() if line.strip()}
+            if r.returncode or found & (paired | singles) != expected:
+                return False, f"FAIL sincos symbols {flags}: expected {expected}, got {found}\n{r.stderr}"
+            r = run_cmd([*compile_cmd, "-lm", "-o", exe])
+            if r.returncode:
+                return False, f"FAIL sincos link {flags}\n{r.stderr}"
+            r = run_cmd([exe])
+            if r.returncode:
+                return False, f"FAIL sincos {flags} exit {r.returncode}\n{r.stderr}"
+    return True, "PASS libm paired results and floating-point options"
+
+
 def test_fp_contract():
     """Check packed operations, the scalar remainder and a single expression."""
     src = os.path.join(TESTS_DIR, "fp", "contract.c")
@@ -3413,7 +3445,7 @@ def main():
             test_sse, test_object_limits, test_zero_storage, test_flexible_sizes, test_unsigned_streams,
             test_unsigned_division, test_integer_widths, test_member_access, test_narrow_arithmetic, test_rotates, test_membership,
             test_x64_switches, test_vector_targets, test_x86_kernel_flags, test_kernel_masks, test_kernel_index, test_kernel_branches,
-            test_trace_pc, test_fortify, test_stdin_deps, test_make_deps, test_debug_info, test_fenv, test_last_calls, test_fp_contract, test_function_targets, test_immediates, test_o3_controls,
+            test_trace_pc, test_fortify, test_stdin_deps, test_make_deps, test_debug_info, test_fenv, test_last_calls, test_sincos, test_fp_contract, test_function_targets, test_immediates, test_o3_controls,
             test_table_crc, test_common, test_external_names, test_constexpr, test_errors,
         ):
             report(done(extra.__name__, extra))

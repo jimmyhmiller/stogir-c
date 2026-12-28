@@ -211,7 +211,7 @@ record TypeEnv {
   zero_is_address: bool,   // -fno-delete-null-pointer-checks: something may be at address 0
   common: bool,         // a tentative definition is joined with those of other units
   library_builtins: bool,
-  sincos_pair: bool,    // there is a __sincos_stret, which returns both
+  sincos_stret: bool,    // there is a __sincos_stret, which returns both
   math_errno: bool,     // what the library's mathematics leave in errno is looked at
   disabled_builtins: Map[Text, bool],
   renamed_symbols: Map[Text, bool],
@@ -339,7 +339,7 @@ fn new_type_env(is_x64: bool, char_signed: bool) -> TypeEnv {
     zero_is_address: false,
     common: false,
     library_builtins: true,
-    sincos_pair: false,
+    sincos_stret: false,
     math_errno: true,
     disabled_builtins: Map[Text, bool](),
     renamed_symbols: Map[Text, bool](),

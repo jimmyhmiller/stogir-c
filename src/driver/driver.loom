@@ -1667,7 +1667,7 @@ fn run_driver(argc: i32, argv_raw: Ptr[Ptr[i8]]) -> i64 {
       env.protection = protection;
       env.auto_fill = auto_fill;
       env.library_builtins = library_builtins and not freestanding;
-      env.sincos_pair = spec::target_macos(target);
+      env.sincos_stret = spec::target_macos(target);
       env.math_errno = sets_errno;
       env.disabled_builtins = disabled_builtins;
       env.dynamic_tls = dynamic_tls;

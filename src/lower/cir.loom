@@ -6271,13 +6271,18 @@ fn library_pointer(t: CType, chars: bool, read_only: bool) -> bool {
   }
 }
 
-fn certify_library_call(lo: Lowerer, callee: Expr, name: Text, count: i64, cv: i64, checked: bool) {
+fn library_symbol(lo: Lowerer, name: Text) -> bool {
   if not lo.env.library_builtins or lo.env.code_bits != 64 or lo.env.disabled_builtins.has?(name)
       or lo.env.renamed_symbols.has?(name)
-      or lo.fn_defs.has?(name) or lo.static_data.has?(name) or lo.shared_data.has?(name) { return; }
+      or lo.fn_defs.has?(name) or lo.static_data.has?(name) or lo.shared_data.has?(name) { return false; }
   if let Some(a) = lo.tu.symbol_attrs.find(name) {
-    if a.alias != "" or a.weak or a.ifunc or a.noreturn or a.noinline or a.call_error != "" { return; }
+    if a.alias != "" or a.weak or a.ifunc or a.noreturn or a.noinline or a.call_error != "" { return false; }
   }
+  true
+}
+
+fn certify_library_call(lo: Lowerer, callee: Expr, name: Text, count: i64, cv: i64, checked: bool) {
+  if not library_symbol(lo, name) { return; }
   let span = name == "strcspn";
   let cmp = name == "memcmp";
   if not span and not cmp and name != "memcpy" and name != "memmove" and name != "memset" { return; }
@@ -6961,9 +6966,15 @@ fn library_operation(lo: Lowerer, callee: Expr, args: List[Expr], ret: CType) ->
       if stem != "lgamma" and (pp::unary_math(stem) or pp::binary_math(stem)) {
         let sym = be::sym_intern(u, name, -1);
         if lo.env.math_errno { be::repeats(u, sym); }
-        else if lo.env.sincos_pair and (stem == "sin" or stem == "cos") {
-          let both = be::sym_intern(u, if wide { "__sincos_stret" } else { "__sincosf_stret" }, -1);
-          be::gives_half(u, sym, both, if stem == "cos" { 1 } else { 0 });
+        else if stem == "sin" or stem == "cos" {
+          // Darwin returns a two-number struct. GNU libm writes through
+          // two pointers. Never introduce a call to a user-defined name.
+          let pair = if lo.env.sincos_stret { if wide { "__sincos_stret" } else { "__sincosf_stret" } }
+                     else if wide { "sincos" } else { "sincosf" };
+          if library_symbol(lo, pair) and library_symbol(lo, name) {
+            be::gives_pair(u, sym, be::sym_intern(u, pair, -1), if stem == "cos" { 1 } else { 0 },
+                           if lo.env.sincos_stret { 0 } else { 1 });
+          } else { be::gives(u, sym); }
         } else { be::gives(u, sym); }
       }
       None

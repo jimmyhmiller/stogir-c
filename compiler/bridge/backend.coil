@@ -245,7 +245,7 @@
                 (= kind SAID-VISIBILITY) (sym-set-visibility h sym (.a said))
                 (= kind SAID-ALIGNED) (aligned-object h sym (.a said))
                 (= kind SAID-GIVES) (gives h sym)
-                (= kind SAID-HALF) (gives-half h sym (cast i64 (get real (.a said))) (.b said))
+                (= kind SAID-HALF) (gives-pair h sym (cast i64 (get real (.a said))) (% (.b said) 2) (/ (.b said) 2))
                 (= kind SAID-REPEATS) (repeats h sym)
                 (= kind SAID-ALLOCATES) (allocates h sym)
                 (= kind SAID-RELEASES) (releases h sym)
@@ -469,11 +469,13 @@
         (when (adding? u) (nb/module-releases! (.module u) (cast u32 sym))))))
 
 ;; The same as `gives`, and `both` gives what it gives first, or if `second` is not 0 second, of two.
-(defn gives-half [(h i64) (sym i64) (both i64) (second i64)] (-> void)
+;; With pointers, the two numbers are written through trailing arguments.
+(defn gives-pair [(h i64) (sym i64) (both i64) (second i64) (pointers i64)] (-> void)
   (if (part? h)
-      (say! (get-unit h) SAID-HALF sym both second "")
+      (say! (get-unit h) SAID-HALF sym both (+ second (* 2 pointers)) "")
       (let [u (get-unit h)]
-        (when (adding? u) (nb/module-gives-half! (.module u) (cast u32 sym) (cast u32 both) (!= second 0))))))
+        (when (adding? u)
+          (nb/module-gives-pair! (.module u) (cast u32 sym) (cast u32 both) (!= second 0) (!= pointers 0))))))
 
 ;; An object of the unit's own that no data holds the address of and no assembly names.
 (defn own-object [(h i64) (sym i64)] (-> void)
