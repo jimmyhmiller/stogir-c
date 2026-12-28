@@ -3022,6 +3022,12 @@ def test_o3_controls():
                 (("-O2",), False),
                 (("-O3",), False),
                 (("-O3", "-fno-unroll-loops"), True))),
+            ("207_recursive.c", "history", (), "CALL", (
+                (("-O1",), True),
+                (("-O2",), False),
+                (("-O2", "-fno-inline"), True),
+                (("-O2", "-fno-optimize-sibling-calls"), True),
+                (("-O3",), False))),
             ("88_recurrence.c", "two", (), "CALL", (
                 (("-O2",), True),
                 (("-O3",), False),

@@ -1401,10 +1401,13 @@ fn integer_local_id(lo: Lowerer, e: Expr) -> i64 {
 }
 
 fn plan_recurrence(lo: Lowerer, f: FuncDef) -> Option[Recurrence] {
-  if not lo.env.aggressive or lo.env.no_sibling_calls or lo.env.debug_level != 0
+  if lo.opt < 2 or not lo.env.backend_inlines or lo.env.no_sibling_calls or lo.env.debug_level != 0
       or len(f.params) != 1 or len(f.locals) != 1 or not binds_locally(lo.tu, f) { return None; }
+  // At -O2 do this only where we could otherwise copy the body into
+  // itself. A loop with a short history avoids building that call tree.
+  if not lo.env.aggressive and (lo.env.optimize_size or not lo.env.inline_functions) { return None; }
   if let Some(a) = lo.tu.symbol_attrs.find(f.name) {
-    if a.weak or a.call_error != "" { return None; }
+    if a.weak or a.call_error != "" or a.keep_indirect or (not lo.env.aggressive and a.noinline) { return None; }
   }
   recurrence(lo.env, f)
 }
