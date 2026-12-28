@@ -402,6 +402,7 @@ def check_avx2_arithmetic(run, compiler, directory):
         ("add_sat", "unsigned", "unsigned x = a[i]+b[i]; d[i] = x < a[i] ? ~0u : x;", ("vpminud", "vpaddd")),
         ("sub_sat", "unsigned", "d[i] = a[i] > b[i] ? a[i]-b[i] : 0;", ("vpmaxud", "vpsubd")),
         ("mul64", "unsigned long", "d[i] = a[i]*b[i];", ("vpmuludq", "vpaddq")),
+        ("stride4", "unsigned", "d[i] = a[4*i];", ("vpunpckldq", "vpunpcklqdq", "vpermd")),
         ("ctz16", "unsigned short", "d[i] = __builtin_ctz(a[i] | (1u << 15));",
          ("vpmulhrsw", "vpshufb", "vpmaddubsw", "vpsubw")),
         ("ctz32", "unsigned", "d[i] = __builtin_ctz(a[i] | (1u << 31));",
@@ -690,6 +691,15 @@ def check(compiler, clang, env):
                 run(compiler, "-O3", flag, "-c", guard, "-o", "lanes.o")
                 prefix = "v" if flag == "-mavx2" else ""
                 if flag == "-mavx2":
+                    # Integer sums reduce the row in place. The floating
+                    # sums must transpose first to keep their additions ordered.
+                    code = run("objdump", "-d", "--no-show-raw-insn", "--disassemble=rows_D", "lanes.o")
+                    for op in ("vpunpcklqdq", "vpunpckhqdq", "vpaddq"):
+                        if not re.search(rf"\b{op}\s+.*%ymm", code):
+                            raise ValueError(f"expected horizontal AVX2 sums in rows_D\n{code}")
+                    code = run("objdump", "-d", "--no-show-raw-insn", "--disassemble=rows_double", "lanes.o")
+                    if not re.search(r"\bvinserti128\s+.*\(.*%ymm", code) or len(re.findall(r"\bvaddpd\s+.*%ymm", code)) < 7:
+                        raise ValueError(f"expected folded loads and ordered AVX2 sums in rows_double\n{code}")
                     for kind, op, scale in (("W", "d", 4), ("D", "q", 8)):
                         addr = rf"0x20\(%\w+,%\w+,{scale}\)"
                         code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble=range_{kind}", "lanes.o")
