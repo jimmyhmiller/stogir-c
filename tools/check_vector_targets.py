@@ -554,6 +554,12 @@ def check(compiler, clang, env):
                 run(compiler, "-O3", flag, "-c", guard, "-o", "lanes.o")
                 prefix = "v" if flag == "-mavx2" else ""
                 if flag == "-mavx2":
+                    # Only the selected address may be read. Partial masks
+                    # use a safe address per lane, even at a page boundary.
+                    for kernel, op in (("range_B", "vpinsrb"), ("merge_H", "vpinsrw")):
+                        code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={kernel}", "lanes.o")
+                        if not re.search(rf"\b{op}\s+.*\(", code) or "cmov" not in code:
+                            raise ValueError(f"expected conditional lane loads in {kernel}\n{code}")
                     for kernel in ("flip_B", "flip_H", "flip_W", "flip_D", "triple_H", "triple_D",
                                    "first_two_W", "pack_four_W", "pack_four_D"):
                         code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={kernel}", "lanes.o")
