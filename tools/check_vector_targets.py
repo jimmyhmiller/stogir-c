@@ -406,6 +406,13 @@ def check_division(run, compiler, clang, arm):
             raise ValueError(f"expected ordered division in {kernel}\n{code}")
 
     run(compiler, "-O3", "-march=haswell", "-c", source, "-o", "division.o")
+    # The upper half of one product is the quotient for
+    # bounded numerators. Signed inputs need only a sign fix.
+    for kernel in ("quot_seven", "quot_seventeen", "quot_sseven"):
+        code = disassembly(kernel)
+        product = "vpmulhw" if kernel == "quot_sseven" else "vpmulhuw"
+        if product not in code or "vpsrlw" in code or re.search(r"vpsraw\s+\$(?!0xf,)", code):
+            raise ValueError(f"expected an unshifted high product in {kernel}\n{code}")
     for name, size in (("byte", "b"), ("half", "w")):
         for operation in ("quot", "rem"):
             code = disassembly(f"{operation}_{name}")

@@ -11,6 +11,12 @@ typedef int I;
 #define OPERATIONS(F) \
     F(byte, B, a[i], b[i] | 1u) \
     F(sbyte, C, a[i], b[i] | 1) \
+    F(seven, B, a[i], 7u) \
+    F(sseven, C, a[i], 7) \
+    F(seventeen, H, a[i] & 4095u, 17u) \
+    F(near, H, a[i] & 8191u, 19u) \
+    F(bounded, U, a[i] & 0x7ffffffu, 31u) \
+    F(sbounded, I, a[i] >> 5, 37) \
     F(half, H, a[i], b[i] | 1u) \
     F(shalf, S, a[i], b[i] | 1) \
     F(word, U, a[i], b[i] | 1u) \
