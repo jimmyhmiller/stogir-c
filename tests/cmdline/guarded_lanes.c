@@ -115,6 +115,9 @@ KERNELS(D)
 // Read selected records by field and put each field in its own column.
 typedef struct { float x, y, z, w; } Point;
 typedef struct { float x, y; } Pair;
+typedef struct { double x, y; } Doubles;
+typedef struct { D x, y; } Longs;
+typedef struct { W x, y, z, w; } Words;
 #ifndef DRIVER
 #define FOUR(field, off) do { \
     d[off]   = a.field + t[0]; d[off+1] = b.field + t[1]; \
@@ -153,11 +156,38 @@ void gather_updates(float *restrict d, const float *t, const int *index,
     FOUR(x,0); FOUR(y,4);
 }
 #undef CHOOSE
+void gather_doubles(double *restrict d, const double *t, const int *index, const Doubles *p) {
+    Doubles a = index[0] ? p[index[0]-1] : (Doubles){ -3.5, 7.125 };
+    Doubles b = index[1] ? p[index[1]-1] : (Doubles){ -3.5, 7.125 };
+    d[0] = a.x + t[0]; d[1] = b.x + t[1];
+    d[2] = a.y + t[0]; d[3] = b.y + t[1];
+    d[4] = a.y;
+}
+void gather_longs(D *restrict d, const D *t, const int *index, const Longs *p, const Longs *f) {
+    Longs base = *f;
+    Longs a = index[0] ? p[index[0]-1] : base;
+    Longs b = index[1] ? p[index[1]-1] : base;
+    d[0] = a.x + t[0]; d[1] = b.x + t[1];
+    d[2] = a.y + t[0]; d[3] = b.y + t[1];
+}
+void gather_words(W *restrict d, const W *t, const int *index, const Words *p, const Words *f) {
+    Words base = *f;
+    Words a = index[0] ? p[index[0]-1] : base;
+    Words b = index[1] ? p[index[1]-1] : base;
+    Words c = index[2] ? p[index[2]-1] : base;
+    Words e = index[3] ? p[index[3]-1] : base;
+    FOUR(x,0); FOUR(y,4); FOUR(z,8); FOUR(w,12);
+    d[16] = b.w;
+}
 #undef FOUR
 #else
 void gather_points(float *, const float *, const int *, const Point *, const Point *);
 void gather_pairs(float *, const float *, const int *, const Pair *);
 void gather_updates(float *, const float *, const int *, const Pair *, float *);
+
+void gather_doubles(double *, const double *, const int *, const Doubles *);
+void gather_longs(D *, const D *, const int *, const Longs *, const Longs *);
+void gather_words(W *, const W *, const int *, const Words *, const Words *);
 
 // Try the input against either guard. The zero index selects the
 // default and the ordinary address before the array must not be read.
@@ -179,6 +209,35 @@ static int check_gathers(B *first, B *end, float *out) {
                 if (d[j] != x.x+t[j] || d[j+4] != x.y+t[j] ||
                     d[j+8] != x.z+t[j] || d[j+12] != x.w+t[j] ||
                     (j == 1 && d[16] != x.z)) return 1;
+            }
+            Doubles *b = at_end ? (Doubles *)end - 4 : (Doubles *)first;
+            double dt[2] = {0.75, -2.25}, *dd = (double *)out - 5;
+            for (int j = 0; j < 4; ++j) b[j] = (Doubles){j-0.5, j+63.25};
+            gather_doubles(dd,dt,k,b);
+            for (int j = 0; j < 2; ++j) {
+                Doubles x = k[j] ? b[k[j]-1] : (Doubles){-3.5, 7.125};
+                if (dd[j] != x.x+dt[j] || dd[j+2] != x.y+dt[j] ||
+                    (j == 0 && dd[4] != x.y)) return 4;
+            }
+            Longs *l = at_end ? (Longs *)end - 4 : (Longs *)first;
+            Longs lf = {0x8123456789abcdefUL, ~0UL};
+            D lt[2] = {~8UL, 33}, *ld = (D *)out - 4;
+            for (int j = 0; j < 4; ++j) l[j] = (Longs){~(D)j, 0x800000000UL+j};
+            gather_longs(ld,lt,k,l,&lf);
+            for (int j = 0; j < 2; ++j) {
+                Longs x = k[j] ? l[k[j]-1] : lf;
+                if (ld[j] != x.x+lt[j] || ld[j+2] != x.y+lt[j]) return 5;
+            }
+            Words *w = at_end ? (Words *)end - 4 : (Words *)first;
+            Words wf = {0x80706050, ~0u, 0xe54c0034, 6};
+            W wt[4] = {~0u, 0, 75, 16}, *wd = (W *)out - 17;
+            for (int j = 0; j < 4; ++j) w[j] = (Words){7+j, 0x84444444u+j, ~j, 12-j};
+            gather_words(wd,wt,k,w,&wf);
+            for (int j = 0; j < 4; ++j) {
+                Words x = k[j] ? w[k[j]-1] : wf;
+                if (wd[j] != x.x+wt[j] || wd[j+4] != x.y+wt[j] ||
+                    wd[j+8] != x.z+wt[j] || wd[j+12] != x.w+wt[j] ||
+                    (j == 1 && wd[16] != x.w)) return 6;
             }
             Pair *p = at_end ? (Pair *)end - 4 : (Pair *)first;
             d = out-8;
