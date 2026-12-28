@@ -675,9 +675,19 @@ def check(compiler, clang, env):
                         raise ValueError(f"unexpected filter for {extra} in filter_{kind}\n{code}")
                     if not extra and kind in ("W", "D") and "vpmaskmov" not in code:
                         raise ValueError(f"expected exact AVX2 filter stores in filter_{kind}\n{code}")
+                for kind in ("B", "H"):
+                    code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble=skip_{kind}", "pack.o")
+                    spans = "-mno-bmi2" not in extra and "-mno-avx2" not in extra
+                    if ("blsi" in code) != spans:
+                        raise ValueError(f"unexpected run selection for {extra} in skip_{kind}\n{code}")
                 if all(f"__{k}__" in macros for k in ("AVX2", "BMI2", "POPCNT")):
                     run(clang, "guard-driver.o", "pack.o", "-o", "pack", "-lm")
                     run("./pack")
+
+            run(compiler, "-O3", "-march=x86-64-v4", "-c", guard, "-o", "masks.o")
+            code = run("objdump", "-d", "--no-show-raw-insn", "--disassemble=skip_W", "masks.o")
+            if "kortest" not in code or "valignd" not in code:
+                raise ValueError(f"expected AVX-512 mask test and prefix shift in skip_W\n{code}")
 
             check_compare_stores(run, compiler, td)
             products = Path(guard).parents[1] / "208_widening_products.c"

@@ -318,7 +318,9 @@ int main(int argc, char **argv) {
     // Every 16-lane predicate, then short tails and inaccessible suffixes
     // on both sides of each supported vector and unrolled group length.
     for (unsigned i = 0; i < 65536 + 1042; ++i) {
-        N n = i < 65536 ? 33 : i < 66057 ? i - 65536 : 521;
+        // Four complete 16-lane groups reach the masked prefix loop
+        // and test forwarding across several consecutive groups.
+        N n = i < 65536 ? 65 : i < 66057 ? i - 65536 : 521;
         N valid = i < 66057 ? n : i - 66057;
         unsigned mask = i < 65536 ? i : (i & 1) ? 65535 : 0x92B1;
 #define CHECK(T) do { \
