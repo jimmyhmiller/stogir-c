@@ -303,6 +303,41 @@ void scaled(unsigned long *restrict d, unsigned long n, unsigned long k) {
     return source, driver
 
 
+def check_division(run, compiler, clang, arm):
+    source = str(Path(__file__).resolve().parents[1] / "tests/cmdline/lane_division.c")
+    run(clang, "-O0", "-DDRIVER", "-c", source, "-o", "oracle.o")
+    targets = ["-mcpu=native"] if arm else ["-march=x86-64", "-march=native"]
+    for flag in targets:
+        run(compiler, "-O3", flag, "-c", source, "-o", "division.o")
+        run(clang, "oracle.o", "division.o", "-lm", "-o", "division")
+        run("./division")
+    if arm:
+        return
+
+    def disassembly(name):
+        return run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={name}", "division.o")
+
+    run(compiler, "-O3", "-march=x86-64-v4", "-c", source, "-o", "division.o")
+    for operation in ("quot", "rem"):
+        for kernel, divide, convert in (("byte", "ps", "ps2dq"), ("shalf", "ps", "ps2dq"),
+                                         ("limit", "ps", "ps2dq"), ("above", "pd", "pd2udq"),
+                                         ("word", "pd", "pd2udq"), ("sword", "pd", "pd2dq")):
+            code = disassembly(f"{operation}_{kernel}")
+            if (not re.search(rf"vdiv{divide}\s+\{{rz-sae\}}", code) or
+                    not re.search(rf"vcvtt{convert}\s+\{{sae\}}", code)):
+                raise ValueError(f"expected packed division with suppressed exceptions in {kernel}\n{code}")
+    for kernel in ("unguarded", "overflow"):
+        code = disassembly(kernel)
+        if "vdivp" in code or not re.search(r"\bi?div[lq]?\s", code):
+            raise ValueError(f"expected ordered division in {kernel}\n{code}")
+
+    run(compiler, "-O3", "-march=haswell", "-c", source, "-o", "division.o")
+    for kernel in ("quot_shared", "rem_sshared"):
+        code = disassembly(kernel)
+        if "vpmuludq" not in code or "vdivp" in code:
+            raise ValueError(f"expected invariant integer reciprocal in {kernel}\n{code}")
+
+
 def x64_tests(run, clang):
     macros = run(clang, "-march=native", "-dM", "-E", "-x", "c", "/dev/null")
     native = 2 if "__AVX2__" in macros else int("__AVX__" in macros)
@@ -425,6 +460,7 @@ def check(compiler, clang, env):
                 if not re.search(rf"{instruction}\s+{operand}", code):
                     raise ValueError(f"expected {instruction} in product_{kind}\n{code}")
 
+        check_division(run, compiler, clang, arm)
         tests = arm_tests(run) if arm else x64_tests(run, clang)
         for source, driver, flags, want, execute in tests:
             Path(td, "kernels.c").write_text(source)
