@@ -354,6 +354,38 @@ def check_lane_shifts(run, compiler, clang, arm):
                 raise ValueError(f"expected {op} in {direction}_wide\n{code}")
 
 
+def check_avx2_arithmetic(run, compiler, directory):
+    # Guard the cost decision as well as the instruction. All operations
+    # in the expanded products and bit counts must reach the full width.
+    kernels = (
+        ("plus", "int", "long x = (long)a[i]+b[i]; d[i] = x < -2147483648L ? -2147483648L : x > 2147483647 ? 2147483647 : x;",
+         ("vpaddd", "vpcmpgtd", "vblendvps")),
+        ("minus", "int", "long x = (long)a[i]-b[i]; d[i] = x < -2147483648L ? -2147483648L : x > 2147483647 ? 2147483647 : x;",
+         ("vpsubd", "vpcmpgtd", "vblendvps")),
+        ("add_sat", "unsigned", "unsigned x = a[i]+b[i]; d[i] = x < a[i] ? ~0u : x;", ("vpminud", "vpaddd")),
+        ("sub_sat", "unsigned", "d[i] = a[i] > b[i] ? a[i]-b[i] : 0;", ("vpmaxud", "vpsubd")),
+        ("mul64", "unsigned long", "d[i] = a[i]*b[i];", ("vpmuludq", "vpaddq")),
+        ("parity", "unsigned long", "d[i] = __builtin_popcountl(a[i]) & 1;", ("vpshufb", "vpsadbw")),
+        ("roll", "unsigned short", "d[i] = ((unsigned)a[i] << (k & 15)) | (a[i] >> (-k & 15));", ("vpsllw", "vpsrlw")),
+    )
+    source = []
+    for name, t, body, _ in kernels:
+        source.append(f"""
+void {name}({t} *restrict d, const {t} *restrict a, const {t} *restrict b, unsigned long n, unsigned k) {{
+    for (unsigned long i = 0; i < n; i++) {{ {body} }}
+}}
+""")
+    Path(directory, "arithmetic.c").write_text("".join(source))
+    run(compiler, "-O3", "-march=x86-64-v3", "-c", "arithmetic.c", "-o", "arithmetic.o")
+    for name, _, _, instructions in kernels:
+        code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={name}", "arithmetic.o")
+        for instruction in instructions:
+            if not re.search(rf"\b{instruction}\s+.*%ymm", code):
+                raise ValueError(f"expected AVX2 {instruction} in {name}\n{code}")
+        if name in ("plus", "minus") and "vpmovsxdq" in code:
+            raise ValueError(f"unexpected widening in {name}\n{code}")
+
+
 def check_indexed_packing(run, compiler, directory):
     # The byte sum is promoted in scalar IR. A narrow store still
     # needs byte vectors and no four-byte widening loads.
@@ -660,6 +692,7 @@ def check(compiler, clang, env):
 
         if not arm:
             check_indexed_packing(run, compiler, td)
+            check_avx2_arithmetic(run, compiler, td)
         check_division(run, compiler, clang, arm)
         check_lane_shifts(run, compiler, clang, arm)
         check_lane_conversions(run, compiler, clang, arm)
