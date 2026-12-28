@@ -50,6 +50,33 @@ int main(void) {
 """
 WORDS = """
 typedef unsigned U;
+typedef unsigned char B;
+TARGET void expand(float *restrict d, const signed char *a, unsigned long n) {
+    for (unsigned long i = 0; i < n; i++) d[i] = a[i];
+}
+TARGET void clip(int *restrict d, const long *a, unsigned long n) {
+    for (unsigned long i = 0; i < n; i++)
+        d[i] = a[i] > 2147483647 ? 2147483647 : a[i] < -2147483648L ? -2147483648L : a[i];
+}
+TARGET unsigned long distance(const B *a, const B *b, unsigned long n) {
+    unsigned long s = 0;
+    for (unsigned long i = 0; i < n; i++) s += a[i] > b[i] ? a[i] - b[i] : b[i] - a[i];
+    return s;
+}
+TARGET void count8(B *restrict d, const B *a, unsigned long n) {
+    for (unsigned long i = 0; i < n; i++) d[i] = __builtin_popcount(a[i]);
+}
+TARGET void count32(U *restrict d, const U *a, unsigned long n) {
+    for (unsigned long i = 0; i < n; i++) d[i] = __builtin_popcount(a[i]);
+}
+TARGET U dot(const B *a, const signed char *b, unsigned long n) {
+    U s = 0;
+    for (unsigned long i = 0; i < n; i++) s += a[i] * b[i];
+    return s;
+}
+TARGET void channels(B *restrict d, const B *a, unsigned long n) {
+    for (unsigned long i = 0; i < n; i++) d[i] = a[2*i] + a[2*i+1];
+}
 TARGET void shift(U *restrict d, const U *a, const U *b, unsigned long n) {
     for (unsigned long i = 0; i < n; i++) d[i] = a[i] << (b[i] & 31);
 }
@@ -59,10 +86,22 @@ TARGET void add(U *restrict d, const U *a, const U *b, unsigned long n) {
 """
 WORD_DRIVER = """
 typedef unsigned U;
+typedef unsigned char B;
+void expand(float *, const signed char *, unsigned long);
+void clip(int *, const long *, unsigned long);
+unsigned long distance(const B *, const B *, unsigned long);
+void count8(B *, const B *, unsigned long);
+void count32(U *, const U *, unsigned long);
+U dot(const B *, const signed char *, unsigned long);
+void channels(B *, const B *, unsigned long);
 void shift(U *, const U *, const U *, unsigned long);
 void add(U *, const U *, const U *, unsigned long);
 int main(void) {
     U a[513], b[513], d[513];
+    float converted[513];
+    int clamped[513];
+    long wide[513];
+    for (unsigned i = 0; i < 513; ++i) wide[i] = ((long)i - 257) * 11000000L;
     for (unsigned i = 0; i < 513; i++) { a[i] = 333333333u * i; b[i] = 7 * i + 11; }
     for (unsigned n = 0; n < 512; ++n) {
         d[n] = 123;
@@ -72,6 +111,36 @@ int main(void) {
         add(d, a, b, n);
         for (unsigned i = 0; i < n; i++) if (d[i] != a[i] + b[i]) return 3;
         if (d[n] != 123) return 4;
+        count32(d, a, n);
+        for (unsigned i = 0; i < n; i++) if (d[i] != __builtin_popcount(a[i])) return 5;
+        if (d[n] != 123) return 6;
+        B *bytes = (B *)a;
+        signed char *coeff = (signed char *)b;
+        ((B *)d)[n] = 33;
+        count8((B *)d, bytes, n);
+        U s = 0;
+        for (unsigned i = 0; i < n; i++) {
+            if (((B *)d)[i] != __builtin_popcount(bytes[i])) return 7;
+            s += bytes[i] * coeff[i];
+        }
+        if (((B *)d)[n] != 33 || dot(bytes, coeff, n) != s) return 8;
+        channels((B *)d, bytes, n);
+        for (unsigned i = 0; i < n; i++)
+            if (((B *)d)[i] != (B)(bytes[2*i] + bytes[2*i+1])) return 9;
+        if (((B *)d)[n] != 33) return 10;
+        converted[n] = 1000;
+        clamped[n] = -1;
+        expand(converted, coeff, n);
+        clip(clamped, wide, n);
+        unsigned long total = 0;
+        for (unsigned i = 0; i < n; i++) {
+            if (converted[i] != (float)coeff[i]) return 11;
+            long x = wide[i];
+            if (clamped[i] != (x > 2147483647 ? 2147483647 : x < -2147483648L ? -2147483648L : x)) return 12;
+            int gap = bytes[i] - ((B *)coeff)[i];
+            total += gap < 0 ? -gap : gap;
+        }
+        if (converted[n] != 1000 || clamped[n] != -1 || distance(bytes, (B *)coeff, n) != total) return 13;
     }
     return 0;
 }
@@ -96,19 +165,85 @@ def arm_tests(run):
         yield DOTS, DOT_DRIVER, [option, f"-DDOT={int(d)}", f"-DI8MM={int(m)}"], (d, m), (not d or dot) and (not m or mixed)
 
 
+def pressure_test():
+    # A byte stream keeps the group at 16 elements. All 19 word
+    # vectors contribute twice, so they cannot all live in registers.
+    streams = range(19)
+    loads = "\n".join(f"        unsigned x{j} = a[{j} * 1056 + i] + {j};" for j in streams)
+    total = " + ".join(f"x{j}" for j in streams)
+    pairs = " + ".join(f"x{j} * x{(j + 1) % len(streams)}" for j in streams)
+    return f"""
+void pressured(unsigned *restrict d, const unsigned *restrict a, unsigned long n) {{
+    for (unsigned long i = 0; i < n; i++) {{
+{loads}
+        d[i] = ((const unsigned char *)a)[i] ^ ({total}) ^ ({pairs});
+    }}
+}}
+""", """
+void pressured(unsigned *, const unsigned *, unsigned long);
+int main(void) {
+    unsigned a[1056 * 19], d[1056];
+    for (unsigned i = 0; i < 1056 * 19; ++i) a[i] = i * 234567891u + 103;
+    for (unsigned n = 1024; n < 1056; ++n) {
+        d[n] = 37;
+        pressured(d, a, n);
+        if (d[n] != 37) return 1;
+        for (unsigned i = 0; i < n; ++i) {
+            unsigned sum = 0, pairs = 0;
+            for (unsigned j = 0; j < 19; ++j) {
+                unsigned next = (j + 1) % 19;
+                unsigned x = a[j * 1056 + i] + j;
+                sum += x;
+                pairs += x * (a[next * 1056 + i] + next);
+            }
+            if (d[i] != (sum ^ pairs ^ ((unsigned char *)a)[i])) return 2;
+        }
+    }
+    return 0;
+}
+"""
+
+
 def x64_tests(run, clang):
     macros = run(clang, "-march=native", "-dM", "-E", "-x", "c", "/dev/null")
     native = 2 if "__AVX2__" in macros else int("__AVX__" in macros)
-    for flags, override, level in [
+    if all("__AVX512" + name + "__" in macros for name in ("F", "CD", "BW", "DQ", "VL")):
+        native = 3
+    features = ("BITALG", "VPOPCNTDQ", "VNNI", "VBMI")
+    supported = {name for name in features if f"__AVX512{name}__" in macros}
+    basic = [
         ("-march=native", "", native), ("-march=x86-64", "", 0),
         ("-march=sandybridge", "", 1), ("-march=bdver3", "", 1), ("-march=haswell", "", 2),
         ("-march=x86-64-v3 -mno-avx2", "", 1), ("-march=haswell -mno-avx", "", 0),
         ("-mavx2 -mno-avx2", "", 0), ("-mavx2 -mno-sse4.2", "", 0), ("-mno-avx -mavx2", "", 2),
         ("-march=x86-64", "avx2", 2), ("-mavx2", "no-avx2", 1),
         ("-march=haswell", "arch=x86-64", 0),
+        ("-march=znver4 -mno-avx512f", "", 2), ("-march=znver5 -mno-avx512bw", "", 2),
+        ("-march=x86-64-v4 -mno-avx512vl", "", 2), ("-march=znver4 -mno-fma", "", 2),
+        ("-march=znver4 -mno-avx2", "", 1), ("-march=znver4", "no-avx512dq", 2),
+    ]
+    wide = [
+        ("-march=x86-64-v4", "", ()), ("-march=skylake-avx512", "", ()),
+        ("-march=cascadelake", "", ("VNNI",)), ("-march=znver4", "", features),
+        ("-march=znver5 -mno-avx512vnni", "", ("BITALG", "VPOPCNTDQ", "VBMI")),
+        ("-march=cannonlake", "", ("VBMI",)),
+        ("-march=znver4 -mno-avx512vbmi", "", features[:3]),
+        ("-march=znver4 -mno-avx512bitalg", "", features[1:]),
+        ("-march=znver4", "no-avx512vpopcntdq", ("BITALG", "VNNI", "VBMI")),
+        ("-march=x86-64-v4 -mavx512vpopcntdq", "", ("VPOPCNTDQ",)),
+        ("-march=haswell", "arch=znver4", features),
+        ("-mavx512f -mavx512bw -mavx512dq -mavx512cd -mavx512vl", "", ()),
+    ]
+    for flags, override, level, available in [
+        *((flags, attr, level, supported if level == 3 else ()) for flags, attr, level in basic),
+        *((flags, attr, 3, names) for flags, attr, names in wide),
     ]:
         attr = f'__attribute__((target("{override}")))' if override else ""
-        yield WORDS.replace("TARGET", attr), WORD_DRIVER, flags.split(), level, level <= native
+        want = (level >= 1, level >= 2, level >= 2, level == 3, *(name in available for name in features))
+        execute = level <= native and supported.issuperset(available)
+        yield WORDS.replace("TARGET", attr), WORD_DRIVER, flags.split(), want, execute
+    for level, cpu in ((2, "haswell"), (3, "x86-64-v4")):
+        yield *pressure_test(), [f"-march={cpu}"], ("spill", "zmm" if level == 3 else "ymm"), level <= native
 
 
 def check(compiler, clang, env):
@@ -130,8 +265,22 @@ def check(compiler, clang, env):
                 want = (want[0], want[0], want[1])
             else:
                 code = run("objdump", "-d", "kernels.o")
-                got = ("vpaddd" in code, "vpsllvd" in code, "%ymm" in code, "vzeroupper" in code)
-                want = (want >= 1, want == 2, want == 2, want == 2)
+                if want[0] == "spill":
+                    reg = want[1]
+                    written = re.search(rf"%{reg}\d+,.*\(%rsp\)", code)
+                    read = re.search(rf"\(%rsp\),.*%{reg}\d+", code)
+                    got = ("spill", reg if written and read else "")
+                else:
+                    if want[3]:
+                        for op in ("vpmovsqd", "vpsadbw", "vpmovsxbd"):
+                            if op not in code:
+                                raise ValueError(f"{flags} missing {op}\n{code}")
+                    if want[2]:
+                        expansion = run("objdump", "--no-show-raw-insn", "--disassemble=expand", "kernels.o")
+                        if re.search(r"%[yz]mm", expansion) and re.search(r"^\s*[a-f0-9]+:\s+[a-uw-z]\w+\s+.*%xmm", expansion, re.M):
+                            raise ValueError(f"{flags} mixed SSE with wide AVX\n{expansion}")
+                    got = tuple(op in code for op in ("vpaddd", "vpsllvd", "vzeroupper", "%zmm",
+                                                       "vpopcntb", "vpopcntd", "vpdpbusd", "vpermt2b"))
             if got != want:
                 raise ValueError(f"{flags} expected {want}, saw {got}\n{source}\n{code}")
             if execute:

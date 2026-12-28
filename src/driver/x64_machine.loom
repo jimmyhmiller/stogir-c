@@ -3,7 +3,56 @@
 
 use stogir_c.backend as be;
 
+// Vectors of 64 bytes use the five extensions in x86-64-v4. Population
+// counts and dot products are independent, optional extensions.
+const FOUNDATION: i64 = 1;
+const CONFLICT: i64 = 2;
+const BYTES: i64 = 4;
+const QUADS: i64 = 8;
+const LENGTHS: i64 = 16;
+const V4: i64 = 31;
+const BITALG: i64 = 32;
+const VPOPCNT: i64 = 64;
+const VNNI: i64 = 128;
+const VBMI: i64 = 256;
+const ALL_WIDE: i64 = 511;
+
+fn wide_feature(name: Text) -> i64 {
+  match name {
+    "avx512f" => FOUNDATION
+    "avx512cd" => CONFLICT
+    "avx512bw" => BYTES
+    "avx512dq" => QUADS
+    "avx512vl" => LENGTHS
+    "avx512bitalg" | "avx512_bitalg" => BITALG
+    "avx512vbmi" | "avx512_vbmi" => VBMI
+    "avx512vpopcntdq" | "avx512_vpopcntdq" => VPOPCNT
+    "avx512vnni" | "avx512_vnni" => VNNI
+    _ => 0
+  }
+}
+
+fn wide_switch(s: Text) -> i64 {
+  if len(s) < 9 { return 0; }
+  if loom::slice_text(s, 0, 8) == "-mavx512" { return wide_feature(loom::slice_text(s, 2, len(s))); }
+  if len(s) >= 12 and loom::slice_text(s, 0, 11) == "-mno-avx512" { return -wide_feature(loom::slice_text(s, 5, len(s))); }
+  0
+}
+
+fn cpu_wide(name: Text) -> i64 {
+  match name {
+    "x86-64-v4" | "skylake-avx512" | "skx" => V4
+    "cannonlake" => V4 | VBMI
+    "cascadelake" | "cooperlake" => V4 | VNNI
+    "icelake-client" | "icelake-server" | "tigerlake" | "rocketlake" | "sapphirerapids" |
+    "emeraldrapids" | "graniterapids" | "graniterapids-d" | "diamondrapids" |
+    "znver4" | "znver5" | "znver6" => ALL_WIDE
+    _ => 0
+  }
+}
+
 record X64Machine {
+  wide: i64,
   avx: i64,         // 0 none, 1 AVX, 2 AVX2
   sse: i64,         // 2 SSE2, 3 SSE3, 4 SSSE3, 5 SSE4.1, 6 SSE4.2 or later
   popcnt: bool, lzcnt: bool, bmi: bool, fma: bool,
@@ -14,10 +63,10 @@ record X64Machine {
 // Take the intersection across processors. Fall back to the x86-64
 // baseline for a cross target or when /proc is unavailable.
 fn x64_native() -> X64Machine {
-  let baseline = X64Machine { avx: 0, sse: 2, popcnt: false, lzcnt: false, bmi: false, fma: false };
+  let baseline = X64Machine { wide: 0, avx: 0, sse: 2, popcnt: false, lzcnt: false, bmi: false, fma: false };
   if be::host_target() != "x86_64-unknown-linux-gnu" { return baseline; }
   let cpuinfo = be::read_file("/proc/cpuinfo");
-  var common = X64Machine { avx: 2, sse: 6, popcnt: true, lzcnt: true, bmi: true, fma: true };
+  var common = X64Machine { wide: ALL_WIDE, avx: 2, sse: 6, popcnt: true, lzcnt: true, bmi: true, fma: true };
   var found = false;
   var line = 0;
   for end in 0..(len(cpuinfo) + 1) {
@@ -27,13 +76,19 @@ fn x64_native() -> X64Machine {
       while at < end and (cpuinfo[at] == ' ' or cpuinfo[at] == '\t') { at += 1; }
       if at == end or cpuinfo[at] != ':' { return baseline; }
       let features = Map[Text, bool]();
+      var wide = 0;
       var start = at + 1;
       for i in start..(end + 1) {
         if i < end and cpuinfo[i] != ' ' and cpuinfo[i] != '\t' { continue; }
-        if i > start { features.put(loom::slice_text(cpuinfo, start, i), true); }
+        if i > start {
+          let name = loom::slice_text(cpuinfo, start, i);
+          features.put(name, true);
+          wide = wide | wide_feature(name);
+        }
         start = i + 1;
       }
       found = true;
+      common.wide = common.wide & wide;
       let sse = if features.has?("sse4_2") { 6 } else if features.has?("sse4_1") { 5 }
                 else if features.has?("ssse3") { 4 } else if features.has?("pni") { 3 } else { 2 };
       let avx = if not features.has?("avx") or sse < 6 { 0 } else if features.has?("avx2") { 2 } else { 1 };
@@ -54,27 +109,27 @@ fn x64_cpu(name: Text) -> Option[X64Machine] {
   if name == "" { return None; }
   if name == "native" { return Some(x64_native()); }
   for n in ["x86-64", "k8", "opteron", "athlon64", "athlon-fx"] {
-    if name == n { return Some(X64Machine { avx: 0, sse: 2, popcnt: false, lzcnt: false, bmi: false, fma: false }); }
+    if name == n { return Some(X64Machine { wide: 0, avx: 0, sse: 2, popcnt: false, lzcnt: false, bmi: false, fma: false }); }
   }
   for n in ["nocona", "k8-sse3", "opteron-sse3", "athlon64-sse3"] {
-    if name == n { return Some(X64Machine { avx: 0, sse: 3, popcnt: false, lzcnt: false, bmi: false, fma: false }); }
+    if name == n { return Some(X64Machine { wide: 0, avx: 0, sse: 3, popcnt: false, lzcnt: false, bmi: false, fma: false }); }
   }
   for n in ["amdfam10", "barcelona"] {
-    if name == n { return Some(X64Machine { avx: 0, sse: 3, popcnt: true, lzcnt: true, bmi: false, fma: false }); }
+    if name == n { return Some(X64Machine { wide: 0, avx: 0, sse: 3, popcnt: true, lzcnt: true, bmi: false, fma: false }); }
   }
   for n in ["core2", "atom", "bonnell"] {
-    if name == n { return Some(X64Machine { avx: 0, sse: 4, popcnt: false, lzcnt: false, bmi: false, fma: false }); }
+    if name == n { return Some(X64Machine { wide: 0, avx: 0, sse: 4, popcnt: false, lzcnt: false, bmi: false, fma: false }); }
   }
-  if name == "btver1" { return Some(X64Machine { avx: 0, sse: 4, popcnt: true, lzcnt: true, bmi: false, fma: false }); }
-  if name == "penryn" { return Some(X64Machine { avx: 0, sse: 5, popcnt: false, lzcnt: false, bmi: false, fma: false }); }
+  if name == "btver1" { return Some(X64Machine { wide: 0, avx: 0, sse: 4, popcnt: true, lzcnt: true, bmi: false, fma: false }); }
+  if name == "penryn" { return Some(X64Machine { wide: 0, avx: 0, sse: 5, popcnt: false, lzcnt: false, bmi: false, fma: false }); }
   for n in ["x86-64-v2", "nehalem", "corei7", "westmere",
             "silvermont", "slm", "goldmont", "goldmont-plus", "tremont"] {
-    if name == n { return Some(X64Machine { avx: 0, sse: 6, popcnt: true, lzcnt: false, bmi: false, fma: false }); }
+    if name == n { return Some(X64Machine { wide: 0, avx: 0, sse: 6, popcnt: true, lzcnt: false, bmi: false, fma: false }); }
   }
   for n in ["sandybridge", "corei7-avx", "ivybridge", "core-avx-i"] {
-    if name == n { return Some(X64Machine { avx: 1, sse: 6, popcnt: true, lzcnt: false, bmi: false, fma: false }); }
+    if name == n { return Some(X64Machine { wide: 0, avx: 1, sse: 6, popcnt: true, lzcnt: false, bmi: false, fma: false }); }
   }
-  if name == "bdver1" { return Some(X64Machine { avx: 1, sse: 6, popcnt: true, lzcnt: true, bmi: false, fma: false }); }
+  if name == "bdver1" { return Some(X64Machine { wide: 0, avx: 1, sse: 6, popcnt: true, lzcnt: true, bmi: false, fma: false }); }
   for n in ["x86-64-v3", "x86-64-v4", "haswell", "core-avx2", "broadwell", "skylake", "skylake-avx512", "skx", "cascadelake",
             "cooperlake", "cannonlake", "icelake-client", "icelake-server", "tigerlake", "rocketlake", "alderlake",
             "raptorlake", "meteorlake", "arrowlake", "arrowlake-s", "lunarlake", "pantherlake", "wildcatlake", "novalake",
@@ -84,7 +139,7 @@ fn x64_cpu(name: Text) -> Option[X64Machine] {
             "c86-4g-m4", "c86-4g-m6", "c86-4g-m7", "c86-4g-m8"] {
     if name == n {
       let avx = if name == "btver2" or name == "bdver2" or name == "bdver3" { 1 } else { 2 };
-      return Some(X64Machine { avx: avx, sse: 6, popcnt: true, lzcnt: true, bmi: true, fma: name != "btver2" });
+      return Some(X64Machine { wide: cpu_wide(name), avx: avx, sse: 6, popcnt: true, lzcnt: true, bmi: true, fma: name != "btver2" });
     }
   }
   None
@@ -95,7 +150,7 @@ fn sse_at_least(switch: Text) -> i64 {
   if switch == "-msse" { 1 } else if switch == "-msse2" { 2 } else if switch == "-msse3" { 3 }
   else if switch == "-mssse3" { 4 } else if switch == "-msse4.1" { 5 }
   // AVX machines also have SSE4.2.
-  else if switch == "-msse4" or switch == "-msse4.2" or switch == "-mavx" or switch == "-mavx2" or switch == "-mfma" { 6 }
+  else if switch == "-msse4" or switch == "-msse4.2" or switch == "-mavx" or switch == "-mavx2" or switch == "-mfma" or wide_switch(switch) > 0 { 6 }
   else { -1 }
 }
 fn sse_at_most(switch: Text) -> i64 {
@@ -113,7 +168,7 @@ fn sse_after(level: i64, switch: Text) -> i64 {
 
 fn avx_after(level: i64, switch: Text) -> i64 {
   if switch == "-mno-avx" or sse_at_most(switch) >= 0 { 0 }
-  else if switch == "-mavx2" { 2 }
+  else if switch == "-mavx2" or wide_switch(switch) > 0 { 2 }
   else if switch == "-mno-avx2" and level == 2 { 1 }
   else if (switch == "-mavx" or switch == "-mfma") and level == 0 { 1 }
   else { level }
@@ -121,7 +176,7 @@ fn avx_after(level: i64, switch: Text) -> i64 {
 
 // Whether there is FMA after `switch`: it is there with AVX and all of SSE, or not.
 fn fma_after(fma: bool, switch: Text) -> bool {
-  if switch == "-mfma" { true }
+  if switch == "-mfma" or wide_switch(switch) > 0 { true }
   else if switch == "-mno-fma" or switch == "-mno-avx" or sse_at_most(switch) >= 0 { false }
   else { fma }
 }
@@ -151,6 +206,7 @@ fn said_of(switches: List[Text], name: Text) -> i64 {
 fn used_unsaid() -> bool { true }
 
 record X64Allowed {
+  avx512: bool, bitalg: bool, vbmi: bool, vpopcnt: bool, vnni: bool,
   avx: i64,
   sse: i64,                           // for the macros of SSE, 0 where nothing asks for more than SSE2
   popcnt: bool, lzcnt: bool,          // for theirs
@@ -234,9 +290,10 @@ fn x64_allowed(named: Option[X64Machine], switches: List[Text]) -> X64Allowed {
 // has AVX if the command line requested -mavx2.
 fn x64_options(named: Option[X64Machine], switches: List[Text], inherited: i64) -> X64Allowed {
   let known = match named { Some(m) => true, None => false };
-  let base = match named { Some(m) => m, None => X64Machine { avx: 0, sse: 0, popcnt: false, lzcnt: false, bmi: false, fma: false } };
+  let base = match named { Some(m) => m, None => X64Machine { wide: 0, avx: 0, sse: 0, popcnt: false, lzcnt: false, bmi: false, fma: false } };
   var sse = base.sse;
   var avx = base.avx;
+  var wide = base.wide;
   var fma = base.fma;
   var refused = false;
   for i in 0..len(switches) {
@@ -245,6 +302,15 @@ fn x64_options(named: Option[X64Machine], switches: List[Text], inherited: i64) 
     sse = sse_after(sse, s);
     avx = avx_after(avx, s);
     fma = fma_after(fma, s);
+    let feature = wide_switch(s);
+    if avx < 2 or not fma or feature == -FOUNDATION { wide = 0; }
+    else if feature < 0 {
+      wide = wide & (-1 ^ (-feature));
+      if feature == -BYTES { wide = wide & (-1 ^ (BITALG | VBMI)); }
+    } else if feature > 0 {
+      wide = wide | FOUNDATION | feature;
+      if feature == BITALG or feature == VBMI { wide = wide | BYTES; }
+    }
     let most = sse_at_most(s);
     if most >= 0 and most < 5 { refused = true; }
     if sse >= 5 { refused = false; }
@@ -255,6 +321,8 @@ fn x64_options(named: Option[X64Machine], switches: List[Text], inherited: i64) 
   let bmi_said = said_of(switches, "bmi");
   let otherwise = not known and used_unsaid();
   X64Allowed {
+    avx512: (wide & V4) == V4, bitalg: (wide & BITALG) != 0, vbmi: (wide & VBMI) != 0,
+    vpopcnt: (wide & VPOPCNT) != 0, vnni: (wide & VNNI) != 0,
     avx: avx, sse: sse,
     popcnt: popcnt_said == 1 or (popcnt_said < 0 and base.popcnt),
     lzcnt: lzcnt_said == 1 or (lzcnt_said < 0 and base.lzcnt),
