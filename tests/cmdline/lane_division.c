@@ -17,6 +17,16 @@ typedef int I;
     F(near, H, a[i] & 8191u, 19u) \
     F(bounded, U, a[i] & 0x7ffffffu, 31u) \
     F(sbounded, I, a[i] >> 5, 37) \
+    F(fixed, U, a[i], 7u) \
+    F(sfixed, I, a[i], 13) \
+    F(long7, N, a[i], 7ul) \
+    F(long13, N, a[i], 13ul) \
+    F(long255, N, a[i], 255ul) \
+    F(long33, N, a[i], 4294967297ul) \
+    F(long63, N, a[i], 9223372036854775749ul) \
+    F(slong7, long, a[i], 7l) \
+    F(slong13, long, a[i], 13l) \
+    F(slong33, long, a[i], 4294967299l) \
     F(half, H, a[i], b[i] | 1u) \
     F(shalf, S, a[i], b[i] | 1) \
     F(word, U, a[i], b[i] | 1u) \
@@ -71,6 +81,10 @@ static const U edges[] = {
 #define LENGTH(a) (sizeof(a) / sizeof(*(a)))
 static U seed = 1;
 static U next(void) { return seed = 1664525u * seed + 1013904223u; }
+static N next_long(void) {
+    N high = next();
+    return (high << 32) | next();
+}
 #define CHECK(name, T, x, y) \
     void quot_##name(T *, const T *, const T *, T, N); \
     void rem_##name(T *, const T *, const T *, T, N); \
@@ -78,7 +92,13 @@ static U next(void) { return seed = 1664525u * seed + 1013904223u; }
         static T a[COUNT], b[COUNT], q[COUNT + 1], r[COUNT + 1]; \
         for (N i = 0; i < n; ++i) { \
             if (sizeof(T) == 1) { a[i] = (T)i; b[i] = (T)(i >> 8); } \
-            else if (i < LENGTH(edges) * LENGTH(edges)) { \
+            else if (sizeof(T) == 8) { \
+                /* Cross half-word boundaries, then test full-width products. */ \
+                a[i] = i < LENGTH(edges) * LENGTH(edges) \
+                       ? (T)(((N)edges[i / LENGTH(edges)] << 32) | edges[i % LENGTH(edges)]) \
+                       : (T)next_long(); \
+                b[i] = (T)next_long(); \
+            } else if (i < LENGTH(edges) * LENGTH(edges)) { \
                 a[i] = (T)edges[i / LENGTH(edges)]; b[i] = (T)edges[i % LENGTH(edges)]; \
             } else { a[i] = (T)next(); b[i] = (T)next(); } \
             q[i] = (T)51; r[i] = (T)85; \
@@ -89,8 +109,8 @@ static U next(void) { return seed = 1664525u * seed + 1013904223u; }
         if (q[n] != 37 || r[n] != 37) return 1; \
         for (N i = 0; i < n; ++i) { \
             if (q[i] != (T)((x) / (y)) || r[i] != (T)((x) % (y))) { \
-                fprintf(stderr, #name " at %lu/%lu, %x / %x got %x rem %x\n", \
-                        i, n, (U)(x), (U)(y), (U)q[i], (U)r[i]); \
+                fprintf(stderr, #name " at %lu/%lu, %lx / %lx got %lx rem %lx\n", \
+                        i, n, (N)(x), (N)(y), (N)q[i], (N)r[i]); \
                 return 1; \
             } \
         } \

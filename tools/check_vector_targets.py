@@ -502,6 +502,8 @@ def check_division(run, compiler, clang, arm):
     source = str(Path(__file__).resolve().parents[1] / "tests/cmdline/lane_division.c")
     run(clang, "-O0", "-DDRIVER", "-c", source, "-o", "oracle.o")
     targets = ["-mcpu=native"] if arm else ["-march=x86-64", "-march=native"]
+    if not arm and "__AVX2__" in run(clang, "-march=native", "-dM", "-E", "-x", "c", "/dev/null"):
+        targets.append("-mavx2")
     for flag in targets:
         run(compiler, "-O3", flag, "-c", source, "-o", "division.o")
         run(clang, "oracle.o", "division.o", "-lm", "-o", "division")
@@ -521,12 +523,23 @@ def check_division(run, compiler, clang, arm):
             if (not re.search(rf"vdiv{divide}\s+\{{rz-sae\}}", code) or
                     not re.search(rf"vcvtt{convert}\s+\{{sae\}}", code)):
                 raise ValueError(f"expected packed division with suppressed exceptions in {kernel}\n{code}")
+    for name, product in (("quot_fixed", "vpmuludq"), ("quot_sfixed", "vpmuldq"),
+                          ("quot_long7", "vpmuludq"), ("quot_slong7", "vpmuludq")):
+        code = disassembly(name)
+        if not re.search(rf"{product}\s+.*%zmm", code):
+            raise ValueError(f"expected packed high products in {name}\n{code}")
+        if name.endswith("fixed") and not re.search(r"vperm[ti]2d\s+.*%zmm", code):
+            raise ValueError(f"expected one full-width permutation of high words in {name}\n{code}")
     for kernel in ("unguarded", "overflow"):
         code = disassembly(kernel)
         if "vdivp" in code or not re.search(r"\bi?div[lq]?\s", code):
             raise ValueError(f"expected ordered division in {kernel}\n{code}")
 
     run(compiler, "-O3", "-march=haswell", "-c", source, "-o", "division.o")
+    code = disassembly("rem_long255")
+    if (not re.search(r"vpmuludq\s+.*%ymm", code) or not re.search(r"vpsllq\s+\$0x8,.*%ymm", code)
+            or "vpmulld" in code):
+        raise ValueError(f"expected high products and a shift for the remainder by 255\n{code}")
     # The upper half of one product is the quotient for
     # bounded numerators. Signed inputs need only a sign fix.
     for kernel in ("quot_seven", "quot_seventeen", "quot_sseven"):
