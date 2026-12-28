@@ -43,6 +43,19 @@ fn protect_frame(tu: TransUnit, f: FuncDef, taken: List[bool]) -> bool {
   false
 }
 
+// Whether the unit makes use of what <fenv.h> has to look at floating-point exceptions, or to
+// keep them: then each comparison raises those it should. One that does not cannot tell.
+fn asks_exceptions(tu: TransUnit) -> bool {
+  for f in tu.funcs {
+    if f.references == 0 { continue; }
+    for name in ["fetestexcept", "feclearexcept", "feraiseexcept", "fegetexceptflag", "fesetexceptflag", "fegetenv",
+                 "fesetenv", "feholdexcept", "feupdateenv", "feenableexcept", "fedisableexcept"] {
+      if f.name == name { return true; }
+    }
+  }
+  false
+}
+
 // The routines that copy and fill memory, where the unit has its own, by whatever
 // name the object file gives them (an asm label's or an alias's), and the
 // functions they come to. A copy or fill in one of those that became a call of

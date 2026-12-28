@@ -90,6 +90,7 @@ record Lowerer {
   opt: i64,
   fn_defs: Map[Text, FuncDef],
   memory_routines: Map[Text, bool],  // see analysis::memory_routines
+  asks_exceptions: bool,             // see analysis::asks_exceptions
   static_data: Map[Text, GlobalVar],
   shared_data: Map[Text, GlobalVar],   // what other units may name too
   readonly_data: Map[Text, GlobalVar],
@@ -294,6 +295,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
     opt: opt,
     fn_defs: fn_defs,
     memory_routines: memory_routines(tu, fn_defs),
+    asks_exceptions: asks_exceptions(tu),
     static_data: static_data,
     shared_data: shared_data,
     readonly_data: readonly_data,
@@ -1621,8 +1623,9 @@ fn build_func(lo: Lowerer, f: FuncDef) -> i64 {
   let machine = x64_of(lo.env, f.name);
   be::func_lacks(u, machine.lacks_lzcnt, machine.lacks_tzcnt, machine.lacks_popcnt, machine.lacks_rounding, machine.fma);
   if lo.env.is_x64 and lo.env.code_bits == 64 and not lo.no_sse {
-    be::func_vectors(u, machine.sse, machine.avx, machine.avx512, machine.bitalg, machine.vbmi, machine.vbmi2, machine.gfni, machine.vpopcnt, machine.vnni);
+    be::func_vectors(u, machine.sse, machine.avx, machine.bmi2, machine.avx512vl, machine.avx512, machine.bitalg, machine.vbmi, machine.vbmi2, machine.gfni, machine.vpopcnt, machine.vnni);
   }
+  be::func_flags_unseen(u, not lo.env.strict_fp and not lo.asks_exceptions);
   // The unit may let any product and sum meet because its machine cannot make them one; this function's can.
   if machine.fma and not lo.env.x64.fma and not lo.env.fuses_fast { be::func_no_contract(u); }
 
