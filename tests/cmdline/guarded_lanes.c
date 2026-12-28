@@ -20,6 +20,12 @@ void fill_##T(T *restrict d, const T *a, N n, T value) { \
 void copy_##T(T *restrict d, const T *a, const T *b, N n) { \
     for (N i = 0; i < n; ++i) if (a[i] < 81) d[i] = b[i]; \
 } \
+void skip_##T(T *restrict d, const T *a, const T *b, N n) { \
+    for (N i = 1; i < n; ++i) if (a[i] < 81) d[i] = d[i-1] + b[i]; \
+} \
+void alternating_##T(T *restrict d, const T *a, const T *b, N n) { \
+    for (N i = 0; i < n; ++i) if (a[i] < b[i]) d[2*i] = b[i]; \
+} \
 N last_##T(const T *a, N n, T value) { \
     N at = n; \
     for (N i = 0; i < n; ++i) if (a[i] == value) at = i; \
@@ -41,6 +47,8 @@ void range_##T(T *, const T *, const T *, N); \
 void merge_##T(T *, const T *, const T *, N); \
 void fill_##T(T *, const T *, N, T); \
 void copy_##T(T *, const T *, const T *, N); \
+void skip_##T(T *, const T *, const T *, N); \
+void alternating_##T(T *, const T *, const T *, N); \
 N last_##T(const T *, N, T); \
 N other_##T(const T *, N, T); \
 static int test_##T(T *end, T *dest, N n, N valid, unsigned mask) { \
@@ -61,6 +69,19 @@ static int test_##T(T *end, T *dest, N n, N valid, unsigned mask) { \
     for (N i = 0; i < valid; ++i) if (d[i] != (a[i] == 81 ? 112 : 239)) return 4; \
     copy_##T(d, a, b, n); \
     for (N i = 0; i < valid; ++i) if (d[i] != (a[i] == 81 ? 112 : b[i])) return 5; \
+    for (N i = 0; i < valid; ++i) d[i] = out[i] = (T)(151 + 23*i); \
+    skip_##T(d, a, b, n); \
+    for (N i = 1; i < valid; ++i) if (a[i] < 81) out[i] = out[i-1] + b[i]; \
+    for (N i = 0; i < valid; ++i) if (d[i] != out[i]) return 6; \
+    N span = valid ? 2 * valid - 1 : 0; \
+    d = dest - span; \
+    for (N i = 0; i < span; ++i) d[i] = 13; \
+    for (N i = 0; i < n; ++i) out[i] = a[i] < 81 ? 81 : 7; \
+    alternating_##T(d, a, out, n); \
+    for (N i = 0; i < span; ++i) { \
+        T want = !(i & 1) && a[i/2] < out[i/2] ? out[i/2] : 13; \
+        if (d[i] != want) return 7; \
+    } \
     return 0; \
 }
 #endif
@@ -134,12 +155,14 @@ ALL_GAPS(D)
 int main(void) {
     long page = sysconf(_SC_PAGESIZE);
     if (page < 4096) return 10;
-    B *p = mmap(0, 6 * page, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    // Two readable pages for inputs and three for the strided output,
+    // each followed by a page with no permissions.
+    B *p = mmap(0, 7 * page, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (p == MAP_FAILED || mprotect(p, 2 * page, PROT_READ | PROT_WRITE) ||
-        mprotect(p + 3 * page, 2 * page, PROT_READ | PROT_WRITE)) return 11;
+        mprotect(p + 3 * page, 3 * page, PROT_READ | PROT_WRITE)) return 11;
     for (N n = 0; n <= 145; ++n) {
 #define ROW_CHECK(T, big, neg) do { \
-            if (rows_test_##T((T *)(p + 2 * page), (T *)(p + 5 * page), n, big, neg)) { \
+            if (rows_test_##T((T *)(p + 2 * page), (T *)(p + 6 * page), n, big, neg)) { \
                 fprintf(stderr, "rows_%s n=%lu\n", #T, n); \
                 return 12; \
             } \
@@ -151,7 +174,7 @@ int main(void) {
         ROW_CHECK(float, 1e30f, -1e30f);
         ROW_CHECK(double, 1e30, -1e30);
 #define GAP_CHECK(T) do { \
-            T *end = (T *)(p + 5 * page); \
+            T *end = (T *)(p + 6 * page); \
             if (gaps_test_##T##2(end, n) || gaps_test_##T##3(end, n) || gaps_test_##T##4(end, n)) { \
                 fprintf(stderr, "gaps_%s n=%lu\n", #T, n); \
                 return 13; \
@@ -169,7 +192,7 @@ int main(void) {
         N valid = i < 66057 ? n : i - 66057;
         unsigned mask = i < 65536 ? i : (i & 1) ? 65535 : 0x92B1;
 #define CHECK(T) do { \
-            int rc = test_##T((T *)(p + 2 * page), (T *)(p + 5 * page), n, valid, mask); \
+            int rc = test_##T((T *)(p + 2 * page), (T *)(p + 6 * page), n, valid, mask); \
             if (rc) { \
                 fprintf(stderr, "%s n=%lu valid=%lu mask=%x check=%d\n", #T, n, valid, mask, rc); \
                 return rc; \
@@ -180,6 +203,6 @@ int main(void) {
         CHECK(W);
         CHECK(D);
     }
-    return munmap(p, 6 * page);
+    return munmap(p, 7 * page);
 }
 #endif
