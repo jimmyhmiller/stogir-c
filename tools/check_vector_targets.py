@@ -774,6 +774,11 @@ def check(compiler, clang, env):
             if "kortest" not in code or "valignd" not in code:
                 raise ValueError(f"expected AVX-512 mask test and prefix shift in skip_W\n{code}")
 
+            for name in ("last_W", "last_D", "other_W", "other_D"):
+                code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={name}", "masks.o")
+                reads = re.findall(r"\bvpcmpeq[dq]\s+(?:0x40)?\([^)]*\),%zmm\d+,%k\d+", code)
+                if len(reads) < 2 or re.search(r"\b(pext|vpmovm2)", code):
+                    raise ValueError(f"expected two direct comparison masks in {name}\n{code}")
             for name in ("skip_D", "prefix_double"):
                 code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={name}", "masks.o")
                 if not re.search(r"\bkmov\w*\s+%k", code) or re.search(r"\b(pext|vpmovm2)", code):

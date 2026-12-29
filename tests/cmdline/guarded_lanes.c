@@ -7,6 +7,18 @@ typedef unsigned W;
 typedef unsigned long D;
 
 #ifndef DRIVER
+#define FIND(T) \
+N last_##T(const T *a, N n, T value) { \
+    N at = n; \
+    for (N i = 0; i < n; ++i) if (a[i] == value) at = i; \
+    return at; \
+} \
+N other_##T(const T *a, N n, T value) { \
+    N at = n; \
+    for (N i = 0; i < n; ++i) if (a[i] != value) at = i; \
+    return at; \
+}
+
 #define KERNELS(T) \
 void range_##T(T *restrict d, const T *a, const T *b, N n) { \
     for (N i = 0; i < n; ++i) d[i] = a[i] >= 7 && a[i] <= 80 ? b[i] : 0; \
@@ -29,22 +41,17 @@ void skip_##T(T *restrict d, const T *a, const T *b, N n) { \
 } \
 void alternating_##T(T *restrict d, const T *a, const T *b, N n) { \
     for (N i = 0; i < n; ++i) if (a[i] < b[i]) d[2*i] = b[i]; \
-} \
-N last_##T(const T *a, N n, T value) { \
-    N at = n; \
-    for (N i = 0; i < n; ++i) if (a[i] == value) at = i; \
-    return at; \
-} \
-N other_##T(const T *a, N n, T value) { \
-    N at = n; \
-    for (N i = 0; i < n; ++i) if (a[i] != value) at = i; \
-    return at; \
 }
 
 #else
 #include <sys/mman.h>
 #include <unistd.h>
 #include <stdio.h>
+#include <math.h>
+
+#define FIND(T) \
+N last_##T(const T *, N, T); \
+N other_##T(const T *, N, T);
 
 #define KERNELS(T) \
 void range_##T(T *, const T *, const T *, N); \
@@ -54,8 +61,6 @@ void copy_##T(T *, const T *, const T *, N); \
 N filter_##T(T *, const T *, const T *, N, N); \
 void skip_##T(T *, const T *, const T *, N); \
 void alternating_##T(T *, const T *, const T *, N); \
-N last_##T(const T *, N, T); \
-N other_##T(const T *, N, T); \
 static int test_##T(T *end, T *dest, N n, N valid, unsigned mask) { \
     T a[521], out[521], *b = end - valid, *d = dest - valid; \
     N last = n, other = n; \
@@ -106,6 +111,13 @@ static int test_##T(T *end, T *dest, N n, N valid, unsigned mask) { \
     return 0; \
 }
 #endif
+
+FIND(B)
+FIND(H)
+FIND(W)
+FIND(D)
+FIND(float)
+FIND(double)
 
 KERNELS(B)
 KERNELS(H)
@@ -475,6 +487,29 @@ PREFIX(float)
 PREFIX(double)
 
 #ifdef DRIVER
+// Anchor the search at either boundary. The last group can overlap
+// the previous one, including when its only match is in the first lane.
+#define SEARCH(T, value) \
+static int search_##T(T *start, T *end) { \
+    for (N n = 0; n <= 131; ++n) for (N j = 0; j <= n; ++j) { \
+        for (N side = 0; side < 2; ++side) { \
+            T *a = side ? start : end - n; \
+            for (N i = 0; i < n; ++i) a[i] = i == j ? 17 : 81; \
+            if (last_##T(a, n, 17) != j || other_##T(a, n, 81) != j) { \
+                fprintf(stderr, "search_%s n=%lu j=%lu side=%lu\n", #T, n, j, side); \
+                return 1; \
+            } \
+            if (j < n) a[j] = value; \
+            if (other_##T(a, n, 81) != j || last_##T(a, n, value) != ((value) == (value) ? j : n)) return 1; \
+        } \
+    } \
+    return 0; \
+}
+SEARCH(W, 0)
+SEARCH(D, 0)
+SEARCH(float, NAN)
+SEARCH(double, NAN)
+
 int main(int argc, char **argv) {
     long page = sysconf(_SC_PAGESIZE);
     if (page < 4096) return 10;
@@ -483,6 +518,10 @@ int main(int argc, char **argv) {
     B *p = mmap(0, 7 * page, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (p == MAP_FAILED || mprotect(p, 2 * page, PROT_READ | PROT_WRITE) ||
         mprotect(p + 3 * page, 3 * page, PROT_READ | PROT_WRITE)) return 11;
+    if (search_W((W *)(p + 3 * page), (W *)(p + 2 * page)) ||
+        search_float((float *)(p + 3 * page), (float *)(p + 2 * page)) ||
+        search_double((double *)(p + 3 * page), (double *)(p + 2 * page)) ||
+        search_D((D *)(p + 3 * page), (D *)(p + 2 * page))) return 20;
     if (prefix_test_float((float *)(p + 2 * page), (float *)(p + 3 * page), (float *)(p + 6 * page)) ||
         prefix_test_double((double *)(p + 2 * page), (double *)(p + 3 * page), (double *)(p + 6 * page))) return 19;
     int gathered = check_gathers(p + 3 * page, p + 2 * page, (float *)(p + 6 * page));
