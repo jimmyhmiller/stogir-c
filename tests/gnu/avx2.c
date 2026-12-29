@@ -29,6 +29,16 @@ static void halves(__m256i a, __m256i b) {
     dump(_mm256_zextsi128_si256(_mm256_castsi256_si128(a)));
     dump(_mm256_inserti128_si256(a, _mm256_extracti128_si256(b, 0), 1));
     dump(_mm256_broadcastsi128_si256(_mm256_extracti128_si256(a, 1)));
+    dump(_mm256_setr_epi8(0,1,2,3,4,5,8,9,-128,-128,-128,-128,-128,-128,-128,-128,
+                           16,17,18,19,20,21,24,25,-128,-128,-128,-128,-128,-128,-128,-128));
+    dump(_mm256_set_epi8(-1,-2,-3,-4,-5,-6,-7,-8,8,9,10,11,12,13,14,15,
+                          16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31));
+    dump(_mm256_setr_epi16(0,1,2,3,4,5,6,7,-8,-9,-10,-11,12,13,14,-32768));
+    dump(_mm256_set_epi16(0,1,2,3,4,5,6,7,-8,-9,-10,-11,12,13,14,-32768));
+    dump(_mm256_permute4x64_epi64(operand(), 0xe8));
+    dump(_mm256_permute4x64_epi64(b, 0x1b));
+    dump(_mm256_permute4x64_epi64(a, 255));
+    dump(_mm256_castpd_si256(_mm256_permute4x64_pd(_mm256_castsi256_pd(b), 0x8d)));
     dump(_mm256_shuffle_epi32(operand(), 0x93));
     dump(_mm256_shufflehi_epi16(a, 0xcd));
     dump(_mm256_shufflelo_epi16(b, 0x11));

@@ -61,6 +61,42 @@ __STOGIR_INTRIN __m256i _mm256_set_epi32(int __h, int __g, int __f, int __e, int
 __STOGIR_INTRIN __m256i _mm256_setr_epi32(int __a, int __b, int __c, int __d, int __e, int __f, int __g, int __h) {
     return _mm256_set_epi32(__h, __g, __f, __e, __d, __c, __b, __a);
 }
+__STOGIR_INTRIN __m256i _mm256_set_epi8(
+    char __e31, char __e30, char __e29, char __e28, char __e27, char __e26, char __e25, char __e24,
+    char __e23, char __e22, char __e21, char __e20, char __e19, char __e18, char __e17, char __e16,
+    char __e15, char __e14, char __e13, char __e12, char __e11, char __e10, char __e9, char __e8,
+    char __e7, char __e6, char __e5, char __e4, char __e3, char __e2, char __e1, char __e0) {
+    return (__m256i)(__STOGIR_VEC(char, 32)){
+        __e0, __e1, __e2, __e3, __e4, __e5, __e6, __e7,
+        __e8, __e9, __e10, __e11, __e12, __e13, __e14, __e15,
+        __e16, __e17, __e18, __e19, __e20, __e21, __e22, __e23,
+        __e24, __e25, __e26, __e27, __e28, __e29, __e30, __e31};
+}
+__STOGIR_INTRIN __m256i _mm256_setr_epi8(
+    char __e0, char __e1, char __e2, char __e3, char __e4, char __e5, char __e6, char __e7,
+    char __e8, char __e9, char __e10, char __e11, char __e12, char __e13, char __e14, char __e15,
+    char __e16, char __e17, char __e18, char __e19, char __e20, char __e21, char __e22, char __e23,
+    char __e24, char __e25, char __e26, char __e27, char __e28, char __e29, char __e30, char __e31) {
+    return (__m256i)(__STOGIR_VEC(char, 32)){
+        __e0, __e1, __e2, __e3, __e4, __e5, __e6, __e7,
+        __e8, __e9, __e10, __e11, __e12, __e13, __e14, __e15,
+        __e16, __e17, __e18, __e19, __e20, __e21, __e22, __e23,
+        __e24, __e25, __e26, __e27, __e28, __e29, __e30, __e31};
+}
+__STOGIR_INTRIN __m256i _mm256_set_epi16(
+    short __e15, short __e14, short __e13, short __e12, short __e11, short __e10, short __e9, short __e8,
+    short __e7, short __e6, short __e5, short __e4, short __e3, short __e2, short __e1, short __e0) {
+    return (__m256i)(__STOGIR_VEC(short, 32)){
+        __e0, __e1, __e2, __e3, __e4, __e5, __e6, __e7,
+        __e8, __e9, __e10, __e11, __e12, __e13, __e14, __e15};
+}
+__STOGIR_INTRIN __m256i _mm256_setr_epi16(
+    short __e0, short __e1, short __e2, short __e3, short __e4, short __e5, short __e6, short __e7,
+    short __e8, short __e9, short __e10, short __e11, short __e12, short __e13, short __e14, short __e15) {
+    return (__m256i)(__STOGIR_VEC(short, 32)){
+        __e0, __e1, __e2, __e3, __e4, __e5, __e6, __e7,
+        __e8, __e9, __e10, __e11, __e12, __e13, __e14, __e15};
+}
 #define __STOGIR_BROADCAST_INT(name, T) \
     __STOGIR_INTRIN __m256i _mm256_set1_##name(T __x) { \
         __m128i __v = _mm_set1_##name(__x); \

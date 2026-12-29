@@ -136,6 +136,15 @@ __STOGIR_AVX_SHIFT(sra, 16)
 __STOGIR_AVX_SHIFT(sra, 32)
 #undef __STOGIR_AVX_SHIFT
 
+// Each pair of immediate bits selects a 64-bit element across the
+// full vector. Evaluate the source once even for a broadcast.
+#define __STOGIR_PERMUTE4(type, a, n) \
+    __extension__ ({ type __v = (a); \
+        __builtin_shufflevector(__v, __v, (n) & 3, ((n) >> 2) & 3, \
+                               ((n) >> 4) & 3, ((n) >> 6) & 3); })
+#define _mm256_permute4x64_epi64(a, n) __STOGIR_PERMUTE4(__m256i, a, n)
+#define _mm256_permute4x64_pd(a, n) __STOGIR_PERMUTE4(__m256d, a, n)
+
 #define __STOGIR_AVX_IMM(op, a, n) \
     __extension__ ({ __stogir_halves __parts = {(a)}; \
         _mm256_set_m128i(op(__parts.half[1], n), op(__parts.half[0], n)); })
