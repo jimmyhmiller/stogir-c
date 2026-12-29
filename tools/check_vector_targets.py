@@ -488,6 +488,13 @@ def check_lane_shifts(run, compiler, clang, arm):
                 raise ValueError(f"expected {op} in {direction}_wide\n{code}")
 
 
+def check_word_rows(run, obj, register):
+    code = run("objdump", "-d", "--no-show-raw-insn", "--disassemble=sum_four", obj)
+    for op in ("vpaddd", "vshufps", "vpermd"):
+        if not re.search(rf"\b{op}\s+.*%{register}", code):
+            raise ValueError(f"expected {register} row reduction using {op}\n{code}")
+
+
 def check_avx2_arithmetic(run, compiler, directory):
     # Guard the cost decision as well as the instruction. All operations
     # in the expanded products and bit counts must reach the full width.
@@ -823,6 +830,7 @@ def check(compiler, clang, env):
                 picks = re.findall(rf"\b{blend}\s+[^(),]*\(%\w+,%\w+,{scale}\),%zmm\d+,%zmm\d+\{{(%k[1-7])\}}", code)
                 if len(set(reads) & set(picks)) < 2:
                     raise ValueError(f"expected indexed masked reads with independent masks in merge_{kind}\n{code}")
+            check_word_rows(run, "wide.o", "zmm")
             for kind, lane in (("H", "w"), ("W", "d"), ("D", "q"), ("float", "d"), ("double", "q")):
                 code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble=rows_{kind}", "wide.o")
                 if not re.search(rf"vperm[ti]2{lane}\s+.*%zmm", code) or "vshufi64x2" not in code:
@@ -869,6 +877,7 @@ def check(compiler, clang, env):
                         code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={kernel}", "lanes.o")
                         if not re.search(rf"\b{op}\s+.*%ymm", code):
                             raise ValueError(f"expected AVX2 field operation in {kernel}\n{code}")
+                    check_word_rows(run, "lanes.o", "ymm")
                     # Integer sums reduce the row in place. The floating
                     # sums must transpose first to keep their additions ordered.
                     code = run("objdump", "-d", "--no-show-raw-insn", "--disassemble=rows_D", "lanes.o")

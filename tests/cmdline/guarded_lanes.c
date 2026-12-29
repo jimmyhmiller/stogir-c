@@ -311,6 +311,28 @@ ROWS(D)
 ROWS(float)
 ROWS(double)
 
+// Each vector holds several rows. Use a distinct wrapped sum in
+// every lane, including the last full vector before the page ends.
+#ifndef DRIVER
+void sum_four(W *restrict d, const W *restrict a, N n) {
+    for (N i = 0; i < n; ++i)
+        d[i] = a[4*i] + a[4*i+1] + a[4*i+2] + a[4*i+3];
+}
+#else
+void sum_four(W *, const W *, N);
+static int check_sum_four(W *end, W *dest, N n) {
+    W *a = end - 4*n, *d = dest - n;
+    for (N i = 0; i < 4*n; ++i) a[i] = (i*i + 23*i + 79) * 0x9e3779b9u;
+    sum_four(d, a, n);
+    for (N i = 0; i < n; ++i) {
+        W s = 0;
+        for (N j = 0; j < 4; ++j) s += a[4*i+j];
+        if (s != d[i]) return 1;
+    }
+    return 0;
+}
+#endif
+
 // Record boundaries move relative to the lanes on every transfer.
 // The two-column sum may end one lane before the end of a triple.
 #ifndef DRIVER
@@ -668,6 +690,7 @@ int main(int argc, char **argv) {
         ROW_CHECK(B, 211, 57);
         ROW_CHECK(H, 59921, 12309);
         ROW_CHECK(W, 4294967295u, 97);
+        if (check_sum_four((W *)(p + 2 * page), (W *)(p + 6 * page), n)) return 24;
         ROW_CHECK(D, ~0ul, 99ul);
         ROW_CHECK(float, 1e30f, -1e30f);
         ROW_CHECK(double, 1e30, -1e30);
