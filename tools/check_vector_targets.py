@@ -395,6 +395,27 @@ def check_byte_products(run, compiler, clang, arm):
                 raise ValueError(f"expected halfword accumulators\n{reduction}")
 
 
+def check_extrema(run, compiler, clang, arm):
+    source = str(Path(__file__).resolve().parents[1] / "tests/cmdline/extrema.c")
+    run(clang, "-O2", "-DDRIVER", "-c", source, "-o", "extrema-driver.o")
+    variants = [("-mcpu=native", True)]
+    if not arm:
+        macros = run(clang, "-march=native", "-dM", "-E", "-x", "c", "/dev/null")
+        variants = [("-march=x86-64", True), ("-mavx2", "__AVX2__" in macros),
+                    ("-march=native", True)]
+    for flag, supported in variants:
+        run(compiler, "-O3", flag, "-ffp-contract=off", "-fno-math-errno", "-c", source, "-o", "extrema.o")
+        if supported:
+            run(clang, "extrema-driver.o", "extrema.o", "-lm", "-o", "extrema")
+            run("./extrema")
+        if flag == "-mavx2":
+            for kernel, op in (("least32", "vminps"), ("most32", "vmaxps"),
+                               ("least64", "vminpd"), ("most64", "vmaxpd")):
+                code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={kernel}", "extrema.o")
+                if not re.search(rf"\b{op}\s+.*%ymm", code):
+                    raise ValueError(f"expected AVX2 {op} in {kernel}\n{code}")
+
+
 def check_averages(run, compiler, clang, arm):
     source = str(Path(__file__).resolve().parents[1] / "tests/cmdline/averages.c")
     run(clang, "-O0", "-DDRIVER", "-c", source, "-o", "averages-driver.o")
@@ -897,6 +918,7 @@ def check(compiler, clang, env):
         check_division(run, compiler, clang, arm)
         check_byte_products(run, compiler, clang, arm)
         check_averages(run, compiler, clang, arm)
+        check_extrema(run, compiler, clang, arm)
         check_lane_shifts(run, compiler, clang, arm)
         check_lane_conversions(run, compiler, clang, arm)
         tests = arm_tests(run) if arm else x64_tests(run, clang)
