@@ -11,6 +11,8 @@ unsigned long long right64(unsigned long long, unsigned);
 unsigned long long partial64(unsigned long long, unsigned);
 #ifdef __aarch64__
 unsigned long long match_rows(const unsigned char *, unsigned char, unsigned);
+unsigned long long match_pairs(const unsigned short *, unsigned char, unsigned);
+unsigned long long match_quads(const unsigned char *, unsigned char, unsigned);
 #endif
 unsigned constant_turn(unsigned);
 unsigned shifted(unsigned, unsigned);
@@ -72,6 +74,21 @@ int main(void) {
 #endif
         unsigned x = (i * 0x9e37u << 16) | i;
         unsigned long long wide = ((unsigned long long)x << 32) | (x * 11939u);
+#ifdef __aarch64__
+        // The two deinterleaving patterns pack 2 bits and 1 bit per byte.
+        unsigned short aligned[32];
+        unsigned char *tags = (unsigned char *)aligned;
+        unsigned long long pairs = 0;
+        for (unsigned j = 0; j < 64; ++j) {
+            unsigned long long match = (wide >> j) & 1;
+            tags[j] = match ? 213 : 17;
+            if (j < 32) pairs |= 3 * match << (2 * j);
+        }
+        unsigned by = i & 63;
+        CHECK(match_quads(tags, 213, i) == ((wide >> by) | (wide << (-by & 63))));
+        by = (2 * i) & 63;
+        CHECK(match_pairs(aligned, 213, i) == ((pairs >> by) | (pairs << (-by & 63))));
+#endif
         for (unsigned j = 0; j < 64; ++j) {
             unsigned count = j | (x << 6);
             CHECK(turn64(wide, count) == ((wide >> j) | (wide << (-j & 63))));
@@ -146,6 +163,26 @@ unsigned long long match_rows(const unsigned char *p, unsigned char x, unsigned 
     uint8x16_t matches = vceqq_u8(vld1q_u8(p), vdupq_n_u8(x));
     uint8x8_t packed = vshrn_n_u16(vreinterpretq_u16_u8(matches), 4);
     return turn64(vget_lane_u64(vreinterpret_u64_u8(packed), 0), n * 4) & 0x8888888888888888ULL;
+}
+unsigned long long match_pairs(const unsigned short *p, unsigned char x, unsigned n) {
+    uint16x8x2_t fields = vld2q_u16(p);
+    uint8x16_t v = vdupq_n_u8(x);
+    uint8x16_t a = vceqq_u8(vreinterpretq_u8_u16(fields.val[0]), v);
+    uint8x16_t b = vceqq_u8(vreinterpretq_u8_u16(fields.val[1]), v);
+    uint8x8_t lo = vshrn_n_u16(vreinterpretq_u16_u8(a), 6);
+    uint8x8_t hi = vshrn_n_u16(vreinterpretq_u16_u8(b), 6);
+    uint8x8_t result = vsli_n_u8(lo, hi, 4);
+    return turn64(vget_lane_u64(vreinterpret_u64_u8(result), 0), n * 2);
+}
+unsigned long long match_quads(const unsigned char *p, unsigned char x, unsigned n) {
+    uint8x16x4_t fields = vld4q_u8(p);
+    uint8x16_t v = vdupq_n_u8(x);
+    uint8x16_t lo = vsriq_n_u8(vceqq_u8(fields.val[1], v), vceqq_u8(fields.val[0], v), 1);
+    uint8x16_t hi = vsriq_n_u8(vceqq_u8(fields.val[3], v), vceqq_u8(fields.val[2], v), 1);
+    uint8x16_t nibbles = vsriq_n_u8(hi, lo, 2);
+    uint8x16_t packed = vsriq_n_u8(nibbles, nibbles, 4);
+    uint8x8_t result = vshrn_n_u16(vreinterpretq_u16_u8(packed), 4);
+    return turn64(vget_lane_u64(vreinterpret_u64_u8(result), 0), n);
 }
 #endif
 unsigned constant_turn(unsigned x) {

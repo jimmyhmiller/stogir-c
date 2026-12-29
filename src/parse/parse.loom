@@ -5710,6 +5710,45 @@ fn try_parse_builtin(p: Parser) -> Option[Expr] {
     let op = if w == "__builtin_ia32_cvtss2si" { BI_CVTSS2SI } else { BI_CVTTSS2SI };
     return Some(EBuiltin(op, [convert_argument(p, t, x, TyVector(TyFloat, 16))], TyInt, ln));
   }
+  if not p.env.is_x64 and w == "__builtin_stogir_vdupq_n_u8" {
+    adv(p); expect(p, "(");
+    let x = parse_assign_expr(p); expect(p, ")");
+    return Some(EBuiltin(BI_VECTOR_SPLAT, [convert_argument(p, t, x, TyUChar)], TyVector(TyUChar, 16), ln));
+  }
+  if not p.env.is_x64 and (w == "__builtin_stogir_vshrn_n_u16" or w == "__builtin_stogir_vshrn_n_u32" or
+                           w == "__builtin_stogir_vshrn_n_u64" or w == "__builtin_stogir_vsli_n_u8" or
+                           w == "__builtin_stogir_vsriq_n_u8") {
+    adv(p); expect(p, "(");
+    let x = parse_assign_expr(p); expect(p, ",");
+    let left = w == "__builtin_stogir_vsli_n_u8";
+    let right = w == "__builtin_stogir_vsriq_n_u8";
+    let args = List[Expr]();
+    var result = TyVector(TyUChar, if right { 16 } else { 8 });
+    var limit = 8;
+    if left or right {
+      let y = parse_assign_expr(p); expect(p, ",");
+      args.push(convert_argument(p, t, x, result));
+      args.push(convert_argument(p, t, y, result));
+    } else {
+      let word = w == "__builtin_stogir_vshrn_n_u32";
+      let wide = w == "__builtin_stogir_vshrn_n_u64";
+      let quad = if p.env.arm_linux { TyULong } else { TyULLong };
+      let elem = if wide { quad } else if word { TyUInt } else { TyUShort };
+      result = TyVector(if wide { TyUInt } else if word { TyUShort } else { TyUChar }, 8);
+      limit = if wide { 32 } else if word { 16 } else { 8 };
+      args.push(convert_argument(p, t, x, TyVector(elem, 16)));
+    }
+    let shift = parse_assign_expr(p); expect(p, ")");
+    let k = integer_constant(p, shift);
+    let low = if left { 0 } else { 1 };
+    let high = if left { 7 } else { limit };
+    if not k.ok or (is_int128(expr_ty(shift)) and k.hi != 0) or k.iv < low or k.iv > high {
+      p_err(p, t, "NEON shift requires an integer constant from {low} to {high}");
+    }
+    args.push(EInt(k.iv, TyInt, ln));
+    let op = if left { BI_NEON_SLI } else if right { BI_NEON_SRI } else { BI_NEON_SHRN };
+    return Some(EBuiltin(op, args, result, ln));
+  }
   if w == "__builtin_neon_vcvtns_s32_f32" and not p.env.is_x64 {
     adv(p); expect(p, "(");
     let x = parse_assign_expr(p); expect(p, ")");

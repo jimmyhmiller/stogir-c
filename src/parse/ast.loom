@@ -106,6 +106,9 @@ const BI_EXPECT: i64 = 53;   // its first argument, which is said to be its seco
 
 const BI_X86_PACKED: i64 = 54; // two vectors and a checked instruction selector
 const BI_PMOVMSKB: i64 = 55;
+const BI_NEON_SHRN: i64 = 56;
+const BI_NEON_SLI: i64 = 57;
+const BI_NEON_SRI: i64 = 58;
 
 // Storage class / linkage flags
 const SC_NONE: i64 = 0;

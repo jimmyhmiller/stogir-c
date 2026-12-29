@@ -369,6 +369,25 @@ void keep_{tag}_{src}({t} *restrict d, const {t} *a, const {t} *b, unsigned long
                 raise ValueError(f"expected independent comparisons with memory operands in {name}\n{code}")
 
 
+def check_neon_immediates(compiler, td, env):
+    for expression in (
+        "vshrn_n_u16(a, 0)", "vshrn_n_u16(a, 9)", "vshrn_n_u32(b, 17)",
+        "vshrn_n_u64(c, 33)", "vshrn_n_u16(a, n)", "vshrn_n_u16(a, 1.5)",
+        "vshrn_n_u16(a, ((__int128)1 << 64) + 1)",
+        "vsli_n_u8(d, d, -1)", "vsli_n_u8(d, d, 8)",
+        "vsriq_n_u8(e, e, 0)", "vsriq_n_u8(e, e, 9)",
+    ):
+        Path(td, "invalid-shift.c").write_text(
+            "#include <arm_neon.h>\n"
+            "void f(uint16x8_t a, uint32x4_t b, uint64x2_t c, uint8x8_t d, uint8x16_t e, int n) {\n"
+            f"  (void){expression};\n"
+            "}\n")
+        result = subprocess.run([compiler, "-c", "invalid-shift.c"], cwd=td, env=env, capture_output=True,
+                                text=True, timeout=30)
+        if result.returncode <= 0 or "NEON shift requires an integer constant" not in result.stderr:
+            raise ValueError(f"missing immediate diagnostic for {expression}\n{result.stderr}")
+
+
 def check_mask_rotates(run, compiler, clang, arm, td):
     source = str(Path(__file__).resolve().parents[1] / "tests/cmdline/mask_rotates.c")
     run(clang, "-O0", "-DDRIVER", "-c", source, "-o", "rot-driver.o")
@@ -384,15 +403,21 @@ def check_mask_rotates(run, compiler, clang, arm, td):
             run("./rot")
         if arm:
             assembly = run("otool", "-tvV", "rot.o")
-            for symbol in ("turn64", "left64", "right64", "match_rows"):
+            for symbol in ("turn64", "left64", "right64", "match_rows", "match_pairs", "match_quads"):
                 code = assembly.partition(f"_{symbol}:\n")[2].split("\n_", 1)[0]
                 if len(re.findall(r"\brorv?\s+x\d+,\s*x\d+,\s*x\d+", code)) != 1:
                     raise ValueError(f"expected a 64-bit rotate in {symbol}\n{code}")
                 if symbol in ("turn64", "right64") and re.search(r"\b(?:neg|sub)\s", code):
                     raise ValueError(f"unexpected complementary count in {symbol}\n{code}")
-                if symbol == "match_rows":
-                    if not all(op in code for op in ("cmeq.16b", "shrn.8b")) or "mov.16b" in code:
-                        raise ValueError(f"expected a direct packed compare and narrowing shift\n{code}")
+                if symbol.startswith("match_"):
+                    count = {"match_rows": 1, "match_pairs": 2, "match_quads": 4}[symbol]
+                    if (code.count("cmeq.16b") != count or code.count("dup.16b") != 1
+                            or code.count("shrn.8b") != (2 if count == 2 else 1) or "mov.16b" in code):
+                        raise ValueError(f"expected a packed match mask without vector copies in {symbol}\n{code}")
+                    if count == 2 and ("ld2.8h" not in code or code.count("sli.8b") != 1):
+                        raise ValueError(f"expected two-way deinterleave and shift-insert\n{code}")
+                    if count == 4 and ("ld4.16b" not in code or code.count("sri.16b") != 4):
+                        raise ValueError(f"expected four-way deinterleave and shift-inserts\n{code}")
             continue
 
         def instructions(symbol):
@@ -1101,6 +1126,8 @@ def check(compiler, clang, env):
             check_avx2_arithmetic(run, compiler, td)
         check_division(run, compiler, clang, arm)
         check_byte_products(run, compiler, clang, arm)
+        if arm:
+            check_neon_immediates(compiler, td, env)
         check_mask_rotates(run, compiler, clang, arm, td)
         check_conditional_loops(run, compiler, clang, arm)
         check_averages(run, compiler, clang, arm)

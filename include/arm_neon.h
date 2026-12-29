@@ -106,9 +106,7 @@ __stogir_neon_inline uint8x16_t vceqq_u8(uint8x16_t a, uint8x16_t b)
 
 __stogir_neon_inline uint8x16_t vdupq_n_u8(uint8_t a)
 {
-    uint8x16_t r;
-    __asm__("dup %0.16b, %w1" : "=w"(r) : "r"(a));
-    return r;
+    return __builtin_stogir_vdupq_n_u8(a);
 }
 
 __stogir_neon_inline uint64x1_t vmov_n_u64(uint64_t a)
@@ -149,16 +147,11 @@ __stogir_neon_inline uint8x16_t vqtbx1q_u8(uint8x16_t base, uint8x16_t table,
 #define vshrq_n_s8(a, n) __stogir_shift8(int8x16_t, a, n, "sshr")
 #define vshrq_n_u64(a, n) __extension__ ({ \
     uint64x2_t __r; __asm__("ushr %0.2d, %1.2d, %2" : "=w"(__r) : "w"(a), "i"(n)); __r; })
-#define vshrn_n_u16(a, n) __extension__ ({ \
-    uint8x8_t __r; __asm__("shrn %0.8b, %1.8h, %2" : "=w"(__r) : "w"(a), "i"(n)); __r; })
-#define vshrn_n_u32(a, n) __extension__ ({ \
-    uint16x4_t __r; __asm__("shrn %0.4h, %1.4s, %2" : "=w"(__r) : "w"(a), "i"(n)); __r; })
-#define vshrn_n_u64(a, n) __extension__ ({ \
-    uint32x2_t __r; __asm__("shrn %0.2s, %1.2d, %2" : "=w"(__r) : "w"(a), "i"(n)); __r; })
-#define vsli_n_u8(a, b, n) __extension__ ({ \
-    uint8x8_t __r = (a); __asm__("sli %0.8b, %1.8b, %2" : "+w"(__r) : "w"(b), "i"(n)); __r; })
-#define vsriq_n_u8(a, b, n) __extension__ ({ \
-    uint8x16_t __r = (a); __asm__("sri %0.16b, %1.16b, %2" : "+w"(__r) : "w"(b), "i"(n)); __r; })
+#define vshrn_n_u16(a, n) __builtin_stogir_vshrn_n_u16((a), (n))
+#define vshrn_n_u32(a, n) __builtin_stogir_vshrn_n_u32((a), (n))
+#define vshrn_n_u64(a, n) __builtin_stogir_vshrn_n_u64((a), (n))
+#define vsli_n_u8(a, b, n) __builtin_stogir_vsli_n_u8((a), (b), (n))
+#define vsriq_n_u8(a, b, n) __builtin_stogir_vsriq_n_u8((a), (b), (n))
 #define vextq_u16(a, b, n) __extension__ ({ \
     uint16x8_t __r; __asm__("ext %0.16b, %1.16b, %2.16b, %3" \
         : "=w"(__r) : "w"(a), "w"(b), "i"(2 * (n))); __r; })

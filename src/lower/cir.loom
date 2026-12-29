@@ -6115,6 +6115,14 @@ fn broadcast(lo: Lowerer, lane: i64, elem: CType, ty: CType) -> i64 {
       var bits = lane;
       if bytes <= 2 {
         let masked = be::op2(u, OP_AND, T_I64, lane, be::iconst(u, if bytes == 1 { 255 } else { 65535 }), 0, 0);
+        // The AArch64 selector folds a replicated doubleword into one
+        // DUP from the general register containing the byte or halfword.
+        if not lo.env.is_x64 {
+          let factor = if bytes == 1 { 0x0101010101010101 } else { 0x0001000100010001 };
+          let repeated = be::op2(u, OP_MUL, T_I64, masked, be::iconst(u, factor), 0, 0);
+          let half = be::op1(u, OP_BITCAST, T_F64, repeated, 0, 0);
+          return be::op1(u, OP_VSPLAT64, T_V128, half, 0, 0);
+        }
         bits = be::op2(u, OP_MUL, T_I64, masked, be::iconst(u, if bytes == 1 { 16843009 } else { 65537 }), 0, 0);
       }
       let fp = be::op1(u, OP_BITCAST, if bytes == 8 { T_F64 } else { T_F32 }, bits, 0, 0);
@@ -8203,6 +8211,33 @@ fn lower_builtin(lo: Lowerer, op: i64, args: List[Expr], ty: CType) -> i64 {
     let r = be::call(u, sym, -1, [n, ptr], [0, 0], [T_I64], false);
     // A bool comes back in the low byte alone.
     return be::op2(u, OP_ICMP, T_I64, be::op2(u, OP_AND, T_I64, r, be::iconst(u, 255), 0, 0), be::iconst(u, 0), P_NE, 0);
+  }
+  // AArch64 immediate shifts. The parser has checked the lane types
+  // and the range. Only the low half of a D-register operand is read.
+  if op == BI_NEON_SHRN or op == BI_NEON_SLI or op == BI_NEON_SRI {
+    let first = lower_expr(lo, args[0]);
+    let count = kconst::eval_const(lo.env, args[len(args)-1]).iv;
+    var v = -1;
+    if op == BI_NEON_SHRN {
+      let lane = match unqual(expr_ty(args[0])) {
+        TyVector(elem, _) => type_size(lo.env, elem) * 8
+        _ => { internal_error(u, "expected a vector operand for SHRN"); return -1; }
+      };
+      let code = 0x0f008400 | ((lane - count) << 16);
+      v = be::op1(u, OP_SIMD1, T_V128, first, code, 0);
+    } else {
+      let second = lower_expr(lo, args[1]);
+      if op == BI_NEON_SRI {
+        let code = 0x6f004400 | ((16 - count) << 16);
+        return be::op2(u, OP_SIMD_ON1, T_V128, first, second, code, 0);
+      }
+      let code = 0x2f005400 | ((8 + count) << 16);
+      let a = be::op1(u, OP_VANY64, T_V128, first, 0, 0);
+      let b = be::op1(u, OP_VANY64, T_V128, second, 0, 0);
+      v = be::op2(u, OP_SIMD_ON1, T_V128, a, b, code, 0);
+    }
+    let low = be::op1(u, OP_VLOW64, T_I64, v, 0, 0);
+    return be::op1(u, OP_BITCAST, T_F64, low, 0, 0);
   }
   if op == BI_FCVTNS32 {
     return be::op1(u, OP_FCVTNS32, T_I64, lower_expr(lo, args[0]), 0, 0);
