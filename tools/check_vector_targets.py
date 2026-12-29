@@ -964,6 +964,11 @@ def check(compiler, clang, env):
                 if not re.search(r"\btest\w*\s+\$0x80,", code):
                     raise ValueError(f"expected a direct test of the last flag in {name}\n{code}")
 
+            for name, suffix in (("column_W", "dps"), ("column_D", "qpd")):
+                code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={name}", "masks.o")
+                if any(op + suffix not in code for op in ("vgather", "vscatter")):
+                    raise ValueError(f"expected full-width strided reads and writes in {name}\n{code}")
+
             # Read one complete record per successful lookup. Short
             # pairs only prove eight accessible bytes on each arm.
             for name, load, rows, add, columns in (

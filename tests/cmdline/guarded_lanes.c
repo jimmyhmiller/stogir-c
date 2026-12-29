@@ -668,6 +668,43 @@ static int check_divide_##T(T *end) { \
 DIVIDE(float)
 DIVIDE(double)
 
+// Both streams cross inaccessible pages. Reverse the input so that
+// the index vectors have opposite signs, and leave the next row unmapped.
+#define ROW_BYTES 65536
+#ifndef DRIVER
+#define COLUMN(T) \
+void column_##T(T *restrict dst, const T *restrict src, N n) { \
+    const N step = ROW_BYTES / sizeof(T); \
+    for (N i = 0; i < n; ++i) dst[step*i] = src[step*(n-i-1)] + 7; \
+}
+#else
+#define COLUMN(T) \
+void column_##T(T *, const T *, N); \
+static int check_column_##T(N page) { \
+    const N step = ROW_BYTES / sizeof(T), rows = 65, span = (rows + 1) * ROW_BYTES; \
+    B *map = mmap(0, 2 * span, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0); \
+    if (map == MAP_FAILED) return 1; \
+    T *src = (T *)(map + page) - 1, *dst = (T *)(map + span + page) - 1; \
+    for (N i = 0; i < rows; ++i) { \
+        if (mprotect(map + i*ROW_BYTES, page, PROT_READ | PROT_WRITE) || \
+            mprotect(map + span + i*ROW_BYTES, page, PROT_READ | PROT_WRITE)) return 2; \
+        src[i*step] = (T)(i * 10000000007ul); \
+    } \
+    for (N n = 0; n <= rows; ++n) { \
+        N off = (rows - n) * step; \
+        for (N i = 0; i < rows; ++i) dst[i*step] = (T)-1; \
+        column_##T(dst + off, src + off, n); \
+        for (N i = 0; i < rows; ++i) { \
+            T expected = i*step < off ? (T)-1 : src[(rows-1-i)*step + off] + 7; \
+            if (dst[i*step] != expected) return 3; \
+        } \
+    } \
+    return munmap(map, 2 * span) != 0; \
+}
+#endif
+COLUMN(W)
+COLUMN(D)
+
 #ifdef DRIVER
 // Anchor the search at either boundary. The last group can overlap
 // the previous one, including when its only match is in the first lane.
@@ -717,6 +754,7 @@ static int mixed_bits(void) {
 int main(int argc, char **argv) {
     long page = sysconf(_SC_PAGESIZE);
     if (page < 4096) return 10;
+    if (ROW_BYTES % page == 0 && (check_column_W(page) || check_column_D(page))) return 25;
     // Two readable pages for inputs and three for the strided output,
     // each followed by a page with no permissions.
     B *p = mmap(0, 7 * page, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
