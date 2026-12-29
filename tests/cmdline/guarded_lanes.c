@@ -26,6 +26,13 @@ void range_##T(T *restrict d, const T *a, const T *b, N n) { \
 void merge_##T(T *restrict d, const T *a, const T *b, N n) { \
     for (N i = 0; i < n; ++i) d[i] = a[i] < 81 ? b[i] : 13; \
 } \
+void shared_##T(T *restrict d, T *restrict z, const T *a, const T *b, N n) { \
+    for (N i = 0; i < n; ++i) if (a[i] < 81) { \
+        T x = a[i] + b[i]; \
+        d[i] = x; \
+        z[i] = 2 * x; \
+    } \
+} \
 void fill_##T(T *restrict d, const T *a, N n, T value) { \
     for (N i = 0; i < n; ++i) if (a[i] < 81) d[i] = value; \
 } \
@@ -56,6 +63,7 @@ N other_##T(const T *, N, T);
 #define KERNELS(T) \
 void range_##T(T *, const T *, const T *, N); \
 void merge_##T(T *, const T *, const T *, N); \
+void shared_##T(T *, T *, const T *, const T *, N); \
 void fill_##T(T *, const T *, N, T); \
 void copy_##T(T *, const T *, const T *, N); \
 N filter_##T(T *, const T *, const T *, N, N); \
@@ -75,6 +83,13 @@ static int test_##T(T *end, T *dest, N n, N valid, unsigned mask) { \
     for (N i = 0; i < n; ++i) if (out[i] != (a[i] == 81 ? 0 : b[i])) return 2; \
     merge_##T(out, a, b, n); \
     for (N i = 0; i < n; ++i) if (out[i] != (a[i] == 81 ? 13 : b[i])) return 3; \
+    for (N i = 0; i < n; ++i) out[i] = 19; \
+    shared_##T(d, out, a, b, n); \
+    for (N i = 0; i < n; ++i) { \
+        T x = a[i] < 81 ? (T)(a[i] + b[i]) : 112; \
+        if (i < valid && d[i] != x) return 11; \
+        if (out[i] != (a[i] < 81 ? (T)(2*x) : 19)) return 12; \
+    } \
     fill_##T(d, a, n, 239); \
     for (N i = 0; i < valid; ++i) if (d[i] != (a[i] == 81 ? 112 : 239)) return 4; \
     copy_##T(d, a, b, n); \

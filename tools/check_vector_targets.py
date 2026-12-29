@@ -964,6 +964,14 @@ def check(compiler, clang, env):
                 if not re.search(r"\btest\w*\s+\$0x80,", code):
                     raise ValueError(f"expected a direct test of the last flag in {name}\n{code}")
 
+            for name in ("shared_B", "shared_W"):
+                code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={name}", "masks.o")
+                compared = re.findall(r"vpcmp\w+\s+%zmm\d+,%zmm\d+,(%k[1-7])", code)
+                loaded = re.findall(r"vmovdqu\w+\s+.*\),%zmm\d+\{(%k[1-7])\}\{z\}", code)
+                stored = re.findall(r"vmovdqu\w+\s+%zmm\d+,.*\{(%k[1-7])\}", code)
+                if not any(k in loaded and stored.count(k) >= 2 for k in compared):
+                    raise ValueError(f"expected one predicate for a read and both stores in {name}\n{code}")
+
             for name, suffix in (("column_W", "dps"), ("column_D", "qpd")):
                 code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={name}", "masks.o")
                 if any(op + suffix not in code for op in ("vgather", "vscatter")):
