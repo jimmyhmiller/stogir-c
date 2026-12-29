@@ -39,18 +39,20 @@ Size transfer(ACCESS Word *DISTINCT dst, const ACCESS Word *DISTINCT src, Size n
 
 #ifdef RUN
 int main(void) {
-    Word src[512], dst[260];
-    for (Size i = 0; i < 512; ++i) src[i] = 73 * i + 11;
+    static const Size large[] = {8191, 8192, 8193, 16385};
+    static Word src[32770], dst[16387];
+    for (Size i = 0; i < 32770; ++i) src[i] = 73 * i + 11;
 #ifndef FIXED
     if (transfer(0, 0, 0) != 0) return 1;
 #endif
-    for (Size len = 0; len <= 256; ++len) {
-        for (Size i = 0; i < 260; ++i) dst[i] = ~0u;
+    for (Size test = 0; test < 257 + sizeof large / sizeof *large; ++test) {
+        Size len = test < 257 ? test : large[test - 257];
 #ifdef FIXED
         Size n = 8;
 #else
         Size n = len;
 #endif
+        for (Size i = 0; i < n + 2; ++i) dst[i] = ~0u;
         if (transfer(dst + 1, src, len) != n) return 2;
         if (dst[0] != ~0u || dst[n + 1] != ~0u) return 3;
         for (Size k = 0; k < n; ++k) {
@@ -65,8 +67,8 @@ int main(void) {
         }
     }
 #ifdef ALIAS
-    if (transfer(src + 1, src, 360) != 360) return 5;
-    for (Size k = 1; k <= 360; ++k)
+    if (transfer(src + 1, src, 16385) != 16385) return 5;
+    for (Size k = 1; k <= 16385; ++k)
         if (src[k] != 11) return 6;
 #endif
     return 0;

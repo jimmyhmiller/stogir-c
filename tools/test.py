@@ -931,6 +931,7 @@ def test_copy_loops():
     """Check both the decision to introduce memcpy and every byte the loop visits."""
     src = os.path.join(TESTS_DIR, "cmdline", "copy_loops.c")
     apple_arm = sys.platform == "darwin" and platform.machine() == "arm64"
+    linux_x64 = sys.platform == "linux" and platform.machine() == "x86_64"
     options = ("", "-DWRAP", "-DSPARSE", "-DFIXED", "-DALIAS", "-DVOLATILE",
                "-DRENAME", "-DOVERRIDE", "-ffreestanding", "-fno-builtin-memcpy", "-fno-builtin")
     with tempfile.TemporaryDirectory() as td:
@@ -944,7 +945,7 @@ def test_copy_loops():
                     return False, f"FAIL copy loop {level} {flag} {cc.stderr}"
                 nm = run_cmd(["nm", "-u", obj])
                 names = {line.split()[-1].lstrip("_") for line in nm.stdout.splitlines() if line.strip()}
-                if nm.returncode or ("memcpy" in names) != (apple_arm and not flag) or "special_copy" in names:
+                if nm.returncode or ("memcpy" in names) != ((apple_arm or linux_x64) and not flag) or "special_copy" in names:
                     return False, f"FAIL copy loop symbols {level} {flag} {names} {nm.stderr}"
                 cc = run_cmd([*cmd, "-DRUN", "-o", exe])
                 if cc.returncode:
