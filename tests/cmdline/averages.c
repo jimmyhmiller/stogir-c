@@ -4,6 +4,7 @@ typedef signed char I;
 typedef unsigned char B;
 typedef short S;
 typedef unsigned short H;
+typedef unsigned W;
 
 #ifndef DRIVER
 #define QUARTER(T, K) \
@@ -22,6 +23,14 @@ void reverse_##T(int *restrict d, const T *a, N n) { \
     for (N i = 0; i < n; ++i) d[i] = a[2*i+1] - a[2*i]; \
 }
 
+#define NARROW(T) \
+void together_##T(T *restrict d, const T *a, N n) { \
+    for (N i = 0; i < n; ++i) d[i] = a[2*i] + a[2*i+1]; \
+} \
+void difference_##T(T *restrict d, const T *a, N n) { \
+    for (N i = 0; i < n; ++i) d[i] = a[2*i] - a[2*i+1]; \
+}
+
 void wrap(B *restrict d, const B *a, const B *b, const B *c, N n) {
     for (N i = 0; i < n; ++i) d[i] = (B)(a[i] + 2*b[i] + c[i] + 2) >> 2;
 }
@@ -32,6 +41,9 @@ void wrap(B *restrict d, const B *a, const B *b, const B *c, N n) {
 void add_##T(int *, const T *, N); \
 void subtract_##T(int *, const T *, N); \
 void reverse_##T(int *, const T *, N);
+#define NARROW(T) \
+void together_##T(T *, const T *, N); \
+void difference_##T(T *, const T *, N);
 void wrap(B *, const B *, const B *, const B *, N);
 #endif
 
@@ -42,6 +54,8 @@ ALL(H)
 ALL(S)
 PAIRS(S)
 PAIRS(H)
+NARROW(H)
+NARROW(W)
 
 #ifdef DRIVER
 // Check every possible sum of the outer bytes against every middle
@@ -100,6 +114,27 @@ static int pairs_##T(void) { \
 CHECK_PAIRS(S)
 CHECK_PAIRS(H)
 
+// These results wrap in the input type. In particular, a signed
+// negative halfword sum must survive packing without saturation.
+#define CHECK_NARROW(T) \
+static int narrow_##T(void) { \
+    T in[2*513], sum[514], diff[514]; \
+    for (N i = 0; i < 2*513; ++i) in[i] = 2789459723u*i + 0xf001f000u; \
+    for (N n = 0; n <= 513; ++n) { \
+        sum[n] = diff[n] = 197; \
+        together_##T(sum, in, n); \
+        difference_##T(diff, in, n); \
+        if (sum[n] != 197 || diff[n] != 197) return 1; \
+        for (N i = 0; i < n; ++i) { \
+            T x = in[2*i], y = in[2*i+1]; \
+            if (sum[i] != (T)(x+y) || diff[i] != (T)(x-y)) return 2; \
+        } \
+    } \
+    return 0; \
+}
+CHECK_NARROW(H)
+CHECK_NARROW(W)
+
 int main(void) {
     if (check_B()) return 1;
     if (check_I()) return 2;
@@ -107,6 +142,8 @@ int main(void) {
     if (check_S()) return 4;
     if (pairs_S()) return 5;
     if (pairs_H()) return 6;
+    if (narrow_H()) return 7;
+    if (narrow_W()) return 8;
     return 0;
 }
 #endif

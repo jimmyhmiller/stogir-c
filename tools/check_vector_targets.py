@@ -224,21 +224,24 @@ int main(void) {
 """
 
 
-def pressure_test(count):
-    # A byte stream keeps the group at 16 elements. Each word vector
-    # contributes twice, keeping the inputs live across the first sum.
+def pressure_test(count, *, coupled=True):
+    # A byte stream keeps the group at 16 elements. When products
+    # depend on the completed sum, the scheduler has to keep all the
+    # inputs live across it. Otherwise it can interleave the two recurrences.
     streams = range(count)
     loads = "\n".join(f"        unsigned x{j} = a[{j} * 1056 + i] + {j};" for j in streams)
     total = " + ".join(f"x{j}" for j in streams)
-    pairs = " + ".join(f"x{j} * x{(j + 1) % len(streams)}" for j in streams)
+    operands = [f"(x{j} ^ total)" if coupled else f"x{j}" for j in streams]
+    pairs = " + ".join(f"{operands[j]} * x{(j + 1) % count}" for j in streams)
     return f"""
 void pressured(unsigned *restrict d, const unsigned *restrict a, unsigned long n) {{
     for (unsigned long i = 0; i < n; i++) {{
 {loads}
-        d[i] = ((const unsigned char *)a)[i] ^ ({total}) ^ ({pairs});
+        unsigned total = {total};
+        d[i] = ((const unsigned char *)a)[i] ^ total ^ ({pairs});
     }}
 }}
-""", f"#define STREAMS {count}\n" + """
+""", f"#define STREAMS {count}\n#define COUPLED {int(coupled)}\n" + """
 void pressured(unsigned *, const unsigned *, unsigned long);
 int main(void) {
     unsigned a[1056 * STREAMS], d[1056];
@@ -250,10 +253,12 @@ int main(void) {
         for (unsigned i = 0; i < n; ++i) {
             unsigned sum = 0, pairs = 0;
             for (unsigned j = 0; j < STREAMS; ++j) {
+                sum += a[j * 1056 + i] + j;
+            }
+            for (unsigned j = 0; j < STREAMS; ++j) {
                 unsigned next = (j + 1) % STREAMS;
                 unsigned x = a[j * 1056 + i] + j;
-                sum += x;
-                pairs += x * (a[next * 1056 + i] + next);
+                pairs += (x ^ (COUPLED ? sum : 0)) * (a[next * 1056 + i] + next);
             }
             if (d[i] != (sum ^ pairs ^ ((unsigned char *)a)[i])) return 2;
         }
@@ -402,7 +407,9 @@ def check_averages(run, compiler, clang, arm):
             run("./averages")
         if flag == "-mavx2":
             for name, op in (("quarter_B2", "vpavgb"), ("quarter_H3", "vpavgw"),
-                             ("add_S", "vpmaddwd"), ("subtract_H", "vpmaddwd"), ("reverse_S", "vpmaddwd")):
+                             ("add_S", "vpmaddwd"), ("subtract_H", "vpmaddwd"), ("reverse_S", "vpmaddwd"),
+                             ("together_H", "vpmaddwd"), ("difference_H", "vpmaddwd"),
+                             ("together_W", "vpaddd"), ("difference_W", "vpsubd")):
                 code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={name}", "averages.o")
                 if not re.search(rf"\b{op}\s+.*%ymm", code):
                     raise ValueError(f"expected packed AVX2 arithmetic in {name}\n{code}")
@@ -668,7 +675,10 @@ def x64_tests(run, clang):
     yield *xmm_pressure(19), ["-march=x86-64-v4", "-mno-avx512vl"], ("spill", "xmm"), native >= 2
     yield *xmm_pressure(19), ["-march=x86-64-v4"], ("upper", "xmm"), native >= 3
     yield *xmm_pressure(35), ["-march=x86-64-v4"], ("spill", "xmm"), native >= 3
-    # With 19 streams AVX2 spills, while AVX-512 can use its upper bank.
+    # Retain the independent product case too. Its two streams of
+    # arithmetic can now fit in AVX2 registers with a shared index.
+    yield *pressure_test(19, coupled=False), ["-march=haswell"], ("products", "ymm"), native >= 2
+    # With 19 coupled streams AVX2 spills, while AVX-512 can use its upper bank.
     # Exceed even 32 registers to test full-width spill slots there.
     yield *pressure_test(19), ["-march=haswell"], ("spill", "ymm"), native >= 2
     yield *pressure_test(19), ["-march=x86-64-v4"], ("upper", "zmm"), native >= 3
@@ -899,6 +909,10 @@ def check(compiler, clang, env):
                     src = r"%xmm\d+" if reg == "ymm" else r"%[er]\w+"
                     found = "".join(c for c in lanes if re.search(rf"vpbroadcast{c}\s+{src},\s*%{reg}", code))
                     got = ("broadcast", reg, found)
+                elif want[0] == "products":
+                    reg = want[1]
+                    packed = all(re.search(rf"\b{op}\s+.*%{reg}", code) for op in ("vpaddd", "vpmulld"))
+                    got = ("products", reg if packed else "")
                 elif want[0] == "upper":
                     reg = want[1]
                     upper = re.search(rf"%{reg}(?:1[6-9]|2[0-9]|3[01])\b", code)
