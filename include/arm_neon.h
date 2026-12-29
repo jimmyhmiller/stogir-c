@@ -94,9 +94,15 @@ __stogir_neon_inline uint8x16x4_t vld4q_u8(const uint8_t *p)
 __stogir_neon_binary(veorq_u8, uint8x16_t, "eor")
 __stogir_neon_binary(veorq_u64, uint64x2_t, "eor")
 __stogir_neon_binary(vandq_u8, uint8x16_t, "and")
-__stogir_neon_binary(vceqq_u8, uint8x16_t, "cmeq")
 __stogir_neon_binary(vmulq_p8, poly8x16_t, "pmul")
 #undef __stogir_neon_binary
+
+// Use the packed comparison directly. The result has all bits set for
+// equal lanes, and both inputs can stay in their allocated registers.
+__stogir_neon_inline uint8x16_t vceqq_u8(uint8x16_t a, uint8x16_t b)
+{
+    return (uint8x16_t)(a == b);
+}
 
 __stogir_neon_inline uint8x16_t vdupq_n_u8(uint8_t a)
 {

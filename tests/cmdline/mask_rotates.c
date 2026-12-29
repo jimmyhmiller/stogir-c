@@ -1,10 +1,17 @@
-// Test a mask-producing loop, then the narrow rotates left by C promotions.
+// Test vector masks, rotates with narrow counts and promoted values.
 // The driver is compiled separately to keep the oracle independent.
 #ifdef DRIVER
 #include <stdio.h>
 unsigned turn16(unsigned, unsigned);
 unsigned turn8(unsigned, unsigned);
 unsigned turn32(unsigned, unsigned);
+unsigned long long turn64(unsigned long long, unsigned);
+unsigned long long left64(unsigned long long, unsigned);
+unsigned long long right64(unsigned long long, unsigned);
+unsigned long long partial64(unsigned long long, unsigned);
+#ifdef __aarch64__
+unsigned long long match_rows(const unsigned char *, unsigned char, unsigned);
+#endif
 unsigned constant_turn(unsigned);
 unsigned shifted(unsigned, unsigned);
 unsigned wide_count(unsigned, unsigned);
@@ -44,6 +51,15 @@ int main(void) {
         }
     }
     for (unsigned i = 0; i < 65536; ++i) {
+#ifdef __aarch64__
+        unsigned long long mask = 0;
+        for (unsigned k = 0; k < 16; ++k) {
+            data[k + 1] = (i >> k & 1) ? 213 : (unsigned char)(k * 7);
+            mask |= (unsigned long long)(i >> k & 1) << (4 * k + 3);
+        }
+        for (unsigned k = 0; k < 16; ++k)
+            CHECK(match_rows(data + 1, 213, k) == ((mask >> (4 * k)) | (mask << (-4u * k & 63))));
+#endif
 #ifdef __x86_64__
         for (unsigned k = 0; k < 16; ++k)
             data[k + 1] = (i >> k & 1) ? 213 : (unsigned char)(k * 7);
@@ -55,6 +71,14 @@ int main(void) {
         CHECK(aligned_path(i, i & 1) == i + (i & 1 ? 5 : 3));
 #endif
         unsigned x = (i * 0x9e37u << 16) | i;
+        unsigned long long wide = ((unsigned long long)x << 32) | (x * 11939u);
+        for (unsigned j = 0; j < 64; ++j) {
+            unsigned count = j | (x << 6);
+            CHECK(turn64(wide, count) == ((wide >> j) | (wide << (-j & 63))));
+            CHECK(right64(wide, count) == ((wide >> j) | (wide << (-j & 63))));
+            CHECK(left64(wide, count) == ((wide << j) | (wide >> (-j & 63))));
+            CHECK(partial64(wide, count) == ((wide >> j) | (wide << (-(j & 31) & 63))));
+        }
         unsigned rep16 = i * 0x10001u;
         unsigned rep8 = (x & 255u) * 0x1010101u;
         CHECK(constant_turn(x) == (((rep16 >> 5) & 65535u) ^ ((rep8 >> 2) & 255u)));
@@ -101,6 +125,29 @@ unsigned turn8(unsigned x, unsigned n) {
 unsigned turn32(unsigned x, unsigned n) {
     return (x >> (n & 31)) | (x << (-n & 31));
 }
+unsigned long long turn64(unsigned long long x, unsigned n) {
+    n &= 63;
+    return (x >> n) | (x << ((0u - n) & 63));
+}
+unsigned long long left64(unsigned long long x, unsigned n) {
+    n &= 63;
+    return (x >> ((64u - n) & 63)) | (x << n);
+}
+unsigned long long right64(unsigned long long x, unsigned n) {
+    n &= 63;
+    return (x << ((64u - n) & 63)) | (x >> n);
+}
+unsigned long long partial64(unsigned long long x, unsigned n) {
+    return (x >> (n & 63)) | (x << (-(n & 31) & 63));
+}
+#ifdef __aarch64__
+#include <arm_neon.h>
+unsigned long long match_rows(const unsigned char *p, unsigned char x, unsigned n) {
+    uint8x16_t matches = vceqq_u8(vld1q_u8(p), vdupq_n_u8(x));
+    uint8x8_t packed = vshrn_n_u16(vreinterpretq_u16_u8(matches), 4);
+    return turn64(vget_lane_u64(vreinterpret_u64_u8(packed), 0), n * 4) & 0x8888888888888888ULL;
+}
+#endif
 unsigned constant_turn(unsigned x) {
     unsigned s = (unsigned short)x, b = (unsigned char)x;
     return (unsigned short)((s >> 5) | (s << 11)) ^ (unsigned char)((b >> 2) | (b << 6));

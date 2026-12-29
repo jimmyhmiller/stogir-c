@@ -5551,13 +5551,19 @@ fn try_lower_rotate(lo: Lowerer, lhs: Expr, rhs: Expr, ty: CType) -> i64 {
             type_size(lo.env, t) * 8 != w or type_size(lo.env, r) * 8 != w or
             not same_repeatable(lo, x, y, 0) { return -1; }
         let k = constant_count(lo, a);
-        if not ((k > 0 and k < w and constant_count(lo, b) == w-k)
-                or complementary_count(lo, a, b, w) or complementary_count(lo, b, a, w)) { return -1; }
+        // Either arm may contain the complementary count. Use the
+        // original count and choose its direction, so a reversed OR
+        // does not pay for a subtraction before the rotate.
+        let direct = (k > 0 and k < w and constant_count(lo, b) == w-k)
+                     or complementary_count(lo, a, b, w);
+        if not direct and not complementary_count(lo, b, a, w) { return -1; }
+        let amount = if direct { a } else { b };
+        let direction = if direct { op } else { other };
         let xv = lower_expr(lo, x);
-        let count = unmask_count(lo, a, w);
+        let count = unmask_count(lo, amount, w);
         // Keep the implicit conversion on counts wider than a register.
-        let sv = lower_expr(lo, if type_size(lo.env, expr_ty(count)) > 8 { a } else { count });
-        be::op2(lo.u, if op == BIN_SHR { OP_ROTR } else { OP_ROTL }, T_I64, xv, sv, w, 0)
+        let sv = lower_expr(lo, if type_size(lo.env, expr_ty(count)) > 8 { amount } else { count });
+        be::op2(lo.u, if direction == BIN_SHR { OP_ROTR } else { OP_ROTL }, T_I64, xv, sv, w, 0)
       }
       _ => -1
     }

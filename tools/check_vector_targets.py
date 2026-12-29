@@ -383,6 +383,16 @@ def check_mask_rotates(run, compiler, clang, arm, td):
             run(clang, "rot-driver.o", "rot.o", "-o", "rot")
             run("./rot")
         if arm:
+            assembly = run("otool", "-tvV", "rot.o")
+            for symbol in ("turn64", "left64", "right64", "match_rows"):
+                code = assembly.partition(f"_{symbol}:\n")[2].split("\n_", 1)[0]
+                if len(re.findall(r"\brorv?\s+x\d+,\s*x\d+,\s*x\d+", code)) != 1:
+                    raise ValueError(f"expected a 64-bit rotate in {symbol}\n{code}")
+                if symbol in ("turn64", "right64") and re.search(r"\b(?:neg|sub)\s", code):
+                    raise ValueError(f"unexpected complementary count in {symbol}\n{code}")
+                if symbol == "match_rows":
+                    if not all(op in code for op in ("cmeq.16b", "shrn.8b")) or "mov.16b" in code:
+                        raise ValueError(f"expected a direct packed compare and narrowing shift\n{code}")
             continue
 
         def instructions(symbol):
@@ -395,6 +405,10 @@ def check_mask_rotates(run, compiler, clang, arm, td):
             code = instructions(symbol)
             if not re.search(rf"\b{op}[bw]?\s+%cl,", code):
                 raise ValueError(f"expected a single narrow rotate in {symbol}\n{code}")
+        for symbol, op in (("turn64", "ror"), ("left64", "rol"), ("right64", "ror")):
+            code = instructions(symbol)
+            if not re.search(rf"\b{op}q?\s+%cl,", code):
+                raise ValueError(f"expected a full-width rotate with a narrow count in {symbol}\n{code}")
         for symbol in ("top_bit32", "top_bit64"):
             code = instructions(symbol)
             if len(re.findall(r"\bbsr[lq]?\b", code)) != 1 or re.search(r"\b(?:lzcnt|sub)[lq]?\b", code):
