@@ -3209,6 +3209,39 @@ def test_function_storage():
     return True, "PASS identical serial and threaded objects with loop arguments"
 
 
+def test_shared_modes():
+    """Only proven call sites may share a private loop specialized for a literal."""
+    source = os.path.join(TESTS_DIR, "213_shared_modes.c")
+    with tempfile.TemporaryDirectory() as tmp:
+        obj = os.path.join(tmp, "modes.o")
+        cases = [["-O3"], ["-O3", "-DDIRECT"], ["-O3", "-DCHANGE_MODE"], ["-O3", "-DKEEP_MIX"],
+                 ["-O3", "-DCOLLIDE"], ["-O2"], ["-Os"], ["-O3", "-fno-inline"]]
+        if sys.platform == "linux":
+            cases.append(["-O3", "-g"])
+        for options in cases:
+            expected = options in (["-O3"], ["-O3", "-DDIRECT"])
+            bodies = []
+            for threads in ("1", "4"):
+                env = dict(ENV, DECLARATIVE_THREADS=threads, DECLARATIVE_CALLS="1")
+                r = subprocess.run([STOGIR_CC, *options, "-c", source, "-o", obj],
+                                   env=env, capture_output=True, text=True, timeout=30)
+                if r.returncode:
+                    return False, f"FAIL shared modes {options}, {threads} threads\n{r.stderr}"
+                sites = set(re.findall(r"([asr][01]) calls mix\.constprop\.(\d+):", r.stderr))
+                wanted = {(name + n, str(i)) for i, name in enumerate("asr") for n in "01"} if expected else set()
+                if sites != wanted:
+                    return False, f"FAIL shared modes {options} got {sites}, expected {wanted}\n{r.stderr}"
+                with open(obj, "rb") as stream:
+                    bodies.append(stream.read())
+            if bodies[0] != bodies[1]:
+                return False, f"FAIL shared modes {options} differ between one and four threads"
+    for flag in ("-DCHANGE_MODE", "-DCOLLIDE", "-DDIRECT"):
+        ok, detail = test_single(source, ["-O3"], [flag])
+        if not ok:
+            return False, f"FAIL {flag} {detail}"
+    return True, "PASS shared loop modes, literal and dynamic wrappers, symbol identity and threaded builds"
+
+
 def test_vector_targets():
     try:
         check_vector_targets.check(STOGIR_CC, CLANG, ENV)
@@ -3589,7 +3622,7 @@ def main():
             test_gnu_functions, test_i386, test_i386_hosted,
             test_sse, test_object_limits, test_zero_storage, test_flexible_sizes, test_unsigned_streams,
             test_unsigned_division, test_integer_widths, test_member_access, test_narrow_arithmetic, test_rotates, test_membership,
-            test_x64_switches, test_function_storage, test_vector_targets, test_x86_kernel_flags, test_kernel_masks, test_kernel_index, test_kernel_branches,
+            test_x64_switches, test_function_storage, test_shared_modes, test_vector_targets, test_x86_kernel_flags, test_kernel_masks, test_kernel_index, test_kernel_branches,
             test_trace_pc, test_fortify, test_stdin_deps, test_make_deps, test_debug_info, test_fenv, test_last_calls, test_power_errno, test_sincos, test_fp_contract, test_function_targets, test_immediates, test_o3_controls,
             test_table_crc, test_common, test_external_names, test_constexpr, test_errors,
         ):

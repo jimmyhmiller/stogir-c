@@ -3,6 +3,7 @@ use c.access as access;
 use c.recurrence *;
 use c.extents as extents;
 use c.limits as limits;
+use c.modes as modes;
 use c.bounds as bounds;
 use c.ia32 as i386;
 use c.inline_asm as ia;
@@ -89,6 +90,7 @@ record Lowerer {
   tu: TransUnit,
   opt: i64,
   fn_defs: Map[Text, FuncDef],
+  modes: modes::Plan,
   copy_loops: bool,                // a disjoint counted copy may call memcpy
   memory_routines: Map[Text, bool],  // see analysis::memory_routines
   asks_exceptions: bool,             // see analysis::asks_exceptions
@@ -296,6 +298,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
     tu: tu,
     opt: opt,
     fn_defs: fn_defs,
+    modes: modes::plan(tu, opt, INLINE_SMALL_O3, 2 * INLINE_ONCE),
     copy_loops: false,
     memory_routines: memory_routines(tu, fn_defs),
     asks_exceptions: asks_exceptions(tu),
@@ -442,7 +445,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
         } else {
           if not made.has?(name) {
             made.put(name, true);
-            make_func(lo, f);
+            make_func(lo, f, name);
             offer_mentions(lo, offer);
           }
           be::reach(u, be::sym_lookup(u, name));
@@ -460,7 +463,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
         if made.has?(name) or f.pack_start >= 0 { continue; }
         made.put(name, true);
         lo.env.lowering = true;
-        make_func(lo, f);
+        make_func(lo, f, name);
         lo.env.lowering = false;
         offer_mentions(lo, offer);
       } else if let Some(g) = static_data.find(name) { offer_items(lo, offer, g.items); }
@@ -629,7 +632,7 @@ fn lower_apart(team: Team, lo: Lowerer, task: i64) -> i64 {
   lo.assembly.tls = false;
   lo.described_data = Map[Text, bool]();
   lo.tls_helper_sym = -1;
-  build_func(lo, team.funcs[task]);
+  build_func(lo, team.funcs[task], team.funcs[task].name);
   team.parts[task] = Part {
     unit: u, refs: lo.assembly.refs, slots: lo.local_slots, tls: lo.assembly.tls, tls_helper: lo.tls_helper_sym,
   };
@@ -643,7 +646,10 @@ fn lower_apart(team: Team, lo: Lowerer, task: i64) -> i64 {
 }
 
 // Puts the function in the unit, from its part if it has one.
-fn make_func(lo: Lowerer, f: FuncDef) {
+fn make_func(lo: Lowerer, f: FuncDef, name: Text) {
+  // Copies are lowered on demand on the main thread. A worker's part
+  // for the general function has different parameter values.
+  if name != f.name { compile_func(lo, f, name); return; }
   if let Some(team) = lo.team {
     if let Some(task) = team.numbers.find(f.name) {
       loop {
@@ -660,7 +666,7 @@ fn make_func(lo: Lowerer, f: FuncDef) {
       }
     }
   }
-  compile_func(lo, f);
+  compile_func(lo, f, name);
 }
 
 fn join(lo: Lowerer, f: FuncDef, part: Part) {
@@ -1569,8 +1575,8 @@ fn store_param(lo: Lowerer, pv: LocalVar, slot: i64, raw: i64, stored: i64, off:
   }
 }
 
-fn compile_func(lo: Lowerer, f: FuncDef) {
-  let fsym = build_func(lo, f);
+fn compile_func(lo: Lowerer, f: FuncDef, name: Text) {
+  let fsym = build_func(lo, f, name);
   add_func(lo, f, fsym, lo.local_slots);
 }
 
@@ -1588,7 +1594,7 @@ fn add_func(lo: Lowerer, f: FuncDef, fsym: i64, slots: List[i64]) {
 
 // Makes the function, which its symbol, the result, names. All the state that lowering a
 // body goes by is made anew here, so that nothing it does depends on what was lowered before.
-fn build_func(lo: Lowerer, f: FuncDef) -> i64 {
+fn build_func(lo: Lowerer, f: FuncDef, name: Text) -> i64 {
   let u = lo.u;
   lo.cur_fn = f;
   lo.local_slots = List[i64]();
@@ -1622,11 +1628,11 @@ fn build_func(lo: Lowerer, f: FuncDef) -> i64 {
 
   // (A part's first symbol, by which `join` finds it.)
   let bind = if f.is_static { 0 } else { 1 };
-  let fsym = be::sym_intern(u, f.name, bind);
+  let fsym = be::sym_intern(u, name, bind);
   retain_local_statics(lo, f);
   let weak = match lo.tu.symbol_attrs.find(f.name) { Some(a) => a.weak, None => false };
   let statements = lo.assembly.statements;
-  be::func_begin(u, f.name);
+  be::func_begin(u, name);
   if lo.env.debug_level != 0 { be::set_location(u, dwarf::line(f.body)); }
   if f.returns_twice { be::func_mark_returns_twice(u); }
   if not fills_with_memset(lo) { be::func_no_routines(u); }
@@ -1739,6 +1745,9 @@ fn build_func(lo: Lowerer, f: FuncDef) -> i64 {
     _ => {}
   }
 
+  // Keep the ABI unchanged. A copy supplies its known initial value
+  // through the usual parameter path, including address-taken locals.
+  let copy = lo.modes.copies.find(name);
   // 3. Incoming parameters per Apple AAPCS64 / SysV AMD64
   for pv in f.params {
     let slot = lo.local_slots[pv.id];
@@ -1748,7 +1757,11 @@ fn build_func(lo: Lowerer, f: FuncDef) -> i64 {
       AbiVoid => {}
       AbiInt(bytes, signed) => {
         let fl = if bytes < 8 { be::arg_flags_size(bytes, signed) } else { 0 };
-        let v = be::arg(u, T_I64, false, fl);
+        let arg = be::arg(u, T_I64, false, fl);
+        let v = match copy {
+          Some(c) if c.index == pv.param_idx => be::iconst(u, c.value)
+          _ => arg
+        };
         // Only the pointer object declared by this definition has the
         // function's invocation as its restrict scope. The backend maps
         // the actual ABI argument and checks escapes after promotion.
@@ -2737,10 +2750,19 @@ fn asm_binding(lo: Lowerer, items: List[Stmt], i: i64) -> i64 {
   -1
 }
 
-// An inlined function can choose its algorithm by a literal parameter.
-// Skip an arm only when the test depends solely on that parameter.
-// Check the original argument because bindings for object-size and asm
-// queries alone cannot prove a runtime value.
+// Establish the runtime value of a pure expression of one immutable
+// integer parameter. Bindings for asm and object-size queries alone
+// are insufficient, so check the actual argument as well.
+fn inline_value(lo: Lowerer, cond: Expr) -> kconst::ConstVal {
+  let id = decision_input(cond);
+  if id < 0 or id >= len(lo.cur_fn.locals) or lo.taken[id] or lo.written[id] { return kconst::cv_fail(); }
+  let v = lo.cur_fn.locals[id];
+  if not v.is_param or not is_integer(v.ty) or is_volatile_ty(v.ty) or is_atomic_object_ty(v.ty)
+     or not integer_literal(lo.inline_actuals[v.param_idx]) or not lo.inline_args.has?(id) { return kconst::cv_fail(); }
+  kconst::eval_const(lo.env, substitute_args(lo, cond))
+}
+
+// Skip an arm only when its integer test is known.
 fn inline_condition(lo: Lowerer, cond: Expr) -> i64 {
   // The right operand may have effects. Only skip it if C would too.
   if let EBin(op, left, _, _, _) = cond {
@@ -2750,12 +2772,7 @@ fn inline_condition(lo: Lowerer, cond: Expr) -> i64 {
       return -1;
     }
   }
-  let id = decision_input(cond);
-  if id < 0 or id >= len(lo.cur_fn.locals) or lo.taken[id] or lo.written[id] { return -1; }
-  let v = lo.cur_fn.locals[id];
-  if not v.is_param or not is_integer(v.ty) or is_volatile_ty(v.ty) or is_atomic_object_ty(v.ty)
-     or not integer_literal(lo.inline_actuals[v.param_idx]) or not lo.inline_args.has?(id) { return -1; }
-  let cv = kconst::eval_const(lo.env, substitute_args(lo, cond));
+  let cv = inline_value(lo, cond);
   if not cv.ok or cv.is_float or cv.is_addr { return -1; }
   if kconst::cv_truth(cv) { 1 } else { 0 }
 }
@@ -6339,6 +6356,26 @@ fn certify_library_call(lo: Lowerer, callee: Expr, name: Text, count: i64, cv: i
   }
 }
 
+// A call may arrive through an inlined wrapper. Check the actual
+// expression after argument conversion, independently of the estimates
+// used to select copies. All arguments are still lowered as usual.
+fn call_name(lo: Lowerer, name: Text, args: List[Expr]) -> Text {
+  if let Some(copies) = lo.modes.choices.find(name) {
+    let i = copies[0].index;
+    if i >= len(args) { return name; }
+    let x = args[i];
+    let t = expr_ty(x);
+    if not is_integer(t) or type_size(lo.env, t) != 4 { return name; }
+    let cv = if integer_literal(x) { kconst::eval_const(lo.env, x) }
+             else if lo.in_inline and modes::forwarded(x) >= 0 { inline_value(lo, x) }
+             else { return name; };
+    if cv.ok and not cv.is_float and not cv.is_addr {
+      for c in copies { if c.value == cv.iv { return c.name; } }
+    }
+  }
+  name
+}
+
 fn lower_call_common(lo: Lowerer, callee_e: Expr, args_e: List[Expr], ret_ty: CType, sret_slot: i64) -> i64 {
   let u = lo.u;
   // Determine direct symbol vs indirect function pointer
@@ -6355,7 +6392,7 @@ fn lower_call_common(lo: Lowerer, callee_e: Expr, args_e: List[Expr], ret_ty: CT
           lo.assembly.diagnostics.put(direct_sym, "{lo.tu.filename}:{line}: error: call to '{name}' {a.call_error}");
         }
       }
-      if direct_sym < 0 { direct_sym = be::sym_intern(u, name, -1); }
+      if direct_sym < 0 { direct_sym = be::sym_intern(u, call_name(lo, name, args_e), -1); }
     }
     _ => {
       // A read-only table or variable may say which function it is.

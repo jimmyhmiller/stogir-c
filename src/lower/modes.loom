@@ -1,0 +1,141 @@
+// Specialize repeated integer modes of a private loop. Several small
+// wrappers can pass the same mode into a helper too large to inline.
+// Share one copy between those calls. Sites in the tree estimate demand.
+// Only a proven constant at the call can select a copy.
+use c.analysis *;
+use c.ast *;
+use c.types *;
+use c.conv *;
+use c.const as k;
+
+// Small mode sets let every value share several call sites. The total
+// size budget below also bounds all copies in the translation unit.
+const MAX_MODES: i64 = 4;
+
+record Copy { name: Text, index: i64, value: i64 }
+record Plan {
+  choices: Map[Text, List[Copy]],
+  copies: Map[Text, Copy],
+}
+
+// Look for several tests removed by fixing one parameter, including
+// one inside a loop. Count the left test of a short-circuit condition.
+record Tests { count: i64, inside: bool, unsafe_body: bool }
+fn tests(s: Stmt, id: i64, inside: bool, t: Tests) {
+  match s {
+    SIf(c, y, n, _) => {
+      let x = match c { EBin(op, a, _, _, _) if op == BIN_LOR or op == BIN_LAND => a, _ => c };
+      if decision_input(x) == id {
+        t.count += 1;
+        if inside { t.inside = true; }
+      }
+      tests(y, id, inside, t);
+      if let Some(other) = n { tests(other, id, inside, t); }
+    }
+    SBlock(ss, _) => { for x in ss { tests(x, id, inside, t); } }
+    SWhile(_, b, _) | SDoWhile(b, _, _) | SFor(_, _, _, b, _) => tests(b, id, true, t)
+    SCase(_, b, _) | SDefault(_, b, _) | SSwitch(_, b, _, _, _, _) => tests(b, id, inside, t)
+    SAsm(_) | SCleanup(_, _, _) | SLabel(_, _, _) | SGotoExpr(_, _) | SVlaScope(_, _) => { t.unsafe_body = true; }
+    _ => {}
+  }
+}
+
+fn forwarded(e: Expr) -> i64 {
+  match e {
+    EVar(_, id, false, false, false, t, _) if is_integer(t) => id
+    ECast(x, t, _) if is_integer(t) => forwarded(x)
+    _ => -1
+  }
+}
+
+// Look through a sole forwarding wrapper only when it must be inlined.
+// The parser keeps arguments for at most sixteen direct calls per definition.
+fn values(tu: TransUnit, f: FuncDef, i: i64) -> List[i64] {
+  let out = List[i64]();
+  var sites = f.callers;
+  var slot = i;
+  if len(sites) == 1 {
+    let one = sites[0];
+    if i >= len(one.args) { return out; }
+    let id = forwarded(one.args[i]);
+    let owner = match tu.fn_defs.find(one.owner) { Some(d) => d, None => return out };
+    if id < 0 or id >= len(owner.params) or owner.params[id].id != id or not force_inline(tu, owner) { return out; }
+    if owner.direct_calls != len(owner.callers) { return out; }
+    sites = owner.callers;
+    slot = id;
+  }
+  if len(sites) < 4 { return out; }
+  let counts = List[i64]();
+  for site in sites {
+    if slot >= len(site.args) or not integer_literal(site.args[slot]) { return List[i64](); }
+    let v = k::eval_const(tu.env, site.args[slot]);
+    if not v.ok or v.is_addr or v.is_float or v.iv < 0 or v.iv > 2147483647 { return List[i64](); }
+    var j = 0;
+    while j < len(out) and out[j] != v.iv { j += 1; }
+    if j == len(out) {
+      if j == MAX_MODES { return List[i64](); }
+      out.push(v.iv);
+      counts.push(0);
+    }
+    counts[j] += 1;
+  }
+  if len(out) < 2 { return List[i64](); }
+  for n in counts { if n < 2 { return List[i64](); } }
+  out
+}
+
+fn available(tu: TransUnit, name: Text) -> bool {
+  if tu.fn_defs.has?(name) or tu.symbol_attrs.has?(name) { return false; }
+  for g in tu.globals { if g.sym_name == name { return false; } }
+  for f in tu.funcs { if f.name == name { return false; } }
+  true
+}
+
+fn plan(tu: TransUnit, opt: i64, small: i64, budget: i64) -> Plan {
+  let p = Plan { choices: Map[Text, List[Copy]](), copies: Map[Text, Copy]() };
+  let env = tu.env;
+  if opt < 3 or env.code_bits != 64 or not env.backend_inlines or not env.inline_functions
+      or env.optimize_size or env.debug_level != 0 or env.rules != 0 or env.instrument_functions
+      or env.trace_pc or len(tu.file_asm) != 0 { return p; }
+  var room = budget;
+  for f in tu.funcs {
+    if room <= small { break; }
+    if not f.has_body or not only_called(f) or f.is_inline or f.inline_only or f.is_variadic
+        or f.direct_calls != len(f.callers) or f.direct_calls == 0 or (f.direct_calls > 1 and f.direct_calls < 4)
+        or f.returns_twice or f.apply_id >= 0 or f.pack_start >= 0 or f.has_alloca
+        or f.local_static_data or len(f.addr_labels) > 0 { continue; }
+    // Preserve symbol-specific directives, including noinline, section
+    // and target attributes, on the single original definition.
+    if tu.symbol_attrs.has?(f.name) { continue; }
+    for i in 0..len(f.params) {
+      let v = f.params[i];
+      if not is_integer(v.ty) or type_size(env, v.ty) != 4 or is_volatile_ty(v.ty) or is_atomic_object_ty(v.ty) { continue; }
+      let modes = values(tu, f, i);
+      if len(modes) == 0 { continue; }
+      let t = Tests { count: 0, inside: false, unsafe_body: false };
+      tests(f.body, v.id, false, t);
+      if not t.inside or t.count < 2 or t.unsafe_body { continue; }
+      let cost = function_cost(tu, f, room);
+      // Leave small bodies to the inliner. Charge even a copy which
+      // will disappear because the last call to it goes away.
+      if cost <= small { break; }
+      let charge = cost * len(modes);
+      if charge > room { continue; }
+      let copies = List[Copy]();
+      for x in modes {
+        let name = "{f.name}.constprop.{x}";
+        if not available(tu, name) { break; }
+        copies.push(Copy { name: name, index: i, value: x });
+      }
+      if len(copies) != len(modes) { continue; }
+      for c in copies {
+        tu.fn_defs.put(c.name, f);
+        p.copies.put(c.name, c);
+      }
+      p.choices.put(f.name, copies);
+      room -= charge;
+      break;
+    }
+  }
+  p
+}

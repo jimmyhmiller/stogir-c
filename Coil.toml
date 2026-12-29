@@ -51,6 +51,7 @@ native-backend = { path = "../coil-stogir-declarative" }
 "c.const" = "src/check/const.loom"
 "c.parse" = "src/parse/parse.loom"
 "c.limits" = "src/lower/limits.loom"
+"c.modes" = "src/lower/modes.loom"
 "c.bounds" = "src/lower/bounds.loom"
 "c.extents" = "src/lower/extents.loom"
 "c.access" = "src/lower/access.loom"
