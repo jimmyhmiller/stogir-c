@@ -681,6 +681,15 @@ def check(compiler, clang, env):
             if len(reads) < 2 or not masked:
                 raise ValueError(f"expected indexed range operands and displaced masked reads\n{code}")
 
+            # The comparison and the guarded memory access have
+            # independent addresses. Keep their masks all the way
+            # to the blend, even if a later result reuses a register.
+            for kind, blend in (("B", "vpblendmb"), ("H", "vpblendmw"), ("W", "vblendmps"), ("D", "vblendmpd")):
+                code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble=merge_{kind}", "wide.o")
+                reads = re.findall(r"vpcmp\w+\s+.*\([^)]*\),%zmm\d+,(%k[1-7])", code)
+                picks = re.findall(rf"\b{blend}\s+.*\([^)]*\),%zmm\d+,%zmm\d+\{{(%k[1-7])\}}", code)
+                if len(set(reads) & set(picks)) < 2:
+                    raise ValueError(f"expected independent masked reads in merge_{kind}\n{code}")
             for kind, lane in (("H", "w"), ("W", "d"), ("D", "q"), ("float", "d"), ("double", "q")):
                 code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble=rows_{kind}", "wide.o")
                 if not re.search(rf"vperm[ti]2{lane}\s+.*%zmm", code) or "vshufi64x2" not in code:
