@@ -386,7 +386,8 @@ def check_float_loops(run, compiler, clang, arm):
                     run("./float-check")
             if flag == "-mavx2":
                 if name == "float_choice":
-                    kernels = (("pick_double_float_eq", "vblendvps"), ("pick_float_double_le", "vblendvpd"))
+                    kernels = (("pick_double_float_eq", "vblendvps"), ("pick_float_double_le", "vblendvpd"),
+                               ("magnitude_f", "vmaxss"), ("magnitude_d", "vmaxsd"))
                 else:
                     kernels = (("two_f", "vcvtdq2ps"), ("two_d", "vcvtdq2pd"),
                                ("exact_f", "vcvtdq2ps"), ("exact_d", "vcvtdq2pd"))

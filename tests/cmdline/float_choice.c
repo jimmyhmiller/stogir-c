@@ -41,10 +41,55 @@ PICKS(float, double)
 PICKS(double, float)
 PICKS(double, double)
 
+// A tie preserves the index. Magnitudes may use a strict comparison
+// for the value alone, while signed zeros in the raw data may differ.
+#ifndef DRIVER
+#define HIGHEST(name, T, value) \
+int name(const T *a, int n, T *out) { \
+    T best = value(a[0]); \
+    int at = 0; \
+    for (int i = 1; i < n; ++i) { \
+        T x = value(a[i]); \
+        if (x <= best) continue; \
+        best = x; \
+        at = i; \
+    } \
+    *out = best; \
+    return at; \
+}
+#else
+#define HIGHEST(name, T, value) \
+int name(const T *, int, T *); \
+static int check_##name(void) { \
+    T a[257], got; \
+    for (unsigned p = 0; p < N(T); ++p) for (unsigned q = 0; q < N(T); ++q) { \
+        a[0] = values_##T[p].x; \
+        T best = value(a[0]); \
+        int at = 0; \
+        for (int i = 1; i < 257; ++i) { \
+            a[i] = values_##T[i % 3 ? q : p].x; \
+            T x = value(a[i]); \
+            if (!(x <= best)) { best = x; at = i; } \
+            if (name(a, i + 1, &got) != at || memcmp(&best, &got, sizeof got)) { \
+                fprintf(stderr, "%s inputs %u %u size %d\n", #name, p, q, i + 1); \
+                return 1; \
+            } \
+        } \
+    } \
+    return 0; \
+}
+#endif
+#define RAW(x) (x)
+HIGHEST(largest_f, float, RAW)
+HIGHEST(largest_d, double, RAW)
+HIGHEST(magnitude_f, float, __builtin_fabsf)
+HIGHEST(magnitude_d, double, __builtin_fabs)
+
 #ifdef DRIVER
 #define CHECK(T, U) (check_##T##_##U##_eq() || check_##T##_##U##_ne() || \
                      check_##T##_##U##_lt() || check_##T##_##U##_le())
 int main(void) {
-    return CHECK(float, float) || CHECK(float, double) || CHECK(double, float) || CHECK(double, double);
+    return CHECK(float, float) || CHECK(float, double) || CHECK(double, float) || CHECK(double, double) ||
+           check_largest_f() || check_largest_d() || check_magnitude_f() || check_magnitude_d();
 }
 #endif
