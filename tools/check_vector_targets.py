@@ -387,6 +387,27 @@ def check_byte_products(run, compiler, clang, arm):
                 raise ValueError(f"expected halfword accumulators\n{reduction}")
 
 
+def check_averages(run, compiler, clang, arm):
+    source = str(Path(__file__).resolve().parents[1] / "tests/cmdline/averages.c")
+    run(clang, "-O0", "-DDRIVER", "-c", source, "-o", "averages-driver.o")
+    variants = [("-mcpu=native", True)]
+    if not arm:
+        macros = run(clang, "-march=native", "-dM", "-E", "-x", "c", "/dev/null")
+        variants = [("-march=x86-64", True), ("-msse4.1", "__SSE4_1__" in macros),
+                    ("-mavx2", "__AVX2__" in macros), ("-march=native", True)]
+    for flag, supported in variants:
+        run(compiler, "-O3", flag, "-c", source, "-o", "averages.o")
+        if supported:
+            run(clang, "averages-driver.o", "averages.o", "-o", "averages")
+            run("./averages")
+        if flag == "-mavx2":
+            for name, op in (("quarter_B2", "vpavgb"), ("quarter_H3", "vpavgw"),
+                             ("add_S", "vpmaddwd"), ("subtract_H", "vpmaddwd"), ("reverse_S", "vpmaddwd")):
+                code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={name}", "averages.o")
+                if not re.search(rf"\b{op}\s+.*%ymm", code):
+                    raise ValueError(f"expected packed AVX2 arithmetic in {name}\n{code}")
+
+
 def check_lane_shifts(run, compiler, clang, arm):
     source = str(Path(__file__).resolve().parents[1] / "tests/cmdline/lane_shifts.c")
     run(clang, "-O0", "-DDRIVER", "-c", source, "-o", "shift-driver.o")
@@ -857,6 +878,7 @@ def check(compiler, clang, env):
             check_avx2_arithmetic(run, compiler, td)
         check_division(run, compiler, clang, arm)
         check_byte_products(run, compiler, clang, arm)
+        check_averages(run, compiler, clang, arm)
         check_lane_shifts(run, compiler, clang, arm)
         check_lane_conversions(run, compiler, clang, arm)
         tests = arm_tests(run) if arm else x64_tests(run, clang)
