@@ -877,6 +877,10 @@ def check(compiler, clang, env):
                         code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={kernel}", "lanes.o")
                         if not re.search(rf"\b{op}\s+.*%ymm", code):
                             raise ValueError(f"expected AVX2 field operation in {kernel}\n{code}")
+                    code = run("objdump", "-d", "--no-show-raw-insn", "--disassemble=add_pairs_W", "lanes.o")
+                    for op in ("vpmovzxdq", "vpaddd", "vpmaskmovd"):
+                        if not re.search(rf"\b{op}\s+.*%ymm", code):
+                            raise ValueError(f"expected sparse AVX2 update using {op}\n{code}")
                     check_word_rows(run, "lanes.o", "ymm")
                     # Integer sums reduce the row in place. The floating
                     # sums must transpose first to keep their additions ordered.

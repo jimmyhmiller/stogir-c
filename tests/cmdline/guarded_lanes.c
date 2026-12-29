@@ -488,6 +488,9 @@ ALL_GAPS(D)
 // contain anything, including a float whose addition would overflow.
 #ifndef DRIVER
 #define UPDATE(T) \
+void add_pairs_##T(T *restrict d, const T *restrict a, const T *restrict b, N n) { \
+    for (N i = 0; i < n; ++i) d[2*i] += a[i] + b[2*i]; \
+} \
 void update_##T(T *restrict d, const T *restrict a, N n) { \
     for (N i = 0; i < n; ++i) d[3*i+2] = d[3*i] + a[3*i]; \
 }
@@ -495,8 +498,23 @@ void update_##T(T *restrict d, const T *restrict a, N n) { \
 #include <float.h>
 #include <fenv.h>
 #define UPDATE(T) \
+void add_pairs_##T(T *, const T *, const T *, N); \
 void update_##T(T *, const T *, N); \
 static int update_test_##T(T *input, T *output, N n, T gap, int strict) { \
+    N span = n ? 2*n - 1 : 0; \
+    T *pairs = output - span, *dense = input - n, *sparse = dense - span; \
+    for (N i = 0; i < n; ++i) dense[i] = (T)(i + 31); \
+    for (N i = 0; i < span; ++i) { \
+        sparse[i] = (i & 1) ? gap : (T)(i + 97); \
+        pairs[i] = (i & 1) ? gap : (T)(19*i); \
+    } \
+    if (strict) feclearexcept(FE_ALL_EXCEPT); \
+    add_pairs_##T(pairs, dense, sparse, n); \
+    if (strict && fetestexcept(FE_INVALID | FE_OVERFLOW)) return 1; \
+    for (N i = 0; i < span; ++i) { \
+        T expected = (i & 1) ? gap : (T)((T)(19*i) + (dense[i/2] + sparse[i])); \
+        if (pairs[i] != expected) return 1; \
+    } \
     N len = n ? 3*n - 2 : 0; \
     T *a = input - len, *d = output - 3*n; \
     for (N i = 0; i < len; ++i) a[i] = i % 3 ? gap : (T)(i + 17); \
