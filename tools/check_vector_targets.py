@@ -459,6 +459,28 @@ def check_lane_shifts(run, compiler, clang, arm):
                 if not re.search(rf"\b{op}\s+.*%ymm", code):
                     raise ValueError(f"expected packed AVX2 shifts in {kernel}\n{code}")
     if not arm:
+        # Byte multiply needs the corresponding power (or inverse)
+        # and a mask for the bits that would cross the lane boundary.
+        # Exercise every input byte and count in the same driver.
+        wide = all(f"__AVX512{f}__" in macros for f in ("F", "BW", "VL", "DQ", "CD"))
+        for option, vector, available in (("-msse4.1", "xmm", "__SSE4_1__" in macros),
+                                          ("-mavx2", "ymm", "__AVX2__" in macros),
+                                          ("-march=x86-64-v4", "zmm", wide)):
+            run(compiler, "-O3", option, "-mgfni", "-c", source, "-o", "bytes.o")
+            if available and "__GFNI__" in macros:
+                run(clang, "shift-driver.o", "bytes.o", "-o", "bytes")
+                run("./bytes")
+            for kernel in ("up_byte", "down_byte", "signed_byte"):
+                code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={kernel}", "bytes.o")
+                if not re.search(rf"\bv?gf2p8mulb\s+.*%{vector}", code):
+                    raise ValueError(f"expected byte multiplication in {kernel}\n{code}")
+                if vector != "xmm" and re.search(r"\bgf2p8mulb\s", code):
+                    raise ValueError(f"legacy SSE byte multiplication in {kernel}\n{code}")
+        run(compiler, "-O3", "-march=znver4", "-mno-gfni", "-c", source, "-o", "bytes.o")
+        for kernel in ("up_byte", "left_byte", "right_byte"):
+            code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={kernel}", "bytes.o")
+            if "gf2p8" in code or not re.search(r"\bvperm[ti]2b\s+.*%zmm", code):
+                raise ValueError(f"expected VBMI byte selection in {kernel}\n{code}")
         run(compiler, "-O3", "-march=x86-64-v4", "-c", source, "-o", "shifts.o")
         for direction, op in (("right", "vprorvq"), ("left", "vprolvq")):
             code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={direction}_wide", "shifts.o")
