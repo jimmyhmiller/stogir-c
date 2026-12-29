@@ -98,6 +98,7 @@ record Lowerer {
   described_data: Map[Text, bool],
   described: Map[i64, Described],   // by symbol; with -g only
   inline_args: Map[i64, Expr],
+  inline_actuals: List[Expr], // original expressions, before substitution
   // The static objects made of local arrays, by function and local; and the addresses of those
   // of the function being lowered, which are not to be initialized.
   tables: Map[Text, GlobalVar],
@@ -304,6 +305,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
     described_data: Map[Text, bool](),
     described: Map[i64, Described](),
     inline_args: Map[i64, Expr](),
+    inline_actuals: List[Expr](),
     tables: Map[Text, GlobalVar](),
     table_slots: Map[i64, GlobalVar](),
     known_tables: None,
@@ -2735,6 +2737,29 @@ fn asm_binding(lo: Lowerer, items: List[Stmt], i: i64) -> i64 {
   -1
 }
 
+// An inlined function can choose its algorithm by a literal parameter.
+// Skip an arm only when the test depends solely on that parameter.
+// Check the original argument because bindings for object-size and asm
+// queries alone cannot prove a runtime value.
+fn inline_condition(lo: Lowerer, cond: Expr) -> i64 {
+  // The right operand may have effects. Only skip it if C would too.
+  if let EBin(op, left, _, _, _) = cond {
+    if op == BIN_LAND or op == BIN_LOR {
+      let test = inline_condition(lo, left);
+      if (op == BIN_LAND and test == 0) or (op == BIN_LOR and test == 1) { return test; }
+      return -1;
+    }
+  }
+  let id = decision_input(cond);
+  if id < 0 or id >= len(lo.cur_fn.locals) or lo.taken[id] or lo.written[id] { return -1; }
+  let v = lo.cur_fn.locals[id];
+  if not v.is_param or not is_integer(v.ty) or is_volatile_ty(v.ty) or is_atomic_object_ty(v.ty)
+     or not integer_literal(lo.inline_actuals[v.param_idx]) or not lo.inline_args.has?(id) { return -1; }
+  let cv = kconst::eval_const(lo.env, substitute_args(lo, cond));
+  if not cv.ok or cv.is_float or cv.is_addr { return -1; }
+  if kconst::cv_truth(cv) { 1 } else { 0 }
+}
+
 // At -O0 the direct backend emits even a branch whose condition is
 // constant. Such a branch may contain an unsatisfied asm constraint
 // or a reference to an intentionally absent symbol.
@@ -2965,8 +2990,8 @@ fn lower_stmt(lo: Lowerer, s: Stmt) {
     }
     SIf(cond, yes, no, line) => {
       if be::terminated?(u) { return; }
-      if lo.opt < 2 {
-        let test = direct_condition(lo, cond);
+      if lo.opt < 2 or lo.in_inline {
+        let test = if lo.opt < 2 { direct_condition(lo, cond) } else { inline_condition(lo, cond) };
         if test >= 0 {
           let other = match no { Some(alt) => alt, None => SEmpty(line) };
           if test == 1 { lower_branch(lo, yes, other); }
@@ -6610,6 +6635,7 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType, p
 
   // Save caller per-function state
   let old_args = lo.inline_args;
+  let old_actuals = lo.inline_actuals;
   let old_loop_depth = lo.inline_loop_depth;
   lo.inline_loop_depth += len(lo.cont_stack);
   let old_nonnull = lo.nonnull;
@@ -6644,6 +6670,7 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType, p
     }
   }
   lo.inline_args = bindings;
+  lo.inline_actuals = args;
   lo.ranges = ranges;
   lo.float_facts = None;
   lo.nonnull = nonnull;
@@ -6770,6 +6797,7 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType, p
   lo.inline_stack.pop();
   lo.cur_fn = old_fn;
   lo.inline_args = old_args;
+  lo.inline_actuals = old_actuals;
   lo.inline_loop_depth = old_loop_depth;
   lo.nonnull = old_nonnull;
   lo.taken = old_taken;

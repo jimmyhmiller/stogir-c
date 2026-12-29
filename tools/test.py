@@ -1676,6 +1676,21 @@ def calls_to(obj, name):
     return n
 
 
+def test_inline_choices():
+    """A fixed selector skips the unused arm before backend simplification."""
+    src = os.path.join(TESTS_DIR, "211_inline_choices.c")
+    with tempfile.TemporaryDirectory() as td:
+        for opt in ("-O2", "-O3"):
+            cmd = [STOGIR_CC, opt, "-c", src, "-o", os.path.join(td, "choices.o")]
+            for name, needed in (("literal", False), ("skip", False), ("dynamic", True)):
+                r = subprocess.run(cmd, env=dict(ENV, DECLARATIVE_SHOW="cir:" + name),
+                                   capture_output=True, text=True, timeout=30)
+                if (r.returncode or f"fn @{name}(" not in r.stdout
+                        or ("call @slow(" in r.stdout) != needed or ("condbr " in r.stdout) != needed):
+                    return False, f"FAIL inline selector {name} {opt}\n{r.stdout}{r.stderr}"
+    return True, "PASS literal and dynamic inline selectors in CIR"
+
+
 def test_inline_attributes():
     """At -O2 a noinline or weak function is called even though it is small, and
     an always_inline one is not called even though it is large."""
@@ -3569,7 +3584,7 @@ def main():
             test_macro_dumps, test_header_macros, test_physical_lines,
             test_large_macros, test_translation_limits,
             test_source_locations, test_asm_preprocessor, test_assembly, test_arm_bit_branches, test_inline_assembly, test_temporary_files,
-            test_link_order, test_visibility, test_own_sections, test_inline_attributes, test_private_addresses,
+            test_link_order, test_visibility, test_own_sections, test_inline_attributes, test_inline_choices, test_private_addresses,
             test_x64_elf_cross, test_ifunc, test_elf_tls, test_segments, test_qualified_members, test_inlining, test_opt_levels, test_float_macros, test_loop_flags, test_rules,
             test_gnu_functions, test_i386, test_i386_hosted,
             test_sse, test_object_limits, test_zero_storage, test_flexible_sizes, test_unsigned_streams,
