@@ -395,6 +395,10 @@ def check_mask_rotates(run, compiler, clang, arm, td):
             code = instructions(symbol)
             if not re.search(rf"\b{op}[bw]?\s+%cl,", code):
                 raise ValueError(f"expected a single narrow rotate in {symbol}\n{code}")
+        for symbol in ("top_bit32", "top_bit64"):
+            code = instructions(symbol)
+            if len(re.findall(r"\bbsr[lq]?\b", code)) != 1 or re.search(r"\b(?:lzcnt|sub)[lq]?\b", code):
+                raise ValueError(f"expected one high-bit scan in {symbol}\n{code}")
         code = instructions("select_hint")
         if code.count("prefetcht0") != 1:
             raise ValueError(f"expected one prefetch of the chosen address\n{code}")

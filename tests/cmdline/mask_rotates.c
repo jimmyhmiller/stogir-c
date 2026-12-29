@@ -12,6 +12,11 @@ unsigned unrelated(unsigned, unsigned, unsigned);
 unsigned mixed(unsigned, unsigned);
 unsigned select_hint(unsigned, unsigned char *, unsigned char *);
 unsigned scan(unsigned, unsigned char *);
+unsigned top_bit32(unsigned);
+unsigned top_bit64(unsigned long long);
+unsigned top_or_none(unsigned);
+unsigned top_or_none64(unsigned long long);
+unsigned count_and_top(unsigned);
 #ifdef __x86_64__
 int aligned_path(int, int);
 unsigned byte_mask(const unsigned char *, unsigned char);
@@ -24,6 +29,20 @@ int main(void) {
     data[18] = 3;
     CHECK(select_hint(0, &data[0], &data[18]) == 5);
     CHECK(select_hint(1, &data[0], &data[18]) == 5);
+    CHECK(top_or_none(0) == 32);
+    CHECK(top_or_none64(0) == 64);
+    CHECK(count_and_top(0) == 0);
+    for (unsigned bit = 0; bit < 64; ++bit) {
+        unsigned long long x = 1ULL << bit;
+        CHECK(top_bit64(x) == bit);
+        CHECK(top_or_none64(x) == bit);
+        CHECK(top_bit64(x | (x - 1)) == bit);
+        if (bit < 32) {
+            CHECK(top_bit32((unsigned)x) == bit);
+            CHECK(top_or_none((unsigned)(x | (x - 1))) == bit);
+            CHECK(count_and_top((unsigned)x) == (31 - bit) * 64 + bit);
+        }
+    }
     for (unsigned i = 0; i < 65536; ++i) {
 #ifdef __x86_64__
         for (unsigned k = 0; k < 16; ++k)
@@ -54,6 +73,23 @@ int main(void) {
     return 0;
 }
 #else
+unsigned top_bit32(unsigned x) {
+    return 31 - __builtin_clz(x);
+}
+unsigned top_bit64(unsigned long long x) {
+    return 63 - __builtin_clzll(x);
+}
+unsigned top_or_none64(unsigned long long x) {
+    return x ? 63 - __builtin_clzll(x) : 64;
+}
+unsigned top_or_none(unsigned x) {
+    return x ? 31 - __builtin_clz(x) : 32;
+}
+unsigned count_and_top(unsigned x) {
+    if (!x) return 0;
+    unsigned n = __builtin_clz(x);
+    return n * 64 + (31 - n);
+}
 unsigned turn16(unsigned x, unsigned n) {
     unsigned short s = x;
     return (unsigned short)(((unsigned long)s >> (n & 15)) | ((unsigned)s << (-(n & 15) & 15)));

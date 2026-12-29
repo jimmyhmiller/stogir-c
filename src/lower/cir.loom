@@ -8342,7 +8342,8 @@ fn lower_builtin(lo: Lowerer, op: i64, args: List[Expr], ty: CType) -> i64 {
     return be::op3(u, OP_SELECT, T_I64, nz, be::addi(u, count, 1), be::iconst(u, 0), 0, 0);
   }
   match op {
-    1 => be::op1(u, OP_CLZ, T_I64, a, w, 0)
+    // A zero argument to __builtin_clz, clzl or clzll is undefined.
+    1 => be::op1(u, OP_CLZ, T_I64, a, w, 1)
     2 => be::op1(u, OP_CTZ, T_I64, a, w, 0)
     3 => be::op1(u, OP_POPCNT, T_I64, a, w, 0)
     4 => extend_int_val(lo, be::op1(u, OP_BSWAP, T_I64, a, w, 0), ty)
