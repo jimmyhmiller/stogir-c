@@ -520,8 +520,18 @@ void {name}({t} *restrict d, const {t} *restrict a, const {t} *restrict b, unsig
     for (unsigned long i = 0; i < n; i++) {{ {body} }}
 }}
 """)
+    source.append("""
+void short_sum(unsigned long *restrict d, const unsigned long *restrict a, const unsigned long *restrict b) {
+    for (int i=0; i<31; i++) d[i] = a[i] + b[i];
+}
+""")
     Path(directory, "arithmetic.c").write_text("".join(source))
     run(compiler, "-O3", "-march=x86-64-v3", "-c", "arithmetic.c", "-o", "arithmetic.o")
+    # The final register covers elements 27..30. Only element 27 is
+    # repeated, with no read outside the array or scalar cleanup.
+    code = run("objdump", "-d", "--no-show-raw-insn", "--disassemble=short_sum", "arithmetic.o")
+    if re.search(r"\bj\w+\s", code) or len(re.findall(r"\bvpaddq\s+.*%ymm", code)) != 8 or "%xmm" in code:
+        raise ValueError(f"expected eight straight-line AVX2 adds in short_sum\n{code}")
     for name, _, _, instructions in kernels:
         code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={name}", "arithmetic.o")
         for instruction in instructions:
