@@ -816,6 +816,16 @@ def check(compiler, clang, env):
                     if not re.search(rf"vmovdqu{size}\s+%[zy]mm\d+,.*\{{%k\d+\}}", code):
                         raise ValueError(f"expected predicated strided writes in {kernel}\n{code}")
 
+                # In an update with the same input and output strides,
+                # keep all three fields in place. Only the stores need
+                # a mask, with a different phase at each boundary.
+                kernel = f"update_{kind}"
+                code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={kernel}", "vbmi.o")
+                adds = re.findall(r"\bvpadd[bwdq]\s+[^\n]*%zmm", code)
+                stores = re.findall(rf"\bvmovdqu{size}\s+%zmm\d+,.*\{{%k\d+\}}", code)
+                if len(adds) < 3 or len(stores) < 3 or re.search(r"vperm[^\n]*%zmm", code):
+                    raise ValueError(f"expected contiguous adds and periodic stores in {kernel}\n{code}")
+
             # A sparse store must leave neighboring fields intact. For an
             # aligned input stream, no deinterleave is needed on AVX2.
             macros = run(clang, "-march=native", "-dM", "-E", "-x", "c", "/dev/null")
