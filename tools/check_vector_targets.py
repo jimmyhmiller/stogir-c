@@ -826,6 +826,14 @@ def check(compiler, clang, env):
                 if len(adds) < 3 or len(stores) < 3 or re.search(r"vperm[^\n]*%zmm", code):
                     raise ValueError(f"expected contiguous adds and periodic stores in {kernel}\n{code}")
 
+                kernel = f"every_other_{kind}"
+                code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={kernel}", "vbmi.o")
+                # Both 64-byte writes must see the same register mask
+                # without an intervening reload or second comparison.
+                stores = list(re.finditer(rf"vmovdqu{size}\s+%zmm\d+,.*\{{(%k\d+)\}}", code))
+                if len(stores) < 2 or stores[0][1] != stores[1][1] or "kmov" in code[stores[0].end():stores[1].start()]:
+                    raise ValueError(f"expected two stores sharing a mask in {kernel}\n{code}")
+
             # A sparse store must leave neighboring fields intact. For an
             # aligned input stream, no deinterleave is needed on AVX2.
             macros = run(clang, "-march=native", "-dM", "-E", "-x", "c", "/dev/null")

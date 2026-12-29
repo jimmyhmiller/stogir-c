@@ -340,6 +340,15 @@ void rotated_##T(T *restrict d, const T *a, const T *b, N n) { \
         d[3*i+2] = a[3*i+1] + a[3*i]; \
     } \
 } \
+void slide_four_##T(T *restrict d, N n) { \
+    for (N i = 0; i < n; ++i) { \
+        T a = d[4*i], b = d[4*i+1], c = d[4*i+2]; \
+        d[4*i+1] = a; d[4*i+2] = b; d[4*i+3] = c; \
+    } \
+} \
+void every_other_##T(T *restrict d, const T *a, const T *b, N n) { \
+    for (N i = 0; i < n; ++i) d[2*i] = a[2*i] + b[2*i]; \
+} \
 void pack_four_##T(T *restrict d, const T *restrict a, N n) { \
     for (N i = 0; i < n; ++i) { \
         d[4*i] = a[i]; d[4*i+1] = a[n+i]; d[4*i+2] = a[2*n+i]; d[4*i+3] = a[3*n+i]; \
@@ -352,10 +361,22 @@ void triple_##T(T *, const T *, N); \
 void first_two_##T(T *, const T *, N); \
 void mixed_##T(T *, const T *, const T *, N); \
 void rotated_##T(T *, const T *, const T *, N); \
+void slide_four_##T(T *, N); \
+void every_other_##T(T *, const T *, const T *, N); \
 void pack_four_##T(T *, const T *, N); \
 static int records_test_##T(T *end, T *dest, N n) { \
     T *a = end - 4*n, *d = dest - 4*n; \
     for (N i = 0; i < 4*n; ++i) a[i] = (T)(37*i + i/17 + 11); \
+    /* The 0,0,1,2 order puts a masked source in the upper SIMD bank. */ \
+    for (N i = 0; i < 4*n; ++i) d[i] = a[i]; \
+    slide_four_##T(d, n); \
+    for (N i = 0; i < 4*n; ++i) if (d[i] != a[i - (i%4 != 0)]) return 7; \
+    /* Both the input and output stop immediately after the last even lane. */ \
+    N len = n ? 2*n-1 : 0; \
+    T *left = end - len, *right = dest - 2*len, *output = dest - len; \
+    for (N i = 0; i < len; ++i) { right[i] = (T)(i + 13); output[i] = (T)17; } \
+    every_other_##T(output, left, right, n); \
+    for (N i = 0; i < len; ++i) if (output[i] != (i % 2 ? (T)17 : (T)(left[i] + right[i]))) return 8; \
     pack_four_##T(d, a, n); \
     for (N i = 0; i < 4*n; ++i) if (d[i] != a[(i%4)*n + i/4]) return 1; \
     a = end - 3*n; d = dest - 3*n; \
