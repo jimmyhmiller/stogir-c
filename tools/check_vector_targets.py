@@ -369,6 +369,33 @@ void keep_{tag}_{src}({t} *restrict d, const {t} *a, const {t} *b, unsigned long
                 raise ValueError(f"expected independent comparisons with memory operands in {name}\n{code}")
 
 
+def check_float_loops(run, compiler, clang, arm):
+    directory = Path(__file__).resolve().parents[1] / "tests/cmdline"
+    variants = [("-mcpu=native", True)]
+    if not arm:
+        macros = run(clang, "-march=native", "-dM", "-E", "-x", "c", "/dev/null")
+        variants = [("-march=x86-64", True), ("-mavx2", "__AVX2__" in macros), ("-march=native", True)]
+    for name in ("float_choice", "float_induction"):
+        source = str(directory / f"{name}.c")
+        run(clang, "-O0", "-DDRIVER", "-c", source, "-o", "float-driver.o")
+        for flag, supported in variants:
+            for level in ("-O2", "-O3"):
+                run(compiler, level, flag, "-ffp-contract=off", "-c", source, "-o", "float.o")
+                if supported:
+                    run(clang, "float-driver.o", "float.o", "-lm", "-o", "float-check")
+                    run("./float-check")
+            if flag == "-mavx2":
+                if name == "float_choice":
+                    kernels = (("pick_double_float_eq", "vblendvps"), ("pick_float_double_le", "vblendvpd"))
+                else:
+                    kernels = (("two_f", "vcvtdq2ps"), ("two_d", "vcvtdq2pd"),
+                               ("exact_f", "vcvtdq2ps"), ("exact_d", "vcvtdq2pd"))
+                for kernel, instruction in kernels:
+                    code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={kernel}", "float.o")
+                    if instruction not in code:
+                        raise ValueError(f"expected {instruction} in {kernel}\n{code}")
+
+
 def check_byte_products(run, compiler, clang, arm):
     source = str(Path(__file__).resolve().parents[1] / "tests/cmdline/byte_products.c")
     run(clang, "-O0", "-DDRIVER", "-c", source, "-o", "byte-driver.o")
@@ -1016,6 +1043,7 @@ def check(compiler, clang, env):
             check_avx2_arithmetic(run, compiler, td)
         check_division(run, compiler, clang, arm)
         check_byte_products(run, compiler, clang, arm)
+        check_float_loops(run, compiler, clang, arm)
         check_averages(run, compiler, clang, arm)
         check_extrema(run, compiler, clang, arm)
         check_lane_shifts(run, compiler, clang, arm)
