@@ -105,6 +105,7 @@ const BI_PSRLQI: i64 = 52;
 const BI_EXPECT: i64 = 53;   // its first argument, which is said to be its second, a number
 
 const BI_X86_PACKED: i64 = 54; // two vectors and a checked instruction selector
+const BI_PMOVMSKB: i64 = 55;
 
 // Storage class / linkage flags
 const SC_NONE: i64 = 0;

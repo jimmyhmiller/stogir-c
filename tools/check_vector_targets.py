@@ -369,6 +369,40 @@ void keep_{tag}_{src}({t} *restrict d, const {t} *a, const {t} *b, unsigned long
                 raise ValueError(f"expected independent comparisons with memory operands in {name}\n{code}")
 
 
+def check_mask_rotates(run, compiler, clang, arm, td):
+    source = str(Path(__file__).resolve().parents[1] / "tests/cmdline/mask_rotates.c")
+    run(clang, "-O0", "-DDRIVER", "-c", source, "-o", "rot-driver.o")
+    flags = ["-mcpu=native"] if arm else ["-march=x86-64", "-march=native"]
+    if not arm:
+        Path(td, "no-sse2.c").write_text(
+            "#if __has_builtin(__builtin_ia32_pmovmskb128)\n#error SSE2 disabled\n#endif\n")
+        run(compiler, "-mno-sse2", "-E", "no-sse2.c")
+    for flag in flags:
+        for level in ("-O2", "-O3"):
+            run(compiler, level, flag, "-c", source, "-o", "rot.o")
+            run(clang, "rot-driver.o", "rot.o", "-o", "rot")
+            run("./rot")
+        if arm:
+            continue
+
+        def instructions(symbol):
+            return run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={symbol}", "rot.o")
+
+        mask = instructions("byte_mask")
+        if not re.search(r"\bv?pmovmskb\b", mask) or re.search(r"\b(?:j\w+|call\w*)\b|%rsp", mask):
+            raise ValueError(f"expected a straight-line byte mask in registers\n{mask}")
+        for symbol, op in (("turn16", "ror"), ("turn8", "rol")):
+            code = instructions(symbol)
+            if not re.search(rf"\b{op}[bw]?\s+%cl,", code):
+                raise ValueError(f"expected a single narrow rotate in {symbol}\n{code}")
+        code = instructions("select_hint")
+        if code.count("prefetcht0") != 1:
+            raise ValueError(f"expected one prefetch of the chosen address\n{code}")
+        code = instructions("scan")
+        if not re.search(r"\bxor\s+(%\w+),\1\s*\n\s*\w+:\s+(?:bsf|tzcnt)\s+%\w+,\1\b", code):
+            raise ValueError(f"expected an independent bit scan in a loop\n{code}")
+
+
 def check_conditional_loops(run, compiler, clang, arm):
     directory = Path(__file__).resolve().parents[1] / "tests/cmdline"
     variants = [("-mcpu=native", True)]
@@ -1049,6 +1083,7 @@ def check(compiler, clang, env):
             check_avx2_arithmetic(run, compiler, td)
         check_division(run, compiler, clang, arm)
         check_byte_products(run, compiler, clang, arm)
+        check_mask_rotates(run, compiler, clang, arm, td)
         check_conditional_loops(run, compiler, clang, arm)
         check_averages(run, compiler, clang, arm)
         check_extrema(run, compiler, clang, arm)

@@ -441,7 +441,7 @@ fn unroll_expr(e: Expr, expansion: Option[TransUnit]) -> bool {
       for arg in args { if not unroll_expr(arg, expansion) { return false; } }
       true
     }
-    EBuiltin(op, args, _, _) if op == BI_X86_PACKED or op == BI_PSHUFD or op == BI_PMULUDQ or op == BI_PSLLQI or op == BI_PSRLQI => {
+    EBuiltin(op, args, _, _) if op == BI_X86_PACKED or op == BI_PMOVMSKB or op == BI_PSHUFD or op == BI_PMULUDQ or op == BI_PSLLQI or op == BI_PSRLQI => {
       match expansion { None => return false, Some(_) => {} }
       for arg in args { if not unroll_expr(arg, expansion) { return false; } }
       true

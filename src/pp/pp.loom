@@ -2048,7 +2048,7 @@ fn c_attribute(st: PpState, arg: List[Token]) -> Text {
 }
 
 fn sse2_builtin(name: Text) -> bool {
-  name == "__builtin_ia32_pshufd" or name == "__builtin_ia32_pmuludq128"
+  name == "__builtin_ia32_pmovmskb128" or name == "__builtin_ia32_pshufd" or name == "__builtin_ia32_pmuludq128"
     or name == "__builtin_ia32_psllqi128" or name == "__builtin_ia32_psrlqi128"
 }
 

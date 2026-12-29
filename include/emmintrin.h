@@ -111,9 +111,13 @@ __STOGIR_INT_OP(_mm_xor_si128, __m128i, ^)
 #undef __STOGIR_INT_OP
 __STOGIR_INTRIN __m128i _mm_andnot_si128(__m128i __a, __m128i __b) { return ~__a & __b; }
 __STOGIR_INTRIN int _mm_movemask_epi8(__m128i __x) {
+#if __has_builtin(__builtin_ia32_pmovmskb128)
+    return __builtin_ia32_pmovmskb128((__stogir_i8)__x);
+#else
     int __r;
     __asm__("pmovmskb %1,%0" : "=r"(__r) : "x"(__x));
     return __r;
+#endif
 }
 __STOGIR_PACKED(_mm_adds_epi8, paddsb, __stogir_i8)
 __STOGIR_PACKED(_mm_adds_epi16, paddsw, __stogir_i16)

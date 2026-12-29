@@ -40,6 +40,8 @@
    (ta (ptr asm/Asm))
    (work (ptr nb/Work))
    (func (ptr cir/Func))
+   ;; Kept between functions of the same module until code generation.
+   (builder (ptr cir/Func))
    (has-func bool)
    ;; What the function being made asks of the backend's inlining: never to
    ;; put it in place of a call (noinline), or to wherever it can (always_inline).
@@ -279,6 +281,11 @@
 (defn free-func! [(f (ptr cir/Func))] (-> void)
   (cir/func-free! f)
   (alloc/destroy [cir/Func] (malloc-allocator) f))
+(defn drop-builder! [(u (ptr Unit))] (-> void)
+  (when (!= (primitive/cast u64 (.builder u)) 0)
+    (free-func! (.builder u))
+    (set! (.builder u) (primitive/cast (ptr cir/Func) 0))))
+
 (defn drop-func! [(u (ptr Unit))] (-> void)
   (when (and (.has-func u) (not (.lent u))) (free-func! (.func u)))
   (set! (.has-func u) false)
@@ -300,7 +307,7 @@
                       :opt (cast i32 opt)
                       :ta ta
                       :work work
-                      :func dummy-f
+                      :func dummy-f :builder dummy-f
                       :has-func false
                       :never false
                       :always false :hinted false
@@ -335,6 +342,7 @@
 (defn unit-free [(h i64)] (-> void)
   (let [u (get-unit h)]
     (drop-func! u)
+    (drop-builder! u)
     (free-module! u)
     (nb/work-free! (.work u))
     (asm/asm-free! (.ta u))
@@ -534,18 +542,26 @@
 ;; Function & CIR Builder API
 ;; ============================================================================
 
+(defn take-builder! [(u (ptr Unit)) (name String)] (-> (ptr cir/Func))
+  (if (= (primitive/cast u64 (.builder u)) 0)
+      (let [f (box! (malloc-allocator) cir/Func (cir/Func::new))]
+        (set! (.name f) name)
+        f)
+      (let [f (.builder u)]
+        (set! (.builder u) (primitive/cast (ptr cir/Func) 0))
+        (cir/reset! f name)
+        f)))
+
 (defn func-begin [(h i64) (name String)] (-> void)
   (let [u (get-unit h)]
     (drop-func! u)
-    (let [f (box! (malloc-allocator) cir/Func (cir/Func::new))]
-      (set! (.name f) name)
-      (set! (.func u) f)
-      (set! (.has-func u) true)
-      (set! (.never u) false)
-      (set! (.always u) false)
-      (set! (.hinted u) false)
-      (set! (.private u) false)
-      0)))
+    (set! (.func u) (take-builder! u name))
+    (set! (.has-func u) true)
+    (set! (.never u) false)
+    (set! (.always u) false)
+    (set! (.hinted u) false)
+    (set! (.private u) false)
+    0))
 
 (defn func-mark-returns-twice [(h i64)] (-> void)
   (let [u (get-unit h)]
@@ -621,7 +637,16 @@
   (let [u (get-unit h)]
     (unless (given-up? h)
       (cir/finish! (.func u))
-      (when (in-part? u) (note-naming! (.part u) (.func u))))
+      ;; A module or worker keeps the body, but no longer needs the
+      ;; variable definitions, pending reads and scratch space used to
+      ;; construct it. Preserve value numbers for the source and symbols.
+      (when (or (in-part? u) (adding? u))
+        (let [f (.func u) body (box! (malloc-allocator) cir/Func (zeroed cir/Func))]
+          (cir/copy-finished! body f)
+          (set! (.func u) body)
+          (if (in-part? u)
+              (do (free-func! f) (note-naming! (.part u) body))
+              (set! (.builder u) f)))))
     0))
 
 ;; Compiles the finished function, or has the module do it with the rest.
@@ -777,6 +802,7 @@
 (defn compile-reached [(h i64)] (-> i64)
   (block :compile
     (let [u (get-unit h)]
+      (drop-builder! u)
       (when (and (not (.sealed u)) (app/enabled? (.plan u)))
         (let [problem (nb/module-policy! (.module u) (.ta u) (.opt u) (.plan u))]
           (when (!= problem "")
@@ -1645,6 +1671,7 @@
       (give-up h)
       (do (when (.arm-linux (get-unit h)) (no-jump-tables h))
           (set! (.keep-local-rel32 (.ta (get-unit h))) true)
+          (set! (.expand-local-calls-only (.ta (get-unit h))) true)
           0)))
 
 (defn keep-control [(h i64)] (-> void)

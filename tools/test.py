@@ -3174,6 +3174,26 @@ void g(void) { tent += big[99] * 4; s.l = tent * 3L; big[99]++; }
     return True, "PASS -fcommon"
 
 
+def test_function_storage():
+    """Reusing one builder and adopting a worker's body must preserve the same value numbers."""
+    source = os.path.join(TESTS_DIR, "144_loop_arguments.c")
+    with tempfile.TemporaryDirectory() as tmp:
+        obj = os.path.join(tmp, "loops.o")
+        for options in (["-O2", "-g"], ["-O3"]):
+            bodies = []
+            for threads in ("1", "4"):
+                env = dict(ENV, DECLARATIVE_THREADS=threads)
+                r = subprocess.run([STOGIR_CC, *options, "-c", source, "-o", obj],
+                                   env=env, capture_output=True, text=True, timeout=30)
+                if r.returncode:
+                    return False, f"FAIL function storage {options}, {threads} threads\n{r.stderr}"
+                with open(obj, "rb") as stream:
+                    bodies.append(stream.read())
+            if bodies[0] != bodies[1]:
+                return False, f"FAIL function storage {options}: different objects with 1 and 4 threads"
+    return True, "PASS identical serial and threaded objects with loop arguments"
+
+
 def test_vector_targets():
     try:
         check_vector_targets.check(STOGIR_CC, CLANG, ENV)
@@ -3554,7 +3574,7 @@ def main():
             test_gnu_functions, test_i386, test_i386_hosted,
             test_sse, test_object_limits, test_zero_storage, test_flexible_sizes, test_unsigned_streams,
             test_unsigned_division, test_integer_widths, test_member_access, test_narrow_arithmetic, test_rotates, test_membership,
-            test_x64_switches, test_vector_targets, test_x86_kernel_flags, test_kernel_masks, test_kernel_index, test_kernel_branches,
+            test_x64_switches, test_function_storage, test_vector_targets, test_x86_kernel_flags, test_kernel_masks, test_kernel_index, test_kernel_branches,
             test_trace_pc, test_fortify, test_stdin_deps, test_make_deps, test_debug_info, test_fenv, test_last_calls, test_power_errno, test_sincos, test_fp_contract, test_function_targets, test_immediates, test_o3_controls,
             test_table_crc, test_common, test_external_names, test_constexpr, test_errors,
         ):

@@ -1,0 +1,122 @@
+// Test a mask-producing loop, then the narrow rotates left by C promotions.
+// The driver is compiled separately to keep the oracle independent.
+#ifdef DRIVER
+#include <stdio.h>
+unsigned turn16(unsigned, unsigned);
+unsigned turn8(unsigned, unsigned);
+unsigned turn32(unsigned, unsigned);
+unsigned constant_turn(unsigned);
+unsigned shifted(unsigned, unsigned);
+unsigned wide_count(unsigned, unsigned);
+unsigned unrelated(unsigned, unsigned, unsigned);
+unsigned mixed(unsigned, unsigned);
+unsigned select_hint(unsigned, unsigned char *, unsigned char *);
+unsigned scan(unsigned, unsigned char *);
+#ifdef __x86_64__
+int aligned_path(int, int);
+unsigned byte_mask(const unsigned char *, unsigned char);
+unsigned all_bytes(const unsigned char *);
+#endif
+#define CHECK(e) do { if (!(e)) { fprintf(stderr, "check failed at %d\n", __LINE__); return 1; } } while (0)
+int main(void) {
+    unsigned char data[19] = {0};
+    data[0] = 2;
+    data[18] = 3;
+    CHECK(select_hint(0, &data[0], &data[18]) == 5);
+    CHECK(select_hint(1, &data[0], &data[18]) == 5);
+    for (unsigned i = 0; i < 65536; ++i) {
+#ifdef __x86_64__
+        for (unsigned k = 0; k < 16; ++k)
+            data[k + 1] = (i >> k & 1) ? 213 : (unsigned char)(k * 7);
+        CHECK(byte_mask(data + 1, 213) == i);
+        CHECK(all_bytes(data + 1) == i);
+        unsigned sum = 0;
+        for (unsigned k = 0; k < 16; ++k) if (i >> k & 1) sum += data[k + 1];
+        CHECK(scan(i, data + 1) == sum);
+        CHECK(aligned_path(i, i & 1) == i + (i & 1 ? 5 : 3));
+#endif
+        unsigned x = (i * 0x9e37u << 16) | i;
+        unsigned rep16 = i * 0x10001u;
+        unsigned rep8 = (x & 255u) * 0x1010101u;
+        CHECK(constant_turn(x) == (((rep16 >> 5) & 65535u) ^ ((rep8 >> 2) & 255u)));
+        for (unsigned j = 0; j < 32; ++j) {
+            unsigned k = j | (x << 5);
+            CHECK(turn16(x, k) == ((rep16 >> (j & 15)) & 65535u));
+            CHECK(turn8(x, k) == ((rep8 >> (-j & 7)) & 255u));
+            CHECK(turn32(x, k) == ((x >> j) | (x << (-j & 31))));
+            // These also use opposite shifts, but a short rotate changes their result.
+            CHECK(shifted(x, k) == (((x >> (j & 15)) | (x << (-j & 15))) & 65535u));
+            CHECK(wide_count(x, k) == (((i >> j) | (i << (-j & 15))) & 65535u));
+            CHECK(unrelated(x, k, k + 3) == (((i >> (j & 15)) | (i << (-(j + 3) & 15))) & 65535u));
+            CHECK(mixed(x, k) == ((i >> (j & 15)) | (i << (-j & 15))));
+        }
+    }
+    return 0;
+}
+#else
+unsigned turn16(unsigned x, unsigned n) {
+    unsigned short s = x;
+    return (unsigned short)(((unsigned long)s >> (n & 15)) | ((unsigned)s << (-(n & 15) & 15)));
+}
+unsigned turn8(unsigned x, unsigned n) {
+    unsigned char b = x;
+    return (unsigned char)((b << (n & 7)) | (b >> (-n & 7)));
+}
+unsigned turn32(unsigned x, unsigned n) {
+    return (x >> (n & 31)) | (x << (-n & 31));
+}
+unsigned constant_turn(unsigned x) {
+    unsigned s = (unsigned short)x, b = (unsigned char)x;
+    return (unsigned short)((s >> 5) | (s << 11)) ^ (unsigned char)((b >> 2) | (b << 6));
+}
+unsigned shifted(unsigned x, unsigned n) {
+    return (unsigned short)((x >> (n & 15)) | (x << (-n & 15)));
+}
+unsigned wide_count(unsigned x, unsigned n) {
+    x &= 65535;
+    return (unsigned short)((x >> (n & 31)) | (x << (-n & 15)));
+}
+unsigned unrelated(unsigned x, unsigned n, unsigned m) {
+    x &= 65535;
+    return (unsigned short)((x >> (n & 15)) | (x << (-m & 15)));
+}
+unsigned mixed(unsigned x, unsigned n) {
+    x &= 65535;
+    return (x >> (n & 15)) | (x << (-n & 15));
+}
+unsigned select_hint(unsigned c, unsigned char *a, unsigned char *b) {
+    if (c) __builtin_prefetch(a);
+    else __builtin_prefetch(b);
+    return *a + *b;
+}
+unsigned scan(unsigned mask, unsigned char *data) {
+    unsigned sum = 0;
+    for (; mask; mask &= mask - 1) sum += data[__builtin_ctz(mask)];
+    return sum;
+}
+#ifdef __x86_64__
+#include <emmintrin.h>
+#if !__has_builtin(__builtin_ia32_pmovmskb128)
+#error "SSE2 byte mask missing"
+#endif
+unsigned all_bytes(const unsigned char *src) {
+    return _mm_movemask_epi8(_mm_loadu_si128((const __m128i_u *)src));
+}
+unsigned byte_mask(const unsigned char *src, unsigned char key) {
+    int bits[4] = {0};
+    __m128i keys = _mm_set1_epi8(key);
+    for (int i = 0; i < 1; ++i) {
+        __m128i bytes = _mm_loadu_si128((const __m128i_u *)(src + i * 16));
+        bits[i] = _mm_movemask_epi8(_mm_cmpeq_epi8(bytes, keys));
+    }
+    return bits[0];
+}
+// A branch over an expanded inline instruction still needs relocation.
+// The other functions in this file have no such requirement.
+static inline __attribute__((always_inline)) int add5(int x) {
+    __asm__ volatile(".p2align 5\n\t.rept 160\n\tnop\n\t.endr\n\taddl $5, %0" : "+r"(x) : : "cc");
+    return x;
+}
+int aligned_path(int x, int take) { return take ? add5(x) : x + 3; }
+#endif
+#endif

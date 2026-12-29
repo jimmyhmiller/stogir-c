@@ -5681,7 +5681,12 @@ fn try_parse_builtin(p: Parser) -> Option[Expr] {
   if p.env.is_x64 and p.env.code_bits == 64 and pp::sse2_builtin(w) {
     if p.env.x86_sse < 2 { p_err(p, t, "integer vector operation requires SSE2"); }
     adv(p); expect(p, "(");
-    let x = parse_assign_expr(p); expect(p, ",");
+    let x = parse_assign_expr(p);
+    if w == "__builtin_ia32_pmovmskb128" {
+      expect(p, ")");
+      return Some(EBuiltin(BI_PMOVMSKB, [convert_argument(p, t, x, packed_vector(1))], TyInt, ln));
+    }
+    expect(p, ",");
     let y = parse_assign_expr(p); expect(p, ")");
     let words = TyVector(TyInt, 16);
     let quads = TyVector(TyLLong, 16);

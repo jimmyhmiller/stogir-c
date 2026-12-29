@@ -82,7 +82,7 @@ record Lowerer {
   asm_scratch: List[i64],
   asm_depth: i64,
   inline_scratch: i64,
-  inline_records: i64,
+  inline_private_bytes: i64,
   inline_size: i64,
   u: i64,
   env: TypeEnv,
@@ -289,7 +289,7 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
     direct_symbols: direct_symbols,
     assembly: gas::new_assembly(),
     asm_scratch: List[i64](), asm_depth: 0,
-    inline_scratch: -1, inline_size: 0, inline_records: 0,
+    inline_scratch: -1, inline_size: 0, inline_private_bytes: 0,
     u: u,
     env: tu.env,
     tu: tu,
@@ -1648,7 +1648,7 @@ fn build_func(lo: Lowerer, f: FuncDef) -> i64 {
   lo.asm_scratch = List[i64]();
   lo.asm_depth = 0;
   lo.inline_scratch = -1;
-  lo.inline_records = 0;
+  lo.inline_private_bytes = 0;
   lo.inline_size = 0;
   lo.dispatch_block = -1;
   lo.dispatch_slot = if len(f.addr_labels) >= 5 { be::alloca(u, 8, 8) } else { -1 };
@@ -6687,13 +6687,14 @@ fn try_inline_call(lo: Lowerer, callee: Expr, args: List[Expr], ret_ty: CType, p
     } else {
       let sz = type_size(lo.env, lv.ty);
       let al = if lv.align < 1 { 1 } else { lv.align };
-      // Small records can be returned in registers. Keep their individual
-      // slots visible to copy propagation and constant field folding.
-      if lo.env.aggressive and sz > 16 and al <= 16 and is_record_ty(lv.ty) and lo.inline_records + sz <= 512 {
-        // Preserve the identity of records with escaping fields through
-        // inlining. Start a new lifetime on every entry, including calls
-        // in loops. Bound the additional frame cost across call sites.
-        lo.inline_records += sz;
+      // Preserve the identity of records with escaping fields and small
+      // arrays whose elements may become registers. Sharing the address
+      // with a dynamically indexed aggregate hides those elements. Keep
+      // the additional frame space bounded across all inline call sites.
+      if lo.env.aggressive and al <= 16 and lo.inline_private_bytes + sz <= 512
+         and ((sz > 16 and is_record_ty(lv.ty)) or (sz > 8 and sz <= 16 and is_array_ty(lv.ty))) {
+        // A call inside a loop begins a fresh lifetime on each entry.
+        lo.inline_private_bytes += sz;
         let storage = be::alloca(u, sz, al);
         lo.local_slots.push(be::op1(u, OP_FRESH, T_I64, storage, 0, 0));
       } else if sz > 8 and al <= 16 and is_aggregate_ty(lv.ty) and (sz > 16 or not is_record_ty(lv.ty)) {
@@ -8138,6 +8139,9 @@ fn lower_builtin(lo: Lowerer, op: i64, args: List[Expr], ty: CType) -> i64 {
   if op == BI_CVTSS2SI or op == BI_CVTTSS2SI {
     let mode = if op == BI_CVTSS2SI { 0 } else { 1 };
     return be::op1(u, OP_XCVTSS32, T_I64, lower_expr(lo, args[0]), mode, 0);
+  }
+  if op == BI_PMOVMSKB {
+    return be::op1(u, OP_VSIGNS8, T_I64, lower_expr(lo, args[0]), 0, 0);
   }
   if op == BI_X86_PACKED {
     let code = kconst::eval_const(lo.env, args[2]).iv;
