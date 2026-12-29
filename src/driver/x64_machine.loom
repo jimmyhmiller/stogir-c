@@ -341,8 +341,7 @@ fn x64_options(named: Option[X64Machine], switches: List[Text], inherited: i64) 
   let gfni_said = said_of(switches, "gfni");
   let otherwise = not known and used_unsaid();
   X64Allowed {
-    // The backend uses BMI1 instructions when BMI2 is enabled.
-    bmi2: (bmi2_said == 1 or (bmi2_said < 0 and base.bmi2)) and bmi_said != 0,
+    bmi2: bmi2_said == 1 or (bmi2_said < 0 and base.bmi2),
     avx512vl: (wide & (FOUNDATION | LENGTHS)) == (FOUNDATION | LENGTHS),
     gfni: gfni_said == 1 or (gfni_said < 0 and base.gfni),
     avx512f: (wide & FOUNDATION) != 0, avx512: (wide & V4) == V4, bitalg: (wide & BITALG) != 0, vbmi: (wide & VBMI) != 0, vbmi2: (wide & VBMI2) != 0,

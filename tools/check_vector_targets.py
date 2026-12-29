@@ -1,4 +1,5 @@
 """Exercise target switches on vectorized C loops, including per-function overrides."""
+from itertools import permutations
 from pathlib import Path
 import platform
 import re
@@ -386,6 +387,60 @@ def check_neon_immediates(compiler, td, env):
                                 text=True, timeout=30)
         if result.returncode <= 0 or "NEON shift requires an integer constant" not in result.stderr:
             raise ValueError(f"missing immediate diagnostic for {expression}\n{result.stderr}")
+
+
+def check_mask_fields(run, compiler, clang, td, macros):
+    # Four equally sized fields have 24 orders and five binary tree shapes.
+    def trees(fields):
+        if len(fields) == 1:
+            yield fields[0]
+        for i in range(1, len(fields)):
+            for left in trees(fields[:i]):
+                for right in trees(fields[i:]):
+                    yield f"({left} | {right})"
+
+    forms = [expr for order in permutations(range(4))
+             for expr in trees([f"B({n})" for n in order])]
+    assert len(set(forms)) == len(forms) == 120
+    names = [f"field{i}" for i in range(len(forms))]
+    Path(td, "fields.inc").write_text(
+        "".join(f"FIELD({name}, {expr})\n" for name, expr in zip(names, forms))
+        + "Word (*fields[])(const Byte *, Byte) = {" + ", ".join(names) + "};\n")
+    source = str(Path(__file__).resolve().parents[1] / "tests/cmdline/mask_fields.c")
+    run(clang, "-O0", "-DDRIVER", f"-DFORMS={len(forms)}", "-c", source, "-o", "fields-ref.o")
+    wide = all(f"__AVX512{part}__" in macros for part in ("F", "BW", "CD", "DQ", "VL"))
+    for arch, reg, count, execute in [
+        ("x86-64", "xmm", 4, True),
+        ("x86-64-v3", "ymm", 2, "__AVX2__" in macros),
+        ("x86-64-v4", "zmm", 1, wide),
+    ]:
+        run(compiler, "-O3", "-march=" + arch, "-I.", "-c", source, "-o", "fields.o")
+        code = run("objdump", "-d", "--no-show-raw-insn", "fields.o")
+        functions = dict(re.findall(r"(?ms)^[0-9a-f]+ <(\w+)>:\n(.*?)(?=^[0-9a-f]+ <|\Z)", code))
+        for name, expr in zip(names, forms):
+            body = functions.get(name, "")
+            comparisons = [line for line in body.splitlines() if re.search(r"\bv?pcmpeqb\b", line)]
+            if (len(comparisons) != count or any("%" + reg not in line for line in comparisons)
+                    or (reg == "zmm" and "(" not in comparisons[0])):
+                raise ValueError(f"{arch} expected {count} {reg} comparisons in {name}, {expr}\n{body}")
+        if reg != "xmm":
+            for name, src in (("walk32", r"(?:e\w+|r\d+d)"), ("walk64", r"r(?:[a-z]+|\d+)")):
+                body = functions[name]
+                if not re.search(rf"\bblsr\s+%{src},%\w+\s*\n\s*\w+:\s+j(?:ne|e)\b", body):
+                    raise ValueError(f"{arch} expected a mask update and direct branch in {name}\n{body}")
+            for name, suffix in (("signed_byte", "b"), ("unsigned_half", "w")):
+                body = functions[name]
+                if f"vpbroadcast{suffix}" not in body or re.search(r"\bmov[sz]", body):
+                    raise ValueError(f"{arch} expected a broadcast without extension in {name}\n{body}")
+        rotated = functions["rotated_mask"]
+        # SSE2 may need to zero-extend the byte used for the broadcast.
+        # Only the value produced by the mask already has zero upper bits.
+        tail = rotated.partition("pmovmskb")[2]
+        if not re.search(r"\brorw?\s+%cl,", tail) or "movz" in tail:
+            raise ValueError(f"{arch} expected a direct mask rotate with clear upper bits\n{rotated}")
+        if execute:
+            run(clang, "fields.o", "fields-ref.o", "-o", "fields")
+            run("./fields")
 
 
 def check_mask_rotates(run, compiler, clang, arm, td):
@@ -1122,6 +1177,7 @@ def check(compiler, clang, env):
                     raise ValueError(f"expected {instruction} in product_{kind}\n{code}")
 
         if not arm:
+            check_mask_fields(run, compiler, clang, td, macros)
             check_indexed_packing(run, compiler, td)
             check_avx2_arithmetic(run, compiler, td)
         check_division(run, compiler, clang, arm)
