@@ -521,12 +521,25 @@ void {name}({t} *restrict d, const {t} *restrict a, const {t} *restrict b, unsig
 }}
 """)
     source.append("""
+unsigned long outputs(unsigned long *restrict d, const unsigned long *restrict a, const unsigned long *restrict b) {
+    unsigned long x0 = a[0]+b[0], x1 = a[1]+b[1], x2 = a[2]+b[2], x3 = a[3]+b[3];
+    d[0] = x0+a[0]; d[4] = a[0];
+    d[1] = x1+a[1]; d[5] = a[1];
+    d[2] = x2+a[2]; d[6] = a[2];
+    d[3] = x3+a[3]; d[7] = a[3];
+    return 0;
+}
 void short_sum(unsigned long *restrict d, const unsigned long *restrict a, const unsigned long *restrict b) {
     for (int i=0; i<31; i++) d[i] = a[i] + b[i];
 }
 """)
     Path(directory, "arithmetic.c").write_text("".join(source))
     run(compiler, "-O3", "-march=x86-64-v3", "-c", "arithmetic.c", "-o", "arithmetic.o")
+    # One wide load of a supplies both results. Store each output
+    # stream together even though the original writes alternated.
+    code = run("objdump", "-d", "--no-show-raw-insn", "--disassemble=outputs", "arithmetic.o")
+    if code.count("(%rsi)") != 1 or len(re.findall(r"%ymm\d+,\s*(?:0x20)?\(%rdi\)", code)) != 2:
+        raise ValueError(f"expected shared input and two AVX2 stores in outputs\n{code}")
     # The final register covers elements 27..30. Only element 27 is
     # repeated, with no read outside the array or scalar cleanup.
     code = run("objdump", "-d", "--no-show-raw-insn", "--disassemble=short_sum", "arithmetic.o")
