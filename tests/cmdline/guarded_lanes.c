@@ -8,6 +8,14 @@ typedef unsigned long D;
 
 #ifndef DRIVER
 #define FIND(T) \
+N first_##T(const T *a, N n, T value) { \
+    for (N i = 0; i < n; ++i) if (a[i] == value) return i; \
+    return n; \
+} \
+N first_other_##T(const T *a, N n, T value) { \
+    for (N i = 0; i < n; ++i) if (a[i] != value) return i; \
+    return n; \
+} \
 N last_##T(const T *a, N n, T value) { \
     N at = n; \
     for (N i = 0; i < n; ++i) if (a[i] == value) at = i; \
@@ -57,6 +65,8 @@ void alternating_##T(T *restrict d, const T *a, const T *b, N n) { \
 #include <math.h>
 
 #define FIND(T) \
+N first_##T(const T *, N, T); \
+N first_other_##T(const T *, N, T); \
 N last_##T(const T *, N, T); \
 N other_##T(const T *, N, T);
 
@@ -725,20 +735,30 @@ COLUMN(D)
 // the previous one, including when its only match is in the first lane.
 #define SEARCH(T, value) \
 static int search_##T(T *start, T *end) { \
-    for (N n = 0; n <= 131; ++n) for (N j = 0; j <= n; ++j) { \
+    const N longer[] = {255, 263, 264, 265, 511, 512, 521}; \
+    for (N k = 0; k < 132 + sizeof(longer) / sizeof(longer[0]); ++k) { \
+      N n = k < 132 ? k : longer[k - 132]; \
+      for (N j = 0; j <= n; ++j) { \
         for (N side = 0; side < 2; ++side) { \
             T *a = side ? start : end - n; \
             for (N i = 0; i < n; ++i) a[i] = i == j ? 17 : 81; \
-            if (last_##T(a, n, 17) != j || other_##T(a, n, 81) != j) { \
+            if (first_##T(a, n, 17) != j || first_other_##T(a, n, 81) != j || \
+                last_##T(a, n, 17) != j || other_##T(a, n, 81) != j) { \
                 fprintf(stderr, "search_%s n=%lu j=%lu side=%lu\n", #T, n, j, side); \
                 return 1; \
             } \
             if (j < n) a[j] = value; \
             if (other_##T(a, n, 81) != j || last_##T(a, n, value) != ((value) == (value) ? j : n)) return 1; \
+            if (first_##T(a, n, value) != ((value) == (value) ? j : n)) return 2; \
+            if (j + 1 < n) a[j+1] = 17; \
+            if (first_other_##T(a, n, 81) != j) return 3; \
         } \
+      } \
     } \
     return 0; \
 }
+SEARCH(B, 0)
+SEARCH(H, 0)
 SEARCH(W, 0)
 SEARCH(D, 0)
 SEARCH(float, NAN)
@@ -776,7 +796,9 @@ int main(int argc, char **argv) {
     if (p == MAP_FAILED || mprotect(p, 2 * page, PROT_READ | PROT_WRITE) ||
         mprotect(p + 3 * page, 3 * page, PROT_READ | PROT_WRITE)) return 11;
     if (check_divide_float((float *)(p + 2 * page)) || check_divide_double((double *)(p + 2 * page))) return 21;
-    if (search_W((W *)(p + 3 * page), (W *)(p + 2 * page)) ||
+    if (search_B(p + 3 * page, p + 2 * page) ||
+        search_H((H *)(p + 3 * page), (H *)(p + 2 * page)) ||
+        search_W((W *)(p + 3 * page), (W *)(p + 2 * page)) ||
         search_float((float *)(p + 3 * page), (float *)(p + 2 * page)) ||
         search_double((double *)(p + 3 * page), (double *)(p + 2 * page)) ||
         search_D((D *)(p + 3 * page), (D *)(p + 2 * page))) return 20;

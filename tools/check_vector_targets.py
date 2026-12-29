@@ -872,6 +872,11 @@ def check(compiler, clang, env):
                 run(compiler, "-O3", flag, "-c", guard, "-o", "lanes.o")
                 prefix = "v" if flag == "-mavx2" else ""
                 if flag == "-mavx2":
+                    for suffix in ("W", "D", "float", "double"):
+                        name = f"first_{suffix}"
+                        code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={name}", "lanes.o")
+                        if "vptest" not in code or "%ymm" not in code:
+                            raise ValueError(f"expected a packed AVX2 search test in {name}\n{code}")
                     for kernel, op in (("mixed_D", "vpaddq"), ("mixed_double", "vaddpd"),
                                        ("first_two_H", "vpblendw"), ("update_four", "vpermd")):
                         code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={kernel}", "lanes.o")
@@ -948,6 +953,11 @@ def check(compiler, clang, env):
                     run("./pack")
 
             run(compiler, "-O3", "-march=x86-64-v4", "-c", guard, "-o", "masks.o")
+            for suffix in ("W", "D", "float", "double"):
+                name = f"first_{suffix}"
+                code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={name}", "masks.o")
+                if "kortest" not in code or "%zmm" not in code:
+                    raise ValueError(f"expected a direct AVX-512 mask test in {name}\n{code}")
             code = run("objdump", "-d", "--no-show-raw-insn", "--disassemble=skip_W", "masks.o")
             if "kortest" not in code or "valignd" not in code:
                 raise ValueError(f"expected AVX-512 mask test and prefix shift in skip_W\n{code}")
