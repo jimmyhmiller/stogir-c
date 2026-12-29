@@ -326,6 +326,20 @@ void triple_##T(T *restrict d, const T *restrict a, N n) { \
 void first_two_##T(T *restrict d, const T *restrict a, N n) { \
     for (N i = 0; i < n; ++i) d[i] = a[3*i] + a[3*i+1]; \
 } \
+void mixed_##T(T *d, const T *a, const T *b, N n) { \
+    for (N i = 0; i < n; ++i) { \
+        d[3*i] = a[3*i] + b[3*i+2]; \
+        d[3*i+1] = a[3*i+1]; \
+        d[3*i+2] = b[3*i]; \
+    } \
+} \
+void rotated_##T(T *restrict d, const T *a, const T *b, N n) { \
+    for (N i = 0; i < n; ++i) { \
+        d[3*i] = b[3*i+1]; \
+        d[3*i+1] = a[3*i+2] - b[3*i]; \
+        d[3*i+2] = a[3*i+1] + a[3*i]; \
+    } \
+} \
 void pack_four_##T(T *restrict d, const T *restrict a, N n) { \
     for (N i = 0; i < n; ++i) { \
         d[4*i] = a[i]; d[4*i+1] = a[n+i]; d[4*i+2] = a[2*n+i]; d[4*i+3] = a[3*n+i]; \
@@ -336,6 +350,8 @@ void pack_four_##T(T *restrict d, const T *restrict a, N n) { \
 void flip_##T(T *, const T *, N); \
 void triple_##T(T *, const T *, N); \
 void first_two_##T(T *, const T *, N); \
+void mixed_##T(T *, const T *, const T *, N); \
+void rotated_##T(T *, const T *, const T *, N); \
 void pack_four_##T(T *, const T *, N); \
 static int records_test_##T(T *end, T *dest, N n) { \
     T *a = end - 4*n, *d = dest - 4*n; \
@@ -345,6 +361,18 @@ static int records_test_##T(T *end, T *dest, N n) { \
     a = end - 3*n; d = dest - 3*n; \
     flip_##T(d, a, n); \
     for (N i = 0; i < 3*n; ++i) if (d[i] != a[3*(i/3) + 2 - i%3]) return 2; \
+    T *b = d - 3*n; \
+    for (N i = 0; i < 3*n; ++i) b[i] = (T)(29*i + 173); \
+    rotated_##T(d, a, b, n); \
+    for (N i = 0; i < 3*n; i += 3) { \
+        if (d[i] != b[i+1] || d[i+1] != (T)(a[i+2] - b[i]) || d[i+2] != (T)(a[i+1] + a[i])) return 5; \
+    } \
+    /* No padding for the unused last field. */ \
+    a = end - (n ? 3*n-1 : 0); \
+    mixed_##T(d, a, b, n); \
+    for (N i = 0; i < 3*n; i += 3) { \
+        if (d[i] != (T)(a[i] + b[i+2]) || d[i+1] != a[i+1] || d[i+2] != b[i]) return 6; \
+    } \
     a = end - n; \
     triple_##T(d, a, n); \
     for (N i = 0; i < 3*n; ++i) if (d[i] != a[i/3]) return 3; \
@@ -360,6 +388,32 @@ RECORDS(W)
 RECORDS(D)
 RECORDS(float)
 RECORDS(double)
+
+// Force the halfword gathers through both halves of a wide register,
+// then scatter only the occupied column of a partial final record.
+#ifndef DRIVER
+void update_four(H *restrict d, const H *a, const H *b, N n) {
+    for (N i = 0; i < n; ++i) d[4*i] += a[i] + b[4*i];
+}
+#else
+void update_four(H *, const H *, const H *, N);
+static int four_end(H *end, H *dest, N n) {
+    N span = n ? 4*n-3 : 0;
+    H *b = end - span, *d = dest - span, *a = b - n;
+    for (N i = 0; i < n; ++i) a[i] = 63733*i + 175;
+    for (N i = 0; i < span; ++i) {
+        b[i] = 31931*i + 32719;
+        d[i] = i + 17;
+    }
+    update_four(d, a, b, n);
+    for (N i = 0; i < span; ++i) {
+        H expected = i + 17;
+        if (!(i & 3)) expected += a[i/4] + b[i];
+        if (d[i] != expected) return 1;
+    }
+    return 0;
+}
+#endif
 
 // Each store can have up to three inaccessible lanes after it.
 #ifndef DRIVER
@@ -539,6 +593,28 @@ SEARCH(D, 0)
 SEARCH(float, NAN)
 SEARCH(double, NAN)
 
+// Neither copied nor unused fields may be evaluated as floating
+// point operands. Preserve the sign of zero and signaling NaN bits.
+#include <string.h>
+static int mixed_bits(void) {
+    double a[3*67], b[3*67], d[3*67];
+    D snan = 0x7ff0000000000123UL;
+    for (N i = 0; i < 3*67; i += 3) {
+        a[i] = i;
+        memcpy(&a[i+1], &snan, 8);
+        a[i+2] = b[i+1] = 1.0;
+        b[i] = -0.0;
+        b[i+2] = 1.0;
+    }
+    feclearexcept(FE_ALL_EXCEPT);
+    mixed_double(d, a, b, 67);
+    if (fetestexcept(FE_INVALID)) return 1;
+    for (N i = 0; i < 3*67; i += 3) {
+        if (d[i] != i+1 || memcmp(&d[i+1], &a[i+1], 8) || memcmp(&d[i+2], &b[i], 8)) return 2;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     long page = sysconf(_SC_PAGESIZE);
     if (page < 4096) return 10;
@@ -559,7 +635,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "gathered fields check=%d\n", gathered);
         return 40 + gathered;
     }
+    if (mixed_bits()) return 22;
     for (N n = 0; n <= 145; ++n) {
+        if (four_end((H *)(p + 2 * page), (H *)(p + 6 * page), n)) return 23;
 #define ROW_CHECK(T, big, neg) do { \
             if (rows_test_##T((T *)(p + 2 * page), (T *)(p + 6 * page), n, big, neg)) { \
                 fprintf(stderr, "rows_%s n=%lu\n", #T, n); \

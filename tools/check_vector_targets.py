@@ -741,6 +741,11 @@ def check(compiler, clang, env):
                 run(compiler, "-O3", flag, "-c", guard, "-o", "lanes.o")
                 prefix = "v" if flag == "-mavx2" else ""
                 if flag == "-mavx2":
+                    for kernel, op in (("mixed_D", "vpaddq"), ("mixed_double", "vaddpd"),
+                                       ("first_two_H", "vpblendw"), ("update_four", "vpermd")):
+                        code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={kernel}", "lanes.o")
+                        if not re.search(rf"\b{op}\s+.*%ymm", code):
+                            raise ValueError(f"expected AVX2 field operation in {kernel}\n{code}")
                     # Integer sums reduce the row in place. The floating
                     # sums must transpose first to keep their additions ordered.
                     code = run("objdump", "-d", "--no-show-raw-insn", "--disassemble=rows_D", "lanes.o")
