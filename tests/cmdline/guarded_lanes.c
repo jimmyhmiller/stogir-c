@@ -486,6 +486,35 @@ static int prefix_test_##T(T *end, T *d, T *limit) { \
 PREFIX(float)
 PREFIX(double)
 
+// Both zeros select the replacement denominator. NaNs must reach
+// the divide. No lane may divide by the original zero and blend later.
+#ifndef DRIVER
+#define DIVIDE(T) \
+void divide_##T(T *restrict d, const T *a, const T *b, N n) { \
+    for (N i = 0; i < n; ++i) d[i] = a[i] / (b[i] == 0 ? 1 : b[i]); \
+}
+#else
+#define DIVIDE(T) \
+void divide_##T(T *, const T *, const T *, N); \
+static int check_divide_##T(T *end) { \
+    T a[137], d[137], values[] = {0.0, -0.0, -INFINITY, 4.0, -2.0, NAN, INFINITY}; \
+    for (N n = 0; n <= 137; ++n) { \
+        T *b = end - n; \
+        for (N i = 0; i < n; ++i) { a[i] = i & 1 ? -3.0 : 3.0; b[i] = values[i % 7]; } \
+        feclearexcept(FE_ALL_EXCEPT); \
+        divide_##T(d, a, b, n); \
+        if (fetestexcept(FE_DIVBYZERO)) return 1; \
+        for (N i = 0; i < n; ++i) { \
+            T expected = a[i] / (b[i] == 0 ? 1 : b[i]); \
+            if (isnan(expected) ? !isnan(d[i]) : d[i] != expected || signbit(d[i]) != signbit(expected)) return 1; \
+        } \
+    } \
+    return 0; \
+}
+#endif
+DIVIDE(float)
+DIVIDE(double)
+
 #ifdef DRIVER
 // Anchor the search at either boundary. The last group can overlap
 // the previous one, including when its only match is in the first lane.
@@ -518,6 +547,7 @@ int main(int argc, char **argv) {
     B *p = mmap(0, 7 * page, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (p == MAP_FAILED || mprotect(p, 2 * page, PROT_READ | PROT_WRITE) ||
         mprotect(p + 3 * page, 3 * page, PROT_READ | PROT_WRITE)) return 11;
+    if (check_divide_float((float *)(p + 2 * page)) || check_divide_double((double *)(p + 2 * page))) return 21;
     if (search_W((W *)(p + 3 * page), (W *)(p + 2 * page)) ||
         search_float((float *)(p + 3 * page), (float *)(p + 2 * page)) ||
         search_double((double *)(p + 3 * page), (double *)(p + 2 * page)) ||

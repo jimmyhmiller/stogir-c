@@ -681,6 +681,11 @@ def check(compiler, clang, env):
             if len(reads) < 2 or not masked:
                 raise ValueError(f"expected indexed range operands and displaced masked reads\n{code}")
 
+            for kind, suffix in (("float", "ps"), ("double", "pd")):
+                code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble=divide_{kind}", "wide.o")
+                divisions = re.findall(rf"\bvdiv{suffix}\s+.*%zmm", code)
+                if len(divisions) < 2 or re.search(r"\bvpmov(m2|[dq]2m)", code):
+                    raise ValueError(f"expected independent divides with direct comparison masks in divide_{kind}\n{code}")
             # The comparison and the guarded memory access have
             # independent addresses. Keep their masks all the way
             # to the blend, even if a later result reuses a register.
