@@ -79,18 +79,30 @@ record X64Machine {
 // Take the intersection across processors. Fall back to the x86-64
 // baseline for a cross target or when /proc is unavailable.
 fn x64_native() -> X64Machine {
+  if be::host_target() != "x86_64-unknown-linux-gnu" { return cpuinfo_features(""); }
+  cpuinfo_features(be::read_file("/proc/cpuinfo"))
+}
+
+fn cpuinfo_features(cpuinfo: Text) -> X64Machine {
   let baseline = X64Machine { gfni: false, wide: 0, avx: 0, sse: 2, popcnt: false, lzcnt: false, bmi: false, bmi2: false, fma: false };
-  if be::host_target() != "x86_64-unknown-linux-gnu" { return baseline; }
-  let cpuinfo = be::read_file("/proc/cpuinfo");
   var common = X64Machine { gfni: true, wide: ALL_WIDE, avx: 2, sse: 6, popcnt: true, lzcnt: true, bmi: true, bmi2: true, fma: true };
   var found = false;
-  var line = 0;
+  var previous = "";
+  var start_line = 0;
   for end in 0..(len(cpuinfo) + 1) {
     if end < len(cpuinfo) and cpuinfo[end] != '\n' { continue; }
+    let line = start_line;
+    start_line = end + 1;
     if end - line >= 6 and loom::slice_text(cpuinfo, line, line + 5) == "flags" {
       var at = line + 5;
       while at < end and (cpuinfo[at] == ' ' or cpuinfo[at] == '\t') { at += 1; }
       if at == end or cpuinfo[at] != ':' { return baseline; }
+      // Adjacent processors usually report identical flags. Intersecting
+      // an identical set again cannot change the result. Compare the
+      // complete byte slices and still check every processor's line.
+      let flags = loom::slice_text(cpuinfo, at + 1, end);
+      if found and flags == previous { continue; }
+      previous = flags;
       let features = Map[Text, bool]();
       var wide = 0;
       var start = at + 1;
@@ -117,7 +129,6 @@ fn x64_native() -> X64Machine {
       common.gfni = common.gfni and features.has?("gfni");
       common.fma = common.fma and avx > 0 and features.has?("fma");
     }
-    line = end + 1;
   }
   if found { common } else { baseline }
 }

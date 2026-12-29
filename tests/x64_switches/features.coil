@@ -1,0 +1,20 @@
+;;; The flags for -march=native are the intersection across processors.
+;;; Repeated lines can surround a different processor or malformed entry.
+(module tests.x64-features)
+(import "c.x64_machine" :as cpu)
+
+(defn main [] (-> i64)
+  (let [empty (cpu/cpuinfo-features "")
+        first (cpu/cpuinfo-features "processor\t: 0\nflags\t: sse4_2 avx avx2 popcnt bmi1 bmi2 gfni abm avx512f\n")
+        same (cpu/cpuinfo-features "flags : sse4_2 avx avx2 bmi2\nflags : sse4_2 avx avx2 bmi2")
+        mixed (cpu/cpuinfo-features "flags : sse4_2 avx avx2 bmi2\nflags : sse4_2 avx avx2 bmi2\nflags : sse4_2 avx bmi1\nflags : sse4_2 avx avx2 bmi2")
+        last (cpu/cpuinfo-features "flags : sse4_2 avx avx2 bmi2\nflags : sse4_2 avx avx2 bmi1")
+        broken (cpu/cpuinfo-features "flags : sse4_2 avx avx2\nflags : sse4_2 avx avx2\nflags \tsse4_2 avx avx2")]
+    (cond
+      (or (!= (.sse empty) 2) (!= (.avx empty) 0)) 1
+      (not (and (= (.avx first) 2) (= (.wide first) 1) (.popcnt first) (.bmi first) (.bmi2 first) (.gfni first) (.lzcnt first))) 2
+      (not (and (= (.avx same) 2) (.bmi2 same))) 3
+      (or (!= (.avx mixed) 1) (.bmi mixed) (.bmi2 mixed)) 4
+      (or (!= (.avx last) 2) (.bmi2 last) (.bmi last)) 5
+      (or (!= (.avx broken) 0) (!= (.sse broken) 2)) 6
+      :else 0)))
