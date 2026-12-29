@@ -364,6 +364,29 @@ void keep_{tag}_{src}({t} *restrict d, const {t} *a, const {t} *b, unsigned long
                 raise ValueError(f"expected independent comparisons with memory operands in {name}\n{code}")
 
 
+def check_byte_products(run, compiler, clang, arm):
+    source = str(Path(__file__).resolve().parents[1] / "tests/cmdline/byte_products.c")
+    run(clang, "-O0", "-DDRIVER", "-c", source, "-o", "byte-driver.o")
+    variants = [("-mcpu=native", True)]
+    if not arm:
+        macros = run(clang, "-march=native", "-dM", "-E", "-x", "c", "/dev/null")
+        variants = [("-march=x86-64", True), ("-msse4.1", "__SSE4_1__" in macros),
+                    ("-mavx2", "__AVX2__" in macros), ("-march=znver4", False), ("-march=native", True)]
+    for flag, supported in variants:
+        run(compiler, "-O3", flag, "-c", source, "-o", "byte-products.o")
+        if supported:
+            run(clang, "byte-driver.o", "byte-products.o", "-o", "byte-products")
+            run("./byte-products")
+        if flag == "-march=znver4":
+            def body(name):
+                return run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={name}", "byte-products.o")
+            pairs, reduction = body("products"), body("product")
+            if "vpmaddubsw" not in pairs or not re.search(r"\bvperm[ti]2b\b", pairs):
+                raise ValueError(f"expected packed odd and even products\n{pairs}")
+            if not re.search(r"\bvpmullw\s+.*%zmm", reduction) or re.search(r"\bvperm[ti]2b\b", reduction):
+                raise ValueError(f"expected halfword accumulators\n{reduction}")
+
+
 def check_lane_shifts(run, compiler, clang, arm):
     source = str(Path(__file__).resolve().parents[1] / "tests/cmdline/lane_shifts.c")
     run(clang, "-O0", "-DDRIVER", "-c", source, "-o", "shift-driver.o")
@@ -828,6 +851,7 @@ def check(compiler, clang, env):
             check_indexed_packing(run, compiler, td)
             check_avx2_arithmetic(run, compiler, td)
         check_division(run, compiler, clang, arm)
+        check_byte_products(run, compiler, clang, arm)
         check_lane_shifts(run, compiler, clang, arm)
         check_lane_conversions(run, compiler, clang, arm)
         tests = arm_tests(run) if arm else x64_tests(run, clang)
