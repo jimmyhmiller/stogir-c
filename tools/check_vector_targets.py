@@ -386,6 +386,9 @@ def check_byte_products(run, compiler, clang, arm):
             def body(name):
                 return run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={name}", "byte-products.o")
             pairs, reduction = body("products"), body("product")
+            scaled = body("scaled")
+            if not re.search(r"\bvpmulhuw\s+.*%zmm", scaled) or "vpshufb" not in scaled:
+                raise ValueError(f"expected normalized byte products in memory order\n{scaled}")
             if "vpmaddubsw" not in pairs or not re.search(r"\bvperm[ti]2b\b", pairs):
                 raise ValueError(f"expected packed odd and even products\n{pairs}")
             if not re.search(r"\bvpmullw\s+.*%zmm", reduction) or re.search(r"\bvperm[ti]2b\b", reduction):
