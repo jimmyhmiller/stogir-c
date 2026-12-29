@@ -561,6 +561,44 @@ ORDERED(D)
 ORDERED(float)
 ORDERED(double)
 
+// Two full eight-lane groups and every partial ending. A run can
+// start or stop at either boundary, including after an idle group.
+#ifndef DRIVER
+void reset_scan(D *restrict d, const D *a, const D *b, N n) {
+    for (N i = 1; i < n; ++i) d[i] = b[i] > 2 ? d[i - 1] + a[i] : a[i];
+}
+void skip_scan(D *restrict d, const D *a, const D *b, N n) {
+    for (N i = 1; i < n; ++i) if (b[i] > 2) d[i] = d[i - 1] + a[i];
+}
+#else
+void reset_scan(D *, const D *, const D *, N);
+void skip_scan(D *, const D *, const D *, N);
+static int scan_test(D *end, D *limit) {
+    D a[25], expected[25];
+    for (N mask = 0; mask < 65536; ++mask) {
+        N n = 18 + mask % 8;
+        D *b = end - n, *d = limit - n;
+        for (N i = 1; i < n; ++i) {
+            a[i] = (i & 1 ? ~mask : mask) + i * 31;
+            b[i] = (mask & (1ul << ((i - 1) & 15))) ? ~i : 2;
+        }
+        for (int skip = 0; skip <= 1; ++skip) {
+            for (N i = 0; i < n; ++i) {
+                d[i] = 73 * i + 87;
+                expected[i] = i == 0 ? d[i] : b[i] > 2 ? expected[i - 1] + a[i] : skip ? d[i] : a[i];
+            }
+            if (skip) skip_scan(d, a, b, n);
+            else reset_scan(d, a, b, n);
+            for (N i = 0; i < n; ++i) if (d[i] != expected[i]) {
+                fprintf(stderr, "scan skip=%d mask=%lx n=%lu i=%lu\n", skip, mask, n, i);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+#endif
+
 // The destination starts immediately after a guard page. The first
 // flag and the entire suffix after valid are off. A skipped group
 // must not preserve the previous group's carry as a known value.
@@ -689,6 +727,7 @@ int main(int argc, char **argv) {
         search_float((float *)(p + 3 * page), (float *)(p + 2 * page)) ||
         search_double((double *)(p + 3 * page), (double *)(p + 2 * page)) ||
         search_D((D *)(p + 3 * page), (D *)(p + 2 * page))) return 20;
+    if (scan_test((D *)(p + 2 * page), (D *)(p + 6 * page))) return 22;
     if (prefix_test_float((float *)(p + 2 * page), (float *)(p + 3 * page), (float *)(p + 6 * page)) ||
         prefix_test_double((double *)(p + 2 * page), (double *)(p + 3 * page), (double *)(p + 6 * page))) return 19;
     int gathered = check_gathers(p + 3 * page, p + 2 * page, (float *)(p + 6 * page));
