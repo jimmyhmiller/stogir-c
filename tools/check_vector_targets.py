@@ -369,30 +369,35 @@ void keep_{tag}_{src}({t} *restrict d, const {t} *a, const {t} *b, unsigned long
                 raise ValueError(f"expected independent comparisons with memory operands in {name}\n{code}")
 
 
-def check_float_loops(run, compiler, clang, arm):
+def check_conditional_loops(run, compiler, clang, arm):
     directory = Path(__file__).resolve().parents[1] / "tests/cmdline"
     variants = [("-mcpu=native", True)]
     if not arm:
         macros = run(clang, "-march=native", "-dM", "-E", "-x", "c", "/dev/null")
         variants = [("-march=x86-64", True), ("-mavx2", "__AVX2__" in macros), ("-march=native", True)]
-    for name in ("float_choice", "float_induction"):
+    for name, defines in (("float_choice", ()), ("float_induction", ()),
+                          ("branch_memory", ()), ("branch_memory", ("-DNARROW_INDEX",))):
         source = str(directory / f"{name}.c")
-        run(clang, "-O0", "-DDRIVER", "-c", source, "-o", "float-driver.o")
+        run(clang, "-O0", "-ffp-contract=off", "-DDRIVER", *defines, "-c", source, "-o", "loops-driver.o")
         for flag, supported in variants:
             for level in ("-O2", "-O3"):
-                run(compiler, level, flag, "-ffp-contract=off", "-c", source, "-o", "float.o")
+                run(compiler, level, flag, "-ffp-contract=off", *defines, "-c", source, "-o", "loops.o")
                 if supported:
-                    run(clang, "float-driver.o", "float.o", "-lm", "-o", "float-check")
-                    run("./float-check")
+                    run(clang, "loops-driver.o", "loops.o", "-lm", "-o", "loops-check")
+                    run("./loops-check")
             if flag == "-mavx2":
                 if name == "float_choice":
                     kernels = (("pick_double_float_eq", "vblendvps"), ("pick_float_double_le", "vblendvpd"),
                                ("magnitude_f", "vmaxss"), ("magnitude_d", "vmaxsd"))
+                elif name == "branch_memory":
+                    kernels = (("advance_float", "vpalignr"), ("advance_double", "vpalignr"),
+                               ("advance_double", "vptest"), ("advance_float", "vptest"),
+                               ("other_double", "vpmaskmovq"), ("join_float", "vpmaskmovd"))
                 else:
                     kernels = (("two_f", "vcvtdq2ps"), ("two_d", "vcvtdq2pd"),
                                ("exact_f", "vcvtdq2ps"), ("exact_d", "vcvtdq2pd"))
                 for kernel, instruction in kernels:
-                    code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={kernel}", "float.o")
+                    code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={kernel}", "loops.o")
                     if instruction not in code:
                         raise ValueError(f"expected {instruction} in {kernel}\n{code}")
 
@@ -1044,7 +1049,7 @@ def check(compiler, clang, env):
             check_avx2_arithmetic(run, compiler, td)
         check_division(run, compiler, clang, arm)
         check_byte_products(run, compiler, clang, arm)
-        check_float_loops(run, compiler, clang, arm)
+        check_conditional_loops(run, compiler, clang, arm)
         check_averages(run, compiler, clang, arm)
         check_extrema(run, compiler, clang, arm)
         check_lane_shifts(run, compiler, clang, arm)
