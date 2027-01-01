@@ -339,8 +339,11 @@
                         pext (if (or (= v (: 1 u8)) (= v (: 2 u8))) (: 0x10 u8) (: 0 u8))
                         n-type (if (not is-def) (: 0x01 u8) (if is-local (: 0x0e u8) (| (: 0x0f u8) pext)))
                         ; (Of a common one its size, and its alignment in four bits of n_desc.)
+                        ; A weak one is N_WEAK_DEF if it is here and N_WEAK_REF if not: then the
+                        ; program runs without it, its address 0.
                         n-desc (cond (and is-def is-weak) (: 0x0080 u16)
                                      (> (common-size commons orig) 0) (cast u16 (<< (log2 (common-align commons orig)) 8))
+                                     is-weak (: 0x0040 u16)
                                      :else (: 0 u16))
                         n-val (if is-def (+ (get sec-vmaddr (- ord 1)) (.off s)) (common-size commons orig))]
                     (buf/emit32! op (cast u32 (get str-offs i)))

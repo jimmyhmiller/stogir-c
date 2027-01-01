@@ -1573,6 +1573,41 @@ def test_visibility():
     return True, "PASS visibility (-fvisibility=hidden, attributes, #pragma GCC visibility; same exports as Clang)"
 
 
+def test_weak_references():
+    """A program runs without a weak symbol that the library it was linked with no longer has, whose address is
+    0 then, as Clang's does; `weak_import` is that too, but of what is defined in the unit it says nothing."""
+    if sys.platform != "darwin":
+        return None, "SKIP weak references to a library (requires macOS)"
+    program = """extern int there(void) __attribute__((%s));
+extern int number __attribute__((%s));
+int here(void) __attribute__((%s)); int here(void) { return 7; }
+int main(void) { return (&there ? there() : 0) + (&number ? number : 0) + here(); }
+"""
+    with tempfile.TemporaryDirectory() as td:
+        src, obj, lib, exe = (os.path.join(td, name) for name in ("use.c", "use.o", "lib.dylib", "use"))
+        def library(text):
+            return run_cmd([CLANG, "-dynamiclib", "-x", "c", "-", "-install_name", lib, "-o", lib], input=text)
+        for attribute in ("weak", "weak_import", "__weak_import__"):
+            with open(src, "w") as f:
+                f.write(program % ((attribute,) * 3))
+            for level in LEVELS:
+                said = []
+                for cc in (CLANG, STOGIR_CC):
+                    if library("int there(void) { return 20; } int number = 300 - 200;").returncode:
+                        return False, "FAIL weak references: no library"
+                    c = run_cmd([cc, "-w", level, "-c", src, "-o", obj])
+                    l = run_cmd([CLANG, obj, lib, "-o", exe])
+                    if c.returncode or l.returncode:
+                        return False, f"FAIL weak references {attribute} {level} with {cc}\n{c.stderr}{l.stderr}"
+                    whole = run_cmd([exe]).returncode
+                    library("int other;")
+                    said.append((whole, run_cmd([exe]).returncode,
+                                 "weak" in "".join(x for x in run_cmd(["nm", "-m", obj]).stdout.splitlines() if x.endswith(" _here"))))
+                if said[0] != said[1] or said[1][:2] != (127, 7):
+                    return False, f"FAIL weak references {attribute} {level}: with and without, and here weak: {said[1]}, Clang {said[0]}"
+    return True, "PASS weak references to what a library may not have (weak, weak_import)"
+
+
 def test_own_sections():
     """-ffunction-sections and -fdata-sections name the sections of functions and variables as Clang does, and a
     link with --gc-sections drops those that nothing uses. Without them the usual sections stay whole."""
@@ -3618,7 +3653,7 @@ def main():
             test_macro_dumps, test_header_macros, test_physical_lines,
             test_large_macros, test_translation_limits,
             test_source_locations, test_asm_preprocessor, test_assembly, test_arm_bit_branches, test_inline_assembly, test_temporary_files,
-            test_link_order, test_visibility, test_own_sections, test_inline_attributes, test_inline_choices, test_private_addresses,
+            test_link_order, test_visibility, test_weak_references, test_own_sections, test_inline_attributes, test_inline_choices, test_private_addresses,
             test_x64_elf_cross, test_ifunc, test_elf_tls, test_segments, test_qualified_members, test_inlining, test_opt_levels, test_float_macros, test_loop_flags, test_rules,
             test_gnu_functions, test_i386, test_i386_hosted,
             test_sse, test_object_limits, test_zero_storage, test_flexible_sizes, test_unsigned_streams,

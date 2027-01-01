@@ -340,6 +340,7 @@ record SymbolAttrs {
   section: Text,
   target: Text, // what target("...") says, parted by commas
   weak: bool,
+  weak_import: bool, // weak for `weak_import` alone, which says nothing of what is defined here
   used: bool,
   retain: bool, // its section is to be kept, though nothing in the program uses it
   alias: Text,

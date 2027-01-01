@@ -591,7 +591,7 @@ record AttrInfo {
 }
 
 fn empty_symbol_attrs() -> SymbolAttrs {
-  SymbolAttrs { call_error: "", alloc_size: None, access_sizes: List[AccessSize](), function_alignment: 0, entry_nops: -1, entry_before: 0, constructor_priority: -1, destructor_priority: -1, keep_indirect: false, keep_return: false, protect: 0, no_instrument: false, no_cf_check: false, no_coverage: false, regparm: -1, noreturn: false, section: "", target: "", weak: false, used: false, retain: false, alias: "", ifunc: false, always_inline: false, noinline: false, pure: false }
+  SymbolAttrs { call_error: "", alloc_size: None, access_sizes: List[AccessSize](), function_alignment: 0, entry_nops: -1, entry_before: 0, constructor_priority: -1, destructor_priority: -1, keep_indirect: false, keep_return: false, protect: 0, no_instrument: false, no_cf_check: false, no_coverage: false, regparm: -1, noreturn: false, section: "", target: "", weak: false, weak_import: false, used: false, retain: false, alias: "", ifunc: false, always_inline: false, noinline: false, pure: false }
 }
 
 // The machine that a declaration of function `name` says it is for: what the pragmas say where
@@ -638,7 +638,10 @@ fn note_symbol_attrs(p: Parser, name: Text, a: SymbolAttrs) {
   dest.no_instrument = dest.no_instrument or a.no_instrument;
   dest.no_cf_check = dest.no_cf_check or a.no_cf_check;
   dest.no_coverage = dest.no_coverage or a.no_coverage;
-  dest.weak = dest.weak or a.weak;
+  if a.weak {
+    dest.weak_import = a.weak_import and (not dest.weak or dest.weak_import);
+    dest.weak = true;
+  }
   if a.call_error != "" { dest.call_error = a.call_error; }
   if a.constructor_priority >= 0 { dest.constructor_priority = a.constructor_priority; }
   if a.destructor_priority >= 0 { dest.destructor_priority = a.destructor_priority; }
@@ -910,6 +913,13 @@ fn parse_attrs(p: Parser, initial: AttrInfo, declaration: bool) -> AttrInfo {
             expect(p, ")");
           } else if nm == "weak" or nm == "__weak__" {
             a.symbol.weak = true;
+            a.symbol.weak_import = false;
+          } else if nm == "weak_import" or nm == "__weak_import__" {
+            // Of Mach-O alone: there may be no such symbol where the program runs.
+            if not p.env.arm_linux and not p.env.is_x64 and not a.symbol.weak {
+              a.symbol.weak = true;
+              a.symbol.weak_import = true;
+            }
           } else if nm == "retain" or nm == "__retain__" {
             a.symbol.retain = true;
           } else if nm == "used" or nm == "__used__" {
@@ -7713,6 +7723,21 @@ fn check_tentative_definitions(p: Parser) {
   }
 }
 
+// What is defined here is not imported, whatever one of its declarations says.
+fn settle_weak_imports(p: Parser) {
+  for name in p.attributed {
+    if let Some(a) = p.symbol_attrs.find(name) {
+      if not a.weak_import { continue; }
+      if let Some(idx) = p.func_idx.find(name) {
+        if p.funcs[idx].has_body { a.weak = false; }
+      }
+      for g in p.globals {
+        if g.sym_name == name and (g.has_init or not g.is_extern) { a.weak = false; }
+      }
+    }
+  }
+}
+
 // An ELF indirect function has the address of a resolver in the
 // symbol table. It is a definition even on an extern declaration.
 fn check_resolvers(p: Parser) {
@@ -7774,6 +7799,7 @@ fn parse_unit(toks: List[Token], env: TypeEnv, filename: Text, renamed: bool) ->
   }
   check_tentative_definitions(p);
   check_resolvers(p);
+  settle_weak_imports(p);
   if env.is_x64 and env.code_bits == 64 {
     for g in p.globals {
       if g.align == 0 { g.align = array_storage_align(env, g.ty); }
