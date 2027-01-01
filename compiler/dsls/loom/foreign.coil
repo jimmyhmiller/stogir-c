@@ -20,4 +20,3 @@
 (impl Kept project/ManifestDep (evacuator [(x project/ManifestDep)] (-> i64) 0))
 (impl Kept project/ManifestNativeDep (evacuator [(x project/ManifestNativeDep)] (-> i64) 0))
 (impl Kept machine-a64/Settings (evacuator [(x machine-a64/Settings)] (-> i64) 0))
-(impl Kept machine-x64/Settings (evacuator [(x machine-x64/Settings)] (-> i64) 0))

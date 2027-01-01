@@ -1496,7 +1496,7 @@
       ;; The expansion that made AT, if one did: where a mistake in a
       ;; library's template is the user's.
       (let [d (primitive/alloc-stack Diag)]
-        (store! d (rd/Diag::in-source (.source at) (.lo at) (.hi at) message))
+        (store! d (rd/Diag::in-source (primitive/cast i64 (.source at)) (primitive/cast i64 (.lo at)) (primitive/cast i64 (.hi at)) message))
         (set! (.ctxt d) (made-in at))
         (load d))))
 
@@ -1504,9 +1504,9 @@
 ;;; made it in (set-made-in!), else its mark, a list's own or its head's, as
 ;;; a macro marks what it makes.
 (defn made-in [(at (ptr Sexp))] (-> i64)
-  (cond (!= (.ctxt at) 0) (.ctxt at)
-        (and (= (.hyg at) 0) (and (syntax-list? at) (> (syntax-count at) 0))) (.hyg (syntax-nth at 0))
-        :else (.hyg at)))
+  (cond (!= (.ctxt at) 0) (primitive/cast i64 (.ctxt at))
+        (and (= (.hyg at) 0) (and (syntax-list? at) (> (syntax-count at) 0))) (primitive/cast i64 (.hyg (syntax-nth at 0)))
+        :else (primitive/cast i64 (.hyg at))))
 
 ;;; ---- syntax ----------------------------------------------------------------
 (defn null-syntax [] (-> (ptr Sexp)) (primitive/cast (ptr Sexp) 0))
@@ -1576,9 +1576,9 @@
 (defn moved [(d Diag) (at (ptr Sexp))] (-> Diag)
   (let [out (primitive/alloc-stack Diag)]
     (store! out d)
-    (set! (.source out) (.source at))
-    (set! (.lo out) (.lo at))
-    (set! (.hi out) (.hi at))
+    (set! (.source out) (primitive/cast i64 (.source at)))
+    (set! (.lo out) (primitive/cast i64 (.lo at)))
+    (set! (.hi out) (primitive/cast i64 (.hi at)))
     (load out)))
 
 ;;; S as made in the expansion MARK, for what is said of it (its ctxt, as the
@@ -1591,14 +1591,14 @@
     settled))
 (defn set-made-in! [(s (ptr Sexp)) (mark i64)] (-> void)
   (let [settled (remarking! s)]
-    (set! (.ctxt s) mark)
+    (set! (.ctxt s) (rd/half mark))
     (when settled (blocks/carry-marks! s)))
   (do))
 
 ;;; S marked as made by the expansion MARK, in place.
 (defn set-mark! [(s (ptr Sexp)) (mark i64)] (-> void)
   (let [settled (remarking! s)]
-    (set! (.hyg s) mark)
+    (set! (.hyg s) (rd/half mark))
     (when settled (blocks/carry-marks! s)))
   (do))
 
@@ -1932,16 +1932,16 @@
   (match (.kind (load s)) (rd/SexpKind::KCStr [t] t) (_ (panic "not a C string"))))
 (defn syntax-float-bits [(s (ptr Sexp))] (-> i64)
   (match (.kind (load s)) (rd/SexpKind::KFloat [b] b) (_ (panic "not a float"))))
-(defn syntax-id [(s (ptr Sexp))] (-> i64) (.node-id s))
+(defn syntax-id [(s (ptr Sexp))] (-> i64) (primitive/cast i64 (.node-id s)))
 ;;; The last identity a node was given: a node made after now has a greater one.
 (defn syntax-id-mark [] (-> i64) (load (field (rd/node-id-cell) n)))
 ;;; S given an identity of its own, as a node made now is: its kind, place and
 ;;; hygiene kept.
 (defn renew-syntax-id! [(s (ptr Sexp))] (-> void)
-  (let [settled (and (blocks/on?) (blocks/settled-node? (primitive/cast i64 s))) was (.node-id s)]
-    (set! (.node-id s) (rd/next-node-id))
+  (let [settled (and (blocks/on?) (blocks/settled-node? (primitive/cast i64 s))) was (primitive/cast i64 (.node-id s))]
+    (set! (.node-id s) (rd/numbered (rd/next-node-id)))
     (when settled
-      (blocks/one-more! (primitive/field (blocks/carried) ids) (.node-id s))
+      (blocks/one-more! (primitive/field (blocks/carried) ids) (primitive/cast i64 (.node-id s)))
       (blocks/number-less! was)))
   (do))
 
@@ -2564,7 +2564,7 @@
 ;;; `stamp-source!`, leaving every node whose source is FLOOR or more as it
 ;;; is: one located in a source registered since FLOOR was the count.
 (defn stamp-source-below! [(s (ptr Sexp)) (source i64) (floor i64)] (-> void)
-  (when (< (load (field s source)) floor) (store! (field s source) source))
+  (when (< (primitive/cast i64 (load (field s source))) floor) (store! (field s source) (rd/half source)))
   (match (load (field s kind))
     (rd/SexpKind::KList [items] (rd/stamp-source-list-below items source floor))
     (rd/SexpKind::KVec [items] (rd/stamp-source-list-below items source floor))

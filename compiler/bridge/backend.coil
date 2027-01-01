@@ -21,6 +21,7 @@
 (import "native.cir" :as cir)
 (import "native.cir-ops" :as cop)
 (import "native.asm" :as asm)
+(import "native-backend.rt.words" :as packed)
 (import "native-backend.cir" :as nb)
 (import "native-backend.target" :as target)
 (import "native-backend.inline-asm" :as inline-asm)
@@ -816,11 +817,16 @@
         (nb/compile-wave! (.module u) (.ta u) (.opt u) 1 (slice (.compiled u))))
       (len (.compiled u)))))
 
-(defn copy-said! [(u (ptr Unit)) (said (ArrayList i64)) (steps (ArrayList i64))] (-> void)
+(defn copy-said! [(u (ptr Unit)) (packed (ArrayList u8)) (packed-steps (ArrayList u8))] (-> void)
   (clear! (mut (field u said)))
   (clear! (mut (field u said-steps)))
-  (for [x said] (push! (mut (field u said)) x))
-  (for [x steps] (push! (mut (field u said-steps)) x))
+  ; The backend keeps both packed (native-backend.rt.words).
+  (let [(mut said) (packed/words-of (slice packed) packed/SAID-WIDTH)
+        (mut steps) (packed/words-of (slice packed-steps) packed/STEPS-WIDTH)]
+    (for [x said] (push! (mut (field u said)) x))
+    (for [x steps] (push! (mut (field u said-steps)) x))
+    (free! (mut said))
+    (free! (mut steps)))
   0)
 
 ;; Puts function `i` of those just compiled in the object, in the order they were

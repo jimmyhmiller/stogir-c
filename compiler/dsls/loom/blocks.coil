@@ -209,18 +209,18 @@
   (match (get (load m) k) (Some [n] (& n (- (filed-bit) 1))) (None [] 0)))
 
 (defn carry! [(node (ptr Sexp))] (-> void)
-  (let [c (carried) id (.node-id node)]
+  (let [c (carried) id (primitive/cast i64 (.node-id node))]
     ;; no number: room a list has past its nodes
     (when (> id 0)
       (one-more! (field c ids) id)
       (carry-marks! node)))
   (do))
 (defn carry-marks! [(node (ptr Sexp))] (-> void)
-  (when (> (.hyg node) 0) (one-more! (field (carried) marks) (.hyg node)))
-  (when (> (.ctxt node) 0) (one-more! (field (carried) marks) (.ctxt node)))
+  (when (> (.hyg node) 0) (one-more! (field (carried) marks) (primitive/cast i64 (.hyg node))))
+  (when (> (.ctxt node) 0) (one-more! (field (carried) marks) (primitive/cast i64 (.ctxt node))))
   (do))
 (defn carry-no-more! [(node (ptr Sexp))] (-> void)
-  (let [id (.node-id node)]
+  (let [id (primitive/cast i64 (.node-id node))]
     (when (> id 0)
       (number-less! id)
       (let-go-marks! node)))
@@ -234,8 +234,8 @@
             :else (do))))
   (do))
 (defn let-go-marks! [(node (ptr Sexp))] (-> void)
-  (when (> (.hyg node) 0) (mark-less! (.hyg node)))
-  (when (> (.ctxt node) 0) (mark-less! (.ctxt node)))
+  (when (> (.hyg node) 0) (mark-less! (primitive/cast i64 (.hyg node))))
+  (when (> (.ctxt node) 0) (mark-less! (primitive/cast i64 (.ctxt node))))
   (do))
 (defn mark-less! [(m i64)] (-> void)
   (when (mark-let-go! m) (push! (field (carried) gone-marks) m) 0)
