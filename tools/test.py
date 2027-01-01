@@ -358,6 +358,11 @@ def test_inlining(flags=()):
                 (("-O2", "-fno-inline-functions-called-once", "-finline-functions-called-once"),
                  False, set())):
             opt = " ".join(options)
+            if "-m32" in flags and not no_inline and "-fno-inline-functions" not in options:
+                # The limits above are the backend's, which has whole units of 64-bit code only. For i386
+                # the front end puts bodies in place of calls, by one limit at -O1 and -O2, which only
+                # the largest is over.
+                kept = {"once"} if options[-1] == "-fno-inline-functions-called-once" else set()
             cc = [STOGIR_CC, *flags, *options]
             r = run_cmd([*cc, "-E", "-dM", src])
             if r.returncode or ("#define __NO_INLINE__ 1" in r.stdout) != no_inline:

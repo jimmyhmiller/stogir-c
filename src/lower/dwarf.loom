@@ -582,8 +582,11 @@ fn loc_lists(d: Info, env: TypeEnv) -> Text {
 fn subprogram(t: Types, f: Function, defined_funcs: Map[i64, bool]) -> Text {
   let b = loom::text_builder();
   let name = f.def.name;
-  // DW_OP_reg5 (ebp), DW_OP_reg6 (rbp) or DW_OP_reg29 (x29).
-  let frame = if t.env.code_bits == 32 { 85 } else if t.env.is_x64 { 86 } else { 109 };
+  // What places in the frame are counted from, as its length and its operations. ebp (DW_OP_reg5) and
+  // x29 (DW_OP_reg29) are that. On x86-64 a function may have no frame register, and the place is then
+  // the one it would point to, 16 bytes below the caller's stack pointer: DW_OP_call_frame_cfa,
+  // DW_OP_lit16, DW_OP_minus, which is right with a frame register too.
+  let frame = if t.env.code_bits == 32 { "1,85" } else if t.env.is_x64 { "3,156,64,28" } else { "1,109" };
   let external = if f.def.is_static { 0 } else { 1 };
   var children = len(f.calls) > 0;
   if not children {
@@ -593,7 +596,7 @@ fn subprogram(t: Types, f: Function, defined_funcs: Map[i64, bool]) -> Text {
   }
   let sub_code = if len(f.calls) > 0 { 40 } else if children { 2 } else { 31 };
   loom::add_text(b, ".Lsc_fn{f.id}:\n.byte {sub_code}\n{asciz(name)}{type_ref(t, f.def.ret_ty)}{address(t.env)} .Lstogir_start{f.id}\n.long .Lstogir_end{f.id}-.Lstogir_start{f.id}\n");
-  loom::add_text(b, ".uleb128 {f.file}\n.uleb128 {line(f.def.body)}\n.byte 1,{frame},{external}\n");
+  loom::add_text(b, ".uleb128 {f.file}\n.uleb128 {line(f.def.body)}\n.byte {frame},{external}\n");
   for lv in f.def.locals {
     if lv.name == "" or lv.id < 0 or lv.id >= len(f.offsets) { continue; }
     let offset = if lv.is_vla { 0 } else { f.offsets[lv.id] };

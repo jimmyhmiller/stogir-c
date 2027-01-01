@@ -868,9 +868,11 @@
     (nb/work-light! (.work u))))
 
 ;; Keeps how each function's frame is built, for a debugger to find what a caller had
-;; in the registers it saves.
-(defn describe-frames [(h i64)] (-> void)
-  (set! (.unwind-tables (.ta (get-unit h))) true))
+;; in the registers it saves. The frames are as they are without that, unless `records` asks
+;; for a frame register in each function that has anything in its frame.
+(defn describe-frames [(h i64) (records bool)] (-> void)
+  (let [ta (.ta (get-unit h))]
+    (if records (set! (.unwind-tables ta) true) (set! (.frame-rows ta) true))))
 
 ;; Each change of the frame of the function last put in the object: its place in the
 ;; text, and what .debug_frame says of it, bytes `from` to the end of the change.

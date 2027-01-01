@@ -231,8 +231,9 @@ On x86-64, i386 and arm64 Linux, `-g` and `-gdwarf-4` emit DWARF 4.
 `-g1` and `-gline-tables-only` request line information. Full debug
 information includes types, functions, non-TLS globals and variables with
 known locations: at `-O0` the locals the backend keeps in a register for the
-whole function are described there, and `.debug_frame` says how to find each
-caller and the registers it saved. Optimized locations and source lines can be
+whole function are described there. At every level `.debug_frame` says how to
+find each caller and the registers it saved, except for optimized code that
+signs its return addresses. Optimized locations and source lines can be
 incomplete.
 Inline call stacks, lexical scopes, macro information and DWARF 5 remain
 unsupported. `-g3` currently gives the same information as `-g`.

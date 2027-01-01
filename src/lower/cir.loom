@@ -204,8 +204,9 @@ fn lower_unit(tu: TransUnit, x64: bool, opt: i64, default_vis: i64, text_only: b
   // It has the unit's functions as one module, so that it can inline them.
   let u = be::unit_new(x64, tu.env.arm_linux, if opt == 1 { 2 } else { opt }, tu.env.backend_inlines);
   if opt == 1 { be::light_plan(u); }
-  // Only at -O0 are locals kept in registers that a debugger is told of.
-  if opt == 0 and tu.env.debug_level != 0 { be::describe_frames(u); }
+  // A function may have no frame register, and then only this says where its frame and its
+  // caller are. (The backend has no rows for a return address that is signed: all such have one.)
+  if tu.env.debug_level != 0 and (opt == 0 or tu.env.arm_pac == 0) { be::describe_frames(u, opt == 0); }
   if tu.env.backend_inlines {
     // More of it buys speed for size, which is what -O3 is for.
     let small = if tu.env.smallest { INLINE_SMALLEST } else if tu.env.optimize_size { INLINE_SMALL_SIZE } else if opt >= 3 { INLINE_SMALL_O3 } else if opt == 1 { INLINE_SMALL_O1 } else { INLINE_SMALL };
@@ -7104,6 +7105,9 @@ fn library_operation(lo: Lowerer, callee: Expr, args: List[Expr], ret: CType) ->
         let v = kconst::eval_const(lo.env, substitute_args(lo, args[1]));
         if v.ok and v.is_float {
           if v.fv == 1.0 or v.fv == 2.0 or v.fv == 0.5 or v.fv + 1.0 == 0.0 {
+            // Where errno is looked at, a call that is left is to stay one: the backend would
+            // otherwise know the library's pow by its name, and make it a product or a quotient.
+            if lo.env.math_errno { be::repeats(u, be::sym_intern(u, name, -1)); }
             return simple_power(lo, callee, args[0], elem, false, v.fv);
           }
         }
