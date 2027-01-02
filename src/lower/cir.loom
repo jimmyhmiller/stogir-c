@@ -7102,7 +7102,11 @@ fn library_operation(lo: Lowerer, callee: Expr, args: List[Expr], ret: CType) ->
   match callee {
     EVar(name, id, true, true, false, _, _) => {
       if lo.fn_defs.has?(name) { return None; }
-      if id != -2 and (not lo.env.library_builtins or lo.env.disabled_builtins.has?(name)) { return None; }
+      if id != -2 and (not lo.env.library_builtins or lo.env.disabled_builtins.has?(name)) {
+        // The backend knows some of the library's functions by their names.
+        be::ordinary(u, be::sym_intern(u, name, -1));
+        return None;
+      }
       if name == "sprintf" or name == "__sprintf_chk" {
         return integer_format(lo, callee, args, name == "__sprintf_chk");
       }

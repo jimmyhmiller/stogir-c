@@ -126,6 +126,7 @@
 (const SAID-RELEASES 12)
 (const SAID-SOLE 13)
 (const SAID-CERTIFIED 14)
+(const SAID-ORDINARY 15)
 (const UNBOUND -1)
 (const LITERAL-SYMBOL -2)
 
@@ -250,6 +251,7 @@
                 (= kind SAID-GIVES) (gives h sym)
                 (= kind SAID-HALF) (gives-pair h sym (cast i64 (get real (.a said))) (% (.b said) 2) (/ (.b said) 2))
                 (= kind SAID-REPEATS) (repeats h sym)
+                (= kind SAID-ORDINARY) (ordinary h sym)
                 (= kind SAID-ALLOCATES) (allocates h sym)
                 (= kind SAID-RELEASES) (releases h sym)
                 (= kind SAID-SOLE) (sole-argument h sym (.a said))
@@ -463,6 +465,13 @@
       (say! (get-unit h) SAID-REPEATS sym 0 0 "")
       (let [u (get-unit h)]
         (when (adding? u) (nb/module-repeats! (.module u) (cast u32 sym))))))
+
+;; It is a function like any other, though its name is that of one of the library's.
+(defn ordinary [(h i64) (sym i64)] (-> void)
+  (if (part? h)
+      (say! (get-unit h) SAID-ORDINARY sym 0 0 "")
+      (let [u (get-unit h)]
+        (when (adding? u) (nb/module-ordinary! (.module u) (cast u32 sym))))))
 
 ;; A call of it gives the address of memory that is nobody else's, and writes none; and
 ;; a call of this one takes such memory back.

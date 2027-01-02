@@ -856,6 +856,28 @@ def test_builtin_flags():
     return True, "PASS library builtin flags and explicit intrinsics"
 
 
+def test_kept_calls():
+    """What the flags say is no builtin is called, though the backend knows the library's by name."""
+    src = os.path.join(TESTS_DIR, "cmdline", "kept_calls.c")
+    names = {n: n for n in ("memcpy", "memmove", "memset", "memcmp", "bcmp", "strlen", "strcmp", "strncmp", "pow", "powf")}
+    names["unread"] = "memcmp"
+    with tempfile.TemporaryDirectory() as td:
+        obj = os.path.join(td, "kept.o")
+        for level in LEVELS:
+            for call, routine in names.items():
+                for flag in ("", "-fno-builtin", "-ffreestanding", f"-fno-builtin-{routine}"):
+                    if not flag and level == "-O0":
+                        continue
+                    cc = run_cmd([STOGIR_CC, level, "-fno-math-errno", *([flag] if flag else []), f"-DCALL={call}_", "-c", src, "-o", obj])
+                    if cc.returncode:
+                        return False, f"FAIL {level} {flag} {call}\n{cc.stderr}"
+                    nm = run_cmd(["nm", "-u", obj])
+                    found = {line.split()[-1].removeprefix("_") for line in nm.stdout.splitlines() if line.strip()}
+                    if nm.returncode or (routine in found) != bool(flag):
+                        return False, f"FAIL {level} {flag} {call}: calls {found}"
+    return True, "PASS calls that are to stay"
+
+
 def test_literal_append():
     src = os.path.join(TESTS_DIR, "cmdline", "append_contract.c")
     checks = (("", "strlen"), ("-DOTHER", "strcat"), ("-DRENAME", "my_append"),
@@ -3671,7 +3693,7 @@ def main():
         for extra in (
             test_abi_crosslink, test_array_abi, test_half_abi, test_vector_abi, test_members_abi, test_multi_tu, test_cmdline_macros, test_arch, test_dialects,
             test_target_aliases,
-            test_conditional_directives, test_preprocessor_diagnostics, test_builtin_flags, test_literal_append, test_integer_format, test_own_memory, test_copy_loops, test_record_registers,
+            test_conditional_directives, test_preprocessor_diagnostics, test_builtin_flags, test_kept_calls, test_literal_append, test_integer_format, test_own_memory, test_copy_loops, test_record_registers,
             test_macro_dumps, test_header_macros, test_physical_lines,
             test_large_macros, test_translation_limits,
             test_source_locations, test_asm_preprocessor, test_assembly, test_arm_bit_branches, test_inline_assembly, test_temporary_files,
