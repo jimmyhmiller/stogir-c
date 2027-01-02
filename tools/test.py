@@ -1673,6 +1673,23 @@ def test_own_sections():
     return True, "PASS sections of their own for functions and variables, dropped if unused"
 
 
+def test_few_bytes():
+    """At -O0 few bytes, as many as are known, are copied and filled without a call; others are not."""
+    code = """typedef unsigned long size_t; void *memcpy(void *, const void *, size_t); void *memmove(void *, const void *, size_t); void *memset(void *, int, size_t);
+unsigned word(const void *p) { unsigned v; memcpy(&v, p, 4); return v; }
+void some(char *d, const char *s) { memcpy(d, s, 13); memcpy(d, s, 64); memmove(d, s, 8); memset(d, 0, 40); memset(d, -1, 8); }
+void builtins(char *d, const char *s) { __builtin_memcpy(d, s, 13); __builtin_memmove(d, s, 2); __builtin_memset(d, 0, 9); }
+"""
+    others = code + "void many(char *d, const char *s, size_t n) { memcpy(d, s, n); memmove(d, s, 24); memset(d, 1, 24); }\n"
+    for target in (["--target=aarch64-linux-gnu"], ["--target=x86_64-linux-gnu"]):
+        for flags, text, calls in (([], code, 0), ([], others, 3), (["-fno-builtin"], code, 6)):
+            c = run_cmd([STOGIR_CC, *target, *flags, "-O0", "-S", "-x", "c", "-", "-o", "-"], input=text)
+            found = len(re.findall(r"^\s*(?:bl\s+|\.reloc .*PLT32, )mem(?:cpy|move|set)\b", c.stdout, re.M))
+            if c.returncode or found != calls:
+                return False, f"FAIL few bytes {target} {flags}: {found} calls, not {calls}\n{c.stderr}"
+    return True, "PASS few bytes copied and filled in place at -O0"
+
+
 def test_private_addresses():
     """A deferred static body still has a local address in a shared object."""
     if sys.platform != "linux" or platform.machine() != "x86_64":
@@ -3658,7 +3675,7 @@ def main():
             test_macro_dumps, test_header_macros, test_physical_lines,
             test_large_macros, test_translation_limits,
             test_source_locations, test_asm_preprocessor, test_assembly, test_arm_bit_branches, test_inline_assembly, test_temporary_files,
-            test_link_order, test_visibility, test_weak_references, test_own_sections, test_inline_attributes, test_inline_choices, test_private_addresses,
+            test_link_order, test_visibility, test_weak_references, test_own_sections, test_inline_attributes, test_inline_choices, test_private_addresses, test_few_bytes,
             test_x64_elf_cross, test_ifunc, test_elf_tls, test_segments, test_qualified_members, test_inlining, test_opt_levels, test_float_macros, test_loop_flags, test_rules,
             test_gnu_functions, test_i386, test_i386_hosted,
             test_sse, test_object_limits, test_zero_storage, test_flexible_sizes, test_unsigned_streams,

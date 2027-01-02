@@ -6101,13 +6101,13 @@ fn broadcast(lo: Lowerer, lane: i64, elem: CType, ty: CType) -> i64 {
   let u = lo.u;
   let n = type_size(lo.env, ty);
   let bytes = type_size(lo.env, elem);
-  if n > 16 and lo.opt >= 2 and not lo.no_sse and bytes <= 8 {
+  if n > 16 and not lo.no_sse and bytes <= 8 {
     let piece = broadcast(lo, lane, elem, TyVector(elem, 16));
     let out = be::alloca(u, n, n);
     for i in 0..n / 16 { be::store_mem(u, out, piece, i * 16, 16, false); }
     return out;
   }
-  if n == 16 and lo.opt >= 2 and not lo.no_sse and bytes <= 8 {
+  if n == 16 and not lo.no_sse and bytes <= 8 {
     let op = if bytes == 8 { OP_VSPLAT64 } else { OP_VSPLAT32 };
     if is_floating(elem) and (bytes == 4 or bytes == 8) {
       return be::op1(u, op, T_V128, lane, 0, 0);
@@ -6181,8 +6181,9 @@ fn vector_binary(lo: Lowerer, op: i64, lhs: i64, rhs: i64, t: CType) -> i64 {
   let elem = match unqual(t) { TyVector(e, _) => e, _ => return lhs };
   let bytes = type_size(lo.env, elem);
   let n = type_size(lo.env, t);
-  // On AArch64 fused_vector finds a product by its operation even at -O0.
-  if n >= 16 and (lo.opt >= 2 or n == 16 and not lo.env.is_x64 and is_floating(elem)) and not lo.no_sse {
+  // At every level: one instruction is less to compile than its lanes are, and
+  // on AArch64 fused_vector finds a product by its operation even at -O0.
+  if n >= 16 and not lo.no_sse {
     let code = packed_operation(op, elem, bytes);
     if code >= 0 {
       let swap = op == BIN_LT;
@@ -7041,10 +7042,62 @@ fn simple_power(lo: Lowerer, callee: Expr, arg: Expr, elem: CType, root: bool, p
   Some(be::use_var(u, result))
 }
 
+// Few bytes, and as many as known here, are copied or filled in place. Above -O0 the backend does
+// this for every call it knows; at -O0 it leaves calls alone, and a number read by memcpy, as C reads
+// one that may lie at any address, would cost a call.
+fn small_memory(lo: Lowerer, name: Text, args: List[Expr], checked: bool) -> Option[i64] {
+  let u = lo.u;
+  let fills = name == "memset";
+  let moves = name == "memmove";
+  if (name != "memcpy" and not moves and not fills) or len(args) != (if checked { 4 } else { 3 }) { return None; }
+  if not is_ptr_ty(decay(expr_ty(args[0]))) { return None; }
+  if not fills and not is_ptr_ty(decay(expr_ty(args[1]))) { return None; }
+  let size = kconst::eval_const(lo.env, substitute_args(lo, args[2]));
+  if not size.ok or size.is_addr or size.is_float or size.iv < 1 or size.iv > 64 { return None; }
+  let n = size.iv;
+  if checked {
+    let room = kconst::eval_const(lo.env, substitute_args(lo, args[3]));
+    // (-1 is room not known. Too little of it is for the library to report.)
+    if not room.ok or room.is_addr or room.is_float or (room.iv >= 0 and room.iv < n) { return None; }
+  }
+  let word = n == 1 or n == 2 or n == 4 or n == 8;
+  if fills {
+    let byte = kconst::eval_const(lo.env, substitute_args(lo, args[1]));
+    if not byte.ok or byte.is_addr or byte.is_float or (byte.iv & 255 != 0 and not word) { return None; }
+    let dst = lower_expr(lo, args[0]);
+    if byte.iv & 255 == 0 { be::op1(u, OP_MEMZERO, T_VOID, dst, n, 0); }
+    else {
+      var bits = byte.iv & 255;
+      var have = 1;
+      while have < n { bits = bits | (bits << (have * 8)); have = have * 2; }
+      be::store_mem(u, dst, be::iconst(u, bits), 0, n, false);
+    }
+    return Some(dst);
+  }
+  // What may lie over its source is read whole before any of it is written.
+  if moves and not word { return None; }
+  let dst = lower_expr(lo, args[0]);
+  let src = lower_expr(lo, args[1]);
+  if word { be::store_mem(u, dst, be::load_mem(u, T_I64, src, 0, n, false, false), 0, n, false); }
+  else { be::op2(u, OP_MEMCPY, T_VOID, dst, src, n, 0); }
+  Some(dst)
+}
+
 // A call of the C library for what is an instruction or two. The name alone
 // establishes neither the arguments nor the result, so all are looked at.
 fn library_operation(lo: Lowerer, callee: Expr, args: List[Expr], ret: CType) -> Option[i64] {
-  if lo.opt == 0 { return None; }
+  if lo.opt == 0 {
+    return match callee {
+      EVar(name, id, true, true, false, _, _) => {
+        let plain = unchecked_name(name);
+        let checked = plain != "";
+        let routine = if checked { plain } else { name };
+        if (checked and id != -2) or not library_symbol(lo, routine) { None }
+        else { small_memory(lo, routine, args, checked) }
+      }
+      _ => None
+    };
+  }
   let u = lo.u;
   match callee {
     EVar(name, id, true, true, false, _, _) => {
@@ -8309,6 +8362,10 @@ fn lower_builtin(lo: Lowerer, op: i64, args: List[Expr], ty: CType) -> i64 {
       }
     }
     return ptr;
+  }
+  if lo.opt == 0 and (op == BI_MEMCPY or op == BI_MEMMOVE or op == BI_MEMSET) {
+    let name = if op == BI_MEMCPY { "memcpy" } else if op == BI_MEMMOVE { "memmove" } else { "memset" };
+    if let Some(v) = small_memory(lo, name, args, false) { return v; }
   }
   if op == BI_MEMCPY {
     let dst = lower_expr(lo, args[0]);
