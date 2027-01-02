@@ -3313,16 +3313,15 @@ fn emit_init_into(lo: Lowerer, slot: i64, ty: CType, items: List[InitItem]) {
   let total = type_size(lo.env, ty);
   // C11 §6.7.9p21 also applies to omitted vector lanes. An empty
   // initializer zeros the whole object, including a scalar extension.
-  // Avoid a redundant zero store for complete vector initializers.
-  var clear = aggregate_storage(ty) or is_array_ty(ty) or len(items) == 0;
-  if is_vector_ty(ty) {
-    var covered = 0;
-    for it in items {
-      if it.offset != covered { break; }
-      covered += type_size(lo.env, it.ty);
-    }
-    clear = covered < total;
+  // Avoid a redundant zero store where the values cover every byte, one
+  // after the other. (A long double has bytes that no store of one writes.)
+  var covered = 0;
+  for it in items {
+    let bytes = type_size(lo.env, unqual(it.ty));
+    if it.offset != covered or it.is_bitfield or bytes > 8 and is_floating(it.ty) { break; }
+    covered += bytes;
   }
+  let clear = covered < total and (aggregate_storage(ty) or is_array_ty(ty) or is_vector_ty(ty) or len(items) == 0);
   if clear and total > 0 {
     be::op1(u, OP_MEMZERO, T_VOID, slot, total, 0);
   }
