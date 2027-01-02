@@ -727,6 +727,8 @@ void short_sum(unsigned long *restrict d, const unsigned long *restrict a, const
 
 
 def check_indexed_packing(run, compiler, directory):
+    # What is read by an index is packed where it is worked with; to copy
+    # it is no dearer a word at a time.
     # The byte sum is promoted in scalar IR. A narrow store still
     # needs byte vectors and no four-byte widening loads.
     Path(directory, "indirect.c").write_text("""
@@ -738,7 +740,7 @@ void stencil(B *restrict d, const B *restrict a, N n) {
     for (N i=0; i<n; i++) d[i] = a[i]+a[i+1]+a[i+2];
 }
 void gather(W *restrict d, const W *restrict a, const W *restrict b, N n) {
-    for (N i=0; i<n; i++) d[i] = a[b[i]&255];
+    for (N i=0; i<n; i++) d[i] = a[b[i]&255] * 3 + b[i];
 }
 void scatter(H *restrict d, const H *restrict a, const W *restrict b, N n) {
     for (N i=0; i<n; i++) d[b[i]&255] = a[i];
