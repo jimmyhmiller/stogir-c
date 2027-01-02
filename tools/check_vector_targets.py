@@ -1083,10 +1083,10 @@ def check(compiler, clang, env):
                         code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={kernel}", "lanes.o")
                         if not re.search(r"\bv(?:perm|pshuf|punpck)\w*\s+.*%ymm", code) or "%zmm" in code:
                             raise ValueError(f"expected AVX2 field transfer in {kernel}\n{code}")
-                for kind, op in (("B", "b"), ("H", "w"), ("W", "d"), ("D", "q")):
+                for kind, op in (("B", "pextrb"), ("H", "pextrw"), ("W", "pextrd"), ("D", "movhps")):
                     kernel = f"gaps_{kind}3"
                     code = run("objdump", "-d", "--no-show-raw-insn", f"--disassemble={kernel}", "lanes.o")
-                    if not re.search(rf"\b{prefix}pextr{op}\s+.*%xmm\d+,.*\(", code):
+                    if not re.search(rf"\b{prefix}{op}\s+.*%xmm\d+,.*\(", code):
                         raise ValueError(f"expected single-lane stores in {kernel}\n{code}")
                 code = run("objdump", "-d", "--no-show-raw-insn", "--disassemble=update_B", "lanes.o")
                 if "paddb" not in code or "pshufb" in code:
